@@ -36,7 +36,7 @@ test('unmodified AutoScript: URI → TLS WebSocket → headless peer → async p
     AutoScript.enableProgressDialog(false);
     AutoScript.setPortRange(49152, 49154);
     AutoScript.cargarAppAfirma();
-    AutoScript.setKeyStore(AutoScript.KEYSTORE_PKCS12);
+    AutoScript.setKeyStore(AutoScript.KEYSTORE_PKCS11);
     document.querySelector('#sign').onclick = () => AutoScript.sign('c3ludGhldGljIHRlc3QgZG9jdW1lbnQ=', 'SHA256withRSA', 'CAdES', ${JSON.stringify('# Detached signature\nmode : explicit')},
       () => { window.operationResult = { unexpectedSuccess: true }; },
       (type, message, code) => { window.operationResult = { type, message, code }; document.querySelector('#result').textContent = type; });
@@ -87,7 +87,10 @@ test('unmodified AutoScript: URI → TLS WebSocket → headless peer → async p
     assert.equal(result.code, 'AF500001');
     assert.ok(frames.some(f => f.direction === 'sent' && f.data.startsWith('echo=-idsession=')));
     assert.ok(frames.some(f => f.direction === 'received' && f.data === 'OK'));
-    assert.ok(frames.some(f => f.direction === 'sent' && f.data.startsWith('afirma://sign?')));
+    const sign = frames.find(f => f.direction === 'sent' && f.data.startsWith('afirma://sign?'));
+    assert.ok(sign);
+    const request = new URL(sign.data.split('@EOF', 1)[0]);
+    assert.equal(Buffer.from(request.searchParams.get('ksb64'), 'base64url').toString(), 'PKCS11');
     assert.ok(frames.some(f => f.direction === 'received' && f.data === '#wait'));
     assert.ok(frames.some(f => f.direction === 'sent' && f.data.startsWith('getresult?')));
     assert.ok(frames.some(f => f.direction === 'received' && f.data === 'err-11:=AF500001 - Operation cancelled by user'));

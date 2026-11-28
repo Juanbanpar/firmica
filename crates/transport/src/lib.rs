@@ -56,6 +56,10 @@ pub enum Decision {
     Unsupported,
     /// Invalid or unsupported request parameters.
     InvalidParameters,
+    /// The requested local certificate store could not be opened.
+    StoreUnavailable,
+    /// The store opened but contained no eligible signing certificate.
+    NoCertificates,
     /// Signing or key cleanup failed; no result may be delivered.
     Failed,
     /// A verified signature, released only after explicit approval and key cleanup.

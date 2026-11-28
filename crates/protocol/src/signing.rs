@@ -17,12 +17,60 @@ use thiserror::Error;
 
 pub use response::{SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES};
 
+/// A certificate store family requested by AutoScript. The application selects
+/// any concrete local source and must obtain separate signing consent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CertificateStore {
+    /// AutoScript omitted the keystore parameter.
+    #[default]
+    Default,
+    /// A locally selected PKCS#12 file.
+    Pkcs12,
+    /// A Windows personal certificate store.
+    Windows,
+    /// The macOS Keychain.
+    Apple,
+    /// A shared Linux NSS database.
+    SharedNss,
+    /// Mozilla selection, including OS stores where the browser mapping uses them.
+    Mozilla,
+    /// A user-authorized PKCS#11 module.
+    Pkcs11,
+}
+
+impl CertificateStore {
+    fn decode(value: Option<&str>) -> Result<Self, RequestError> {
+        let Some(value) = value else {
+            return Ok(Self::Default);
+        };
+        if value.len() > 64 {
+            return Err(RequestError::Invalid);
+        }
+        let decoded = decode(value)?;
+        let store = std::str::from_utf8(&decoded).map_err(|_| RequestError::Invalid)?;
+        if store.is_empty() || store.chars().any(char::is_control) {
+            return Err(RequestError::Invalid);
+        }
+        match store {
+            "PKCS12" => Ok(Self::Pkcs12),
+            "WINDOWS" => Ok(Self::Windows),
+            "APPLE" => Ok(Self::Apple),
+            "SHARED_NSS" => Ok(Self::SharedNss),
+            "MOZ_UNI" | "MOZ_UNI_WITH_OS" => Ok(Self::Mozilla),
+            "PKCS11" => Ok(Self::Pkcs11),
+            // In particular, no path, module name, profile or credential suffix is accepted.
+            _ => Err(RequestError::Unsupported),
+        }
+    }
+}
+
 /// A decoded document and fixed signing choices. No paths, URLs or credentials.
 /// No Debug implementation: document contents must not enter diagnostics.
 pub struct SignRequest {
     document: Vec<u8>,
     algorithm: SignatureAlgorithm,
     format: Format,
+    store: CertificateStore,
 }
 
 impl SignRequest {
@@ -31,7 +79,7 @@ impl SignRequest {
     /// XAdES defaults to enveloping, matching the pinned upstream signer.
     /// UTF-8 properties accept comments and standard Java property separators.
     /// Escapes, continuations and duplicate keys are rejected.
-    /// Unknown fields/properties, sticky certificates, stores other than PKCS12, prehashes,
+    /// Unknown fields/properties, sticky certificates, keystore arguments, prehashes,
     /// policies, remote data and other operations are rejected, never ignored.
     /// Session authentication remains the transport's responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
@@ -67,14 +115,7 @@ impl SignRequest {
             Some("true") => return Err(RequestError::Unsupported),
             Some(_) => return Err(RequestError::Invalid),
         }
-        if let Some(encoded) = request.parameter("ksb64") {
-            if encoded.len() > 64 {
-                return Err(RequestError::Invalid);
-            }
-            if decode(encoded)? != b"PKCS12" {
-                return Err(RequestError::Unsupported);
-            }
-        }
+        let store = CertificateStore::decode(request.parameter("ksb64"))?;
         let algorithm = match request.parameter("algorithm") {
             Some("SHA256withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha256,
             Some("SHA256withECDSA") => SignatureAlgorithm::EcdsaP256Sha256,
@@ -96,6 +137,7 @@ impl SignRequest {
             document,
             algorithm,
             format,
+            store,
         })
     }
 
@@ -106,6 +148,10 @@ impl SignRequest {
     /// Format, placement and appearance fixed by the request; decoding is not consent.
     pub fn format(&self) -> &Format {
         &self.format
+    }
+    /// Browser-requested store family. No local selector or credentials are carried.
+    pub fn store(&self) -> CertificateStore {
+        self.store
     }
     /// Exact inline document, retained for a retry after an incorrect password.
     pub fn document(&self) -> &[u8] {

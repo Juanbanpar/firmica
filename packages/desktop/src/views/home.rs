@@ -13,6 +13,8 @@ pub enum BrowserCompletion {
     Rejected,
     Failed,
     Expired,
+    StoreUnavailable,
+    NoCertificates,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -57,6 +59,15 @@ pub fn Home() -> Element {
                     }
                     match SignRequest::decode(&incoming.request) {
                         Ok(request) => {
+                            use crate::signing::native::{browser_allows_file, NativeSource};
+                            let store = request.store();
+                            if !browser_allows_file(store)
+                                && NativeSource::for_browser(store).is_empty()
+                            {
+                                let _ = reply.try_send(ReviewOutcome::StoreUnavailable);
+                                completion.set(Some(BrowserCompletion::StoreUnavailable));
+                                continue;
+                            }
                             generation = generation.wrapping_add(1);
                             completion.set(None);
                             browser.set(Some(BrowserOperation {
@@ -110,6 +121,8 @@ pub fn Home() -> Element {
                         BrowserCompletion::Rejected => "Solicitud rechazada. / Request rejected.",
                         BrowserCompletion::Failed => "La firma falló. No se ha enviado ningún resultado. / Signing failed. No result was sent.",
                         BrowserCompletion::Expired => "La solicitud ha caducado. Inicia una nueva operación desde el navegador. / The request has expired. Start a new operation from the browser.",
+                        BrowserCompletion::StoreUnavailable => "El almacén solicitado no está disponible. / The requested certificate store is unavailable.",
+                        BrowserCompletion::NoCertificates => "No hay certificados aptos para esta firma. / No certificates are eligible for this signature.",
                     }
                 }
             }
