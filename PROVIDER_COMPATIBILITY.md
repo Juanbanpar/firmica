@@ -72,6 +72,26 @@ The pinned [AutoFirma dependency file][pom] selects JMulticard 2.1. The [Java dr
 | `TEMD` | Unsupported by the pinned factory and base manager. The enum names the Ministry of Defence card with `PKCS11` metadata. | No dedicated key path or algorithm demonstrated by this identifier. | An independently configured module may be viable. Requires documented middleware, supported platform/version and a physical card before any claim. |
 | `OTHER` | Unsupported as a standalone factory route. Generic enum value with no provider mapping. | No private-key, authentication or algorithm contract. | No separate Firmica backend planned for this identifier. |
 
+### Existing Firmica provider paths to verify
+
+| Device | First path to check | Evidence still needed |
+| --- | --- | --- |
+| DNIe 2.0, 3.0 and 4.0 | Windows Current User `MY` with the official Cardmodule. On Linux and macOS, authorize the official DNIe PKCS#11 module. [DNIe technical requirements][dnie-platform] | Test each card generation and reader interface separately. The JMulticard 2.1 factory distinguishes DNIe 2.0 and has a shared 3.0/4.0 driver and a separate NFC path. This describes AutoFirma's dependency, not Firmica's support. [JMulticard factory][jmulticard-factory] |
+| FNMT-TIF, legacy CERES and CERES 4.30 or later | Check the FNMT MultiCard module for the exact OS, architecture and card before authorizing it in Firmica. Test a Windows native-store route separately if the middleware exposes the key there. [FNMT distribution][fnmt-middleware] | Record separate results for TIF and each CERES generation. The legacy and 4.30 routes use different JMulticard providers. |
+| G&D SmartCafe PKCS#15 | Check whether the issuer supplies a compatible module for the exact applet or whether the OS exposes the signing key through its native store. | The pinned AutoFirma route uses JMulticard's SmartCafe provider. A Firmica middleware path is still unverified. |
+| Atos CardOS, TUI and SafeSign | Authorize the issuer's supported module for the exact card and platform. Evaluate OpenSC only for models documented by OpenSC. [OpenSC hardware list][opensc-hardware] | Record the specific card, reader and middleware combination. The OpenSC hardware list treats Spanish eID support as unclear or incomplete. |
+
+macOS Keychain is also a candidate when token middleware exposes a usable identity through the Keychain search list. Test it independently of the PKCS#11 route. Firmica uses the existing providers for these checks.
+
+### Physical acceptance
+
+- Record the card generation, reader model and interface, middleware version, OS and architecture, provider, certificate role and algorithm. Use a synthetic document. Keep PINs, card identifiers and certificate data out of the test record.
+- With the card inserted, refresh the source and confirm the signing certificate is selectable. If a DNIe authentication certificate is visible, confirm it cannot enter signing review. The automated SoftHSM fixture checks this policy with the DNIe signing and authentication OIDs.
+- Approve and independently verify a signature. Record whether authentication uses the host, a protected reader or a provider prompt, and whether it repeats for each signature. Exercise cancellation without guessing PINs on a real card.
+- With two readers attached, confirm each selection identifies the intended card and certificate. Remove the selected card after review, then repeat during authorization where supported. Confirm signing produces no output on removal or cancellation. Reinsert the card and start a fresh review to check recovery and cleanup.
+
+No physical device combination has been verified in Firmica yet. Use the device evidence above before adding a dedicated adapter or claiming support for a specific combination.
+
 ## Mobile targets
 
 The pinned desktop factory has no route for these mobile APIs. These are Firmica targets and do not establish parity findings for AutoFirma's separate mobile clients.
@@ -107,3 +127,8 @@ The pinned desktop factory has no route for these mobile APIs. These are Firmica
 [preferred-cards]: https://github.com/ctt-gob-es/clienteafirma/blob/bd9254be70004be095b1251b5a4af15b9d392dd9/afirma-core-keystores/src/main/java/es/gob/afirma/keystores/KeyStoreUtilities.java
 [known-cards]: https://github.com/ctt-gob-es/clienteafirma/blob/bd9254be70004be095b1251b5a4af15b9d392dd9/afirma-core-keystores/src/main/java/es/gob/afirma/keystores/SmartCardUnifiedKeyStoreManager.java
 [manual]: https://firmaelectronica.gob.es/content/dam/firmaelectronica/ciudadanos/descargas/pdf/AF-manual-instalacion-usuarios-ES%20v1-9.pdf
+
+[dnie-platform]: https://www.dnielectronico.es/PortalDNIe/PRF1_Cons02.action?pag=REF_1009
+[jmulticard-factory]: https://github.com/ctt-gob-es/jmulticard/blob/v2.1/jmulticard/src/main/java/es/gob/jmulticard/card/dnie/DnieFactory.java
+[fnmt-middleware]: https://www.sede.fnmt.gob.es/stceres
+[opensc-hardware]: https://github.com/OpenSC/OpenSC/wiki/Supported-hardware-(smart-cards-and-USB-tokens)
