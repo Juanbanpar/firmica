@@ -5,6 +5,21 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod signing;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod module_file;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use module_file::fingerprint_pkcs11_module;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn verify_module(path: &Path, expected: Option<[u8; 32]>) -> Result<(), WorkerError> {
+    if let Some(expected) = expected {
+        if fingerprint_pkcs11_module(path)? != expected {
+            return Err(WorkerError::TokenModuleChanged);
+        }
+    }
+    Ok(())
+}
+
 /// Explicit PKCS#11 authentication input. Never used for passive discovery.
 pub struct Pkcs11Pins {
     /// Token USER PIN. Empty selects the token's protected authentication path.
@@ -44,6 +59,21 @@ impl crate::WorkerKey {
         pins: Pkcs11Pins,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, WorkerError> {
+        Self::open_pkcs11_with_fingerprint(executable, module, None, certificate, pins, cancelled)
+    }
+
+    /// Open a module, checking its approved fingerprint in the controlled worker.
+    ///
+    /// # Errors
+    /// Includes module replacement, authentication, cancellation and worker failures.
+    pub fn open_pkcs11_with_fingerprint(
+        executable: &Path,
+        module: &Path,
+        fingerprint: Option<[u8; 32]>,
+        certificate: &str,
+        pins: Pkcs11Pins,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WorkerError> {
         if cancelled() {
             return Err(WorkerError::Cancelled);
         }
@@ -52,7 +82,7 @@ impl crate::WorkerKey {
             if !executable.is_absolute() {
                 return Err(WorkerError::InvalidInput);
             }
-            let frame = crate::wire::pkcs11::open_request(module, certificate, &pins)?;
+            let frame = crate::wire::pkcs11::open_request(module, fingerprint, certificate, &pins)?;
             drop(pins);
             Self::connect(
                 executable,
@@ -63,7 +93,7 @@ impl crate::WorkerKey {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (executable, module, certificate, pins);
+            let _ = (executable, module, fingerprint, certificate, pins);
             Err(WorkerError::UnsupportedPlatform)
         }
     }
@@ -115,6 +145,19 @@ pub fn discover_pkcs11_if_active(
     module: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Pkcs11Token>, WorkerError> {
+    discover_pkcs11_with_fingerprint(executable, module, None, cancelled)
+}
+
+/// Discover a module, checking its approved fingerprint in the controlled worker.
+///
+/// # Errors
+/// Includes module replacement, cancellation and worker failures.
+pub fn discover_pkcs11_with_fingerprint(
+    executable: &Path,
+    module: &Path,
+    fingerprint: Option<[u8; 32]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Pkcs11Token>, WorkerError> {
     if cancelled() {
         return Err(WorkerError::Cancelled);
     }
@@ -126,7 +169,7 @@ pub fn discover_pkcs11_if_active(
         if !executable.is_absolute() {
             return Err(WorkerError::InvalidInput);
         }
-        let request = wire::pkcs11::request(module)?;
+        let request = wire::pkcs11::request(module, fingerprint)?;
         let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
         let mut process = Process::spawn(executable)?;
         let result = (|| {
@@ -146,7 +189,7 @@ pub fn discover_pkcs11_if_active(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (executable, module);
+        let _ = (executable, module, fingerprint);
         Err(WorkerError::UnsupportedPlatform)
     }
 }

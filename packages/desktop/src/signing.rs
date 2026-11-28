@@ -27,6 +27,7 @@ pub enum Error {
     ReadInput,
     InputTooLarge,
     MissingWorker,
+    Module(crate::module_config::Error),
     Provider(firmica_providers::Error),
     Approval(ApprovalError),
     Save,

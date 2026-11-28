@@ -4,19 +4,20 @@ use crate::{
     session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
     Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
 };
-use firmica_key_worker::{discover_pkcs11_if_active, WorkerError, WorkerKey};
+use firmica_key_worker::{discover_pkcs11_with_fingerprint, WorkerError, WorkerKey};
 use firmica_signing::CertificateIdentity;
 use pkcs11_client::Pkcs11Uri;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-pub use firmica_key_worker::Pkcs11Pins;
+pub use firmica_key_worker::{fingerprint_pkcs11_module, Pkcs11Pins};
 
 /// One user-configured trusted local module.
 pub struct Pkcs11Provider {
     executable: PathBuf,
     module: PathBuf,
     id: ProviderId,
+    fingerprint: Option<[u8; 32]>,
 }
 
 impl Pkcs11Provider {
@@ -26,14 +27,42 @@ impl Pkcs11Provider {
     /// # Errors
     /// Rejects relative paths. The worker validates path encoding and length.
     pub fn new(executable: PathBuf, module: PathBuf) -> Result<Self, Error> {
+        Self::for_path(executable, module, None)
+    }
+
+    /// Configure a module with an already checked file fingerprint. Including the
+    /// fingerprint in its provider reference invalidates selections after an upgrade.
+    ///
+    /// # Errors
+    /// Rejects relative paths. The worker verifies the fingerprint before loading the module.
+    pub fn with_fingerprint(
+        executable: PathBuf,
+        module: PathBuf,
+        fingerprint: [u8; 32],
+    ) -> Result<Self, Error> {
+        Self::for_path(executable, module, Some(fingerprint))
+    }
+
+    fn for_path(
+        executable: PathBuf,
+        module: PathBuf,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<Self, Error> {
         if !executable.is_absolute() || !module.is_absolute() {
             return Err(WorkerError::InvalidInput.into());
         }
-        let hash = Sha256::digest(module.as_os_str().as_encoded_bytes());
+        let mut hash = Sha256::new();
+        hash.update(module.as_os_str().as_encoded_bytes());
+        if let Some(fingerprint) = fingerprint {
+            hash.update(b"\0");
+            hash.update(fingerprint);
+        }
+        let hash = hash.finalize();
         Ok(Self {
             executable,
             module,
             id: ProviderId::new(format!("pkcs11-{hash:x}")),
+            fingerprint,
         })
     }
 
@@ -79,7 +108,12 @@ impl Provider for Pkcs11Provider {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CertificateCandidate>, Error> {
         let mut candidates = Vec::new();
-        for token in discover_pkcs11_if_active(&self.executable, &self.module, cancelled)? {
+        for token in discover_pkcs11_with_fingerprint(
+            &self.executable,
+            &self.module,
+            self.fingerprint,
+            cancelled,
+        )? {
             for certificate in token.certificates {
                 let uri: Pkcs11Uri = certificate.uri.parse().map_err(|_| Error::Backend)?;
                 let availability = if uri.path_attribute("id").is_some_and(|id| !id.is_empty()) {
@@ -132,9 +166,10 @@ impl Provider for Pkcs11Provider {
             Credentials::Token(pins) => pins,
             _ => return Err(Error::AuthenticationRequired),
         };
-        let key = WorkerKey::open_pkcs11_if_active(
+        let key = WorkerKey::open_pkcs11_with_fingerprint(
             &self.executable,
             &self.module,
+            self.fingerprint,
             locator,
             pins,
             cancelled,

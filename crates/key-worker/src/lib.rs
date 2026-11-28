@@ -59,8 +59,11 @@ mod process;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod wire;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use pkcs11::fingerprint_pkcs11_module;
 pub use pkcs11::{
-    discover_pkcs11, discover_pkcs11_if_active, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token,
+    discover_pkcs11, discover_pkcs11_if_active, discover_pkcs11_with_fingerprint,
+    Pkcs11Certificate, Pkcs11Pins, Pkcs11Token,
 };
 
 /// In-memory IPC decoding for the repository fuzz targets.
@@ -130,6 +133,9 @@ pub enum WorkerError {
     /// The selected token key has no supported signing capability.
     #[error("the selected PKCS#11 identity cannot sign")]
     TokenUnsupported,
+    /// The module differs from the locally authorized binary.
+    #[error("the configured PKCS#11 module has changed")]
+    TokenModuleChanged,
 }
 
 /// A signing-key proxy with no private-key export operation, `Clone` or `Debug`.

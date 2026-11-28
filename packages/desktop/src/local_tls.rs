@@ -48,6 +48,8 @@ use unix as storage;
 #[cfg(windows)]
 use windows as storage;
 
+pub(crate) mod app_config;
+
 #[cfg(target_os = "linux")]
 const PROFILE_PARENT: &str = "firmica";
 #[cfg(target_os = "macos")]

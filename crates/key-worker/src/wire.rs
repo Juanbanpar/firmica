@@ -354,8 +354,8 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
     let opening = read_frame(&mut input, MAX_REQUEST_BYTES)?.ok_or(WorkerError::Protocol)?;
     let bytes = opening.expose_secret();
     if bytes.first() == Some(&pkcs11::DISCOVER) {
-        let module = pkcs11::decode_request(bytes)?;
-        let response = pkcs11::discover_reply(module);
+        let (module, fingerprint) = pkcs11::decode_request(bytes)?;
+        let response = pkcs11::discover_reply(module, fingerprint);
         return write_frame(&mut output, response.expose_secret());
     }
     if bytes.first() == Some(&pkcs11::OPEN) {

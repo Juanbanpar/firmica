@@ -6,6 +6,8 @@ use views::{Diagnostics, Home};
 mod invocation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod local_tls;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod module_config;
 #[cfg(target_os = "macos")]
 mod private_fs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -25,6 +27,9 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/browser")]
     BrowserSetup {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/pkcs11")]
+    Pkcs11Setup {},
 }
 
 const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
@@ -54,6 +59,10 @@ fn DesktopNavbar() -> Element {
     let browser_setup = rsx! { Link { to: Route::BrowserSetup {}, "Browser setup" } };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let browser_setup = VNode::empty();
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let pkcs11_setup = rsx! { Link { to: Route::Pkcs11Setup {}, "PKCS#11" } };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let pkcs11_setup = VNode::empty();
     rsx! {
         Navbar {
             Link {
@@ -69,6 +78,7 @@ fn DesktopNavbar() -> Element {
                 "Diagnostics"
             }
             {browser_setup}
+            {pkcs11_setup}
         }
 
         Outlet::<Route> {}
@@ -84,4 +94,10 @@ fn LocalSigning() -> Element {
 #[component]
 fn BrowserSetup() -> Element {
     rsx! { views::BrowserSetup {} }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn Pkcs11Setup() -> Element {
+    rsx! { views::Pkcs11Setup {} }
 }
