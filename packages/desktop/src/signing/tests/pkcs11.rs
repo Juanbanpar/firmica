@@ -11,8 +11,8 @@ use openssl::{
     pkey::{Private, Public},
 };
 use pkcs11_client::{
-    object_reference, Attribute, AttributeType, Authentication, CertificateDocument, KeyKind,
-    ManagementSession, NamedCurve, Pin, Provider, PublicKeyRef, SecretText, SessionMode,
+    object_reference, Attribute, AttributeInfo, AttributeType, Authentication, CertificateDocument,
+    KeyKind, ManagementSession, NamedCurve, Pin, Provider, PublicKeyRef, SecretText, SessionMode,
 };
 
 const PIN: &str = "synthetic-user-1234";
@@ -42,11 +42,15 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
         let candidate = find(&candidates, id);
         assert!(candidate.capabilities().is_empty());
         let pdf = include_bytes!("../../../../../crates/pades/tests/fixtures/document.pdf");
-        for (format, document) in [
+        for (index, (format, document)) in [
             (format.clone(), DOCUMENT),
+            (Format::Cades(ContentMode::Detached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), pdf.as_slice()),
             (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             fs::write(&input, document).unwrap();
             let before = children();
             let pending = store
@@ -62,19 +66,20 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
             fs::write(&input, b"changed after review").unwrap();
             let target = temp
                 .path()
-                .join(format!("signature-{id}.{}", format.extension()));
+                .join(format!("signature-{id}-{index}.{}", format.extension()));
             pending
                 .sign_and_save(&target, &cancelled)
                 .unwrap_or_else(|error| panic!("{algorithm:?} {format:?}: {error:?}"));
             assert_eq!(children(), before);
             let bytes = fs::read(target).unwrap();
-            if matches!(format, Format::Cades(_)) {
+            if let Format::Cades(mode) = format {
+                let detached = (mode == ContentMode::Detached).then_some(DOCUMENT);
                 let mut cms = CmsContentInfo::from_der(&bytes).unwrap();
                 let mut verified = Vec::new();
                 cms.verify(
                     None,
                     None,
-                    None,
+                    detached,
                     Some(&mut verified),
                     CMSOptions::NO_SIGNER_CERT_VERIFY,
                 )
@@ -288,10 +293,18 @@ impl Store {
                         .unwrap(),
                 )
                 .unwrap();
+                let private_value = match kind {
+                    KeyKind::Rsa { .. } => AttributeType::PrivateExponent,
+                    _ => AttributeType::Value,
+                };
                 let attributes = session
                     .inspect(
                         &reference,
-                        &[AttributeType::Sensitive, AttributeType::Extractable],
+                        &[
+                            AttributeType::Sensitive,
+                            AttributeType::Extractable,
+                            private_value,
+                        ],
                     )
                     .unwrap();
                 assert!(attributes[0]
@@ -306,6 +319,7 @@ impl Store {
                     .unwrap()
                     .expose_values()
                     .contains(&Attribute::Extractable(false)));
+                assert!(matches!(attributes[2].status, AttributeInfo::Sensitive));
             }
             let public = |session: &mut ManagementSession<'_>, id| -> PKey<Public> {
                 let reference =
@@ -325,7 +339,9 @@ impl Store {
     }
 
     fn registry(&self) -> (Registry, firmica_providers::ProviderId) {
-        register(Pkcs11Provider::new(worker(), self.module.clone()).unwrap()).unwrap()
+        let path = self.module.canonicalize().unwrap();
+        let digest = firmica_providers::pkcs11::fingerprint_pkcs11_module(&path).unwrap();
+        register(Pkcs11Provider::with_fingerprint(worker(), path, digest).unwrap()).unwrap()
     }
 
     fn open(

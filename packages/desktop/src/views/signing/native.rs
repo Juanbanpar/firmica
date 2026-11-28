@@ -22,12 +22,14 @@ pub(super) struct Picker {
     entries: Vec<Entry>,
     selected: Option<usize>,
     load_error: Option<Error>,
+    unavailable: bool,
 }
 
 struct Entry {
     candidate: CertificateCandidate,
     assessment: Option<CertificateAssessment>,
     duplicate: bool,
+    module_label: Option<String>,
 }
 
 impl Entry {
@@ -85,6 +87,10 @@ impl Entry {
             "{subject} · {status} · {}",
             hex(self.candidate.fingerprint())
         );
+        if let Some(module) = &self.module_label {
+            label.push_str(" · ");
+            label.push_str(module);
+        }
         if self.candidate.authentication() == Authentication::Pin {
             if let Some(token) = Pkcs11Provider::selection_label(&self.candidate) {
                 label.push_str(" · ");
@@ -181,17 +187,25 @@ pub(super) fn CertificatePicker(
                     if busy() { return; }
                     let value = event.value();
                     let source = NativeSource::ALL.iter().copied()
-                        .find(|source| source.is_configured() && source_value(*source) == value);
+                        .find(|source| source_value(*source) == value);
                     on_selection_change.call(());
                     on_discover.call(source);
                 },
                 option { value: "file", "PKCS#12 / PFX" }
-                for source in NativeSource::ALL.iter().copied().filter(|source| source.is_configured()) {
+                for source in NativeSource::ALL.iter().copied() {
                     option { key: "{source_value(source)}", value: source_value(source), {source_label(source, spanish)} }
                 }
             }
         }
         if let Some(source) = source {
+            if source == NativeSource::Pkcs11 {
+                Link { class: "underline", to: crate::Route::Pkcs11Setup {},
+                    {tr(spanish, "Configurar módulos PKCS#11", "Manage PKCS#11 modules")}
+                }
+            }
+            if state.unavailable {
+                p { role: "alert", {tr(spanish, "Hay módulos PKCS#11 no disponibles. Comprueba la configuración y actualiza la lista.", "Some PKCS#11 modules are unavailable. Check configuration and refresh the list.")} }
+            }
             label { class: "block", {tr(spanish, "Certificado", "Certificate")}
                 select { id: "sign-native-certificate", class: FIELD, value: selected,
                     disabled: busy() || state.entries.is_empty(),
@@ -281,8 +295,14 @@ pub(super) fn load(
     spawn(async move {
         let worker_cancellation = cancellation.clone();
         let entries = tokio::task::spawn_blocking(move || {
-            discover_if_active(source, &|| worker_cancellation.load(Ordering::Acquire))
-                .map(|certificates| entries(certificates, SystemTime::now()))
+            discover_if_active(source, &|| worker_cancellation.load(Ordering::Acquire)).map(
+                |result| {
+                    (
+                        entries(result.certificates, &result.labels, SystemTime::now()),
+                        result.unavailable,
+                    )
+                },
+            )
         })
         .await
         .unwrap_or(Err(Error::Task));
@@ -298,8 +318,9 @@ pub(super) fn load(
                 )),
             ) => status.set(Status::Failed(error)),
             _ if stopped => status.set(Status::Cancelled),
-            Ok(entries) => {
+            Ok((entries, unavailable)) => {
                 state.entries = entries;
+                state.unavailable = unavailable;
                 status.set(Status::Idle);
             }
             Err(error) => {
@@ -312,7 +333,11 @@ pub(super) fn load(
     });
 }
 
-fn entries(candidates: Vec<CertificateCandidate>, now: SystemTime) -> Vec<Entry> {
+fn entries(
+    candidates: Vec<CertificateCandidate>,
+    labels: &HashMap<firmica_providers::ProviderId, String>,
+    now: SystemTime,
+) -> Vec<Entry> {
     let mut key_counts = HashMap::new();
     for candidate in &candidates {
         if candidate.authentication() != Authentication::Pin && !candidate.capabilities().is_empty()
@@ -329,6 +354,7 @@ fn entries(candidates: Vec<CertificateCandidate>, now: SystemTime) -> Vec<Entry>
             let assessment =
                 assess_document_signing(&candidate.identity().certificate_der, now).ok();
             Entry {
+                module_label: labels.get(candidate.reference().provider()).cloned(),
                 candidate,
                 assessment,
                 duplicate,
@@ -382,7 +408,11 @@ mod tests {
         let mut picker = Picker {
             source: Some(NativeSource::ALL[0]),
             generation: 2,
-            entries: entries(vec![candidate(1, true), candidate(2, false)], time),
+            entries: entries(
+                vec![candidate(1, true), candidate(2, false)],
+                &HashMap::new(),
+                time,
+            ),
             ..Default::default()
         };
         picker.select("1:0");
@@ -401,7 +431,11 @@ mod tests {
         let time = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut picker = Picker {
             source: Some(NativeSource::ALL[0]),
-            entries: entries(vec![candidate(1, true), candidate(2, true)], time),
+            entries: entries(
+                vec![candidate(1, true), candidate(2, true)],
+                &HashMap::new(),
+                time,
+            ),
             ..Default::default()
         };
         picker.select("0:0");
@@ -434,7 +468,7 @@ mod tests {
         .collect();
         let mut picker = Picker {
             source: Some(NativeSource::Pkcs11),
-            entries: entries(candidates, time),
+            entries: entries(candidates, &HashMap::new(), time),
             ..Default::default()
         };
         picker.select("0:1");

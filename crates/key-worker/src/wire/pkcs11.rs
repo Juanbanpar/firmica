@@ -23,6 +23,7 @@ const CLEANUP_FAILURE: u8 = 2;
 const AUTH_FAILURE: u8 = 3;
 const IDENTITY_FAILURE: u8 = 4;
 const UNSUPPORTED: u8 = 5;
+const MODULE_CHANGED: u8 = 6;
 
 fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
@@ -32,9 +33,13 @@ fn module_text(module: &Path) -> Result<&str, WorkerError> {
         .ok_or(WorkerError::InvalidInput)
 }
 
-pub(crate) fn request(module: &Path) -> Result<Frame, WorkerError> {
+pub(crate) fn request(module: &Path, fingerprint: Option<[u8; 32]>) -> Result<Frame, WorkerError> {
     let mut bytes = vec![DISCOVER];
     put(&mut bytes, module_text(module)?.as_bytes())?;
+    put(
+        &mut bytes,
+        fingerprint.as_ref().map_or(&[], |value| value.as_slice()),
+    )?;
     Ok(frame(bytes))
 }
 
@@ -45,18 +50,27 @@ fn decode_module<'a>(decoder: &mut Decoder<'a>) -> Result<&'a Path, WorkerError>
     Ok(Path::new(path))
 }
 
-pub(super) fn decode_request(bytes: &[u8]) -> Result<&Path, WorkerError> {
+fn decode_fingerprint(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, WorkerError> {
+    match decoder.blob(32)? {
+        [] => Ok(None),
+        bytes => Ok(Some(bytes.try_into().map_err(|_| WorkerError::Protocol)?)),
+    }
+}
+
+pub(super) fn decode_request(bytes: &[u8]) -> Result<(&Path, Option<[u8; 32]>), WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != DISCOVER {
         return Err(WorkerError::Protocol);
     }
     let path = decode_module(&mut decoder)?;
+    let fingerprint = decode_fingerprint(&mut decoder)?;
     decoder.end()?;
-    Ok(path)
+    Ok((path, fingerprint))
 }
 
 pub(crate) fn open_request(
     module: &Path,
+    fingerprint: Option<[u8; 32]>,
     locator: &str,
     pins: &Pkcs11Pins,
 ) -> Result<Frame, WorkerError> {
@@ -72,18 +86,25 @@ pub(crate) fn open_request(
     {
         return Err(WorkerError::InvalidInput);
     }
-    let fields = [module_text(module)?, locator, user, context];
+    let fields = [
+        module_text(module)?.as_bytes(),
+        fingerprint.as_ref().map_or(&[], |value| value.as_slice()),
+        locator.as_bytes(),
+        user.as_bytes(),
+        context.as_bytes(),
+    ];
     let capacity = 1 + fields.iter().map(|value| 4 + value.len()).sum::<usize>();
     let mut bytes = Vec::with_capacity(capacity);
     bytes.push(OPEN);
     for field in fields {
-        put(&mut bytes, field.as_bytes())?;
+        put(&mut bytes, field)?;
     }
     Ok(frame(bytes))
 }
 
 pub(super) struct OpenRequest {
     module: PathBuf,
+    fingerprint: Option<[u8; 32]>,
     locator: String,
     user: SecretText,
     context: Option<SecretText>,
@@ -95,6 +116,7 @@ pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
         return Err(WorkerError::Protocol);
     }
     let module = decode_module(&mut decoder)?.to_owned();
+    let fingerprint = decode_fingerprint(&mut decoder)?;
     let locator = decode_uri(&mut decoder)?;
     let user = std::str::from_utf8(decoder.blob(MAX_PASSWORD_BYTES)?)
         .map_err(|_| WorkerError::Protocol)?;
@@ -106,6 +128,7 @@ pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     }
     Ok(OpenRequest {
         module,
+        fingerprint,
         locator,
         user: SecretText::from(user),
         context: (!context.is_empty()).then(|| SecretText::from(context)),
@@ -121,16 +144,19 @@ pub(super) fn serve_open(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(), WorkerError> {
-    let outcome = with_key(
-        &request.module,
-        &request.locator,
-        request.user,
-        request.context,
-        |mut key| {
-            write_frame(output, identity_response(&key)?.expose_secret())?;
-            signing_requests(&mut key, input, output)
-        },
-    );
+    let outcome =
+        crate::pkcs11::verify_module(&request.module, request.fingerprint).and_then(|()| {
+            with_key(
+                &request.module,
+                &request.locator,
+                request.user,
+                request.context,
+                |mut key| {
+                    write_frame(output, identity_response(&key)?.expose_secret())?;
+                    signing_requests(&mut key, input, output)
+                },
+            )
+        });
     match outcome {
         Ok(end) => end.reply(output),
         Err(error) => write_frame(output, &error_reply(error)),
@@ -143,6 +169,7 @@ fn error_reply(error: WorkerError) -> [u8; 2] {
         WorkerError::TokenAuthentication => AUTH_FAILURE,
         WorkerError::TokenIdentity => IDENTITY_FAILURE,
         WorkerError::TokenUnsupported => UNSUPPORTED,
+        WorkerError::TokenModuleChanged => MODULE_CHANGED,
         _ => FAILURE,
     };
     [DISCOVERY_ERROR, code]
@@ -155,12 +182,14 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
         [DISCOVERY_ERROR, AUTH_FAILURE] => Some(WorkerError::TokenAuthentication),
         [DISCOVERY_ERROR, IDENTITY_FAILURE] => Some(WorkerError::TokenIdentity),
         [DISCOVERY_ERROR, UNSUPPORTED] => Some(WorkerError::TokenUnsupported),
+        [DISCOVERY_ERROR, MODULE_CHANGED] => Some(WorkerError::TokenModuleChanged),
         _ => None,
     }
 }
 
-pub(super) fn discover_reply(module: &Path) -> Frame {
-    match crate::pkcs11::discover(module, MAX_TOKENS, MAX_OBJECTS)
+pub(super) fn discover_reply(module: &Path, fingerprint: Option<[u8; 32]>) -> Frame {
+    match crate::pkcs11::verify_module(module, fingerprint)
+        .and_then(|()| crate::pkcs11::discover(module, MAX_TOKENS, MAX_OBJECTS))
         .and_then(|tokens| encode_reply(&tokens))
     {
         Ok(response) => response,

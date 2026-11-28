@@ -14,8 +14,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-#[cfg(feature = "pkcs11")]
-pub mod pkcs11;
 mod pkcs12;
 
 pub use pkcs12::Pkcs12Key;

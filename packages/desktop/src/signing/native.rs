@@ -1,4 +1,5 @@
 use super::{packaged_worker, read_document, Error, Prepared};
+use crate::module_config;
 #[cfg(target_os = "macos")]
 use firmica_providers::macos::KeychainProvider;
 #[cfg(windows)]
@@ -8,7 +9,7 @@ use firmica_providers::{
     Selection,
 };
 use firmica_signing::{format::Format, SigningKey};
-use std::path::{Path, PathBuf};
+use std::{collections::HashMap, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeSource {
@@ -31,54 +32,113 @@ impl NativeSource {
         Self::Keychain,
         Self::Pkcs11,
     ];
-
-    pub fn is_configured(self) -> bool {
-        self != Self::Pkcs11 || configured_module().is_some()
-    }
 }
 
-fn configured_module() -> Option<PathBuf> {
-    std::env::var_os("FIRMICA_PKCS11_MODULE").map(PathBuf::from)
+struct Sources {
+    registry: Registry,
+    labels: HashMap<ProviderId, String>,
+    unavailable: bool,
 }
 
-fn registry(source: NativeSource) -> Result<(Registry, ProviderId), Error> {
+fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Sources, Error> {
+    let mut registry = Registry::default();
+    let mut labels = HashMap::new();
+    let mut unavailable = false;
     match source {
         #[cfg(windows)]
         NativeSource::CurrentUser => {
-            register(WindowsProvider::new(SystemStore::CurrentUserPersonal))
+            registry.register(WindowsProvider::new(SystemStore::CurrentUserPersonal))?
         }
         #[cfg(windows)]
         NativeSource::LocalMachine => {
-            register(WindowsProvider::new(SystemStore::LocalMachinePersonal))
+            registry.register(WindowsProvider::new(SystemStore::LocalMachinePersonal))?
         }
         #[cfg(target_os = "macos")]
-        NativeSource::Keychain => register(KeychainProvider::default()),
+        NativeSource::Keychain => registry.register(KeychainProvider::default())?,
         NativeSource::Pkcs11 => {
-            let module = configured_module()
-                .ok_or(Error::Provider(firmica_providers::Error::Unavailable))?;
-            register(Pkcs11Provider::new(packaged_worker()?, module).map_err(Error::Provider)?)
+            let worker = packaged_worker()?;
+            for module in module_config::list()
+                .map_err(Error::Module)?
+                .into_iter()
+                .filter(|module| module.enabled)
+            {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match module.authorized_path() {
+                    Ok(path) => {
+                        let provider = Pkcs11Provider::with_fingerprint(
+                            worker.clone(),
+                            path.to_owned(),
+                            module.fingerprint(),
+                        )?;
+                        labels.insert(provider.id().clone(), module.name);
+                        registry.register(provider)?;
+                    }
+                    Err(_) => unavailable = true,
+                }
+            }
         }
     }
+    Ok(Sources {
+        registry,
+        labels,
+        unavailable,
+    })
 }
 
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn register(provider: impl Provider + 'static) -> Result<(Registry, ProviderId), Error> {
     let id = provider.id().clone();
     let mut registry = Registry::default();
-    registry.register(provider).map_err(Error::Provider)?;
+    registry.register(provider)?;
     Ok((registry, id))
+}
+
+pub struct Discovery {
+    pub certificates: Vec<CertificateCandidate>,
+    pub labels: HashMap<ProviderId, String>,
+    pub unavailable: bool,
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 pub fn discover(source: NativeSource) -> Result<Vec<CertificateCandidate>, Error> {
-    discover_if_active(source, &|| false)
+    Ok(discover_if_active(source, &|| false)?.certificates)
 }
 
 pub fn discover_if_active(
     source: NativeSource,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<CertificateCandidate>, Error> {
-    let (registry, id) = registry(source)?;
-    Ok(registry.discover_if_active(&id, cancelled)?)
+) -> Result<Discovery, Error> {
+    let Sources {
+        registry,
+        labels,
+        mut unavailable,
+    } = registry(source, cancelled)?;
+    let mut certificates = Vec::new();
+    for (id, _) in registry.providers() {
+        match registry.discover_if_active(id, cancelled) {
+            Ok(entries) => certificates.extend(entries),
+            Err(error)
+                if source != NativeSource::Pkcs11
+                    || cancelled()
+                    || matches!(
+                        error,
+                        firmica_providers::Error::Worker(
+                            firmica_providers::pkcs12::WorkerError::CleanupFailed
+                        )
+                    ) =>
+            {
+                return Err(error.into())
+            }
+            Err(_) => unavailable = true,
+        }
+    }
+    Ok(Discovery {
+        certificates,
+        labels,
+        unavailable,
+    })
 }
 
 impl Prepared {
@@ -107,7 +167,7 @@ impl Prepared {
             candidate,
             credentials,
             format,
-            registry(source)?,
+            registry(source, cancelled)?.registry,
             cancelled,
         )
     }
@@ -127,7 +187,7 @@ impl Prepared {
             candidate,
             credentials,
             format,
-            registry,
+            registry.0,
             &|| false,
         )
     }
@@ -138,11 +198,14 @@ impl Prepared {
         candidate: &CertificateCandidate,
         credentials: Credentials,
         format: Format,
-        (mut registry, id): (Registry, ProviderId),
+        mut registry: Registry,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
         let (name, document) = read_document(document)?;
-        if candidate.reference().provider() != &id {
+        if !registry
+            .providers()
+            .any(|(id, _)| id == candidate.reference().provider())
+        {
             return Err(Error::Provider(firmica_providers::Error::StaleIdentity));
         }
         let session =

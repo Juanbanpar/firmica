@@ -85,7 +85,9 @@ On Windows, **Certificate source** also offers **Windows · Current User** and *
 
 On macOS, **Certificate source** also offers **macOS Keychain**. Choose an identity from the current Keychain search list. Refresh and review read certificate metadata. If access is blocked during discovery, unlock the Keychain and refresh. macOS may ask for authorization when you sign.
 
-For a PKCS#11 token on Linux, macOS or Windows, set `FIRMICA_PKCS11_MODULE` to the absolute path of a trusted vendor module before launching Firmica. Restart Firmica after changing the path. Under **Certificate source**, choose **PKCS#11 token** and select a certificate. Discovery lists visible certificates without logging in. Enter the token USER PIN, or leave it blank to use a reader with a protected authentication path. If the key requires a separate signing PIN, enter it in the second field. Per-signature authentication requires a combined signing mechanism supported by the token. The worker checks key mechanisms when opening the review and invokes the signing operation only after approval. A compatible module and device driver must already be installed.
+For a PKCS#11 token, install the compatible module and device driver, then open **PKCS#11** in the desktop navigation. Choose the library, name the module and explicitly authorize it. Firmica records its resolved path and SHA-256 fingerprint in private application configuration. Configure more modules, enable or disable them, and refresh availability without restarting. After a middleware upgrade changes the library, remove its old entry and authorize the updated module.
+
+Under **Certificate source**, choose **PKCS#11 token** and select a certificate. Entries identify their configured module and token. Discovery lists visible certificates without logging in. Enter the token USER PIN, or leave it blank to use a reader with a protected authentication path. Enter the separate signing PIN when the key requires it. Per-signature authentication requires a combined mechanism supported by the token. The worker checks key mechanisms when opening the review and invokes signing only after approval. PINs are never stored in configuration.
 
 Firmica supports RSA PKCS#1 v1.5/SHA-256 with keys of at least 2048 bits and ECDSA P-256/SHA-256. Choose a signature format:
 
@@ -253,10 +255,10 @@ cargo test --locked -p firmica-cades --test encoding autofirma_reference -- --ig
 cargo test --locked -p firmica-pades --test encoding poppler_ -- --ignored
 cargo test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
 # With SoftHSM and softhsm2-util installed; use your platform's module path:
-FIRMICA_PKCS11_MODULE=/path/to/libsofthsm2.so cargo test --locked -p firmica-certificates --features pkcs11 --test pkcs11 -- --ignored --test-threads=1
+FIRMICA_PKCS11_MODULE=/path/to/libsofthsm2.so cargo test --locked -p firmica-key-worker --test pkcs11 -- --include-ignored --test-threads=1
 ```
 
-PKCS#12 tests cover encrypted containers, passwords, malformed input and message/digest signing. CAdES tests verify attached and detached signatures with the OpenSSL CLI, check certificate binding, and reject modified content. The optional SoftHSM test uses a disposable store and synthetic, non-exportable RSA/P-256 keys to exercise signing and CAdES encoding.
+PKCS#12 tests cover encrypted containers, passwords, malformed input and message/digest signing. CAdES tests verify attached and detached signatures with the OpenSSL CLI, check certificate binding, and reject modified content. The desktop SoftHSM test exercises signing and verification with synthetic, non-exportable RSA and P-256 keys.
 
 The key-worker library keeps unlocked PKCS#12 keys and PKCS#11 modules in a separate Linux, macOS or Windows process. Linux applies address-space and CPU limits. Windows starts the worker suspended, assigns a job with committed-memory, user CPU and child-process limits, and kills it when the parent loses its job handle. Pipe operations have deadlines, and successful close is required before consuming signatures. Other platforms reject worker imports. Windows requests WER no-heap/no-UI reporting; privileged dumps and machine dump policies remain outside that guarantee. API contracts and limits are documented with rustdoc. macOS installs a five-second cumulative CPU limit, disables core files and denies debugger attachment before accepting credentials. Its parent samples physical footprint every 50 ms, terminating and reaping workers above 256 MiB or on accounting failure, including while idle. This is a supervised threshold with possible brief overshoot, rather than a hard allocation cap. Native crash reporting and privileged inspection remain outside this guarantee.
 
@@ -270,7 +272,7 @@ Original code targets GPL-3.0-or-later. Third-party dependencies and reference a
 
 ### CI baseline
 
-CI runs for pull requests and pushes to `main`. Linux runs the shared Rust tests, independent cryptographic verification and headless browser interoperability. The build matrix verifies release packages on Ubuntu 24.04, x64 Windows, Apple Silicon and Intel macOS. Worker integration tests run on Linux, Windows and Apple Silicon. Linux also tests PKCS#11 desktop signing and discovery against disposable SoftHSM tokens, builds the web app and checks the mobile host entry point. To test the separate PKCS#11 library adapter, select **Also test the optional PKCS#11 provider with SoftHSM** when dispatching CI manually.
+CI runs for pull requests and pushes to `main`. Linux runs the shared Rust tests, independent cryptographic verification and headless browser interoperability. The build matrix verifies release packages on Ubuntu 24.04, x64 Windows, Apple Silicon and Intel macOS. Worker integration tests run on Linux, Windows and Apple Silicon. Linux also tests PKCS#11 desktop signing and discovery against disposable SoftHSM tokens, builds the web app and checks the mobile host entry point.
 
 Record the commit SHA, run URLs and attempt numbers when comparing baselines. For a cancelled job, inspect its check annotations and step list. A runner-acquisition error before any steps start has no test logs or artifacts. Retry that job on the same SHA with `gh run rerun RUN_ID --job JOB_ID`. The Linux interoperability job uploads protocol 4.1 evidence as `protocol41-browsers`.
 

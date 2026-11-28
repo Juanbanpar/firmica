@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use firmica_key_worker::{discover_pkcs11, WorkerError};
+use firmica_key_worker::{
+    discover_pkcs11, discover_pkcs11_with_fingerprint, fingerprint_pkcs11_module, WorkerError,
+};
 use pkcs11_client::{
     Authentication, CertificateDocument, Pin, Pkcs11Uri, Provider, SecretText, SessionMode,
 };
@@ -14,6 +16,17 @@ fn worker() -> &'static Path {
 fn discovery_rejects_a_relative_module_path_before_starting_the_worker() {
     let result = discover_pkcs11(worker(), Path::new("relative-module.so"));
     assert!(matches!(result, Err(WorkerError::InvalidInput)));
+}
+
+#[test]
+fn discovery_rejects_replaced_module_bytes_in_the_worker() {
+    let temporary = tempfile::tempdir().unwrap();
+    let module = temporary.path().join("synthetic-module.so");
+    fs::write(&module, b"previously authorized").unwrap();
+    let fingerprint = fingerprint_pkcs11_module(&module).unwrap();
+    fs::write(&module, b"replacement").unwrap();
+    let result = discover_pkcs11_with_fingerprint(worker(), &module, Some(fingerprint), &|| false);
+    assert!(matches!(result, Err(WorkerError::TokenModuleChanged)));
 }
 
 #[test]

@@ -53,7 +53,7 @@ pub(super) fn SigningForm(
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            if !external && NativeSource::ALL.iter().any(|source| source.is_configured()) {
+            if !external {
                 super::native::CertificatePicker {
                     picker: native_certificates, busy, spanish, on_discover,
                     on_selection_change: move |_| {

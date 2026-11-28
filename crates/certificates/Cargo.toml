@@ -4,15 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
-[features]
-pkcs11 = ["dep:cryptoki"]
-
 [dependencies]
 firmica-signing.workspace = true
 openssl.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
-cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
 firmica-cades.workspace = true

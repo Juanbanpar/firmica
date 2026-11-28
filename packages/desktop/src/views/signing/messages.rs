@@ -86,8 +86,10 @@ fn error_text(error: &Error, es: bool) -> String {
     match error {
         Error::ReadInput => tr(es, "No se puede leer el archivo seleccionado. Debe ser un archivo normal.", "Cannot read the selected file. It must be a regular file."),
         Error::InputTooLarge => tr(es, "El archivo supera el límite indicado.", "The file exceeds the displayed size limit."),
+        Error::Module(error) => crate::views::pkcs11_setup::error_text(error, es),
         Error::MissingWorker => tr(es, "Falta el componente de certificados. Revisa la instalación de Firmica.", "The certificate worker is missing or unprotected. Check the Firmica installation."),
         Error::Provider(ProviderError::Worker(WorkerError::Import(_))) => tr(es, "No se puede abrir el certificado. Revisa el archivo y la contraseña.", "Cannot open the certificate. Check the file and password."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenModuleChanged)) => tr(es, "El módulo ha cambiado. Autoriza la biblioteca de nuevo en la configuración.", "The module changed. Reauthorize the library in settings."),
         Error::Provider(ProviderError::Worker(WorkerError::TimedOut)) => tr(es, "La operación del proveedor ha superado el tiempo permitido.", "The certificate provider operation timed out."),
         Error::Provider(ProviderError::Worker(WorkerError::TokenAuthentication)) => tr(es, "No se pudo autenticar el token. Comprueba el PIN, el PIN de firma o el lector.", "Token authentication failed. Check the token PIN, signing PIN, or reader."),
         Error::Provider(ProviderError::NotSigningIdentity) => tr(es, "El certificado no tiene una clave accesible con un mecanismo de firma compatible.", "The certificate has no accessible key with a supported signing mechanism."),

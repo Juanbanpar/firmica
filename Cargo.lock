@@ -1364,6 +1364,8 @@ dependencies = [
  "secrecy",
  "security-framework",
  "security-framework-sys",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2341,7 +2343,6 @@ dependencies = [
 name = "firmica-certificates"
 version = "0.1.0"
 dependencies = [
- "cryptoki",
  "der 0.7.10",
  "firmica-cades",
  "firmica-signing",
