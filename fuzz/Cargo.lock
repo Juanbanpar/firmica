@@ -668,6 +668,7 @@ version = "0.1.0"
 dependencies = [
  "firmica-signing",
  "openssl",
+ "pem-rfc7468 0.7.0",
  "secrecy",
  "thiserror",
 ]
@@ -696,6 +697,7 @@ dependencies = [
  "libc",
  "libloading",
  "openssl",
+ "pem-rfc7468 0.7.0",
  "pkcs11-client",
  "rustix",
  "secrecy",

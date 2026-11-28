@@ -2,7 +2,9 @@ use super::home::{BrowserCompletion, BrowserOperation};
 use crate::signing::{
     java::{requested_format, JavaSelection},
     native::{browser_allows_file, NativeSource},
-    packaged_worker, read_document, Error, Prepared,
+    packaged_worker,
+    pkcs8::Pkcs8Paths,
+    read_document, Error, Prepared,
 };
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
@@ -19,17 +21,14 @@ use std::{
 };
 
 mod browser;
-mod form;
+pub(super) mod form;
 mod messages;
 mod native;
-mod review;
+pub(super) mod review;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
 use form::{file_dialog, Inputs, SigningForm};
-#[cfg(target_os = "linux")]
 pub(super) use messages::tr;
-#[cfg(not(target_os = "linux"))]
-use messages::tr;
 use messages::Status;
 use review::{algorithm_name, Details, Review};
 
@@ -37,6 +36,7 @@ const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible
 const FIELD: &str = "mt-2 block w-full rounded border bg-transparent px-3 py-2";
 
 enum CertificateInput {
+    Pkcs8(Pkcs8Paths, SecretString),
     Java(JavaSelection, SecretString),
     Pkcs12(PathBuf, SecretString),
     Native(
@@ -51,10 +51,13 @@ pub fn LocalSigning(
     browser: Option<Signal<Option<BrowserOperation>>>,
     completion: Option<Signal<Option<BrowserCompletion>>>,
     #[props(default)] java_file: bool,
+    #[props(default)] pkcs8_file: bool,
 ) -> Element {
     let mut es = use_signal(|| true);
     let mut document = use_signal(|| None::<PathBuf>);
     let mut certificate = use_signal(|| None::<PathBuf>);
+    let key_file = use_signal(|| None::<PathBuf>);
+    let chain_file = use_signal(|| None::<PathBuf>);
     let mut password = use_signal(SecretString::default);
     let mut context_pin = use_signal(|| None::<SecretString>);
     let mut password_generation = use_signal(|| 0_u64);
@@ -99,6 +102,7 @@ pub fn LocalSigning(
     });
     let spanish = es();
     let external = browser.is_some();
+    let pkcs8_mode = pkcs8_file && !external;
     let browser_request = browser.and_then(|browser| {
         browser.read().as_ref().map(|operation| {
             (
@@ -126,7 +130,9 @@ pub fn LocalSigning(
     let reject_cancellation = cancelled.clone();
 
     let details = prepared.read().as_ref().map(|pending| {
-        let file = if java_mode {
+        let file = if pkcs8_mode {
+            tr(spanish, "PKCS#8 cifrado", "Encrypted PKCS#8")
+        } else if java_mode {
             tr(spanish, "Almacén Java", "Java keystore")
         } else {
             "PKCS#12 / PFX"
@@ -377,7 +383,7 @@ pub fn LocalSigning(
 
     let discovery_cancellation = cancelled.clone();
     let on_discover = move |source: Option<NativeSource>| {
-        if busy() || java_mode {
+        if busy() || java_mode || pkcs8_mode {
             return;
         }
         let browser_discovery = if let Some(requested) = browser_store {
@@ -437,7 +443,22 @@ pub fn LocalSigning(
             *password_generation.write() += 1;
             Some(CertificateInput::Pkcs12(path, secret))
         };
-        let input = if java_mode {
+        let input = if pkcs8_mode {
+            let Some(key) = key_file.peek().clone() else {
+                return;
+            };
+            let Some(leaf) = certificate.peek().clone() else {
+                return;
+            };
+            let paths = Pkcs8Paths {
+                key,
+                leaf,
+                additional: chain_file.peek().clone(),
+            };
+            let secret = std::mem::take(&mut *password.write());
+            *password_generation.write() += 1;
+            Some(CertificateInput::Pkcs8(paths, secret))
+        } else if java_mode {
             if !java.peek().as_ref().is_some_and(JavaSelection::ready) {
                 return;
             }
@@ -493,6 +514,13 @@ pub fn LocalSigning(
                         || original.as_ref().is_some_and(|reply| reply.is_closed())
                 };
                 match input {
+                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8(
+                        &document_path.ok_or(Error::ReadInput)?,
+                        paths,
+                        secret,
+                        format,
+                        &invalidated,
+                    ),
                     CertificateInput::Java(keystore, secret) => {
                         if let Some((document, algorithm, format)) = inline {
                             keystore.prepare(
@@ -603,10 +631,14 @@ pub fn LocalSigning(
             if let Some((version, origin, summary, request)) = browser_request {
                 BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: reject }
             } else if !external {
-                if java_mode {
+                if java_mode || pkcs8_mode {
                     Link { to: crate::Route::LocalSigning {}, class: "underline", {tr(spanish, "Otros certificados", "Other certificate sources")} }
                 } else {
-                    Link { to: crate::Route::JavaSigning {}, class: "underline", {tr(spanish, "Firmar con un almacén Java", "Sign with a Java keystore")} }
+                    div { class: "flex flex-wrap gap-3",
+                        Link { to: crate::Route::JavaSigning {}, class: "underline", {tr(spanish, "Firmar con un almacén Java", "Sign with a Java keystore")} }
+                        Link { to: crate::Route::Pkcs8Signing {}, class: "underline", {tr(spanish, "Firmar con PKCS#8", "Sign with PKCS#8")} }
+                        Link { to: crate::Route::PublicCertificates {}, class: "underline", {tr(spanish, "Inspeccionar certificados", "Inspect certificates")} }
+                    }
                 }
                 p { class: "mb-6", {tr(spanish, "Firma local. Revisa el documento y el certificado antes de autorizar la operación.", "Local signing. Review the document and certificate before authorizing the operation.")} }
             }
@@ -624,9 +656,9 @@ pub fn LocalSigning(
                 SigningForm {
                     inputs: Inputs {
                         document, certificate, password, context_pin, password_generation, algorithm, format,
-                        native_certificates, java,
+                        native_certificates, java, key_file, chain_file,
                     },
-                    spanish, external, busy, browser_store, java_mode, on_change_java: change_java,
+                    spanish, external, busy, browser_store, java_mode, pkcs8_mode, on_change_java: change_java,
                     on_report_store_error: report_store_error, on_prepare: prepare, on_discover,
                 }
             }

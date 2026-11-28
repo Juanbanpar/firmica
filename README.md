@@ -83,6 +83,8 @@ Open **Sign a document** and select a document up to 16 MiB. For a `.p12` or `.p
 
 Choose **Sign with a Java keystore** to use JKS, CaseExactJKS or JCEKS. Select a file up to 8 MiB, enter the store password and load its entries. Choose a certificate by alias and fingerprint, then enter the entry password and open the review. The worker keeps the authenticated snapshot and unlocks only the selected entry. If opening the entry fails, reload the store to try again. New stores should use a current format such as PKCS#12. JCEKS stores that contain serialized secret-key entries are rejected.
 
+Choose **Sign with PKCS#8** to pair an encrypted PEM or DER private key with its matching PEM or DER X.509 certificate. An additional certificate file may contain one DER certificate or a PEM bundle. Firmica accepts PBES2 with PBKDF2, up to 1,000,000 iterations, and AES-CBC. The worker rejects a mismatched key before review. Choose **Inspect certificates** to view public PEM/DER X.509 and PKCS#7 certificate files without opening a signing session.
+
 On Windows, **Certificate source** also offers **Windows · Current User** and **Windows · Local Machine**. Select a store, then a certificate. Firmica displays its signing algorithm and can refresh the list without opening a private key. Windows may request authorization when you sign after review. Machine-store keys must already be accessible to your account.
 
 On macOS, **Certificate source** also offers **macOS Keychain**. Choose an identity from the current Keychain search list. Refresh and review read certificate metadata. If access is blocked during discovery, unlock the Keychain and refresh. macOS may ask for authorization when you sign.

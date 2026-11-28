@@ -15,6 +15,7 @@
 #![deny(missing_docs)]
 
 mod pkcs12;
+pub mod public_file;
 mod software;
 
 pub use pkcs12::Pkcs12Key;

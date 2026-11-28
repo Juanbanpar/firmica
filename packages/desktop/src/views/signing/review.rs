@@ -118,10 +118,10 @@ pub(super) fn Review(
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(in crate::views) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-fn date(time: std::time::SystemTime) -> String {
+pub(in crate::views) fn date(time: std::time::SystemTime) -> String {
     der::DateTime::from_system_time(time)
         .expect("assessed X.509 time")
         .to_string()
