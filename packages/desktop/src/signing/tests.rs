@@ -542,7 +542,7 @@ fn worker_failure_blocks_publication_and_is_reaped() {
 
 #[test]
 #[ignore = "requires FIRMICA_TEST_WORKER; run serially against the built companion"]
-fn checked_cleanup_failure_discards_a_successful_signature() {
+fn cleanup_failure_and_expiry_discard_late_signatures() {
     use firmica_providers::{
         CertificateCandidate, Error as ProviderError, IdentityReference, Provider, ProviderId,
         ProviderKey,
@@ -552,10 +552,15 @@ fn checked_cleanup_failure_discards_a_successful_signature() {
     };
     use std::sync::Arc;
 
-    struct FailingProvider(Pkcs12Provider, Arc<AtomicBool>);
-    struct FailingKey(Box<dyn ProviderKey>, Arc<AtomicBool>);
+    struct Behavior {
+        signed: Arc<AtomicBool>,
+        fail_cleanup: bool,
+        expire: Option<async_channel::Receiver<firmica_core::ReviewOutcome>>,
+    }
+    struct TestProvider(Pkcs12Provider, Option<Behavior>);
+    struct TestKey(Box<dyn ProviderKey>, Behavior);
 
-    impl Provider for FailingProvider {
+    impl Provider for TestProvider {
         fn id(&self) -> &ProviderId {
             self.0.id()
         }
@@ -574,11 +579,11 @@ fn checked_cleanup_failure_discards_a_successful_signature() {
             credentials: Credentials,
         ) -> Result<Box<dyn ProviderKey>, ProviderError> {
             let key = self.0.open(selection, credentials)?;
-            Ok(Box::new(FailingKey(key, self.1.clone())))
+            Ok(Box::new(TestKey(key, self.1.take().unwrap())))
         }
     }
 
-    impl SigningKey for FailingKey {
+    impl SigningKey for TestKey {
         fn identity(&self) -> &CertificateIdentity {
             self.0.identity()
         }
@@ -592,34 +597,51 @@ fn checked_cleanup_failure_discards_a_successful_signature() {
             algorithm: SignatureAlgorithm,
             input: SigningInput<'_>,
         ) -> Result<Signature, SigningError> {
+            if let Some(receiver) = self.1.expire.take() {
+                // The transport expires while a synchronous authorized call
+                // is underway. Simulate a provider that still returns success.
+                receiver.close();
+            }
             let signature = self.0.sign(algorithm, input)?;
-            self.1.store(true, Ordering::Release);
+            self.1.signed.store(true, Ordering::Release);
             Ok(signature)
         }
     }
 
-    impl ProviderKey for FailingKey {
+    impl ProviderKey for TestKey {
         fn revalidate(&mut self, reference: &IdentityReference) -> Result<(), ProviderError> {
             self.0.revalidate(reference)
         }
 
         fn close(self: Box<Self>) -> Result<(), ProviderError> {
             self.0.close()?;
-            Err(ProviderError::Cleanup)
+            if self.1.fail_cleanup {
+                return Err(ProviderError::Cleanup);
+            }
+            Ok(())
         }
     }
 
     let temp = tempfile::tempdir().unwrap();
     fixture(temp.path(), EC, false);
     let before = children();
-    for browser in [false, true] {
+    for (browser, fail_cleanup) in [(false, true), (true, true), (false, false), (true, false)] {
         let signed = Arc::new(AtomicBool::new(false));
         let container = read_bounded(&temp.path().join("identity.p12"), MAX_PKCS12_BYTES).unwrap();
         let provider = Pkcs12Provider::new(worker(), container).unwrap();
         let reference = provider.reference().clone();
         let mut registry = Registry::default();
+        let (reply, receiver) = async_channel::bounded(1);
+        let expire = (browser && !fail_cleanup).then_some(receiver);
         registry
-            .register(FailingProvider(provider, signed.clone()))
+            .register(TestProvider(
+                provider,
+                Some(Behavior {
+                    signed: signed.clone(),
+                    fail_cleanup,
+                    expire,
+                }),
+            ))
             .unwrap();
         let session = registry
             .open(
@@ -638,14 +660,23 @@ fn checked_cleanup_failure_discards_a_successful_signature() {
         let cancelled = AtomicBool::new(false);
         let destination = temp.path().join("failed-cleanup.csig");
         let result = if browser {
-            prepared.sign_for_browser(&cancelled).map(|_| ())
+            prepared
+                .sign_for_browser_if_active(&|| !fail_cleanup && reply.is_closed())
+                .map(|_| ())
         } else {
-            prepared.sign_and_save(&destination, &cancelled)
+            prepared.sign_and_save(
+                &destination,
+                if fail_cleanup { &cancelled } else { &signed },
+            )
         };
-        assert!(matches!(
-            result,
-            Err(Error::Provider(ProviderError::Cleanup))
-        ));
+        if fail_cleanup {
+            assert!(matches!(
+                result,
+                Err(Error::Provider(ProviderError::Cleanup))
+            ));
+        } else {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        }
         assert!(signed.load(Ordering::Acquire));
         assert!(!destination.exists());
         assert_eq!(children(), before);

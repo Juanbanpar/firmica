@@ -27,6 +27,9 @@ pub use session::{ProviderKey, SigningSession};
 /// Provider failures without credentials, paths, native handles or certificate data.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
+    /// The caller invalidated the operation before publication.
+    #[error("the certificate operation was cancelled")]
+    Cancelled,
     /// No configured provider can currently service the selection.
     #[error("the certificate provider is unavailable")]
     Unavailable,

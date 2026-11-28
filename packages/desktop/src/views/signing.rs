@@ -110,11 +110,17 @@ pub fn LocalSigning(
     });
     let text = status.read().text(external, spanish);
     let failed = matches!(&*status.read(), Status::Failed(_));
-    let can_stop = matches!(&*status.read(), Status::Opening | Status::Signing);
+    let can_stop = matches!(
+        &*status.read(),
+        Status::Discovering | Status::Opening | Status::Signing
+    );
     let signing_cancellation = cancelled.clone();
     let stop_cancellation = cancelled.clone();
     let stop = move |_: MouseEvent| {
-        if matches!(&*status.peek(), Status::Opening | Status::Signing) {
+        if matches!(
+            &*status.peek(),
+            Status::Discovering | Status::Opening | Status::Signing
+        ) {
             stop_cancellation.store(true, Ordering::Release);
             status.set(Status::Cancelling);
         }
@@ -161,10 +167,15 @@ pub fn LocalSigning(
                     }
                     status.set(Status::Signing);
                     let signing = cancellation.clone();
-                    let result =
-                        tokio::task::spawn_blocking(move || pending.sign_for_browser(&signing))
-                            .await
-                            .unwrap_or(Err(Error::Task));
+                    let original = reply.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        pending.sign_for_browser_if_active(&|| {
+                            signing.load(Ordering::Acquire)
+                                || original.as_ref().is_none_or(|reply| reply.is_closed())
+                        })
+                    })
+                    .await
+                    .unwrap_or(Err(Error::Task));
                     match result {
                         Ok(_) if cancellation.load(Ordering::Acquire) => {
                             finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
@@ -261,6 +272,18 @@ pub fn LocalSigning(
         }
     };
 
+    let discovery_cancellation = cancelled.clone();
+    let on_discover = move |source| {
+        if !external && !busy() {
+            native::load(
+                native_certificates,
+                busy,
+                status,
+                source,
+                discovery_cancellation.clone(),
+            );
+        }
+    };
     let open_cancellation = cancelled;
     let prepare = move |_: MouseEvent| {
         if busy() {
@@ -318,37 +341,52 @@ pub fn LocalSigning(
         busy.set(true);
         status.set(Status::Opening);
         spawn(async move {
-            let result = tokio::task::spawn_blocking(move || match input {
-                CertificateInput::Pkcs12(certificate_path, secret) => {
-                    let worker = packaged_worker()?;
-                    if let Some((document, algorithm, format)) = inline {
-                        Prepared::open_document(
-                            &worker,
-                            "Browser document / Documento del navegador".into(),
-                            document,
-                            &certificate_path,
-                            secret,
-                            algorithm,
-                            format,
-                        )
-                    } else {
-                        Prepared::open(
-                            &worker,
+            let opening = cancellation.clone();
+            let original = reply.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let invalidated = || {
+                    opening.load(Ordering::Acquire)
+                        || original.as_ref().is_some_and(|reply| reply.is_closed())
+                };
+                match input {
+                    CertificateInput::Pkcs12(certificate_path, secret) => {
+                        let worker = packaged_worker()?;
+                        if let Some((document, algorithm, format)) = inline {
+                            Prepared::open_document_if_active(
+                                &worker,
+                                (
+                                    "Browser document / Documento del navegador".into(),
+                                    document,
+                                ),
+                                &certificate_path,
+                                secret,
+                                algorithm,
+                                format,
+                                &invalidated,
+                            )
+                        } else {
+                            Prepared::open_if_active(
+                                &worker,
+                                &document_path.ok_or(Error::ReadInput)?,
+                                &certificate_path,
+                                secret,
+                                algorithm,
+                                format,
+                                &invalidated,
+                            )
+                        }
+                    }
+                    CertificateInput::Native(source, candidate, credentials) => {
+                        Prepared::open_native_if_active(
                             &document_path.ok_or(Error::ReadInput)?,
-                            &certificate_path,
-                            secret,
-                            algorithm,
+                            source,
+                            &candidate,
+                            credentials,
                             format,
+                            &invalidated,
                         )
                     }
                 }
-                CertificateInput::Native(source, candidate, credentials) => Prepared::open_native(
-                    &document_path.ok_or(Error::ReadInput)?,
-                    source,
-                    &candidate,
-                    credentials,
-                    format,
-                ),
             })
             .await
             .unwrap_or(Err(Error::Task));
@@ -410,7 +448,7 @@ pub fn LocalSigning(
                         document, certificate, password, context_pin, password_generation, algorithm, format,
                         native_certificates,
                     },
-                    spanish, external, busy, on_prepare: prepare,
+                    spanish, external, busy, on_prepare: prepare, on_discover,
                 }
             }
         }

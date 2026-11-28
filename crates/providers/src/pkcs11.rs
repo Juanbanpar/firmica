@@ -4,7 +4,7 @@ use crate::{
     session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
     Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
 };
-use firmica_key_worker::{discover_pkcs11, WorkerError, WorkerKey};
+use firmica_key_worker::{discover_pkcs11_if_active, WorkerError, WorkerKey};
 use firmica_signing::CertificateIdentity;
 use pkcs11_client::Pkcs11Uri;
 use sha2::{Digest, Sha256};
@@ -71,8 +71,15 @@ impl Provider for Pkcs11Provider {
     }
 
     fn discover(&self) -> Result<Vec<CertificateCandidate>, Error> {
+        self.discover_if_active(&|| false)
+    }
+
+    fn discover_if_active(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CertificateCandidate>, Error> {
         let mut candidates = Vec::new();
-        for token in discover_pkcs11(&self.executable, &self.module)? {
+        for token in discover_pkcs11_if_active(&self.executable, &self.module, cancelled)? {
             for certificate in token.certificates {
                 let uri: Pkcs11Uri = certificate.uri.parse().map_err(|_| Error::Backend)?;
                 let availability = if uri.path_attribute("id").is_some_and(|id| !id.is_empty()) {
@@ -100,6 +107,15 @@ impl Provider for Pkcs11Provider {
         selection: Selection<'_>,
         credentials: Credentials,
     ) -> Result<Box<dyn ProviderKey>, Error> {
+        self.open_if_active(selection, credentials, &|| false)
+    }
+
+    fn open_if_active(
+        &mut self,
+        selection: Selection<'_>,
+        credentials: Credentials,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn ProviderKey>, Error> {
         let Selection::Candidate(candidate) = selection else {
             return Err(Error::StaleIdentity);
         };
@@ -116,13 +132,18 @@ impl Provider for Pkcs11Provider {
             Credentials::Token(pins) => pins,
             _ => return Err(Error::AuthenticationRequired),
         };
-        let key = WorkerKey::open_pkcs11(&self.executable, &self.module, locator, pins).map_err(
-            |error| match error {
-                WorkerError::TokenIdentity => Error::StaleIdentity,
-                WorkerError::TokenUnsupported => Error::NotSigningIdentity,
-                _ => Error::from(error),
-            },
-        )?;
+        let key = WorkerKey::open_pkcs11_if_active(
+            &self.executable,
+            &self.module,
+            locator,
+            pins,
+            cancelled,
+        )
+        .map_err(|error| match error {
+            WorkerError::TokenIdentity => Error::StaleIdentity,
+            WorkerError::TokenUnsupported => Error::NotSigningIdentity,
+            _ => Error::from(error),
+        })?;
         Ok(Box::new(WorkerProviderKey::new(key, reference.clone())))
     }
 }

@@ -13,6 +13,7 @@ pub(super) fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'st
 
 pub(super) enum Status {
     Idle,
+    Discovering,
     Opening,
     Ready,
     ChoosingDestination,
@@ -39,6 +40,12 @@ impl Status {
                     "Choose a document and a certificate.",
                 )
             }
+            .to_owned(),
+            Self::Discovering => tr(
+                spanish,
+                "Buscando certificados…",
+                "Looking for certificates…",
+            )
             .to_owned(),
             Self::Opening => tr(
                 spanish,
@@ -81,6 +88,7 @@ fn error_text(error: &Error, es: bool) -> String {
         Error::InputTooLarge => tr(es, "El archivo supera el límite indicado.", "The file exceeds the displayed size limit."),
         Error::MissingWorker => tr(es, "Falta el componente de certificados. Revisa la instalación de Firmica.", "The certificate worker is missing or unprotected. Check the Firmica installation."),
         Error::Provider(ProviderError::Worker(WorkerError::Import(_))) => tr(es, "No se puede abrir el certificado. Revisa el archivo y la contraseña.", "Cannot open the certificate. Check the file and password."),
+        Error::Provider(ProviderError::Worker(WorkerError::TimedOut)) => tr(es, "La operación del proveedor ha superado el tiempo permitido.", "The certificate provider operation timed out."),
         Error::Provider(ProviderError::Worker(WorkerError::TokenAuthentication)) => tr(es, "No se pudo autenticar el token. Comprueba el PIN, el PIN de firma o el lector.", "Token authentication failed. Check the token PIN, signing PIN, or reader."),
         Error::Provider(ProviderError::NotSigningIdentity) => tr(es, "El certificado no tiene una clave accesible con un mecanismo de firma compatible.", "The certificate has no accessible key with a supported signing mechanism."),
         Error::Provider(ProviderError::AuthenticationRequired) => tr(es, "Desbloquea el almacén de certificados y vuelve a intentarlo.", "Unlock the certificate store and try again."),
@@ -96,6 +104,7 @@ fn error_text(error: &Error, es: bool) -> String {
         Error::DestinationExists => tr(es, "El destino ya existe. No se ha reemplazado.", "The destination already exists. It was not replaced."),
         Error::Save => tr(es, "No se pudo guardar la firma. Comprueba el directorio de destino.", "Cannot save the signature. Check the destination directory."),
         Error::Cancelled => tr(es, "Operación cancelada.", "Operation cancelled."),
+        Error::AuthorizationTimedOut => tr(es, "Se agotó el tiempo de autorización del certificado.", "Certificate authorization timed out."),
         Error::Response => tr(es, "El resultado supera el límite del protocolo. No se ha enviado.", "The result exceeds the protocol limit. It was not sent."),
         Error::Task => tr(es, "La operación se interrumpió. No se ha confirmado una firma guardada.", "The operation was interrupted. A saved signature has not been confirmed."),
     }.to_owned()

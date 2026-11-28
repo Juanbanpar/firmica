@@ -137,6 +137,9 @@ fn main() {
         "nonzero" => {
             std::process::exit(1);
         }
+        mode if mode.starts_with("token-") => {
+            return token_fixture(mode, &executable);
+        }
         "forward" => {
             use std::{ffi::OsString, os::unix::ffi::OsStringExt, os::unix::process::CommandExt};
             let target =
@@ -148,4 +151,60 @@ fn main() {
     }
     io::stdout().flush().unwrap();
     std::thread::sleep(Duration::from_secs(60));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn token_fixture(mode: &str, executable: &std::path::Path) {
+    use std::io::{self, Read, Write};
+    use std::time::Duration;
+
+    fn read_command() -> u8 {
+        let mut input = io::stdin().lock();
+        let mut length = [0; 4];
+        input.read_exact(&mut length).unwrap();
+        let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
+        input.read_exact(&mut bytes).unwrap();
+        bytes[0]
+    }
+
+    fn reply(frame: &[u8]) {
+        let mut output = io::stdout().lock();
+        output
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .unwrap();
+        output.write_all(frame).unwrap();
+        output.flush().unwrap();
+    }
+
+    let stall = || {
+        std::fs::write(executable.with_extension("waiting"), b"").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    };
+    reply(b"FRMKEY\x01");
+    if mode == "token-discovery" {
+        assert_eq!(read_command(), 9);
+        stall();
+        return;
+    }
+    assert_eq!(read_command(), 12);
+    match mode {
+        "token-open" => stall(),
+        "token-slow" => std::thread::sleep(Duration::from_secs(11)),
+        _ => {}
+    }
+    // Synthetic metadata and bytes for transport tests only.
+    reply(&[5, 1, 0, 0, 0, 1, 7, 1, 1, 1]);
+    let mut command = read_command();
+    if command == 2 {
+        if mode == "token-sign" {
+            stall();
+        }
+        reply(&[6, 1, 0, 0, 0, 1, 7]);
+        command = read_command();
+    }
+    assert_eq!(command, 3);
+    if mode == "token-close" {
+        stall();
+    }
+    reply(&[4]);
 }

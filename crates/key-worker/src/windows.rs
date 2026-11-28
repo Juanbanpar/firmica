@@ -1,5 +1,8 @@
 //! Windows process/handle ownership. Unsafe calls stay inside this adapter.
-use crate::{wire, WorkerError, MAX_COMMITTED_MEMORY_BYTES, MAX_CPU_SECONDS, OPERATION_TIMEOUT};
+use crate::{
+    deadline::Deadline, wire, WorkerError, MAX_COMMITTED_MEMORY_BYTES, MAX_CPU_SECONDS,
+    TERMINATION_TIMEOUT,
+};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use std::{
     fs::File,
@@ -12,7 +15,7 @@ use std::{
     path::Path,
     ptr,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -240,7 +243,12 @@ impl Process {
             .ok_or(WorkerError::Unavailable)
     }
 
-    pub(crate) fn send(&mut self, frame: &Frame, deadline: Instant) -> Result<(), WorkerError> {
+    pub(crate) fn send(
+        &mut self,
+        frame: &Frame,
+        deadline: Deadline<'_>,
+    ) -> Result<(), WorkerError> {
+        deadline.remaining()?;
         let mut input = self.input.take().ok_or(WorkerError::Unavailable)?;
         let frame = SecretBox::new(Box::new(frame.expose_secret().to_vec()));
         self.pending = Some(
@@ -264,7 +272,8 @@ impl Process {
         result.map(|_| ())
     }
 
-    pub(crate) fn receive(&mut self, deadline: Instant) -> Result<Frame, WorkerError> {
+    pub(crate) fn receive(&mut self, deadline: Deadline<'_>) -> Result<Frame, WorkerError> {
+        deadline.remaining()?;
         let mut output = self.output.take().ok_or(WorkerError::Unavailable)?;
         self.pending = Some(
             thread::Builder::new()
@@ -293,11 +302,9 @@ impl Process {
         result?.ok_or(WorkerError::Protocol)
     }
 
-    fn complete(&mut self, deadline: Instant) -> Result<Completion, WorkerError> {
+    fn complete(&mut self, deadline: Deadline<'_>) -> Result<Completion, WorkerError> {
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(WorkerError::TimedOut)?;
+            let remaining = deadline.poll_interval()?;
             if self
                 .pending
                 .as_ref()
@@ -315,23 +322,19 @@ impl Process {
             .map_err(|_| WorkerError::Unavailable)
     }
 
-    fn wait(&self, deadline: Instant) -> Result<(), WorkerError> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(WorkerError::TimedOut)?;
-        let milliseconds = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(u32::MAX as u128 - 1) as u32;
-        // SAFETY: wait uses a live owned process handle and a finite timeout.
-        match unsafe { WaitForSingleObject(self.child_handle()?, milliseconds) } {
-            WAIT_OBJECT_0 => Ok(()),
-            windows_sys::Win32::Foundation::WAIT_TIMEOUT => Err(WorkerError::TimedOut),
-            _ => Err(WorkerError::CleanupFailed),
+    fn wait(&self, deadline: Deadline<'_>) -> Result<(), WorkerError> {
+        loop {
+            let milliseconds = deadline.poll_interval()?.as_millis() as u32 + 1;
+            // SAFETY: wait uses a live owned process handle and a finite timeout.
+            match unsafe { WaitForSingleObject(self.child_handle()?, milliseconds) } {
+                WAIT_OBJECT_0 => return Ok(()),
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT => {}
+                _ => return Err(WorkerError::CleanupFailed),
+            }
         }
     }
 
-    pub(crate) fn finish(&mut self, deadline: Instant) -> Result<(), WorkerError> {
+    pub(crate) fn finish(&mut self, deadline: Deadline<'_>) -> Result<(), WorkerError> {
         self.input.take();
         self.output.take();
         self.wait(deadline)?;
@@ -364,7 +367,7 @@ impl Process {
                 TerminateJobObject(self.job.as_raw_handle(), 1);
                 TerminateProcess(self.child_handle()?, 1);
             }
-            let deadline = Instant::now() + OPERATION_TIMEOUT;
+            let deadline = Deadline::new(TERMINATION_TIMEOUT, &|| false);
             self.wait(deadline)
                 .map_err(|_| WorkerError::CleanupFailed)?;
             self.child.take();
@@ -442,8 +445,8 @@ mod tests {
         (directory, executable)
     }
 
-    fn deadline() -> Instant {
-        Instant::now() + OPERATION_TIMEOUT
+    fn deadline() -> Deadline<'static> {
+        Deadline::new(crate::OPERATION_TIMEOUT, &|| false)
     }
 
     fn exited(handle: &OwnedHandle) {
@@ -494,7 +497,7 @@ mod tests {
             let handle = process.child.as_ref().unwrap().try_clone().unwrap();
             let result = if mode == "silent" {
                 process
-                    .receive(Instant::now() + Duration::from_millis(150))
+                    .receive(Deadline::new(Duration::from_millis(150), &|| false))
                     .map(|_| ())
             } else {
                 assert_eq!(
@@ -503,7 +506,7 @@ mod tests {
                 );
                 process.send(
                     &SecretBox::new(Box::new(vec![0; 8 * 1024 * 1024])),
-                    Instant::now() + Duration::from_millis(150),
+                    Deadline::new(Duration::from_millis(150), &|| false),
                 )
             };
             assert_eq!(result, Err(WorkerError::TimedOut));
@@ -554,7 +557,7 @@ mod tests {
                 // No I/O deadline or explicit termination triggers this exit:
                 // the kernel enforces the cumulative user CPU limit.
                 process
-                    .wait(Instant::now() + Duration::from_secs(20))
+                    .wait(Deadline::new(Duration::from_secs(20), &|| false))
                     .unwrap();
                 let mut status = 0;
                 assert_ne!(
@@ -594,13 +597,13 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = parent.try_wait().unwrap() {
                 assert!(status.success());
                 break;
             }
-            if Instant::now() >= end {
+            if std::time::Instant::now() >= end {
                 parent.kill().unwrap();
                 parent.wait().unwrap();
                 panic!("parent fixture stalled");

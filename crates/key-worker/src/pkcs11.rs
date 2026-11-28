@@ -30,6 +30,23 @@ impl crate::WorkerKey {
         certificate: &str,
         pins: Pkcs11Pins,
     ) -> Result<Self, WorkerError> {
+        Self::open_pkcs11_if_active(executable, module, certificate, pins, &|| false)
+    }
+
+    /// Open an authenticated token session while observing cancellation.
+    ///
+    /// # Errors
+    /// Also reports cancellation or failure to reap the cancelled worker.
+    pub fn open_pkcs11_if_active(
+        executable: &Path,
+        module: &Path,
+        certificate: &str,
+        pins: Pkcs11Pins,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WorkerError> {
+        if cancelled() {
+            return Err(WorkerError::Cancelled);
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             if !executable.is_absolute() {
@@ -37,7 +54,12 @@ impl crate::WorkerKey {
             }
             let frame = crate::wire::pkcs11::open_request(module, certificate, &pins)?;
             drop(pins);
-            Self::connect(executable, frame)
+            Self::connect(
+                executable,
+                frame,
+                crate::TOKEN_INTERACTION_TIMEOUT,
+                cancelled,
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -81,25 +103,40 @@ pub struct Pkcs11Token {
 /// must close its sessions, finalize the module and exit successfully before
 /// discovery results are returned.
 pub fn discover_pkcs11(executable: &Path, module: &Path) -> Result<Vec<Pkcs11Token>, WorkerError> {
+    discover_pkcs11_if_active(executable, module, &|| false)
+}
+
+/// Discover public token certificates while observing cancellation.
+///
+/// # Errors
+/// Also reports cancellation or failure to reap the cancelled worker.
+pub fn discover_pkcs11_if_active(
+    executable: &Path,
+    module: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Pkcs11Token>, WorkerError> {
+    if cancelled() {
+        return Err(WorkerError::Cancelled);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        use crate::{process::Process, wire, OPERATION_TIMEOUT};
+        use crate::{deadline::Deadline, process::Process, wire, OPERATION_TIMEOUT};
         use secrecy::ExposeSecret;
-        use std::time::Instant;
 
         if !executable.is_absolute() {
             return Err(WorkerError::InvalidInput);
         }
         let request = wire::pkcs11::request(module)?;
+        let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
         let mut process = Process::spawn(executable)?;
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
         let result = (|| {
-            if process.receive(deadline)?.expose_secret() != wire::HELLO {
+            if process.receive(startup)?.expose_secret() != wire::HELLO {
                 return Err(WorkerError::Protocol);
             }
+            let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
             process.send(&request, deadline)?;
             let reply = process.receive(deadline)?;
-            process.finish(deadline)?;
+            process.finish(Deadline::new(OPERATION_TIMEOUT, cancelled))?;
             wire::pkcs11::decode_reply(reply.expose_secret())
         })();
         match result {

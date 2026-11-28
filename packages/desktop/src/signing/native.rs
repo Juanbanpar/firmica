@@ -68,12 +68,21 @@ pub(super) fn register(provider: impl Provider + 'static) -> Result<(Registry, P
     Ok((registry, id))
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub fn discover(source: NativeSource) -> Result<Vec<CertificateCandidate>, Error> {
+    discover_if_active(source, &|| false)
+}
+
+pub fn discover_if_active(
+    source: NativeSource,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<CertificateCandidate>, Error> {
     let (registry, id) = registry(source)?;
-    registry.discover(&id).map_err(Error::Provider)
+    Ok(registry.discover_if_active(&id, cancelled)?)
 }
 
 impl Prepared {
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub fn open_native(
         document: &Path,
         source: NativeSource,
@@ -81,31 +90,63 @@ impl Prepared {
         credentials: Credentials,
         format: Format,
     ) -> Result<Self, Error> {
-        Self::open_native_from_registry(
+        Self::open_native_if_active(document, source, candidate, credentials, format, &|| false)
+    }
+
+    pub fn open_native_if_active(
+        document: &Path,
+        source: NativeSource,
+        candidate: &CertificateCandidate,
+        credentials: Credentials,
+        format: Format,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::open_native_from_registry_if_active(
             document,
             source,
             candidate,
             credentials,
             format,
             registry(source)?,
+            cancelled,
         )
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn open_native_from_registry(
         document: &Path,
         source: NativeSource,
         candidate: &CertificateCandidate,
         credentials: Credentials,
         format: Format,
+        registry: (Registry, ProviderId),
+    ) -> Result<Self, Error> {
+        Self::open_native_from_registry_if_active(
+            document,
+            source,
+            candidate,
+            credentials,
+            format,
+            registry,
+            &|| false,
+        )
+    }
+
+    fn open_native_from_registry_if_active(
+        document: &Path,
+        source: NativeSource,
+        candidate: &CertificateCandidate,
+        credentials: Credentials,
+        format: Format,
         (mut registry, id): (Registry, ProviderId),
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
         let (name, document) = read_document(document)?;
         if candidate.reference().provider() != &id {
             return Err(Error::Provider(firmica_providers::Error::StaleIdentity));
         }
-        let session = registry
-            .open(Selection::Candidate(candidate), credentials)
-            .map_err(Error::Provider)?;
+        let session =
+            registry.open_if_active(Selection::Candidate(candidate), credentials, cancelled)?;
         let algorithm = session.capabilities()[0].algorithm;
         let mut prepared = Self::prepare(name, document, session, algorithm, format)?;
         prepared.native_source = Some(source);

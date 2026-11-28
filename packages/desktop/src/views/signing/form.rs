@@ -27,13 +27,14 @@ pub(super) fn SigningForm(
     external: bool,
     busy: Signal<bool>,
     on_prepare: EventHandler<MouseEvent>,
+    on_discover: EventHandler<Option<NativeSource>>,
 ) -> Element {
     let Inputs {
         document,
         certificate,
         mut password,
         mut context_pin,
-        password_generation,
+        mut password_generation,
         mut algorithm,
         mut format,
         native_certificates,
@@ -54,7 +55,7 @@ pub(super) fn SigningForm(
         rsx! {
             if !external && NativeSource::ALL.iter().any(|source| source.is_configured()) {
                 super::native::CertificatePicker {
-                    picker: native_certificates, busy, spanish,
+                    picker: native_certificates, busy, spanish, on_discover,
                     on_selection_change: move |_| {
                         password.set(SecretString::default());
                         context_pin.set(None);
@@ -108,6 +109,16 @@ pub(super) fn SigningForm(
                             },
                         }
                     }
+                }
+                button { class: BUTTON, r#type: "button", disabled: busy(),
+                    onclick: move |_| {
+                        password.set(SecretString::default());
+                        context_pin.set(None);
+                        *password_generation.write() += 1;
+                        let mut picker = native_certificates;
+                        picker.write().clear_selection();
+                    },
+                    {tr(spanish, "Cancelar la selección", "Cancel selection")}
                 }
             }
             if !external {

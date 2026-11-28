@@ -40,6 +40,15 @@ pub trait ProviderKey: SigningKey + Send {
     /// # Errors
     /// Report detectable release failures. Discard any signature on failure.
     fn close(self: Box<Self>) -> Result<(), Error>;
+
+    /// Close a key whose caller may cancel. Native backends still release the
+    /// key. Worker-backed keys may terminate the process when cancelled.
+    ///
+    /// # Errors
+    /// Reports cleanup failure or cancellation. Discard any prior output.
+    fn close_if_active(self: Box<Self>, _cancelled: &dyn Fn() -> bool) -> Result<(), Error> {
+        self.close()
+    }
 }
 
 /// Owns the selected key through review, signing and checked cleanup.
@@ -76,10 +85,29 @@ impl SigningSession {
         self.key.take().expect("open session").close()
     }
 
+    /// Close while observing cancellation.
+    ///
+    /// # Errors
+    /// Reports a failed or cancelled close. Discard all previous output.
+    pub fn close_if_active(mut self, cancelled: &dyn Fn() -> bool) -> Result<(), Error> {
+        self.key
+            .take()
+            .expect("open session")
+            .close_if_active(cancelled)
+    }
+
     /// Borrow this session with cancellation checks before validation and before
     /// invoking the private key. Callers must still check cancellation and close
     /// the session before publishing output.
     pub fn cancellable<'a>(&'a mut self, cancelled: &'a AtomicBool) -> impl SigningKey + 'a {
+        self.cancellable_with(move || cancelled.load(Ordering::Acquire))
+    }
+
+    /// Borrow with a cancellation predicate, which can also observe session expiry.
+    pub fn cancellable_with<'a>(
+        &'a mut self,
+        cancelled: impl Fn() -> bool + 'a,
+    ) -> impl SigningKey + 'a {
         CancellableKey {
             session: self,
             cancelled,
@@ -115,7 +143,11 @@ impl SigningSession {
                 if !key.capabilities().contains(&capability) {
                     return Err(SigningError::UnsupportedOperation);
                 }
-                key.sign_if_active(algorithm, input, &cancelled)
+                let signature = key.sign_if_active(algorithm, input, &cancelled)?;
+                if cancelled() {
+                    return Err(SigningError::BackendFailure);
+                }
+                Ok(signature)
             });
         self.failed = result.is_err();
         result
@@ -140,12 +172,12 @@ impl SigningKey for SigningSession {
     }
 }
 
-struct CancellableKey<'a> {
+struct CancellableKey<'a, F> {
     session: &'a mut SigningSession,
-    cancelled: &'a AtomicBool,
+    cancelled: F,
 }
 
-impl SigningKey for CancellableKey<'_> {
+impl<F: Fn() -> bool> SigningKey for CancellableKey<'_, F> {
     fn identity(&self) -> &CertificateIdentity {
         self.session.identity()
     }
@@ -159,8 +191,7 @@ impl SigningKey for CancellableKey<'_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        self.session
-            .sign_checked(algorithm, input, || self.cancelled.load(Ordering::Acquire))
+        self.session.sign_checked(algorithm, input, &self.cancelled)
     }
 }
 
@@ -209,6 +240,19 @@ impl ProviderKey for WorkerProviderKey {
             return Err(Error::StaleIdentity);
         }
         Ok(())
+    }
+
+    fn sign_if_active(
+        &mut self,
+        algorithm: SignatureAlgorithm,
+        input: SigningInput<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Signature, SigningError> {
+        self.key.sign_if_active(algorithm, input, cancelled)
+    }
+
+    fn close_if_active(self: Box<Self>, cancelled: &dyn Fn() -> bool) -> Result<(), Error> {
+        self.key.close_if_active(cancelled).map_err(Error::from)
     }
 
     fn close(self: Box<Self>) -> Result<(), Error> {

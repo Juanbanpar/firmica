@@ -64,6 +64,38 @@ pub trait Provider {
         selection: Selection<'_>,
         credentials: Credentials,
     ) -> Result<Box<dyn ProviderKey>, Error>;
+
+    /// Discover with a cancellation check. A synchronous native call may finish
+    /// after cancellation. The registry discards its results.
+    ///
+    /// # Errors
+    /// Reports the provider failure or cancellation.
+    fn discover_if_active(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CertificateCandidate>, Error> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.discover()
+    }
+
+    /// Open with a cancellation check. Worker-backed providers can abort IPC.
+    ///
+    /// # Errors
+    /// Reports the provider failure or cancellation. The registry closes keys
+    /// arriving after cancellation before returning.
+    fn open_if_active(
+        &mut self,
+        selection: Selection<'_>,
+        credentials: Credentials,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn ProviderKey>, Error> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.open(selection, credentials)
+    }
 }
 
 /// Locally configured providers. A registry does not hold active signing sessions.
@@ -102,12 +134,27 @@ impl Registry {
     /// Fails for unavailable providers, backend errors, foreign references or
     /// duplicate references. Duplicate display names are allowed.
     pub fn discover(&self, id: &ProviderId) -> Result<Vec<CertificateCandidate>, Error> {
+        self.discover_if_active(id, &|| false)
+    }
+
+    /// Discover while observing cancellation, withholding late responses.
+    ///
+    /// # Errors
+    /// Includes discovery failures and cancellation.
+    pub fn discover_if_active(
+        &self,
+        id: &ProviderId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CertificateCandidate>, Error> {
         let provider = self
             .providers
             .iter()
             .find(|provider| provider.id() == id && provider.is_available())
             .ok_or(Error::Unavailable)?;
-        let candidates = provider.discover()?;
+        let candidates = provider.discover_if_active(cancelled)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         let mut references = HashSet::new();
         for candidate in &candidates {
             let reference = candidate.reference();
@@ -133,6 +180,19 @@ impl Registry {
         selection: Selection<'_>,
         credentials: Credentials,
     ) -> Result<SigningSession, Error> {
+        self.open_if_active(selection, credentials, &|| false)
+    }
+
+    /// Open while observing cancellation, closing a late key before returning.
+    ///
+    /// # Errors
+    /// Includes selection, authentication, cleanup failures and cancellation.
+    pub fn open_if_active(
+        &mut self,
+        selection: Selection<'_>,
+        credentials: Credentials,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SigningSession, Error> {
         let reference = selection.reference();
         let provider = self
             .providers
@@ -157,7 +217,11 @@ impl Registry {
                 (None, authentication)
             }
         };
-        let mut key = provider.open(selection, credentials)?;
+        let mut key = provider.open_if_active(selection, credentials, cancelled)?;
+        if cancelled() {
+            key.close()?;
+            return Err(Error::Cancelled);
+        }
         let candidate = key.revalidate(reference).and_then(|()| {
             let candidate = CertificateCandidate::new(
                 reference.clone(),
@@ -175,6 +239,10 @@ impl Registry {
             Ok(candidate)
         });
         match candidate {
+            Ok(_) if cancelled() => {
+                key.close()?;
+                Err(Error::Cancelled)
+            }
             Ok(candidate) => Ok(SigningSession::new(candidate, key)),
             Err(error) => {
                 key.close()?;
