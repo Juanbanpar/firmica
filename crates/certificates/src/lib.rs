@@ -15,8 +15,10 @@
 #![deny(missing_docs)]
 
 mod pkcs12;
+mod software;
 
 pub use pkcs12::Pkcs12Key;
+pub use software::SoftwareKey;
 
 use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput};
 use openssl::{

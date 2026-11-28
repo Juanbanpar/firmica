@@ -36,6 +36,12 @@ pub enum CertificateStore {
     Mozilla,
     /// A user-authorized PKCS#11 module.
     Pkcs11,
+    /// A locally selected Java KeyStore.
+    Java,
+    /// A locally selected Java KeyStore with case-sensitive aliases.
+    JavaCaseExact,
+    /// A locally selected SunJCE KeyStore.
+    Jceks,
 }
 
 impl CertificateStore {
@@ -58,6 +64,9 @@ impl CertificateStore {
             "SHARED_NSS" => Ok(Self::SharedNss),
             "MOZ_UNI" | "MOZ_UNI_WITH_OS" => Ok(Self::Mozilla),
             "PKCS11" => Ok(Self::Pkcs11),
+            "JAVA" => Ok(Self::Java),
+            "JAVACE" => Ok(Self::JavaCaseExact),
+            "JCEKS" => Ok(Self::Jceks),
             // In particular, no path, module name, profile or credential suffix is accepted.
             _ => Err(RequestError::Unsupported),
         }

@@ -21,6 +21,9 @@ fn store_label(store: CertificateStore, spanish: bool) -> &'static str {
         CertificateStore::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
         CertificateStore::Mozilla => "Mozilla",
         CertificateStore::Pkcs11 => "PKCS#11",
+        CertificateStore::Java => "JKS",
+        CertificateStore::JavaCaseExact => "CaseExactJKS",
+        CertificateStore::Jceks => "JCEKS",
     }
 }
 

@@ -197,6 +197,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cesu8"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -683,6 +689,8 @@ dependencies = [
 name = "firmica-key-worker"
 version = "0.1.0"
 dependencies = [
+ "cesu8",
+ "der 0.7.10",
  "firmica-certificates",
  "firmica-signing",
  "libc",
