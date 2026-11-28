@@ -229,6 +229,8 @@ async fn forward_review(mut pending: PendingRequest, inbox: Inbox) {
                 Ok(ReviewOutcome::Unsupported) => Decision::Unsupported,
                 Ok(ReviewOutcome::Failed) => Decision::Failed,
                 Ok(ReviewOutcome::InvalidParameters) => Decision::InvalidParameters,
+                Ok(ReviewOutcome::StoreUnavailable) => Decision::StoreUnavailable,
+                Ok(ReviewOutcome::NoCertificates) => Decision::NoCertificates,
                 Ok(ReviewOutcome::Signed(result)) => Decision::Signed(result),
                 _ => Decision::Reject,
             };
@@ -332,6 +334,8 @@ mod tests {
                 Decision::InvalidParameters,
             ),
             (ReviewOutcome::Failed, Decision::Failed),
+            (ReviewOutcome::StoreUnavailable, Decision::StoreUnavailable),
+            (ReviewOutcome::NoCertificates, Decision::NoCertificates),
             (
                 ReviewOutcome::Signed(
                     firmica_protocol::signing::SignResponse::new(&[1], &[2]).unwrap(),

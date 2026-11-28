@@ -43,6 +43,68 @@ fn nss_signs_all_desktop_formats_after_review() {
         let mut candidates = registry.discover(&id).unwrap();
         assert_eq!(candidates.len(), 1);
         let candidate = candidates.pop().unwrap();
+        let credentials = || {
+            if source == NativeSource::Firefox {
+                Credentials::Password(PASSWORD.into())
+            } else {
+                Credentials::None
+            }
+        };
+        let prepare_browser = |algorithm, cancelled: &dyn Fn() -> bool| {
+            Prepared::open_native_from_registry_if_active(
+                ("Browser document".into(), DOCUMENT.to_vec()),
+                source,
+                &candidate,
+                credentials(),
+                (Some(algorithm), Format::Cades(ContentMode::Detached)),
+                setup_registry().0,
+                cancelled,
+            )
+        };
+        let mismatched = if algorithm == RSA { EC } else { RSA };
+        let before = children();
+        assert!(matches!(
+            prepare_browser(mismatched, &|| false),
+            Err(Error::Approval(ApprovalError::UnsupportedAlgorithm))
+        ));
+        assert!(matches!(
+            prepare_browser(algorithm, &|| true),
+            Err(Error::Cancelled)
+        ));
+        let (send, receive) = async_channel::bounded::<firmica_core::ReviewOutcome>(1);
+        let authorized = prepare_browser(algorithm, &|| send.is_closed()).unwrap();
+        receive.close();
+        assert!(matches!(
+            authorized.sign_for_browser_if_active(&|| send.is_closed()),
+            Err(Error::Cancelled)
+        ));
+        let browser = prepare_browser(algorithm, &|| false).unwrap();
+        assert_eq!(browser.native_source(), Some(source));
+        let response = browser
+            .sign_for_browser(&AtomicBool::new(false))
+            .unwrap()
+            .into_wire();
+        let (certificate, signature) = response.split_once('|').unwrap();
+        use base64::Engine;
+        let decode = |value| {
+            base64::engine::general_purpose::URL_SAFE
+                .decode(value)
+                .unwrap()
+        };
+        assert_eq!(decode(certificate), candidate.identity().certificate_der);
+        let mut cms = CmsContentInfo::from_der(&decode(signature)).unwrap();
+        let mut verified = Vec::new();
+        cms.verify(
+            None,
+            None,
+            Some(DOCUMENT),
+            Some(&mut verified),
+            CMSOptions::NO_SIGNER_CERT_VERIFY,
+        )
+        .unwrap();
+        assert_eq!(verified, DOCUMENT);
+        assert_eq!(children(), before);
+
         let path = temp.path().join("input");
         for (index, (format, input)) in [
             (Format::Cades(ContentMode::Detached), DOCUMENT),
@@ -53,11 +115,7 @@ fn nss_signs_all_desktop_formats_after_review() {
         .enumerate()
         {
             fs::write(&path, input).unwrap();
-            let credential = if source == NativeSource::Firefox {
-                Credentials::Password(PASSWORD.into())
-            } else {
-                Credentials::None
-            };
+            let credential = credentials();
             let before = children();
             let prepared = Prepared::open_native_from_registry(
                 &path,

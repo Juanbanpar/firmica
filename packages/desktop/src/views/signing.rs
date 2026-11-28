@@ -1,5 +1,8 @@
 use super::home::{BrowserCompletion, BrowserOperation};
-use crate::signing::{packaged_worker, Error, Prepared};
+use crate::signing::{
+    native::{browser_allows_file, NativeSource},
+    packaged_worker, Error, Prepared,
+};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::{pkcs11::Pkcs11Pins, Authentication, CertificateCandidate, Credentials};
@@ -101,8 +104,17 @@ pub fn LocalSigning(
                     algorithm: algorithm_name(operation.request.algorithm()),
                     format: operation.request.format().label(),
                 },
+                native::BrowserStore {
+                    store: operation.request.store(),
+                    algorithm: operation.request.algorithm(),
+                },
             )
         })
+    });
+    let browser_store = browser_request.as_ref().map(|(_, _, _, store)| *store);
+    let request_reply = browser_reply(browser);
+    let report_store_error = EventHandler::new(move |outcome| {
+        finish_browser(browser, completion, request_reply.clone(), outcome);
     });
     let reject_cancellation = cancelled.clone();
 
@@ -277,16 +289,38 @@ pub fn LocalSigning(
     };
 
     let discovery_cancellation = cancelled.clone();
-    let on_discover = move |source| {
-        if !external && !busy() {
-            native::load(
-                native_certificates,
-                busy,
-                status,
-                source,
-                discovery_cancellation.clone(),
-            );
+    let on_discover = move |source: Option<NativeSource>| {
+        if busy() {
+            return;
         }
+        let browser_discovery = if let Some(requested) = browser_store {
+            if !source.map_or_else(
+                || browser_allows_file(requested.store),
+                |source| NativeSource::for_browser(requested.store).contains(&source),
+            ) {
+                return;
+            }
+            let Some(reply) = browser_reply(browser).filter(|reply| !reply.is_closed()) else {
+                return;
+            };
+            Some(native::BrowserDiscovery {
+                reply,
+                requested,
+                on_outcome: report_store_error,
+            })
+        } else if external {
+            return;
+        } else {
+            None
+        };
+        native::load(
+            native_certificates,
+            busy,
+            status,
+            source,
+            discovery_cancellation.clone(),
+            browser_discovery,
+        );
     };
     let open_cancellation = cancelled;
     let prepare = move |_: MouseEvent| {
@@ -316,10 +350,15 @@ pub fn LocalSigning(
             *password_generation.write() += 1;
             Some(CertificateInput::Pkcs12(path, secret))
         };
-        let input = if !external && native_certificates.peek().source().is_some() {
+        let input = if native_certificates.peek().source().is_some() {
             native_certificates
                 .peek()
                 .selected()
+                .filter(|(source, _)| {
+                    browser_store.is_none_or(|request| {
+                        NativeSource::for_browser(request.store).contains(source)
+                    })
+                })
                 .map(|(source, candidate)| {
                     let credentials = if source == crate::signing::native::NativeSource::Pkcs11 {
                         let user = std::mem::take(&mut *password.write());
@@ -335,8 +374,10 @@ pub fn LocalSigning(
                     };
                     CertificateInput::Native(source, candidate, credentials)
                 })
-        } else {
+        } else if browser_store.is_none_or(|request| browser_allows_file(request.store)) {
             select_file()
+        } else {
+            None
         };
         let Some(input) = input else {
             return;
@@ -385,14 +426,26 @@ pub fn LocalSigning(
                         }
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
-                        Prepared::open_native_if_active(
-                            &document_path.ok_or(Error::ReadInput)?,
-                            source,
-                            &candidate,
-                            credentials,
-                            format,
-                            &invalidated,
-                        )
+                        if let Some((document, algorithm, format)) = inline {
+                            Prepared::open_browser_native(
+                                document,
+                                source,
+                                &candidate,
+                                credentials,
+                                algorithm,
+                                format,
+                                &invalidated,
+                            )
+                        } else {
+                            Prepared::open_native_if_active(
+                                &document_path.ok_or(Error::ReadInput)?,
+                                source,
+                                &candidate,
+                                credentials,
+                                format,
+                                &invalidated,
+                            )
+                        }
                     }
                 }
             })
@@ -435,8 +488,8 @@ pub fn LocalSigning(
                 h1 { class: "text-3xl font-semibold tracking-tight", {tr(spanish, "Firmar un documento", "Sign a document")} }
                 button { id: "sign-language", class: BUTTON, onclick: move |_| es.toggle(), if spanish { "English" } else { "Español" } }
             }
-            if let Some((version, origin, summary)) = browser_request {
-                BrowserConsent { spanish, busy: busy(), version, origin, summary: details.is_none().then_some(summary), on_reject: reject }
+            if let Some((version, origin, summary, request)) = browser_request {
+                BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: reject }
             } else if !external {
                 p { class: "mb-6", {tr(spanish, "Firma local. Revisa el documento y el certificado antes de autorizar la operación.", "Local signing. Review the document and certificate before authorizing the operation.")} }
             }
@@ -456,7 +509,7 @@ pub fn LocalSigning(
                         document, certificate, password, context_pin, password_generation, algorithm, format,
                         native_certificates,
                     },
-                    spanish, external, busy, on_prepare: prepare, on_discover,
+                    spanish, external, busy, browser_store, on_report_store_error: report_store_error, on_prepare: prepare, on_discover,
                 }
             }
         }

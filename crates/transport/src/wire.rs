@@ -9,6 +9,8 @@ pub enum ProtocolError {
     Session,
     Parameters,
     SigningFailed,
+    StoreUnavailable,
+    NoCertificates,
 }
 
 impl ProtocolError {
@@ -19,6 +21,8 @@ impl ProtocolError {
             Self::Unsupported => ("SAF_04", "600002", "Operation not supported"),
             Self::Session => ("SAF_46", "620010", "Invalid WebSocket session"),
             Self::Parameters => ("SAF_03", "620016", "Invalid request parameters"),
+            Self::StoreUnavailable => ("SAF_08", "201101", "Cannot access certificate store"),
+            Self::NoCertificates => ("SAF_19", "501001", "No signing certificates found"),
         };
         if version >= (ProtocolVersion { major: 4, minor: 1 }) {
             let prefix = if self == Self::Cancelled {
@@ -41,6 +45,8 @@ pub(super) fn decision_wire(decision: Decision, version: ProtocolVersion) -> Str
         Decision::Unsupported => ProtocolError::Unsupported.wire(version),
         Decision::Failed => ProtocolError::SigningFailed.wire(version),
         Decision::InvalidParameters => ProtocolError::Parameters.wire(version),
+        Decision::StoreUnavailable => ProtocolError::StoreUnavailable.wire(version),
+        Decision::NoCertificates => ProtocolError::NoCertificates.wire(version),
         Decision::Signed(result) => result.into_wire(),
     }
 }
@@ -73,6 +79,22 @@ mod tests {
         assert_eq!(
             decision_wire(Decision::Failed, v41),
             "err-00:=AF200115 - Signing failed"
+        );
+        assert_eq!(
+            decision_wire(Decision::StoreUnavailable, v4),
+            "SAF_08: Cannot access certificate store"
+        );
+        assert_eq!(
+            decision_wire(Decision::StoreUnavailable, v41),
+            "err-00:=AF201101 - Cannot access certificate store"
+        );
+        assert_eq!(
+            decision_wire(Decision::NoCertificates, v4),
+            "SAF_19: No signing certificates found"
+        );
+        assert_eq!(
+            decision_wire(Decision::NoCertificates, v41),
+            "err-00:=AF501001 - No signing certificates found"
         );
         assert_eq!(
             decision_wire(

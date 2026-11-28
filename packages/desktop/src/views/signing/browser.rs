@@ -2,6 +2,7 @@ use super::{tr, BUTTON};
 use crate::views::home::{BrowserCompletion, BrowserOperation};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
+use firmica_protocol::signing::CertificateStore;
 use firmica_protocol::ProtocolVersion;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -11,12 +12,25 @@ pub(super) struct RequestSummary {
     pub(super) format: &'static str,
 }
 
+fn store_label(store: CertificateStore, spanish: bool) -> &'static str {
+    match store {
+        CertificateStore::Default => tr(spanish, "Selección local", "Local selection"),
+        CertificateStore::Pkcs12 => "PKCS#12 / PFX",
+        CertificateStore::Windows => "Windows",
+        CertificateStore::Apple => "macOS Keychain",
+        CertificateStore::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
+        CertificateStore::Mozilla => "Mozilla",
+        CertificateStore::Pkcs11 => "PKCS#11",
+    }
+}
+
 #[component]
 pub(super) fn BrowserConsent(
     spanish: bool,
     busy: bool,
     version: ProtocolVersion,
     origin: String,
+    store: CertificateStore,
     summary: Option<RequestSummary>,
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
@@ -28,6 +42,7 @@ pub(super) fn BrowserConsent(
                 dd { id: "request-origin", class: "break-all font-mono", "{origin}" }
                 dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "sign" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
+                dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} } dd { id: "request-store", {store_label(store, spanish)} }
                 if let Some(summary) = summary {
                     dt { {tr(spanish, "Documento del navegador", "Browser document")} }
                     dd { id: "request-document-size", "{summary.size} bytes" }
@@ -70,6 +85,8 @@ pub(super) fn finish_browser(
     let result = match outcome {
         ReviewOutcome::Signed(_) => BrowserCompletion::Sent,
         ReviewOutcome::Rejected => BrowserCompletion::Rejected,
+        ReviewOutcome::StoreUnavailable => BrowserCompletion::StoreUnavailable,
+        ReviewOutcome::NoCertificates => BrowserCompletion::NoCertificates,
         _ => BrowserCompletion::Failed,
     };
     let delivered = match reply.try_send(outcome) {

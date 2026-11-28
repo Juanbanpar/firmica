@@ -115,6 +115,10 @@ pub enum ReviewOutcome {
     Unsupported,
     /// Malformed operation-specific parameters.
     InvalidParameters,
+    /// The requested local certificate store could not be opened.
+    StoreUnavailable,
+    /// The store opened but contained no eligible signing certificate.
+    NoCertificates,
     /// Signing or key cleanup failed; no result may be delivered.
     Failed,
     /// Verified output released after explicit signing approval and key cleanup.

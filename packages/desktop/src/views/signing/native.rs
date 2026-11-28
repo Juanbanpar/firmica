@@ -3,10 +3,12 @@ use super::{
     tr, BUTTON, FIELD,
 };
 use crate::signing::{
-    native::{discover_if_active, NativeSource},
+    native::{browser_allows_file, discover_if_active, NativeSource},
     Error,
 };
 use dioxus::prelude::*;
+use firmica_core::ReviewOutcome;
+use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
     pkcs11::Pkcs11Provider, Authentication, Availability, CertificateCandidate,
     Error as ProviderError,
@@ -177,29 +179,45 @@ fn source_value(source: NativeSource) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BrowserStore {
+    pub store: CertificateStore,
+    pub algorithm: SignatureAlgorithm,
+}
+
 #[component]
 pub(super) fn CertificatePicker(
     mut picker: Signal<Picker>,
     busy: Signal<bool>,
     spanish: bool,
+    browser_store: Option<BrowserStore>,
+    on_report_store_error: EventHandler<ReviewOutcome>,
     on_selection_change: EventHandler<()>,
     on_discover: EventHandler<Option<NativeSource>>,
 ) -> Element {
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
+    let sources = browser_store.map_or(NativeSource::ALL, |request| {
+        NativeSource::for_browser(request.store)
+    });
+    let allows_file = browser_store.is_none_or(|request| browser_allows_file(request.store));
+    let store_unavailable =
+        state.load_error.is_some() || (state.unavailable && state.entries.is_empty());
+    let no_certificates = state.entries.iter().all(|entry| !entry.selectable());
     let selected = state
         .selected
         .map(|index| format!("{generation}:{index}"))
         .unwrap_or_default();
     #[cfg(target_os = "linux")]
-    let firefox_setup = (source == Some(NativeSource::Firefox)).then(|| {
-        rsx! {
-            Link { class: "underline", to: crate::Route::NssSetup {},
-                {tr(spanish, "Elegir perfil de Firefox", "Choose Firefox profile")}
+    let firefox_setup =
+        (browser_store.is_none() && source == Some(NativeSource::Firefox)).then(|| {
+            rsx! {
+                Link { class: "underline", to: crate::Route::NssSetup {},
+                    {tr(spanish, "Elegir perfil de Firefox", "Choose Firefox profile")}
+                }
             }
-        }
-    });
+        });
     #[cfg(not(target_os = "linux"))]
     let firefox_setup = VNode::empty();
     rsx! {
@@ -208,19 +226,23 @@ pub(super) fn CertificatePicker(
                 onchange: move |event| {
                     if busy() { return; }
                     let value = event.value();
-                    let source = NativeSource::ALL.iter().copied()
+                    let source = sources.iter().copied()
                         .find(|source| source_value(*source) == value);
                     on_selection_change.call(());
                     on_discover.call(source);
                 },
-                option { value: "file", "PKCS#12 / PFX" }
-                for source in NativeSource::ALL.iter().copied() {
+                if allows_file {
+                    option { value: "file", "PKCS#12 / PFX" }
+                } else {
+                    option { value: "file", disabled: true, {tr(spanish, "Selecciona un origen local", "Select a local source")} }
+                }
+                for source in sources.iter().copied() {
                     option { key: "{source_value(source)}", value: source_value(source), {source_label(source, spanish)} }
                 }
             }
         }
         if let Some(source) = source {
-            if source == NativeSource::Pkcs11 {
+            if browser_store.is_none() && source == NativeSource::Pkcs11 {
                 Link { class: "underline", to: crate::Route::Pkcs11Setup {},
                     {tr(spanish, "Configurar módulos PKCS#11", "Manage PKCS#11 modules")}
                 }
@@ -288,8 +310,23 @@ pub(super) fn CertificatePicker(
                 },
                 {tr(spanish, "Actualizar certificados", "Refresh certificates")}
             }
+            if browser_store.is_some() && !busy() && (store_unavailable || no_certificates) {
+                button { class: BUTTON, r#type: "button",
+                    onclick: move |_| {
+                        let outcome = if store_unavailable { ReviewOutcome::StoreUnavailable } else { ReviewOutcome::NoCertificates };
+                        on_report_store_error.call(outcome);
+                    },
+                    {tr(spanish, "Finalizar solicitud", "End request")}
+                }
+            }
         }
     }
+}
+
+pub(super) struct BrowserDiscovery {
+    pub reply: async_channel::Sender<ReviewOutcome>,
+    pub requested: BrowserStore,
+    pub on_outcome: EventHandler<ReviewOutcome>,
 }
 
 pub(super) fn load(
@@ -298,6 +335,7 @@ pub(super) fn load(
     mut status: Signal<super::messages::Status>,
     source: Option<NativeSource>,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    browser: Option<BrowserDiscovery>,
 ) {
     use super::messages::Status;
     use std::sync::atomic::Ordering;
@@ -317,42 +355,81 @@ pub(super) fn load(
     status.set(Status::Discovering);
     spawn(async move {
         let worker_cancellation = cancellation.clone();
+        let reply = browser.as_ref().map(|browser| browser.reply.clone());
+        let algorithm = browser.as_ref().map(|browser| browser.requested.algorithm);
         let entries = tokio::task::spawn_blocking(move || {
-            discover_if_active(source, &|| worker_cancellation.load(Ordering::Acquire)).map(
-                |result| {
-                    (
-                        entries(result.certificates, &result.labels, SystemTime::now()),
-                        result.unavailable,
-                    )
-                },
-            )
+            discover_if_active(source, &|| {
+                worker_cancellation.load(Ordering::Acquire)
+                    || reply.as_ref().is_some_and(|reply| reply.is_closed())
+            })
+            .map(|result| {
+                (
+                    entries(result.certificates, &result.labels, SystemTime::now())
+                        .into_iter()
+                        .filter(|entry| {
+                            algorithm.is_none_or(|algorithm| {
+                                entry
+                                    .algorithm()
+                                    .is_none_or(|available| available == algorithm)
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                    result.unavailable,
+                )
+            })
         })
         .await
         .unwrap_or(Err(Error::Task));
         if picker.peek().generation != generation {
             return;
         }
-        let stopped = cancellation.load(Ordering::Acquire);
+        let stopped = cancellation.load(Ordering::Acquire)
+            || browser
+                .as_ref()
+                .is_some_and(|browser| browser.reply.is_closed());
         let mut state = picker.write();
+        let mut outcome = None;
         match entries {
             Err(
                 error @ Error::Provider(ProviderError::Worker(
                     firmica_providers::pkcs12::WorkerError::CleanupFailed,
                 )),
-            ) => status.set(Status::Failed(error)),
-            _ if stopped => status.set(Status::Cancelled),
+            ) => {
+                status.set(Status::Failed(error));
+                outcome = Some(ReviewOutcome::Failed);
+            }
+            _ if stopped => {
+                status.set(Status::Cancelled);
+                outcome = Some(ReviewOutcome::Rejected);
+            }
             Ok((entries, unavailable)) => {
+                if entries.iter().all(|entry| !entry.selectable()) {
+                    outcome = Some(if unavailable {
+                        ReviewOutcome::StoreUnavailable
+                    } else {
+                        ReviewOutcome::NoCertificates
+                    });
+                }
                 state.entries = entries;
                 state.unavailable = unavailable;
                 status.set(Status::Idle);
             }
             Err(error) => {
                 state.load_error = Some(error);
+                outcome = Some(ReviewOutcome::StoreUnavailable);
                 status.set(Status::Idle);
             }
         }
         drop(state);
         busy.set(false);
+        if let (Some(browser), Some(outcome)) = (browser, outcome) {
+            let store = browser.requested.store;
+            let alternatives =
+                browser_allows_file(store) || NativeSource::for_browser(store).len() > 1;
+            if !alternatives || matches!(outcome, ReviewOutcome::Rejected | ReviewOutcome::Failed) {
+                browser.on_outcome.call(outcome);
+            }
+        }
     });
 }
 

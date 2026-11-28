@@ -1,6 +1,7 @@
 use super::{tr, BUTTON, FIELD};
-use crate::signing::native::NativeSource;
+use crate::signing::native::{browser_allows_file, NativeSource};
 use dioxus::prelude::*;
+use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
 use firmica_signing::{
     format::{Appearance, ContentMode, Format, PdfOptions, XmlMode},
@@ -27,6 +28,8 @@ pub(super) fn SigningForm(
     spanish: bool,
     external: bool,
     busy: Signal<bool>,
+    browser_store: Option<super::native::BrowserStore>,
+    on_report_store_error: EventHandler<ReviewOutcome>,
     on_prepare: EventHandler<MouseEvent>,
     on_discover: EventHandler<Option<NativeSource>>,
 ) -> Element {
@@ -40,12 +43,9 @@ pub(super) fn SigningForm(
         mut format,
         native_certificates,
     } = inputs;
-    let native_source = if external {
-        None
-    } else {
-        native_certificates.read().source()
-    };
-    let use_pkcs12 = native_source.is_none();
+    let native_source = native_certificates.read().source();
+    let use_pkcs12 = native_source.is_none()
+        && browser_store.is_none_or(|request| browser_allows_file(request.store));
     let native_algorithm = if use_pkcs12 {
         None
     } else {
@@ -54,9 +54,9 @@ pub(super) fn SigningForm(
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            if !external {
+            if browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
                 super::native::CertificatePicker {
-                    picker: native_certificates, busy, spanish, on_discover,
+                    picker: native_certificates, busy, spanish, browser_store, on_report_store_error, on_discover,
                     on_selection_change: move |_| {
                         password.set(SecretString::default());
                         context_pin.set(None);

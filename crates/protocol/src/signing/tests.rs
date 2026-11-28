@@ -85,6 +85,7 @@ fn decodes_binary_data_and_fixed_choices() {
             URL_SAFE.encode(properties)
         )))
         .unwrap();
+        assert_eq!(parsed.store(), CertificateStore::Pkcs12);
         assert_eq!(parsed.algorithm(), SignatureAlgorithm::RsaPkcs1v15Sha256);
         assert_eq!(parsed.format(), &Format::Cades(expected));
         assert_eq!(parsed.into_document(), [0, 255]);
@@ -101,7 +102,6 @@ fn decodes_binary_data_and_fixed_choices() {
 fn refuses_unimplemented_semantics_and_malformed_data() {
     for extra in [
         "&sticky=true",
-        "&ksb64=TU9aX1VOSQ==",
         "&fileid=123",
         "&key=secret",
         "&op=cosign",
@@ -197,4 +197,50 @@ fn decoded_document_limit_handles_base64_rounding() {
 fn response_bound_includes_both_base64_fields_and_separator() {
     let response = SignResponse::new(&vec![0; 64 * 1024], &vec![0; MAX_SIGNATURE_BYTES]).unwrap();
     assert_eq!(response.into_wire().len(), MAX_SIGN_RESPONSE_BYTES);
+}
+
+#[test]
+fn decodes_only_safe_autoscript_store_families() {
+    use CertificateStore::*;
+    assert_eq!(SignRequest::decode(&request("")).unwrap().store(), Default);
+    for (value, store) in [
+        ("PKCS12", Pkcs12),
+        ("PKCS11", Pkcs11),
+        ("WINDOWS", Windows),
+        ("APPLE", Apple),
+        ("SHARED_NSS", SharedNss),
+        ("MOZ_UNI", Mozilla),
+        ("MOZ_UNI_WITH_OS", Mozilla),
+    ] {
+        let request = request(&format!("&ksb64={}", URL_SAFE.encode(value)));
+        assert_eq!(SignRequest::decode(&request).unwrap().store(), store);
+    }
+    for value in [
+        "JAVA",
+        "JAVACE",
+        "JCEKS",
+        "DNIEJAVA",
+        "WINCA",
+        "UNKNOWN",
+        "pkcs11",
+        "PKCS11:/tmp/vendor.so",
+        "PKCS12:C:\\private.p12",
+        "MOZ_UNI:profile",
+        "PKCS11:pin=synthetic",
+        "WINDOWS:CURRENT_USER",
+        "Mozilla",
+    ] {
+        let request = request(&format!("&ksb64={}", URL_SAFE.encode(value)));
+        assert_eq!(
+            SignRequest::decode(&request).err(),
+            Some(RequestError::Unsupported)
+        );
+    }
+    for value in ["", "__8=", "UEtD!EU=", "UEtDUzExAA=="] {
+        assert_eq!(
+            SignRequest::decode(&request(&format!("&ksb64={value}"))).err(),
+            Some(RequestError::Invalid)
+        );
+    }
+    assert!(SignRequest::decode(&request("&ks=WINDOWS")).is_err());
 }
