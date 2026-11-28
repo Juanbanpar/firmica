@@ -26,6 +26,7 @@ struct State {
     signing_failure: AtomicBool,
     cleanup_failure: AtomicBool,
     cancel_on_validation: AtomicBool,
+    cancel_on_signing: AtomicBool,
     cancelled: AtomicBool,
 }
 
@@ -134,6 +135,9 @@ impl SigningKey for FakeKey {
         _: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
         self.state.signs.fetch_add(1, SeqCst);
+        if self.state.cancel_on_signing.load(SeqCst) {
+            self.state.cancelled.store(true, SeqCst);
+        }
         if self.state.signing_failure.load(SeqCst) {
             return Err(SigningError::BackendFailure);
         }
@@ -359,6 +363,34 @@ fn cancellation_during_revalidation_prevents_signing_and_abandonment_closes() {
     assert!(state.cancelled.load(SeqCst));
     drop(session);
     assert_eq!(state.signs.load(SeqCst), 0);
+    assert_eq!(state.closes.load(SeqCst), 1);
+}
+
+#[test]
+fn cancelling_a_native_open_disposes_of_a_late_key() {
+    let (mut registry, id, state) = registered(FakeProvider::new());
+    let candidates = registry.discover(&id).unwrap();
+    let result = registry.open_if_active(
+        Selection::Candidate(&candidates[0]),
+        Credentials::None,
+        &|| state.opens.load(SeqCst) != 0,
+    );
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(state.closes.load(SeqCst), 1);
+    assert_eq!(state.signs.load(SeqCst), 0);
+}
+
+#[test]
+fn a_late_native_signature_is_discarded_even_if_the_provider_succeeds() {
+    let (mut registry, id, state) = registered(FakeProvider::new());
+    let mut session = open_first(&mut registry, &id);
+    state.cancel_on_signing.store(true, SeqCst);
+    assert!(matches!(
+        session.cancellable(&state.cancelled).sign(RSA, MESSAGE),
+        Err(SigningError::BackendFailure)
+    ));
+    assert_eq!(state.signs.load(SeqCst), 1);
+    session.close().unwrap();
     assert_eq!(state.closes.load(SeqCst), 1);
 }
 

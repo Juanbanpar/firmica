@@ -72,13 +72,13 @@ pub(super) fn finish_browser(
         ReviewOutcome::Rejected => BrowserCompletion::Rejected,
         _ => BrowserCompletion::Failed,
     };
-    let delivered = reply.try_send(outcome).is_ok();
+    let delivered = match reply.try_send(outcome) {
+        Ok(()) => result,
+        Err(async_channel::TrySendError::Closed(_)) => BrowserCompletion::Expired,
+        Err(async_channel::TrySendError::Full(_)) => BrowserCompletion::Failed,
+    };
     if let Some(mut completion) = completion {
-        completion.set(Some(if delivered {
-            result
-        } else {
-            BrowserCompletion::Failed
-        }));
+        completion.set(Some(delivered));
     }
     browser.set(None);
 }

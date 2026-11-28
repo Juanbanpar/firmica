@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 use crate::macos::SupervisedChild as Child;
-use crate::{wire, WorkerError};
+use crate::{deadline::Deadline, wire, WorkerError};
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     fs::{fcntl_getfl, fcntl_setfl, OFlags},
@@ -53,8 +53,9 @@ impl Process {
     pub(crate) fn send(
         &mut self,
         frame: &SecretBox<Vec<u8>>,
-        deadline: Instant,
+        deadline: Deadline<'_>,
     ) -> Result<(), WorkerError> {
+        deadline.remaining()?;
         self.check_controls()?;
         let input = self.input.as_mut().ok_or(WorkerError::Unavailable)?;
         let payload = frame.expose_secret();
@@ -64,7 +65,11 @@ impl Process {
         self.check_controls()
     }
 
-    pub(crate) fn receive(&mut self, deadline: Instant) -> Result<SecretBox<Vec<u8>>, WorkerError> {
+    pub(crate) fn receive(
+        &mut self,
+        deadline: Deadline<'_>,
+    ) -> Result<SecretBox<Vec<u8>>, WorkerError> {
+        deadline.remaining()?;
         self.check_controls()?;
         let output = self.output.as_mut().ok_or(WorkerError::Unavailable)?;
         let mut length = [0; 4];
@@ -80,13 +85,15 @@ impl Process {
             deadline,
         )?;
         self.check_controls()?;
+        deadline.remaining()?;
         Ok(payload)
     }
 
-    pub(crate) fn finish(&mut self, deadline: Instant) -> Result<(), WorkerError> {
+    pub(crate) fn finish(&mut self, deadline: Deadline<'_>) -> Result<(), WorkerError> {
         self.input.take();
         self.output.take();
         loop {
+            let interval = deadline.poll_interval()?;
             self.check_controls()?;
             let child = self.child.as_mut().ok_or(WorkerError::Unavailable)?;
             if let Some(status) = child.try_wait().map_err(|_| WorkerError::CleanupFailed)? {
@@ -98,10 +105,7 @@ impl Process {
                     Err(WorkerError::Unavailable)
                 };
             }
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(WorkerError::TimedOut)?;
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            std::thread::sleep(interval);
         }
     }
 
@@ -135,7 +139,7 @@ impl Process {
                 if child.kill().is_err() && child.try_wait().ok().flatten().is_none() {
                     return Err(WorkerError::CleanupFailed);
                 }
-                let deadline = Instant::now() + crate::OPERATION_TIMEOUT;
+                let deadline = Instant::now() + crate::TERMINATION_TIMEOUT;
                 while child
                     .try_wait()
                     .map_err(|_| WorkerError::CleanupFailed)?
@@ -164,15 +168,13 @@ fn nonblocking(fd: &impl AsFd) -> Result<(), WorkerError> {
     fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| WorkerError::Unavailable)
 }
 
-fn wait(fd: &impl AsFd, events: PollFlags, deadline: Instant) -> Result<(), WorkerError> {
+fn wait(fd: &impl AsFd, events: PollFlags, deadline: Deadline<'_>) -> Result<(), WorkerError> {
     loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(WorkerError::TimedOut)?;
+        let remaining = deadline.poll_interval()?;
         let timeout = Timespec::try_from(remaining).map_err(|_| WorkerError::Unavailable)?;
         let mut descriptors = [PollFd::new(fd, events)];
         match poll(&mut descriptors, Some(&timeout)) {
-            Ok(0) => return Err(WorkerError::TimedOut),
+            Ok(0) => continue,
             Ok(_) => return Ok(()), // The next read/write diagnoses EOF, HUP or pipe errors.
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return Err(WorkerError::Unavailable),
@@ -183,12 +185,10 @@ fn wait(fd: &impl AsFd, events: PollFlags, deadline: Instant) -> Result<(), Work
 fn read_exact(
     input: &mut (impl Read + AsFd),
     mut buffer: &mut [u8],
-    deadline: Instant,
+    deadline: Deadline<'_>,
 ) -> Result<(), WorkerError> {
     while !buffer.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(WorkerError::TimedOut);
-        }
+        deadline.remaining()?;
         match input.read(buffer) {
             Ok(0) => return Err(WorkerError::Unavailable),
             Ok(count) => buffer = &mut buffer[count..],
@@ -205,12 +205,10 @@ fn read_exact(
 fn write_all(
     output: &mut (impl Write + AsFd),
     mut buffer: &[u8],
-    deadline: Instant,
+    deadline: Deadline<'_>,
 ) -> Result<(), WorkerError> {
     while !buffer.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(WorkerError::TimedOut);
-        }
+        deadline.remaining()?;
         match output.write(buffer) {
             Ok(0) => return Err(WorkerError::Unavailable),
             Ok(count) => buffer = &buffer[count..],

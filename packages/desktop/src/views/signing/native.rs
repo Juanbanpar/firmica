@@ -3,7 +3,7 @@ use super::{
     tr, BUTTON, FIELD,
 };
 use crate::signing::{
-    native::{discover, NativeSource},
+    native::{discover_if_active, NativeSource},
     Error,
 };
 use dioxus::prelude::*;
@@ -165,6 +165,7 @@ pub(super) fn CertificatePicker(
     busy: Signal<bool>,
     spanish: bool,
     on_selection_change: EventHandler<()>,
+    on_discover: EventHandler<Option<NativeSource>>,
 ) -> Element {
     let state = picker.read();
     let source = state.source;
@@ -182,7 +183,7 @@ pub(super) fn CertificatePicker(
                     let source = NativeSource::ALL.iter().copied()
                         .find(|source| source.is_configured() && source_value(*source) == value);
                     on_selection_change.call(());
-                    load(picker, busy, source);
+                    on_discover.call(source);
                 },
                 option { value: "file", "PKCS#12 / PFX" }
                 for source in NativeSource::ALL.iter().copied().filter(|source| source.is_configured()) {
@@ -245,7 +246,7 @@ pub(super) fn CertificatePicker(
                 onclick: move |_| {
                     if !busy() {
                         on_selection_change.call(());
-                        load(picker, busy, Some(source));
+                        on_discover.call(Some(source));
                     }
                 },
                 {tr(spanish, "Actualizar certificados", "Refresh certificates")}
@@ -254,7 +255,16 @@ pub(super) fn CertificatePicker(
     }
 }
 
-fn load(mut picker: Signal<Picker>, mut busy: Signal<bool>, source: Option<NativeSource>) {
+pub(super) fn load(
+    mut picker: Signal<Picker>,
+    mut busy: Signal<bool>,
+    mut status: Signal<super::messages::Status>,
+    source: Option<NativeSource>,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use super::messages::Status;
+    use std::sync::atomic::Ordering;
+
     let generation = picker.peek().generation.wrapping_add(1);
     picker.set(Picker {
         source,
@@ -262,19 +272,40 @@ fn load(mut picker: Signal<Picker>, mut busy: Signal<bool>, source: Option<Nativ
         ..Default::default()
     });
     let Some(source) = source else {
+        status.set(Status::Idle);
         return;
     };
+    cancellation.store(false, Ordering::Release);
     busy.set(true);
+    status.set(Status::Discovering);
     spawn(async move {
+        let worker_cancellation = cancellation.clone();
         let entries = tokio::task::spawn_blocking(move || {
-            discover(source).map(|certificates| entries(certificates, SystemTime::now()))
+            discover_if_active(source, &|| worker_cancellation.load(Ordering::Acquire))
+                .map(|certificates| entries(certificates, SystemTime::now()))
         })
-        .await;
+        .await
+        .unwrap_or(Err(Error::Task));
+        if picker.peek().generation != generation {
+            return;
+        }
+        let stopped = cancellation.load(Ordering::Acquire);
         let mut state = picker.write();
         match entries {
-            Ok(Ok(entries)) => state.entries = entries,
-            Ok(Err(error)) => state.load_error = Some(error),
-            Err(_) => state.load_error = Some(Error::Task),
+            Err(
+                error @ Error::Provider(ProviderError::Worker(
+                    firmica_providers::pkcs12::WorkerError::CleanupFailed,
+                )),
+            ) => status.set(Status::Failed(error)),
+            _ if stopped => status.set(Status::Cancelled),
+            Ok(entries) => {
+                state.entries = entries;
+                status.set(Status::Idle);
+            }
+            Err(error) => {
+                state.load_error = Some(error);
+                status.set(Status::Idle);
+            }
         }
         drop(state);
         busy.set(false);

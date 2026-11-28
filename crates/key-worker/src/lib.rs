@@ -2,7 +2,7 @@
 //!
 //! Linux workers set a 256 MiB address-space limit, a cumulative five-second CPU
 //! limit and non-dumpable status before reading credentials. Parent pipe I/O uses
-//! nonblocking descriptors with a ten-second deadline per operation. These are
+//! nonblocking descriptors with operation-specific absolute deadlines. These are
 //! resource controls, not a filesystem/network sandbox or a trust decision.
 //! Windows starts workers suspended, assigns a kill-on-close job with 256 MiB
 //! committed-memory, five-second user CPU and one-process limits, then resumes.
@@ -37,10 +37,15 @@ use firmica_signing::{
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use std::{path::Path, time::Duration};
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
+#[cfg(all(test, target_os = "linux"))]
+mod lifecycle_tests;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod deadline;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
@@ -54,7 +59,9 @@ mod process;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod wire;
 
-pub use pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token};
+pub use pkcs11::{
+    discover_pkcs11, discover_pkcs11_if_active, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token,
+};
 
 /// In-memory IPC decoding for the repository fuzz targets.
 #[cfg(all(
@@ -80,8 +87,12 @@ pub const MAX_COMMITTED_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PHYSICAL_FOOTPRINT_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard cumulative CPU-time limit, not per operation (Windows: user-mode time only).
 pub const MAX_CPU_SECONDS: u64 = 5;
-/// Parent deadline for the startup handshake/import, each signing operation and close.
+/// Deadline for starting the worker, non-interactive work and checked close.
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum wait for a combined PKCS#11 authentication or signing call.
+pub const TOKEN_INTERACTION_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+const TERMINATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Static failures without credentials, file paths, certificate data or native stacks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -98,6 +109,9 @@ pub enum WorkerError {
     /// A deadline expired. The worker is terminated and must not be reused.
     #[error("the key worker exceeded its operation deadline")]
     TimedOut,
+    /// The operation was cancelled. Any worker started by it has been reaped.
+    #[error("the key-worker operation was cancelled")]
+    Cancelled,
     /// Startup, I/O or process termination failed; the reason is not inferred.
     #[error("the key worker is unavailable")]
     Unavailable,
@@ -128,6 +142,8 @@ pub struct WorkerKey {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     process: Option<process::Process>,
     failure: Option<WorkerError>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    work_timeout: Duration,
 }
 
 impl WorkerKey {
@@ -162,6 +178,22 @@ impl WorkerKey {
         container: SecretBox<Vec<u8>>,
         password: SecretString,
     ) -> Result<Self, WorkerError> {
+        Self::import_if_active(executable, container, password, &|| false)
+    }
+
+    /// Import while observing a caller-supplied cancellation check.
+    ///
+    /// # Errors
+    /// Also reports cancellation or failure to reap the cancelled worker.
+    pub fn import_if_active(
+        executable: &Path,
+        container: SecretBox<Vec<u8>>,
+        password: SecretString,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WorkerError> {
+        if cancelled() {
+            return Err(WorkerError::Cancelled);
+        }
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(WorkerError::UnsupportedPlatform);
         }
@@ -178,23 +210,34 @@ impl WorkerKey {
             let frame = wire::import_request(container.expose_secret(), password.expose_secret())?;
             drop(container);
             drop(password);
-            Self::connect(executable, frame)
+            Self::connect(executable, frame, OPERATION_TIMEOUT, cancelled)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         unreachable!()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn connect(executable: &Path, frame: SecretBox<Vec<u8>>) -> Result<Self, WorkerError> {
+    fn connect(
+        executable: &Path,
+        frame: SecretBox<Vec<u8>>,
+        work_timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WorkerError> {
+        use deadline::Deadline;
+        let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
+        startup.remaining()?;
         let mut process = process::Process::spawn(executable)?;
         let result = (|| {
-            let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
-            if process.receive(deadline)?.expose_secret() != wire::HELLO {
+            if process.receive(startup)?.expose_secret() != wire::HELLO {
                 return Err(WorkerError::Protocol);
             }
-            process.send(&frame, deadline)?;
+            process.send(&frame, Deadline::new(OPERATION_TIMEOUT, cancelled))?;
             drop(frame);
-            wire::decode_identity(process.receive(deadline)?.expose_secret())
+            wire::decode_identity(
+                process
+                    .receive(Deadline::new(work_timeout, cancelled))?
+                    .expose_secret(),
+            )
         })();
         match result {
             Ok((identity, capabilities)) => Ok(Self {
@@ -202,6 +245,7 @@ impl WorkerKey {
                 capabilities,
                 process: Some(process),
                 failure: None,
+                work_timeout,
             }),
             Err(error) => Err(process.abort(error)),
         }
@@ -214,6 +258,14 @@ impl WorkerKey {
     /// reports protocol, deadline, exit or cleanup failure. Any error blocks result
     /// publication. Dropping the proxy is not an equivalent success acknowledgement.
     pub fn close(self) -> Result<(), WorkerError> {
+        self.close_if_active(&|| false)
+    }
+
+    /// Confirm clean shutdown, or terminate and reap the worker on cancellation.
+    ///
+    /// # Errors
+    /// A cancelled or failed close withholds all previous output.
+    pub fn close_if_active(self, cancelled: &dyn Fn() -> bool) -> Result<(), WorkerError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -221,7 +273,7 @@ impl WorkerKey {
         {
             let mut this = self;
             let mut process = this.process.take().ok_or(WorkerError::Unavailable)?;
-            let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
+            let deadline = deadline::Deadline::new(OPERATION_TIMEOUT, cancelled);
             let result = (|| {
                 process.send(&SecretBox::new(Box::new(vec![wire::CLOSE])), deadline)?;
                 let reply = process.receive(deadline)?;
@@ -237,7 +289,10 @@ impl WorkerKey {
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        Err(WorkerError::UnsupportedPlatform)
+        {
+            let _ = cancelled;
+            Err(WorkerError::UnsupportedPlatform)
+        }
     }
 }
 
@@ -254,6 +309,23 @@ impl SigningKey for WorkerKey {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
+        self.sign_if_active(algorithm, input, &|| false)
+    }
+}
+
+impl WorkerKey {
+    /// Request a signature while observing cancellation. A cancellation during
+    /// IPC terminates and reaps the worker. Hardware already running may finish.
+    ///
+    /// # Errors
+    /// Returns a signing error on cancellation, unsupported input or worker
+    /// failure. Call `close` to confirm cleanup before publishing a result.
+    pub fn sign_if_active(
+        &mut self,
+        algorithm: SignatureAlgorithm,
+        input: SigningInput<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Signature, SigningError> {
         if !self.capabilities.contains(&SigningCapability {
             algorithm,
             input: input.kind(),
@@ -265,9 +337,12 @@ impl SigningKey for WorkerKey {
         {
             let process = self.process.as_mut().ok_or(SigningError::BackendFailure)?;
             let result = (|| {
-                let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
-                process.send(&wire::sign_request(algorithm, input)?, deadline)?;
-                wire::decode_signature(process.receive(deadline)?.expose_secret(), algorithm)
+                process.send(
+                    &wire::sign_request(algorithm, input)?,
+                    deadline::Deadline::new(OPERATION_TIMEOUT, cancelled),
+                )?;
+                let work = deadline::Deadline::new(self.work_timeout, cancelled);
+                wire::decode_signature(process.receive(work)?.expose_secret(), algorithm)
             })();
             match result {
                 Ok(signature) => Ok(signature),
@@ -278,7 +353,10 @@ impl SigningKey for WorkerKey {
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        Err(SigningError::UnsupportedOperation)
+        {
+            let _ = cancelled;
+            Err(SigningError::UnsupportedOperation)
+        }
     }
 }
 

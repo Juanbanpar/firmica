@@ -65,6 +65,15 @@ impl Provider for Pkcs12Provider {
         selection: Selection<'_>,
         credentials: Credentials,
     ) -> Result<Box<dyn ProviderKey>, Error> {
+        self.open_if_active(selection, credentials, &|| false)
+    }
+
+    fn open_if_active(
+        &mut self,
+        selection: Selection<'_>,
+        credentials: Credentials,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn ProviderKey>, Error> {
         if !matches!(selection, Selection::Import(reference) if reference == &self.reference) {
             return Err(Error::StaleIdentity);
         }
@@ -72,7 +81,7 @@ impl Provider for Pkcs12Provider {
             return Err(Error::AuthenticationRequired);
         };
         let container = self.container.take().ok_or(Error::Unavailable)?;
-        let key = WorkerKey::import(&self.executable, container, password)?;
+        let key = WorkerKey::import_if_active(&self.executable, container, password, cancelled)?;
         Ok(Box::new(WorkerProviderKey::new(
             key,
             self.reference.clone(),

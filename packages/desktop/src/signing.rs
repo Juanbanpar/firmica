@@ -32,8 +32,21 @@ pub enum Error {
     Save,
     DestinationExists,
     Cancelled,
+    AuthorizationTimedOut,
     Task,
     Response,
+}
+
+impl From<firmica_providers::Error> for Error {
+    fn from(error: firmica_providers::Error) -> Self {
+        use firmica_providers::{pkcs12::WorkerError, Error as ProviderError};
+        match error {
+            ProviderError::Cancelled | ProviderError::Worker(WorkerError::Cancelled) => {
+                Self::Cancelled
+            }
+            error => Self::Provider(error),
+        }
+    }
 }
 
 /// Resolve only beside the running application, including extracted packages.
@@ -98,6 +111,7 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    #[cfg(test)]
     pub fn open(
         executable: &Path,
         document: &Path,
@@ -106,14 +120,40 @@ impl Prepared {
         algorithm: SignatureAlgorithm,
         format: impl Into<Format>,
     ) -> Result<Self, Error> {
-        let (name, document) = read_document(document)?;
-        Self::open_document(
-            executable, name, document, container, password, algorithm, format,
+        Self::open_if_active(
+            executable,
+            document,
+            container,
+            password,
+            algorithm,
+            format,
+            &|| false,
+        )
+    }
+
+    pub fn open_if_active(
+        executable: &Path,
+        document: &Path,
+        container: &Path,
+        password: SecretString,
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::open_document_if_active(
+            executable,
+            read_document(document)?,
+            container,
+            password,
+            algorithm,
+            format,
+            cancelled,
         )
     }
 
     /// Imports only a user-selected container. Document bytes and choices have
     /// already been decoded from the bounded request, never from a URL or path.
+    #[cfg(test)]
     pub fn open_document(
         executable: &Path,
         name: String,
@@ -123,6 +163,29 @@ impl Prepared {
         algorithm: SignatureAlgorithm,
         format: impl Into<Format>,
     ) -> Result<Self, Error> {
+        Self::open_document_if_active(
+            executable,
+            (name, document),
+            container,
+            password,
+            algorithm,
+            format,
+            &|| false,
+        )
+    }
+
+    pub fn open_document_if_active(
+        executable: &Path,
+        (name, document): (String, Vec<u8>),
+        container: &Path,
+        password: SecretString,
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         if document.len() > MAX_CONTENT_BYTES {
             return Err(Error::InputTooLarge);
         }
@@ -132,12 +195,11 @@ impl Prepared {
         let reference = provider.reference().clone();
         let mut registry = Registry::default();
         registry.register(provider).map_err(Error::Provider)?;
-        let session = registry
-            .open(
-                Selection::Import(&reference),
-                Credentials::Password(password),
-            )
-            .map_err(Error::Provider)?;
+        let session = registry.open_if_active(
+            Selection::Import(&reference),
+            Credentials::Password(password),
+            cancelled,
+        )?;
         Self::prepare(name, document, session, algorithm, format)
     }
 
@@ -187,33 +249,50 @@ impl Prepared {
             self.cancel()?;
             return Err(error);
         }
-        let (_, signature) = self.sign_bytes(cancelled)?;
+        let (_, signature) = self.sign_bytes(&|| cancelled.load(Ordering::Acquire))?;
         save_new(path, &signature, cancelled)
     }
 
     /// Releases a bounded protocol response only after signing and confirmed
     /// provider cleanup. The caller must deliver it only to the original live reply.
+    #[cfg(test)]
     pub fn sign_for_browser(self, cancelled: &AtomicBool) -> Result<SignResponse, Error> {
+        self.sign_for_browser_if_active(&|| cancelled.load(Ordering::Acquire))
+    }
+
+    pub fn sign_for_browser_if_active(
+        self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SignResponse, Error> {
         let (certificate, signature) = self.sign_bytes(cancelled)?;
         SignResponse::new(&certificate, &signature).map_err(|_| Error::Response)
     }
 
-    fn sign_bytes(mut self, cancelled: &AtomicBool) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    fn sign_bytes(mut self, cancelled: &dyn Fn() -> bool) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let native_deadline = self
+            .native_source
+            .filter(|source| *source != native::NativeSource::Pkcs11)
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(120));
+        let expired = || native_deadline.is_some_and(|end| std::time::Instant::now() >= end);
+        let inactive = || cancelled() || expired();
         let mut session = self.session.take().expect("live session");
         let certificate = session.identity().certificate_der.clone();
-        let result = if cancelled.load(Ordering::Acquire) {
+        let result = if cancelled() {
             Err(Error::Cancelled)
         } else {
             self.review
                 .take()
                 .expect("live review")
                 .approve()
-                .sign(&mut session.cancellable(cancelled))
+                .sign(&mut session.cancellable_with(inactive))
                 .map_err(Error::Approval)
         };
-        session.close().map_err(Error::Provider)?;
-        if cancelled.load(Ordering::Acquire) {
+        session.close_if_active(&inactive)?;
+        if cancelled() {
             return Err(Error::Cancelled);
+        }
+        if expired() {
+            return Err(Error::AuthorizationTimedOut);
         }
         Ok((certificate, result?))
     }
