@@ -2,7 +2,7 @@ use super::home::{BrowserCompletion, BrowserOperation};
 use crate::signing::{packaged_worker, Error, Prepared};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
-use firmica_providers::{pkcs11::Pkcs11Pins, CertificateCandidate, Credentials};
+use firmica_providers::{pkcs11::Pkcs11Pins, Authentication, CertificateCandidate, Credentials};
 use firmica_signing::format::{ContentMode, Format};
 use firmica_signing::SignatureAlgorithm;
 use secrecy::SecretString;
@@ -22,7 +22,11 @@ mod review;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
 use form::{file_dialog, Inputs, SigningForm};
-use messages::{tr, Status};
+#[cfg(target_os = "linux")]
+pub(super) use messages::tr;
+#[cfg(not(target_os = "linux"))]
+use messages::tr;
+use messages::Status;
 use review::{algorithm_name, Details, Review};
 
 const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
@@ -322,6 +326,10 @@ pub fn LocalSigning(
                         let context = context_pin.write().take();
                         *password_generation.write() += 1;
                         Credentials::Token(Pkcs11Pins { user, context })
+                    } else if candidate.authentication() == Authentication::Password {
+                        let secret = std::mem::take(&mut *password.write());
+                        *password_generation.write() += 1;
+                        Credentials::Password(secret)
                     } else {
                         Credentials::None
                     };

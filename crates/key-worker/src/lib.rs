@@ -49,6 +49,8 @@ mod deadline;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
+#[cfg(target_os = "linux")]
+mod nss;
 mod pkcs11;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;
@@ -59,6 +61,8 @@ mod process;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod wire;
 
+#[cfg(target_os = "linux")]
+pub use nss::{discover_nss, NssCertificate};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use pkcs11::fingerprint_pkcs11_module;
 pub use pkcs11::{
@@ -136,6 +140,12 @@ pub enum WorkerError {
     /// The module differs from the locally authorized binary.
     #[error("the configured PKCS#11 module has changed")]
     TokenModuleChanged,
+    /// The primary password did not unlock the selected NSS software database.
+    #[error("NSS primary password authentication failed")]
+    NssAuthentication,
+    /// The selected NSS database or certificate changed or has no matching key.
+    #[error("the selected NSS identity is unavailable")]
+    NssIdentity,
 }
 
 /// A signing-key proxy with no private-key export operation, `Clone` or `Debug`.

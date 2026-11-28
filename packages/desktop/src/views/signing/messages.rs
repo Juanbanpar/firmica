@@ -3,7 +3,7 @@ use firmica_core::signing::ApprovalError;
 use firmica_providers::{pkcs12::WorkerError, Error as ProviderError};
 use firmica_validation::Restriction;
 
-pub(super) fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {
+pub(in crate::views) fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {
     if es {
         spanish
     } else {
@@ -92,6 +92,7 @@ fn error_text(error: &Error, es: bool) -> String {
         Error::Provider(ProviderError::Worker(WorkerError::TokenModuleChanged)) => tr(es, "El módulo ha cambiado. Autoriza la biblioteca de nuevo en la configuración.", "The module changed. Reauthorize the library in settings."),
         Error::Provider(ProviderError::Worker(WorkerError::TimedOut)) => tr(es, "La operación del proveedor ha superado el tiempo permitido.", "The certificate provider operation timed out."),
         Error::Provider(ProviderError::Worker(WorkerError::TokenAuthentication)) => tr(es, "No se pudo autenticar el token. Comprueba el PIN, el PIN de firma o el lector.", "Token authentication failed. Check the token PIN, signing PIN, or reader."),
+        Error::Provider(ProviderError::Worker(WorkerError::NssAuthentication)) => tr(es, "La contraseña principal de NSS no desbloqueó la base de datos.", "The NSS primary password did not unlock the database."),
         Error::Provider(ProviderError::NotSigningIdentity) => tr(es, "El certificado no tiene una clave accesible con un mecanismo de firma compatible.", "The certificate has no accessible key with a supported signing mechanism."),
         Error::Provider(ProviderError::AuthenticationRequired) => tr(es, "Desbloquea el almacén de certificados y vuelve a intentarlo.", "Unlock the certificate store and try again."),
         Error::Provider(ProviderError::StaleIdentity) => tr(es, "El certificado seleccionado ha cambiado o ha desaparecido. Actualiza la lista y vuelve a seleccionarlo.", "The selected certificate changed or disappeared. Refresh the list and select it again."),

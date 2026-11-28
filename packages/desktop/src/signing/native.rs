@@ -2,6 +2,8 @@ use super::{packaged_worker, read_document, Error, Prepared};
 use crate::module_config;
 #[cfg(target_os = "macos")]
 use firmica_providers::macos::KeychainProvider;
+#[cfg(target_os = "linux")]
+use firmica_providers::nss::NssProvider;
 #[cfg(windows)]
 use firmica_providers::windows::{SystemStore, WindowsProvider};
 use firmica_providers::{
@@ -19,6 +21,10 @@ pub enum NativeSource {
     LocalMachine,
     #[cfg(target_os = "macos")]
     Keychain,
+    #[cfg(target_os = "linux")]
+    SharedNss,
+    #[cfg(target_os = "linux")]
+    Firefox,
     Pkcs11,
 }
 
@@ -30,6 +36,10 @@ impl NativeSource {
         Self::LocalMachine,
         #[cfg(target_os = "macos")]
         Self::Keychain,
+        #[cfg(target_os = "linux")]
+        Self::SharedNss,
+        #[cfg(target_os = "linux")]
+        Self::Firefox,
         Self::Pkcs11,
     ];
 }
@@ -55,6 +65,17 @@ fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Source
         }
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => registry.register(KeychainProvider::default())?,
+        #[cfg(target_os = "linux")]
+        NativeSource::SharedNss | NativeSource::Firefox => {
+            let path = if source == NativeSource::SharedNss {
+                crate::nss_config::shared_database()
+            } else {
+                crate::nss_config::selected_profile()
+                    .map_err(|_| firmica_providers::Error::Unavailable)?
+            }
+            .ok_or(firmica_providers::Error::Unavailable)?;
+            registry.register(NssProvider::new(packaged_worker()?, path)?)?;
+        }
         NativeSource::Pkcs11 => {
             let worker = packaged_worker()?;
             for module in module_config::list()

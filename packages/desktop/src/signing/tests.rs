@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+mod nss;
 use firmica_signing::format::ContentMode;
 use firmica_signing::format::{Format, PdfOptions, XmlMode};
 

@@ -24,8 +24,10 @@ const AUTH_FAILURE: u8 = 3;
 const IDENTITY_FAILURE: u8 = 4;
 const UNSUPPORTED: u8 = 5;
 const MODULE_CHANGED: u8 = 6;
+const NSS_AUTH_FAILURE: u8 = 7;
+const NSS_IDENTITY_FAILURE: u8 = 8;
 
-fn module_text(module: &Path) -> Result<&str, WorkerError> {
+pub(super) fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
         .to_str()
         .filter(|path| module.is_absolute() && path.len() <= MAX_MODULE_PATH_BYTES)
@@ -43,7 +45,7 @@ pub(crate) fn request(module: &Path, fingerprint: Option<[u8; 32]>) -> Result<Fr
     Ok(frame(bytes))
 }
 
-fn decode_module<'a>(decoder: &mut Decoder<'a>) -> Result<&'a Path, WorkerError> {
+pub(super) fn decode_module<'a>(decoder: &mut Decoder<'a>) -> Result<&'a Path, WorkerError> {
     let path = std::str::from_utf8(decoder.blob(MAX_MODULE_PATH_BYTES)?)
         .map_err(|_| WorkerError::Protocol)?;
     module_text(Path::new(path)).map_err(|_| WorkerError::Protocol)?;
@@ -163,13 +165,15 @@ pub(super) fn serve_open(
     }
 }
 
-fn error_reply(error: WorkerError) -> [u8; 2] {
+pub(super) fn error_reply(error: WorkerError) -> [u8; 2] {
     let code = match error {
         WorkerError::CleanupFailed => CLEANUP_FAILURE,
         WorkerError::TokenAuthentication => AUTH_FAILURE,
         WorkerError::TokenIdentity => IDENTITY_FAILURE,
         WorkerError::TokenUnsupported => UNSUPPORTED,
         WorkerError::TokenModuleChanged => MODULE_CHANGED,
+        WorkerError::NssAuthentication => NSS_AUTH_FAILURE,
+        WorkerError::NssIdentity => NSS_IDENTITY_FAILURE,
         _ => FAILURE,
     };
     [DISCOVERY_ERROR, code]
@@ -183,6 +187,8 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
         [DISCOVERY_ERROR, IDENTITY_FAILURE] => Some(WorkerError::TokenIdentity),
         [DISCOVERY_ERROR, UNSUPPORTED] => Some(WorkerError::TokenUnsupported),
         [DISCOVERY_ERROR, MODULE_CHANGED] => Some(WorkerError::TokenModuleChanged),
+        [DISCOVERY_ERROR, NSS_AUTH_FAILURE] => Some(WorkerError::NssAuthentication),
+        [DISCOVERY_ERROR, NSS_IDENTITY_FAILURE] => Some(WorkerError::NssIdentity),
         _ => None,
     }
 }
