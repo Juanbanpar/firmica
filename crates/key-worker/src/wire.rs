@@ -10,6 +10,8 @@ use firmica_signing::{
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use std::io::{Read, Write};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod nss;
 pub(crate) mod pkcs11;
 
 pub(crate) const HELLO: &[u8] = b"FRMKEY\x01";
@@ -353,6 +355,16 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
     write_frame(&mut output, HELLO)?;
     let opening = read_frame(&mut input, MAX_REQUEST_BYTES)?.ok_or(WorkerError::Protocol)?;
     let bytes = opening.expose_secret();
+    #[cfg(target_os = "linux")]
+    match bytes.first().copied() {
+        Some(nss::DISCOVER) => return nss::serve_discovery(bytes, &mut output),
+        Some(nss::OPEN) => {
+            let request = nss::decode_open(bytes)?;
+            drop(opening);
+            return nss::serve_open(request, &mut input, &mut output);
+        }
+        _ => {}
+    }
     if bytes.first() == Some(&pkcs11::DISCOVER) {
         let (module, fingerprint) = pkcs11::decode_request(bytes)?;
         let response = pkcs11::discover_reply(module, fingerprint);
@@ -466,6 +478,12 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
         Ok(pkcs11::OPEN) => pkcs11::decode_open(payload).is_ok(),
         Ok(pkcs11::DISCOVERED) => pkcs11::decode_reply(payload).is_ok(),
         Ok(pkcs11::DISCOVERY_ERROR) => pkcs11::decode_error(payload).is_some(),
+        #[cfg(target_os = "linux")]
+        Ok(nss::DISCOVER) => nss::decode_discovery(payload).is_ok(),
+        #[cfg(target_os = "linux")]
+        Ok(nss::OPEN) => nss::decode_open(payload).is_ok(),
+        #[cfg(target_os = "linux")]
+        Ok(nss::DISCOVERED) => nss::decode_reply(payload).is_ok(),
         _ => payload == HELLO,
     }
 }

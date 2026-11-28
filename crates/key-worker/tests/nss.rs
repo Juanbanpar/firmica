@@ -1,0 +1,217 @@
+#![cfg(target_os = "linux")]
+
+use firmica_key_worker::{discover_nss, WorkerError, WorkerKey};
+use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
+use openssl::{
+    ec::{EcGroup, EcKey},
+    hash::MessageDigest,
+    nid::Nid,
+    pkcs12::Pkcs12,
+    pkey::PKey,
+    rsa::Rsa,
+    sign::Verifier,
+    x509::{extension::BasicConstraints, X509Name, X509},
+};
+use secrecy::SecretString;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+fn worker() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_firmica-key-worker"))
+}
+
+fn run(command: &mut Command) {
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn setup_database(profile: &Path, password: &str) {
+    let secret = profile.parent().unwrap().join(if password.is_empty() {
+        "empty"
+    } else {
+        "primary"
+    });
+    fs::write(&secret, format!("{password}\n")).unwrap();
+    let db = format!("sql:{}", profile.display());
+    let mut command = Command::new("certutil");
+    command.args(["-N", "-d", &db]);
+    if password.is_empty() {
+        command.arg("--empty-password");
+    } else {
+        command.arg("-f").arg(&secret);
+    }
+    run(&mut command);
+    for (name, elliptic, private) in [
+        ("rsa", false, true),
+        ("ec", true, true),
+        ("public", false, false),
+    ] {
+        let key = if elliptic {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+        } else {
+            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+        };
+        let mut subject = X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&subject).unwrap();
+        builder.set_issuer_name(&subject).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(2).unwrap())
+            .unwrap();
+        builder
+            .append_extension(BasicConstraints::new().critical().build().unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        let certificate = builder.build();
+        let file = profile.parent().unwrap().join(format!("{name}.bin"));
+        if private {
+            let container = Pkcs12::builder()
+                .name(name)
+                .pkey(&key)
+                .cert(&certificate)
+                .build2("fixture")
+                .unwrap()
+                .to_der()
+                .unwrap();
+            fs::write(&file, container).unwrap();
+            let mut command = Command::new("pk12util");
+            command.args(["-d", &db, "-W", "fixture", "-i"]).arg(&file);
+            if !password.is_empty() {
+                command.arg("-k").arg(&secret);
+            }
+            run(&mut command);
+        } else {
+            fs::write(&file, certificate.to_der().unwrap()).unwrap();
+            run(Command::new("certutil")
+                .args(["-A", "-d", &db, "-n", name, "-t", ",,", "-i"])
+                .arg(&file));
+        }
+    }
+    let modules = profile.join("pkcs11.txt");
+    fs::write(
+        &modules,
+        b"library=/firmica-test/module-must-not-load.so\nname=Untrusted profile module\n",
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires NSS 3.98+, certutil and pk12util"]
+fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let unlocked = fixture.path().join("standard SQL profile");
+    let locked = fixture.path().join("firefox 'profile' with spaces");
+    fs::create_dir(&unlocked).unwrap();
+    fs::create_dir(&locked).unwrap();
+    setup_database(&unlocked, "");
+    setup_database(&locked, "synthetic-password");
+    let snapshot = |path: &Path| {
+        let mut files: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort_unstable();
+        files
+    };
+    let before = [snapshot(&unlocked), snapshot(&locked)];
+    for path in [&unlocked, &locked] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let (unlocked_certs, locked_certs) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| discover_nss(worker(), &unlocked, &|| false).unwrap());
+        let second = scope.spawn(|| discover_nss(worker(), &locked, &|| false).unwrap());
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(unlocked_certs.len(), 3);
+    assert_eq!(unlocked_certs.iter().filter(|cert| cert.has_key).count(), 2);
+    assert!(unlocked_certs.iter().all(|cert| !cert.locked));
+    assert_eq!(locked_certs.len(), 3);
+    assert!(locked_certs.iter().all(|cert| cert.locked && !cert.has_key));
+
+    let open = |path: &Path, locator: &[u8; 48], password: &str| {
+        WorkerKey::open_nss(
+            worker(),
+            path,
+            locator,
+            SecretString::from(password),
+            &|| false,
+        )
+    };
+    let document = b"synthetic reviewed content";
+    for (path, certificates, password) in [
+        (&unlocked, &unlocked_certs, ""),
+        (&locked, &locked_certs, "synthetic-password"),
+    ] {
+        let mut algorithms = Vec::new();
+        for cert in certificates {
+            let parsed = X509::from_der(&cert.der).unwrap();
+            let subject = parsed
+                .subject_name()
+                .entries_by_nid(Nid::COMMONNAME)
+                .next()
+                .unwrap();
+            if subject.data().as_slice() == b"public" {
+                assert!(matches!(
+                    open(path, &cert.locator, password),
+                    Err(WorkerError::NssIdentity)
+                ));
+                continue;
+            }
+            let mut key = open(path, &cert.locator, password).unwrap();
+            assert_eq!(key.identity().certificate_der, cert.der);
+            let digest = openssl::sha::sha256(document);
+            let input = if cert.algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
+                SigningInput::Sha256Digest(&digest)
+            } else {
+                SigningInput::Message(document)
+            };
+            let signature = key.sign(cert.algorithm, input).unwrap();
+            key.close().unwrap();
+            let public = parsed.public_key().unwrap();
+            let mut verify = Verifier::new(MessageDigest::sha256(), &public).unwrap();
+            verify.update(document).unwrap();
+            assert!(verify.verify(&signature.value).unwrap());
+            algorithms.push(cert.algorithm);
+        }
+        assert!(algorithms.contains(&SignatureAlgorithm::RsaPkcs1v15Sha256));
+        assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP256Sha256));
+    }
+    assert!(matches!(
+        open(&locked, &locked_certs[0].locator, "incorrect"),
+        Err(WorkerError::NssAuthentication)
+    ));
+    assert!(matches!(
+        open(&locked, &unlocked_certs[0].locator, "synthetic-password"),
+        Err(WorkerError::NssIdentity)
+    ));
+    assert!(matches!(
+        discover_nss(worker(), &unlocked, &|| true),
+        Err(WorkerError::Cancelled)
+    ));
+    assert_eq!([snapshot(&unlocked), snapshot(&locked)], before);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&unlocked, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&unlocked, fixture.path().join("original")).unwrap();
+    fs::create_dir(&unlocked).unwrap();
+    for (name, bytes) in &before[0] {
+        fs::write(unlocked.join(name), bytes).unwrap();
+    }
+    assert!(matches!(
+        open(&unlocked, &unlocked_certs[0].locator, ""),
+        Err(WorkerError::NssIdentity)
+    ));
+}

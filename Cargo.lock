@@ -2377,6 +2377,7 @@ dependencies = [
  "firmica-core",
  "firmica-signing",
  "libc",
+ "libloading 0.8.9",
  "openssl",
  "pkcs11-client",
  "rustix",

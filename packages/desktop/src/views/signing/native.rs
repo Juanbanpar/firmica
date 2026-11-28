@@ -118,6 +118,10 @@ impl Picker {
         self.selected.is_some()
     }
 
+    pub(super) fn authentication(&self) -> Option<Authentication> {
+        Some(self.entries.get(self.selected?)?.candidate.authentication())
+    }
+
     pub(super) fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries.get(self.selected?)?.algorithm()
     }
@@ -149,6 +153,10 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
         }
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => tr(spanish, "Llavero de macOS", "macOS Keychain"),
+        #[cfg(target_os = "linux")]
+        NativeSource::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
+        #[cfg(target_os = "linux")]
+        NativeSource::Firefox => tr(spanish, "Perfil de Firefox", "Firefox profile"),
         NativeSource::Pkcs11 => tr(spanish, "Token PKCS#11", "PKCS#11 token"),
     }
 }
@@ -161,6 +169,10 @@ fn source_value(source: NativeSource) -> &'static str {
         NativeSource::LocalMachine => "machine",
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => "keychain",
+        #[cfg(target_os = "linux")]
+        NativeSource::SharedNss => "shared-nss",
+        #[cfg(target_os = "linux")]
+        NativeSource::Firefox => "firefox",
         NativeSource::Pkcs11 => "pkcs11",
     }
 }
@@ -180,6 +192,16 @@ pub(super) fn CertificatePicker(
         .selected
         .map(|index| format!("{generation}:{index}"))
         .unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let firefox_setup = (source == Some(NativeSource::Firefox)).then(|| {
+        rsx! {
+            Link { class: "underline", to: crate::Route::NssSetup {},
+                {tr(spanish, "Elegir perfil de Firefox", "Choose Firefox profile")}
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let firefox_setup = VNode::empty();
     rsx! {
         label { class: "block", {tr(spanish, "Origen del certificado", "Certificate source")}
             select { id: "sign-certificate-source", class: FIELD, value: source.map_or("file", source_value), disabled: busy(),
@@ -203,6 +225,7 @@ pub(super) fn CertificatePicker(
                     {tr(spanish, "Configurar módulos PKCS#11", "Manage PKCS#11 modules")}
                 }
             }
+            {firefox_setup}
             if state.unavailable {
                 p { role: "alert", {tr(spanish, "Hay módulos PKCS#11 no disponibles. Comprueba la configuración y actualiza la lista.", "Some PKCS#11 modules are unavailable. Check configuration and refresh the list.")} }
             }
@@ -233,7 +256,7 @@ pub(super) fn CertificatePicker(
                         dd { class: "font-mono text-xs", {hex(entry.candidate.fingerprint())} }
                     }
                 }
-                if source != NativeSource::Pkcs11 {
+                if entry.candidate.authentication() == Authentication::ProviderManaged {
                     p { class: "text-sm", {tr(spanish,
                     "El sistema puede solicitar autorización al firmar.",
                     "The system may ask for authorization when you sign.")}

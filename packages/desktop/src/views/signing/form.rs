@@ -1,6 +1,7 @@
 use super::{tr, BUTTON, FIELD};
 use crate::signing::native::NativeSource;
 use dioxus::prelude::*;
+use firmica_providers::Authentication;
 use firmica_signing::{
     format::{Appearance, ContentMode, Format, PdfOptions, XmlMode},
     SignatureAlgorithm,
@@ -91,6 +92,15 @@ pub(super) fn SigningForm(
                     }
                 }
             }
+            }
+            if !use_pkcs12 && native_certificates.read().authentication() == Some(Authentication::Password) {
+                label { class: "block", {tr(spanish, "Contraseña principal de NSS", "NSS primary password")}
+                    for generation in [password_generation()] {
+                        input { key: "nss-password-{generation}", id: "sign-nss-password", class: FIELD, r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
+                            oninput: move |event| password.set(SecretString::from(event.value())),
+                        }
+                    }
+                }
             }
             if native_source == Some(NativeSource::Pkcs11) && certificate_ready {
                 label { class: "block", {tr(spanish, "PIN del token (deja en blanco para usar el lector)", "Token PIN (leave blank to use the reader)")}

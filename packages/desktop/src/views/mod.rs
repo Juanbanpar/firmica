@@ -1,5 +1,9 @@
 mod home;
 pub use home::Home;
+#[cfg(target_os = "linux")]
+mod nss_setup;
+#[cfg(target_os = "linux")]
+pub use nss_setup::NssSetup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod browser_setup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

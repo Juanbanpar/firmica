@@ -8,6 +8,8 @@ mod invocation;
 mod local_tls;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod module_config;
+#[cfg(target_os = "linux")]
+mod nss_config;
 #[cfg(target_os = "macos")]
 mod private_fs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -30,6 +32,9 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/pkcs11")]
     Pkcs11Setup {},
+    #[cfg(target_os = "linux")]
+    #[route("/firefox")]
+    NssSetup {},
 }
 
 const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
@@ -100,4 +105,10 @@ fn BrowserSetup() -> Element {
 #[component]
 fn Pkcs11Setup() -> Element {
     rsx! { views::Pkcs11Setup {} }
+}
+
+#[cfg(target_os = "linux")]
+#[component]
+fn NssSetup() -> Element {
+    rsx! { views::NssSetup {} }
 }
