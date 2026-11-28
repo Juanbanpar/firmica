@@ -28,7 +28,7 @@ fn debian_payload_and_desktop_entry() {
         "Description: Firmica electronic-signature client",
         "Homepage: https://github.com/Juanbanpar/firmica",
         "Maintainer: Firmica contributors",
-        "Recommends: xdg-desktop-portal, zenity",
+        "Recommends: xdg-desktop-portal, zenity, libnss3 (>= 2:3.98)",
     ] {
         assert!(control.lines().any(|line| line == field), "missing {field}");
     }

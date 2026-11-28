@@ -64,7 +64,7 @@ pub(super) fn finish(target: &Path) -> Result<()> {
     }
     writeln!(
         fs::OpenOptions::new().append(true).open(control)?,
-        "Depends: {depends}\nRecommends: libnss3 (>= 2:3.98)"
+        "Depends: {depends}"
     )?;
 
     let finished = scratch.path().join("firmica.deb");
