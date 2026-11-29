@@ -4092,13 +4092,19 @@ name = "mobile"
 version = "0.1.0"
 dependencies = [
  "cesu8",
+ "core-foundation",
  "dioxus",
  "firmica-core",
  "firmica-protocol",
  "firmica-signing",
  "jni 0.21.1",
+ "secrecy",
+ "security-framework",
+ "security-framework-sys",
+ "thiserror 2.0.21",
  "tokio",
  "ui",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
