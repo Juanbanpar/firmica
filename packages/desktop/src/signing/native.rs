@@ -20,6 +20,8 @@ pub enum NativeSource {
     CurrentUser,
     #[cfg(windows)]
     LocalMachine,
+    #[cfg(windows)]
+    WindowsPersonal,
     #[cfg(target_os = "macos")]
     Keychain,
     #[cfg(target_os = "linux")]
@@ -44,6 +46,25 @@ impl NativeSource {
         Self::Pkcs11,
     ];
 
+    #[cfg(windows)]
+    pub(crate) fn identity_source(self, candidate: &CertificateCandidate) -> Self {
+        if self == Self::WindowsPersonal {
+            let user = WindowsProvider::new(SystemStore::CurrentUserPersonal);
+            if candidate.reference().provider() == user.id() {
+                Self::CurrentUser
+            } else {
+                Self::LocalMachine
+            }
+        } else {
+            self
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn identity_source(self, _: &CertificateCandidate) -> Self {
+        self
+    }
+
     /// Options refer only to application-owned local sources. No selectors come from the wire.
     pub(crate) fn for_browser(store: CertificateStore) -> &'static [Self] {
         match store {
@@ -54,9 +75,7 @@ impl NativeSource {
             | CertificateStore::Jceks => &[],
             CertificateStore::Windows => &[
                 #[cfg(windows)]
-                Self::CurrentUser,
-                #[cfg(windows)]
-                Self::LocalMachine,
+                Self::WindowsPersonal,
             ],
             CertificateStore::Apple => &[
                 #[cfg(target_os = "macos")]
@@ -70,9 +89,7 @@ impl NativeSource {
                 #[cfg(target_os = "linux")]
                 Self::Firefox,
                 #[cfg(windows)]
-                Self::CurrentUser,
-                #[cfg(windows)]
-                Self::LocalMachine,
+                Self::WindowsPersonal,
                 #[cfg(target_os = "macos")]
                 Self::Keychain,
             ],
@@ -111,6 +128,15 @@ fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Source
         NativeSource::LocalMachine => {
             registry.register(WindowsProvider::new(SystemStore::LocalMachinePersonal))?
         }
+        #[cfg(windows)]
+        NativeSource::WindowsPersonal => {
+            for store in [
+                SystemStore::CurrentUserPersonal,
+                SystemStore::LocalMachinePersonal,
+            ] {
+                registry.register(WindowsProvider::new(store))?;
+            }
+        }
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => registry.register(KeychainProvider::default())?,
         #[cfg(target_os = "linux")]
@@ -122,7 +148,14 @@ fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Source
                     .map_err(|_| firmica_providers::Error::Unavailable)?
             }
             .ok_or(firmica_providers::Error::Unavailable)?;
-            registry.register(NssProvider::new(packaged_worker()?, path)?)?;
+            let location = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            let provider = NssProvider::new(packaged_worker()?, path)?;
+            if let Some(location) = location {
+                labels.insert(provider.id().clone(), location);
+            }
+            registry.register(provider)?;
         }
         NativeSource::Pkcs11 => {
             let worker = packaged_worker()?;
@@ -186,11 +219,14 @@ pub fn discover_if_active(
         mut unavailable,
     } = registry(source, cancelled)?;
     let mut certificates = Vec::new();
+    let aggregate = source == NativeSource::Pkcs11;
+    #[cfg(windows)]
+    let aggregate = aggregate || source == NativeSource::WindowsPersonal;
     for (id, _) in registry.providers() {
         match registry.discover_if_active(id, cancelled) {
             Ok(entries) => certificates.extend(entries),
             Err(error)
-                if source != NativeSource::Pkcs11
+                if !aggregate
                     || cancelled()
                     || matches!(
                         error,
@@ -305,7 +341,7 @@ impl Prepared {
             registry.open_if_active(Selection::Candidate(candidate), credentials, cancelled)?;
         let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
         let mut prepared = Self::prepare(name, document, session, algorithm, format)?;
-        prepared.native_source = Some(source);
+        prepared.native_source = Some(source.identity_source(candidate));
         Ok(prepared)
     }
 
@@ -345,7 +381,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let windows = [NativeSource::CurrentUser, NativeSource::LocalMachine];
+            let windows = [NativeSource::WindowsPersonal];
             assert_eq!(NativeSource::for_browser(Windows), windows);
             assert_eq!(NativeSource::for_browser(Mozilla), windows);
             assert!(NativeSource::for_browser(SharedNss).is_empty());

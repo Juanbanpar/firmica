@@ -113,7 +113,7 @@ fn error_text(error: &Error, es: bool) -> String {
     }.to_owned()
 }
 
-fn restriction_text(restriction: Restriction, es: bool) -> &'static str {
+pub(super) fn restriction_text(restriction: Restriction, es: bool) -> &'static str {
     match restriction {
         Restriction::NotYetValid => tr(
             es,
