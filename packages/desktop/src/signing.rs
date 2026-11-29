@@ -20,6 +20,7 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
 
+pub mod java;
 pub mod native;
 
 #[derive(Debug)]
@@ -311,7 +312,7 @@ impl Drop for Prepared {
     }
 }
 
-fn read_document(path: &Path) -> Result<(String, Vec<u8>), Error> {
+pub(crate) fn read_document(path: &Path) -> Result<(String, Vec<u8>), Error> {
     let mut content = read_bounded(path, MAX_CONTENT_BYTES)?;
     let name = path
         .file_name()

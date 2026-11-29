@@ -24,6 +24,9 @@ enum Route {
     Home {},
     #[route("/sign")]
     LocalSigning {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/sign/java")]
+    JavaSigning {},
     #[route("/diagnostics")]
     Diagnostics {},
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -111,4 +114,10 @@ fn Pkcs11Setup() -> Element {
 #[component]
 fn NssSetup() -> Element {
     rsx! { views::NssSetup {} }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn JavaSigning() -> Element {
+    rsx! { views::LocalSigning { java_file: true } }
 }

@@ -211,19 +211,20 @@ fn decodes_only_safe_autoscript_store_families() {
         ("SHARED_NSS", SharedNss),
         ("MOZ_UNI", Mozilla),
         ("MOZ_UNI_WITH_OS", Mozilla),
+        ("JAVA", Java),
+        ("JAVACE", JavaCaseExact),
+        ("JCEKS", Jceks),
     ] {
         let request = request(&format!("&ksb64={}", URL_SAFE.encode(value)));
         assert_eq!(SignRequest::decode(&request).unwrap().store(), store);
     }
     for value in [
-        "JAVA",
-        "JAVACE",
-        "JCEKS",
         "DNIEJAVA",
         "WINCA",
         "UNKNOWN",
         "pkcs11",
         "PKCS11:/tmp/vendor.so",
+        "JCEKS:/tmp/store.jceks",
         "PKCS12:C:\\private.p12",
         "MOZ_UNI:profile",
         "PKCS11:pin=synthetic",

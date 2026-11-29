@@ -1,5 +1,8 @@
 use super::{tr, BUTTON, FIELD};
-use crate::signing::native::{browser_allows_file, NativeSource};
+use crate::signing::{
+    java::JavaSelection,
+    native::{browser_allows_file, NativeSource},
+};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
@@ -20,6 +23,7 @@ pub(super) struct Inputs {
     pub(super) algorithm: Signal<SignatureAlgorithm>,
     pub(super) format: Signal<Format>,
     pub(super) native_certificates: Signal<super::native::Picker>,
+    pub(super) java: Signal<Option<JavaSelection>>,
 }
 
 #[component]
@@ -29,6 +33,8 @@ pub(super) fn SigningForm(
     external: bool,
     busy: Signal<bool>,
     browser_store: Option<super::native::BrowserStore>,
+    java_mode: bool,
+    on_change_java: EventHandler<MouseEvent>,
     on_report_store_error: EventHandler<ReviewOutcome>,
     on_prepare: EventHandler<MouseEvent>,
     on_discover: EventHandler<Option<NativeSource>>,
@@ -42,9 +48,11 @@ pub(super) fn SigningForm(
         mut algorithm,
         mut format,
         native_certificates,
+        java,
     } = inputs;
     let native_source = native_certificates.read().source();
-    let use_pkcs12 = native_source.is_none()
+    let use_pkcs12 = !java_mode
+        && native_source.is_none()
         && browser_store.is_none_or(|request| browser_allows_file(request.store));
     let native_algorithm = if use_pkcs12 {
         None
@@ -54,7 +62,7 @@ pub(super) fn SigningForm(
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            if browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
+            if !java_mode && browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
                 super::native::CertificatePicker {
                     picker: native_certificates, busy, spanish, browser_store, on_report_store_error, on_discover,
                     on_selection_change: move |_| {
@@ -66,7 +74,9 @@ pub(super) fn SigningForm(
             }
         }
     };
-    let certificate_ready = if use_pkcs12 {
+    let certificate_ready = if java_mode {
+        java.read().as_ref().is_some_and(JavaSelection::ready)
+    } else if use_pkcs12 {
         certificate.read().is_some()
     } else {
         native_certificates.read().has_selection()
@@ -79,6 +89,9 @@ pub(super) fn SigningForm(
             }
             }
             {sources}
+            if java_mode {
+                JavaCredentials { java, certificate, password, password_generation, spanish, busy, on_change_java }
+            }
             if use_pkcs12 {
             label { class: "block", {tr(spanish, "Certificado PKCS#12 (hasta 8 MiB)", "PKCS#12 certificate (up to 8 MiB)")}
                 FileSelection { id: "sign-certificate", selected: certificate, busy, certificate: true, spanish }
@@ -204,6 +217,73 @@ pub(super) fn SigningForm(
             }
             button { id: "sign-prepare", class: BUTTON, disabled: busy() || (!external && document.read().is_none()) || !certificate_ready,
                 onclick: move |event| on_prepare.call(event), {tr(spanish, "Abrir y revisar", "Open and review")}
+            }
+        }
+    }
+}
+
+#[component]
+fn JavaCredentials(
+    mut java: Signal<Option<JavaSelection>>,
+    certificate: Signal<Option<PathBuf>>,
+    mut password: Signal<SecretString>,
+    mut password_generation: Signal<u64>,
+    spanish: bool,
+    busy: Signal<bool>,
+    on_change_java: EventHandler<MouseEvent>,
+) -> Element {
+    let state = java.read();
+    let secret_label = if state.is_some() {
+        tr(spanish, "Contraseña de la entrada", "Entry password")
+    } else {
+        tr(spanish, "Contraseña del almacén", "Keystore password")
+    };
+    rsx! {
+        if let Some(loaded) = state.as_ref() {
+            label { class: "block", {tr(spanish, "Entrada del almacén", "Keystore entry")}
+                select { class: FIELD, id: "sign-java-entry", disabled: busy(), value: loaded.selected.map(|index| index.to_string()).unwrap_or_default(),
+                    onchange: move |event| {
+                        if !busy() {
+                            if let Some(loaded) = java.write().as_mut() {
+                                loaded.selected = event.value().parse().ok()
+                                    .filter(|index: &usize| loaded.entries.get(*index).is_some_and(|entry| entry.eligible));
+                            }
+                            password.set(SecretString::default());
+                            *password_generation.write() += 1;
+                        }
+                    },
+                    option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
+                    for (index, entry) in loaded.entries.iter().enumerate() {
+                        option { value: "{index}", disabled: !entry.eligible,
+                            "{entry.alias} · {super::review::hex(entry.candidate.fingerprint())}"
+                            if !entry.eligible { " · " {tr(spanish, "No disponible para firmar", "Unavailable for signing")} }
+                        }
+                    }
+                }
+            }
+            if loaded.entries.iter().all(|entry| !entry.eligible) {
+                p { role: "status", {tr(spanish, "No hay certificados aptos en este almacén.", "This keystore has no eligible signing certificates.")} }
+            }
+        } else {
+            label { class: "block", {tr(spanish, "Almacén Java (hasta 8 MiB)", "Java keystore (up to 8 MiB)")}
+                FileSelection { id: "sign-java-file", selected: certificate, busy, certificate: false, spanish }
+            }
+        }
+        if state.as_ref().is_none_or(JavaSelection::ready) {
+            label { class: "block", "{secret_label}"
+                for generation in [password_generation()] {
+                    input { key: "java-password-{generation}", id: "sign-java-password", class: FIELD, r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
+                        oninput: move |event| password.set(SecretString::from(event.value())),
+                    }
+                }
+            }
+        }
+        button { class: BUTTON, r#type: "button", disabled: busy() || certificate.read().is_none(),
+            onclick: move |event| on_change_java.call(event),
+            if state.is_some() {
+                {tr(spanish, "Cerrar almacén", "Close keystore")}
+            } else {
+                {tr(spanish, "Cargar entradas", "Load entries")}
             }
         }
     }

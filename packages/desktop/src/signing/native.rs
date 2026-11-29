@@ -48,7 +48,10 @@ impl NativeSource {
     pub(crate) fn for_browser(store: CertificateStore) -> &'static [Self] {
         match store {
             CertificateStore::Default => Self::ALL,
-            CertificateStore::Pkcs12 => &[],
+            CertificateStore::Pkcs12
+            | CertificateStore::Java
+            | CertificateStore::JavaCaseExact
+            | CertificateStore::Jceks => &[],
             CertificateStore::Windows => &[
                 #[cfg(windows)]
                 Self::CurrentUser,
@@ -79,7 +82,14 @@ impl NativeSource {
 }
 
 pub(crate) fn browser_allows_file(store: CertificateStore) -> bool {
-    matches!(store, CertificateStore::Default | CertificateStore::Pkcs12)
+    matches!(
+        store,
+        CertificateStore::Default
+            | CertificateStore::Pkcs12
+            | CertificateStore::Java
+            | CertificateStore::JavaCaseExact
+            | CertificateStore::Jceks
+    )
 }
 
 struct Sources {
@@ -315,6 +325,10 @@ mod tests {
         assert!(browser_allows_file(Pkcs12));
         assert!(NativeSource::for_browser(Pkcs12).is_empty());
         assert_eq!(NativeSource::for_browser(Default), NativeSource::ALL);
+        for store in [Java, JavaCaseExact, Jceks] {
+            assert!(browser_allows_file(store));
+            assert!(NativeSource::for_browser(store).is_empty());
+        }
         for store in [Pkcs11, Windows, Apple, SharedNss, Mozilla] {
             assert!(!browser_allows_file(store));
         }

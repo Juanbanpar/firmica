@@ -8,6 +8,8 @@
 #![deny(missing_docs)]
 
 mod candidate;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod java;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "linux")]

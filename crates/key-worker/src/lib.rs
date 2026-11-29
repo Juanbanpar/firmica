@@ -46,6 +46,8 @@ mod lifecycle_tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod deadline;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod java;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
@@ -61,6 +63,8 @@ mod process;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod wire;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use java::{JavaCertificate, JavaFormat, JavaStore, MAX_JAVA_STORE_BYTES};
 #[cfg(target_os = "linux")]
 pub use nss::{discover_nss, NssCertificate};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
