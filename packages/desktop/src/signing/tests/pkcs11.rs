@@ -7,8 +7,10 @@ use firmica_providers::{
 };
 use firmica_signing::SigningInput;
 use openssl::{
+    asn1::{Asn1Object, Asn1OctetString},
     cms::{CMSOptions, CmsContentInfo},
     pkey::{Private, Public},
+    x509::X509Extension,
 };
 use pkcs11_client::{
     object_reference, Attribute, AttributeInfo, AttributeType, Authentication, CertificateDocument,
@@ -17,6 +19,8 @@ use pkcs11_client::{
 
 const PIN: &str = "synthetic-user-1234";
 const TOKEN: &str = "pkcs11:token=firmica-signing";
+const DNI_SIGNING: u8 = 1;
+const DNI_AUTHENTICATION: u8 = 6;
 
 #[test]
 #[ignore = "requires SoftHSM module, softhsm2-util, Poppler and XMLSec on Linux"]
@@ -94,6 +98,14 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
     let rsa = find(&candidates, 1);
     let raw_rsa = find(&candidates, 5);
     let ec = find(&candidates, 2);
+    let authentication_only = find(&candidates, DNI_AUTHENTICATION);
+    let before = children();
+    assert!(matches!(
+        store.open(&input, authentication_only, PIN, None, format.clone()),
+        Err(Error::Approval(ApprovalError::CertificateRestricted(restrictions)))
+            if restrictions == [firmica_validation::Restriction::KeyUsage]
+    ));
+    assert_eq!(children(), before);
     assert!(matches!(
         store.open(&input, rsa, "wrong", None, format.clone()),
         Err(Error::Provider(ProviderError::Worker(
@@ -279,10 +291,11 @@ impl Store {
     fn provision(&self, issuer: &PKey<Private>) {
         self.with_session(|session| {
             for (id, kind) in [
-                (1, KeyKind::Rsa { bits: 2048 }),
+                (DNI_SIGNING, KeyKind::Rsa { bits: 2048 }),
                 (2, KeyKind::Ec(NamedCurve::P256)),
                 (4, KeyKind::Rsa { bits: 2048 }),
                 (5, KeyKind::Rsa { bits: 2048 }),
+                (DNI_AUTHENTICATION, KeyKind::Rsa { bits: 2048 }),
             ] {
                 session
                     .generate_signing_key_pair(kind, &[id], b"synthetic key", id == 1)
@@ -328,7 +341,14 @@ impl Store {
                 PKey::public_key_from_der(&session.export_classical_public_key(&reference).unwrap())
                     .unwrap()
             };
-            for (id, key) in [(1, 1), (2, 2), (3, 1), (4, 1), (5, 5)] {
+            for (id, key) in [
+                (DNI_SIGNING, DNI_SIGNING),
+                (2, 2),
+                (3, 1),
+                (4, 1),
+                (5, 5),
+                (DNI_AUTHENTICATION, DNI_AUTHENTICATION),
+            ] {
                 let leaf = certificate(&public(session, key), issuer, id.into());
                 let leaf = CertificateDocument::from_der(leaf.to_der().unwrap()).unwrap();
                 session
@@ -398,14 +418,35 @@ fn certificate(
         cert.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
             .unwrap();
     } else {
-        cert.append_extension(
-            KeyUsage::new()
-                .critical()
-                .digital_signature()
-                .build()
-                .unwrap(),
-        )
-        .unwrap();
+        let mut usage = KeyUsage::new();
+        usage.critical();
+        let policy = match u8::try_from(serial).unwrap() {
+            DNI_SIGNING => {
+                usage.non_repudiation();
+                Some("2.16.724.1.2.2.2.3")
+            }
+            DNI_AUTHENTICATION => {
+                usage.digital_signature();
+                Some("2.16.724.1.2.2.2.4")
+            }
+            _ => {
+                usage.digital_signature();
+                None
+            }
+        };
+        cert.append_extension(usage.build().unwrap()).unwrap();
+        if let Some(policy) = policy {
+            use der::Encode;
+            use x509_cert::ext::pkix::{certpolicy::PolicyInformation, CertificatePolicies};
+            let policies = CertificatePolicies(vec![PolicyInformation {
+                policy_identifier: policy.parse().unwrap(),
+                policy_qualifiers: None,
+            }]);
+            let oid = Asn1Object::from_str("2.5.29.32").unwrap();
+            let contents = Asn1OctetString::new_from_bytes(&policies.to_der().unwrap()).unwrap();
+            cert.append_extension(X509Extension::new_from_der(&oid, false, &contents).unwrap())
+                .unwrap();
+        }
     }
     cert.sign(issuer, MessageDigest::sha256()).unwrap();
     cert.build()
