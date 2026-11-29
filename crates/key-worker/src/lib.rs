@@ -54,6 +54,8 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod nss;
 mod pkcs11;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod pkcs8;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;
 #[cfg(windows)]
@@ -72,6 +74,10 @@ pub use pkcs11::fingerprint_pkcs11_module;
 pub use pkcs11::{
     discover_pkcs11, discover_pkcs11_if_active, discover_pkcs11_with_fingerprint,
     Pkcs11Certificate, Pkcs11Pins, Pkcs11Token,
+};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use pkcs8::{
+    Pkcs8Certificates, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES, MAX_PKCS8_LEAF_BYTES,
 };
 
 /// In-memory IPC decoding for the repository fuzz targets.

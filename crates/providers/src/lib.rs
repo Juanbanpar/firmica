@@ -17,6 +17,9 @@ pub mod nss;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod pkcs11;
 pub mod pkcs12;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod pkcs8;
+pub mod public_file;
 mod registry;
 mod session;
 #[cfg(windows)]

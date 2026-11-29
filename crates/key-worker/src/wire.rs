@@ -14,6 +14,7 @@ pub(crate) mod java;
 #[cfg(target_os = "linux")]
 pub(crate) mod nss;
 pub(crate) mod pkcs11;
+pub(crate) mod pkcs8;
 
 pub(crate) const HELLO: &[u8] = b"FRMKEY\x01";
 pub(crate) const CLOSE: u8 = 3;
@@ -379,20 +380,40 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
         drop(opening);
         return pkcs11::serve_open(request, &mut input, &mut output);
     }
+    if bytes.first() == Some(&pkcs8::IMPORT) {
+        let request = pkcs8::decode(bytes)?;
+        let imported = crate::pkcs8::import(
+            request.key,
+            request.leaf,
+            request.additional,
+            request.password,
+        )
+        .map_err(WorkerError::Import);
+        drop(opening);
+        return serve_import(imported, &mut input, &mut output);
+    }
     let imported = import_key(bytes);
     drop(opening);
+    serve_import(imported, &mut input, &mut output)
+}
+
+fn serve_import(
+    imported: Result<impl SigningKey, WorkerError>,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), WorkerError> {
     let mut key = match imported {
         Ok(key) => key,
         Err(WorkerError::Import(error)) => {
-            write_frame(&mut output, &[IMPORT_ERROR, import_error(error)])?;
+            write_frame(output, &[IMPORT_ERROR, import_error(error)])?;
             return Ok(());
         }
         Err(error) => return Err(error),
     };
-    write_frame(&mut output, identity_response(&key)?.expose_secret())?;
-    let end = signing_requests(&mut key, &mut input, &mut output)?;
+    write_frame(output, identity_response(&key)?.expose_secret())?;
+    let end = signing_requests(&mut key, input, output)?;
     drop(key);
-    end.reply(&mut output)
+    end.reply(output)
 }
 
 enum SigningEnd {
@@ -478,6 +499,7 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
             .byte()
             .and_then(decode_algorithm)
             .is_ok_and(|algorithm| decode_signature(payload, algorithm).is_ok()),
+        Ok(pkcs8::IMPORT) => pkcs8::decode(payload).is_ok(),
         Ok(java::LOAD) => java::decode_load(payload).is_ok(),
         Ok(java::UNLOCK) => java::decode_unlock(payload).is_ok(),
         Ok(java::LOADED) => java::decode_certificates(payload).is_ok(),

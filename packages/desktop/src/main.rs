@@ -27,6 +27,12 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/sign/java")]
     JavaSigning {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/sign/pkcs8")]
+    Pkcs8Signing {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/certificates")]
+    PublicCertificates {},
     #[route("/diagnostics")]
     Diagnostics {},
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -120,4 +126,16 @@ fn NssSetup() -> Element {
 #[component]
 fn JavaSigning() -> Element {
     rsx! { views::LocalSigning { java_file: true } }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn Pkcs8Signing() -> Element {
+    rsx! { views::LocalSigning { pkcs8_file: true } }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn PublicCertificates() -> Element {
+    rsx! { views::PublicCertificates {} }
 }

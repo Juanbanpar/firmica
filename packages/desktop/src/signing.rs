@@ -22,6 +22,7 @@ use std::fs::File;
 
 pub mod java;
 pub mod native;
+pub mod pkcs8;
 
 #[derive(Debug)]
 pub enum Error {
@@ -322,7 +323,7 @@ pub(crate) fn read_document(path: &Path) -> Result<(String, Vec<u8>), Error> {
     Ok((name, std::mem::take(content.expose_secret_mut())))
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Result<SecretBox<Vec<u8>>, Error> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<SecretBox<Vec<u8>>, Error> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use rustix::fs::{open, Mode, OFlags};
     // O_NONBLOCK lets us reject pipes/devices after open without hanging on a FIFO.

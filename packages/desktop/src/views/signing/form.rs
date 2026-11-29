@@ -24,6 +24,8 @@ pub(super) struct Inputs {
     pub(super) format: Signal<Format>,
     pub(super) native_certificates: Signal<super::native::Picker>,
     pub(super) java: Signal<Option<JavaSelection>>,
+    pub(super) key_file: Signal<Option<PathBuf>>,
+    pub(super) chain_file: Signal<Option<PathBuf>>,
 }
 
 #[component]
@@ -34,6 +36,7 @@ pub(super) fn SigningForm(
     busy: Signal<bool>,
     browser_store: Option<super::native::BrowserStore>,
     java_mode: bool,
+    pkcs8_mode: bool,
     on_change_java: EventHandler<MouseEvent>,
     on_report_store_error: EventHandler<ReviewOutcome>,
     on_prepare: EventHandler<MouseEvent>,
@@ -49,9 +52,12 @@ pub(super) fn SigningForm(
         mut format,
         native_certificates,
         java,
+        key_file,
+        mut chain_file,
     } = inputs;
     let native_source = native_certificates.read().source();
     let use_pkcs12 = !java_mode
+        && !pkcs8_mode
         && native_source.is_none()
         && browser_store.is_none_or(|request| browser_allows_file(request.store));
     let native_algorithm = if use_pkcs12 {
@@ -62,7 +68,7 @@ pub(super) fn SigningForm(
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            if !java_mode && browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
+            if !java_mode && !pkcs8_mode && browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
                 super::native::CertificatePicker {
                     picker: native_certificates, busy, spanish, browser_store, on_report_store_error, on_discover,
                     on_selection_change: move |_| {
@@ -74,7 +80,9 @@ pub(super) fn SigningForm(
             }
         }
     };
-    let certificate_ready = if java_mode {
+    let certificate_ready = if pkcs8_mode {
+        key_file.read().is_some() && certificate.read().is_some()
+    } else if java_mode {
         java.read().as_ref().is_some_and(JavaSelection::ready)
     } else if use_pkcs12 {
         certificate.read().is_some()
@@ -89,6 +97,29 @@ pub(super) fn SigningForm(
             }
             }
             {sources}
+            if pkcs8_mode {
+                label { class: "block", {tr(spanish, "Clave PKCS#8 cifrada", "Encrypted PKCS#8 key")}
+                    FileSelection { id: "sign-pkcs8-key", selected: key_file, busy, certificate: false, spanish }
+                }
+                label { class: "block", {tr(spanish, "Certificado X.509 correspondiente", "Matching X.509 certificate")}
+                    FileSelection { id: "sign-pkcs8-leaf", selected: certificate, busy, certificate: false, spanish }
+                }
+                label { class: "block", {tr(spanish, "Certificados adicionales (opcional)", "Additional certificates (optional)")}
+                    FileSelection { id: "sign-pkcs8-chain", selected: chain_file, busy, certificate: false, spanish }
+                }
+                if chain_file.read().is_some() {
+                    button { class: BUTTON, r#type: "button", disabled: busy(), onclick: move |_| chain_file.set(None),
+                        {tr(spanish, "Quitar certificados adicionales", "Clear additional certificates")}
+                    }
+                }
+                label { class: "block", {tr(spanish, "Contraseña de la clave", "Key password")}
+                    for generation in [password_generation()] {
+                        input { key: "pkcs8-password-{generation}", id: "sign-pkcs8-password", class: FIELD, r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
+                            oninput: move |event| password.set(SecretString::from(event.value())),
+                        }
+                    }
+                }
+            }
             if java_mode {
                 JavaCredentials { java, certificate, password, password_generation, spanish, busy, on_change_java }
             }
@@ -299,7 +330,7 @@ fn format_value(format: &Format) -> &'static str {
     }
 }
 
-pub(super) fn file_dialog() -> rfd::AsyncFileDialog {
+pub(in crate::views) fn file_dialog() -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
     #[cfg(any(windows, target_os = "macos"))]
     let dialog = dialog.set_parent(dioxus::desktop::window().window.as_ref());

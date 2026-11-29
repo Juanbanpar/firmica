@@ -32,6 +32,17 @@ impl SoftwareKey {
     ) -> Result<Self, CertificateError> {
         let key = PKey::private_key_from_pkcs8(private_key_der)
             .map_err(|_| CertificateError::InvalidContainer)?;
+        Self::with_certificate(key, identity)
+    }
+
+    /// Bind an OpenSSL-owned private key to explicit certificate bytes.
+    ///
+    /// # Errors
+    /// Rejects malformed leaf DER, a mismatch or an unsupported signing profile.
+    pub fn with_certificate(
+        key: PKey<Private>,
+        identity: CertificateIdentity,
+    ) -> Result<Self, CertificateError> {
         let certificate = X509::from_der(&identity.certificate_der)
             .map_err(|_| CertificateError::InvalidContainer)?;
         if certificate
