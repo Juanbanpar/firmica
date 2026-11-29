@@ -10,7 +10,7 @@ use firmica_signing::{
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use std::io::{Read, Write};
 
-pub(crate) mod java;
+pub(crate) mod keystore;
 #[cfg(target_os = "linux")]
 pub(crate) mod nss;
 pub(crate) mod pkcs11;
@@ -357,8 +357,8 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
     write_frame(&mut output, HELLO)?;
     let opening = read_frame(&mut input, MAX_REQUEST_BYTES)?.ok_or(WorkerError::Protocol)?;
     let bytes = opening.expose_secret();
-    if bytes.first() == Some(&java::LOAD) {
-        return java::serve(opening, &mut input, &mut output);
+    if let Some(keystore::LOAD | keystore::LOAD_PFX) = bytes.first().copied() {
+        return keystore::serve(opening, &mut input, &mut output);
     }
     #[cfg(target_os = "linux")]
     match bytes.first().copied() {
@@ -500,9 +500,9 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
             .and_then(decode_algorithm)
             .is_ok_and(|algorithm| decode_signature(payload, algorithm).is_ok()),
         Ok(pkcs8::IMPORT) => pkcs8::decode(payload).is_ok(),
-        Ok(java::LOAD) => java::decode_load(payload).is_ok(),
-        Ok(java::UNLOCK) => java::decode_unlock(payload).is_ok(),
-        Ok(java::LOADED) => java::decode_certificates(payload).is_ok(),
+        Ok(keystore::LOAD | keystore::LOAD_PFX) => keystore::decode_load(payload).is_ok(),
+        Ok(keystore::UNLOCK) => keystore::decode_unlock(payload).is_ok(),
+        Ok(keystore::LOADED) => keystore::decode_certificates(payload).is_ok(),
         Ok(pkcs11::DISCOVER) => pkcs11::decode_request(payload).is_ok(),
         Ok(pkcs11::OPEN) => pkcs11::decode_open(payload).is_ok(),
         Ok(pkcs11::DISCOVERED) => pkcs11::decode_reply(payload).is_ok(),

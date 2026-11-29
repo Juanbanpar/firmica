@@ -190,6 +190,7 @@ pub(super) fn CertificatePicker(
     mut picker: Signal<Picker>,
     busy: Signal<bool>,
     spanish: bool,
+    source_locked: bool,
     browser_store: Option<BrowserStore>,
     on_report_store_error: EventHandler<ReviewOutcome>,
     on_selection_change: EventHandler<()>,
@@ -222,9 +223,9 @@ pub(super) fn CertificatePicker(
     let firefox_setup = VNode::empty();
     rsx! {
         label { class: "block", {tr(spanish, "Origen del certificado", "Certificate source")}
-            select { id: "sign-certificate-source", class: FIELD, value: source.map_or("file", source_value), disabled: busy(),
+            select { id: "sign-certificate-source", class: FIELD, value: source.map_or("file", source_value), disabled: busy() || source_locked,
                 onchange: move |event| {
-                    if busy() { return; }
+                    if busy() || source_locked { return; }
                     let value = event.value();
                     let source = sources.iter().copied()
                         .find(|source| source_value(*source) == value);

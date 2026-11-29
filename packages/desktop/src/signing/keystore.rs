@@ -1,9 +1,9 @@
 use super::{packaged_worker, read_bounded, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
-    java::{JavaFormat, JavaProvider, MAX_JAVA_STORE_BYTES},
-    pkcs12::WorkerError,
-    Availability, CertificateCandidate, Credentials, Provider, Registry, Selection,
+    keystore::{JavaFormat, KeyStoreProvider, MAX_JAVA_STORE_BYTES},
+    pkcs12::{WorkerError, MAX_PKCS12_BYTES},
+    Authentication, Availability, CertificateCandidate, Credentials, Provider, Registry, Selection,
 };
 use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
 use firmica_validation::assess_document_signing;
@@ -18,48 +18,65 @@ pub(crate) fn requested_format(store: CertificateStore) -> Option<JavaFormat> {
     }
 }
 
-pub(crate) struct JavaEntry {
+#[derive(Clone, Copy)]
+pub(crate) enum FileType {
+    Java(Option<JavaFormat>),
+    Pkcs12,
+}
+
+pub(crate) struct KeyStoreEntry {
     pub alias: String,
     pub candidate: CertificateCandidate,
     pub eligible: bool,
 }
 
-pub(crate) struct JavaSelection {
-    provider: JavaProvider,
-    pub entries: Vec<JavaEntry>,
+pub(crate) struct KeyStoreSelection {
+    provider: KeyStoreProvider,
+    pub entries: Vec<KeyStoreEntry>,
     pub selected: Option<usize>,
 }
 
-impl JavaSelection {
+impl KeyStoreSelection {
     pub(crate) fn load(
         path: &Path,
         password: SecretString,
-        expected: Option<JavaFormat>,
+        file_type: FileType,
         algorithm: Option<SignatureAlgorithm>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
         let worker = packaged_worker()?;
-        Self::load_from(&worker, path, password, expected, algorithm, cancelled)
+        Self::load_from(&worker, path, password, file_type, algorithm, cancelled)
     }
 
     pub(super) fn load_from(
         worker: &Path,
         path: &Path,
         password: SecretString,
-        expected: Option<JavaFormat>,
+        file_type: FileType,
         algorithm: Option<SignatureAlgorithm>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
-        let provider = JavaProvider::load(
-            worker,
-            read_bounded(path, MAX_JAVA_STORE_BYTES)?,
-            password,
-            cancelled,
-        )?;
-        if expected.is_some() && expected != provider.format() {
-            provider.close()?;
-            return Err(firmica_providers::Error::from(WorkerError::InvalidInput).into());
-        }
+        let provider = match file_type {
+            FileType::Java(expected) => {
+                let provider = KeyStoreProvider::load(
+                    worker,
+                    read_bounded(path, MAX_JAVA_STORE_BYTES)?,
+                    password,
+                    cancelled,
+                )?;
+                if expected.is_some() && expected != provider.format() {
+                    provider.close()?;
+                    return Err(firmica_providers::Error::from(WorkerError::InvalidInput).into());
+                }
+                provider
+            }
+            FileType::Pkcs12 => KeyStoreProvider::load_pkcs12(
+                worker,
+                read_bounded(path, MAX_PKCS12_BYTES)?,
+                password,
+                cancelled,
+            )?,
+        };
         let now = SystemTime::now();
         let entries = provider
             .discover()?
@@ -75,17 +92,29 @@ impl JavaSelection {
                     })
                     && assess_document_signing(&candidate.identity().certificate_der, now)
                         .is_ok_and(|assessment| assessment.permits_local_signing());
-                JavaEntry {
+                KeyStoreEntry {
                     alias,
                     candidate,
                     eligible,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let mut signing_entries = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.candidate.availability() != Availability::PublicOnly);
+        let selected = if matches!(file_type, FileType::Pkcs12) {
+            let first = signing_entries.next().filter(|(_, entry)| entry.eligible);
+            first
+                .filter(|_| signing_entries.next().is_none())
+                .map(|(index, _)| index)
+        } else {
+            None
+        };
         Ok(Self {
             provider,
             entries,
-            selected: None,
+            selected,
         })
     }
 
@@ -93,6 +122,23 @@ impl JavaSelection {
         self.selected
             .and_then(|index| self.entries.get(index))
             .is_some_and(|entry| entry.eligible)
+    }
+
+    pub(crate) fn algorithm(&self) -> Option<SignatureAlgorithm> {
+        self.entries
+            .get(self.selected?)?
+            .candidate
+            .capabilities()
+            .first()
+            .map(|capability| capability.algorithm)
+    }
+
+    pub(crate) fn needs_password(&self) -> bool {
+        self.selected
+            .and_then(|index| self.entries.get(index))
+            .is_some_and(|entry| {
+                entry.eligible && entry.candidate.authentication() == Authentication::Password
+            })
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {
@@ -121,9 +167,14 @@ impl JavaSelection {
         };
         let mut registry = Registry::default();
         registry.register(provider)?;
+        let credentials = if entry.candidate.authentication() == Authentication::Password {
+            Credentials::Password(password)
+        } else {
+            Credentials::None
+        };
         let session = registry.open_if_active(
             Selection::Candidate(&entry.candidate),
-            Credentials::Password(password),
+            credentials,
             cancelled,
         )?;
         let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);

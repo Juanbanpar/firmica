@@ -48,12 +48,17 @@ mod lifecycle_tests;
 mod deadline;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod java;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod keystore;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
 #[cfg(target_os = "linux")]
 mod nss;
 mod pkcs11;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[allow(unsafe_code)]
+mod pkcs12_bags;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod pkcs8;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -66,7 +71,10 @@ mod process;
 mod wire;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use java::{JavaCertificate, JavaFormat, JavaStore, MAX_JAVA_STORE_BYTES};
+pub use keystore::{
+    JavaCertificate, JavaFormat, JavaStore, KeyStore, KeyStoreEntry, KeyStoreFormat,
+    MAX_JAVA_STORE_BYTES,
+};
 #[cfg(target_os = "linux")]
 pub use nss::{discover_nss, NssCertificate};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

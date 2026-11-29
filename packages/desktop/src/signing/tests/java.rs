@@ -1,5 +1,5 @@
 use super::*;
-use crate::signing::java::JavaSelection;
+use crate::signing::keystore::{FileType, KeyStoreSelection};
 use firmica_providers::java::JavaFormat;
 use openssl::cms::{CMSOptions, CmsContentInfo};
 
@@ -48,11 +48,11 @@ fn java_store_selection_freezes_file_and_signs_with_separate_entry_password() {
         );
         let bytes = fs::read(&path).unwrap();
         let load = |expected, fixed| {
-            JavaSelection::load_from(
+            KeyStoreSelection::load_from(
                 &worker(),
                 &path,
                 STORE_PASSWORD.into(),
-                Some(expected),
+                FileType::Java(Some(expected)),
                 fixed,
                 &|| false,
             )

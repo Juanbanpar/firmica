@@ -1,6 +1,6 @@
 //! Sun Java keystore protection formats using OpenSSL hash and cipher primitives.
 
-use super::JavaFormat;
+use crate::JavaFormat;
 use der::{
     asn1::{AnyRef, ObjectIdentifier, OctetStringRef},
     Decode, Sequence, Tag, Tagged,

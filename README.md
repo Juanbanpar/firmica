@@ -2,7 +2,7 @@
 
 Rust electronic-signature client using Dioxus 0.7.10 and Tailwind CSS 4, targeting existing AutoFirma browser integrations.
 
-The Linux, macOS and Windows desktop applications sign local documents and supported AutoScript requests in CAdES, PAdES and XAdES formats using PKCS#12 certificates. Browser signing requires local TLS setup, browser trust and certificate review. Bare `afirma://sign` invocations support review and cancellation only. Certificate trust, revocation and legal qualification are not validated.
+The Linux, macOS and Windows desktop applications sign local documents and supported AutoScript requests in CAdES, PAdES and XAdES formats with a locally selected certificate. Browser signing requires local TLS setup, browser trust and certificate review. Bare `afirma://sign` invocations support review and cancellation only. Certificate trust, revocation and legal qualification are not validated.
 
 ## Build
 
@@ -79,7 +79,7 @@ The application declares the `afirma` URL scheme for LaunchServices. Launch the 
 
 ## Local signing
 
-Open **Sign a document** and select a document up to 16 MiB. For a `.p12` or `.pfx` file up to 8 MiB, enter its password and choose the matching algorithm. Empty binary documents and PKCS#12 passwords are supported.
+Open **Sign a document** and select a document up to 16 MiB. For a `.p12` or `.pfx` file up to 8 MiB, enter its password and choose **Load entries**. If the file contains multiple signing identities, choose one by alias and certificate fingerprint. Enter a separate entry password if requested, then open the review. Empty binary documents and PKCS#12 passwords are supported.
 
 Choose **Sign with a Java keystore** to use JKS, CaseExactJKS or JCEKS. Select a file up to 8 MiB, enter the store password and load its entries. Choose a certificate by alias and fingerprint, then enter the entry password and open the review. The worker keeps the authenticated snapshot and unlocks only the selected entry. If opening the entry fails, reload the store to try again. New stores should use a current format such as PKCS#12. JCEKS stores that contain serialized secret-key entries are rejected.
 
@@ -103,7 +103,7 @@ Firmica supports RSA PKCS#1 v1.5/SHA-256 with keys of at least 2048 bits and ECD
 
 The encoders use baseline B-B building blocks; no conformance assessment, trusted timestamps, long-term validation evidence or signature policies are provided. Output extensions are `.csig`, `.pdf` and `.xsig` respectively.
 
-**Open and review** shows the frozen document's name, size and SHA-256, the certificate's claimed subject/issuer, serial, fingerprint and validity, and the signing choices. The certificate signature, chain trust, revocation and legal qualification remain unchecked. Approval requires acknowledging those unchecked items. **Sign and save** opens a destination dialog. Dismissing it preserves the review. **Cancel** closes the signing session and returns to selection. PKCS#12 requires its password again for each new review. **Stop operation** requests cancellation while Firmica is opening the certificate or signing.
+**Open and review** shows the frozen document's name, size and SHA-256, the certificate's claimed subject/issuer, serial, fingerprint and validity, and the signing choices. The certificate signature, chain trust, revocation and legal qualification remain unchecked. Approval requires acknowledging those unchecked items. **Sign and save** opens a destination dialog. Dismissing it preserves the review. **Cancel** closes the signing session and returns to selection. Reload the PKCS#12 file and enter its password again for a new review. **Stop operation** requests cancellation while Firmica is opening the certificate or signing.
 
 The worker allows up to two minutes for a PKCS#11 opening or signing call that can include middleware authorization. Startup, request transfer, discovery, PKCS#12 work and checked cleanup retain ten-second deadlines. If cancellation requires terminating a worker, Firmica gives termination and reaping a separate ten seconds. Windows and macOS native signing results expire after two minutes. An OS authorization dialog can outlive the operation and may need to be dismissed. Stopping Firmica or its worker prevents publication of a late result. A token may still finish an operation already submitted to the device.
 
@@ -264,7 +264,7 @@ cargo test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
 FIRMICA_PKCS11_MODULE=/path/to/libsofthsm2.so cargo test --locked -p firmica-key-worker --test pkcs11 -- --include-ignored --test-threads=1
 ```
 
-PKCS#12 tests cover encrypted containers, passwords, malformed input and message/digest signing. CAdES tests verify attached and detached signatures with the OpenSSL CLI, check certificate binding, and reject modified content. The desktop SoftHSM test exercises signing and verification with synthetic, non-exportable RSA and P-256 keys.
+PKCS#12 tests cover encrypted containers, multiple identities and chains, distinct entry passwords, malformed input, and message/digest signing. CAdES tests verify attached and detached signatures with the OpenSSL CLI, check certificate binding, and reject modified content. The desktop SoftHSM test exercises signing and verification with synthetic, non-exportable RSA and P-256 keys.
 
 The key-worker library keeps unlocked PKCS#12 keys and PKCS#11 modules in a separate Linux, macOS or Windows process. Linux applies address-space and CPU limits. Windows starts the worker suspended, assigns a job with committed-memory, user CPU and child-process limits, and kills it when the parent loses its job handle. Pipe operations have deadlines, and successful close is required before consuming signatures. Other platforms reject worker imports. Windows requests WER no-heap/no-UI reporting; privileged dumps and machine dump policies remain outside that guarantee. API contracts and limits are documented with rustdoc. macOS installs a five-second cumulative CPU limit, disables core files and denies debugger attachment before accepting credentials. Its parent samples physical footprint every 50 ms, terminating and reaping workers above 256 MiB or on accounting failure, including while idle. This is a supervised threshold with possible brief overshoot, rather than a hard allocation cap. Native crash reporting and privileged inspection remain outside this guarantee.
 

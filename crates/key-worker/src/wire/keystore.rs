@@ -1,49 +1,67 @@
 use super::{
-    algorithm_code, decode_algorithm, decode_import_error, frame, identity_response, import_error,
-    put, read_frame, signing_requests, write_frame, Decoder, Frame, CLOSE, CLOSED, IMPORT_ERROR,
-    MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_REPLY_BYTES,
+    algorithm_code, decode_algorithm, decode_import_error, frame, import_error, put, read_frame,
+    serve_import, write_frame, Decoder, Frame, CLOSE, CLOSED, IMPORT_ERROR, MAX_CERTIFICATES,
+    MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES, MAX_REPLY_BYTES,
     MAX_REQUEST_BYTES,
 };
 use crate::{
-    java::{store::Store, MAX_ALIAS_BYTES, MAX_ENTRIES},
-    JavaCertificate, JavaFormat, WorkerError, MAX_JAVA_STORE_BYTES,
+    java::store::Store as JavaStore,
+    keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
+    pkcs12_bags::Snapshot,
+    JavaFormat, KeyStoreEntry, KeyStoreFormat, WorkerError, MAX_JAVA_STORE_BYTES,
 };
+use firmica_certificates::{CertificateError, SoftwareKey};
 use firmica_signing::CertificateIdentity;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use std::io::{Read, Write};
 
 pub(super) const LOAD: u8 = 16;
+pub(super) const LOAD_PFX: u8 = 20;
 pub(super) const LOADED: u8 = 17;
 pub(super) const UNLOCK: u8 = 18;
 
-pub(crate) fn load(container: &[u8], password: &str) -> Result<Frame, WorkerError> {
+pub(crate) fn load(
+    format: KeyStoreFormat,
+    container: &[u8],
+    password: &str,
+) -> Result<Frame, WorkerError> {
+    let (opcode, maximum) = match format {
+        KeyStoreFormat::Pkcs12 => (LOAD_PFX, MAX_PKCS12_BYTES),
+        KeyStoreFormat::Java(_) => (LOAD, MAX_JAVA_STORE_BYTES),
+    };
     if container.is_empty()
-        || container.len() > MAX_JAVA_STORE_BYTES
+        || container.len() > maximum
         || password.len() > MAX_PASSWORD_BYTES
+        || (opcode == LOAD_PFX && password.contains('\0'))
     {
         return Err(WorkerError::InvalidInput);
     }
     let mut request = frame(Vec::with_capacity(9 + container.len() + password.len()));
     let payload = request.expose_secret_mut();
-    payload.push(LOAD);
+    payload.push(opcode);
     put(payload, container)?;
     put(payload, password.as_bytes())?;
     Ok(request)
 }
 
-pub(super) fn decode_load(bytes: &[u8]) -> Result<(&[u8], &str), WorkerError> {
+pub(super) fn decode_load(bytes: &[u8]) -> Result<(bool, &[u8], &str), WorkerError> {
     let mut decoder = Decoder(bytes);
-    if decoder.byte()? != LOAD {
-        return Err(WorkerError::Protocol);
-    }
-    let container = decoder.blob(MAX_JAVA_STORE_BYTES)?;
+    let (pkcs12, maximum) = match decoder.byte()? {
+        LOAD => (false, MAX_JAVA_STORE_BYTES),
+        LOAD_PFX => (true, MAX_PKCS12_BYTES),
+        _ => return Err(WorkerError::Protocol),
+    };
+    let container = decoder.blob(maximum)?;
     if container.is_empty() {
         return Err(WorkerError::Protocol);
     }
     let password = std::str::from_utf8(decoder.blob(MAX_PASSWORD_BYTES)?)
         .map_err(|_| WorkerError::Protocol)?;
     decoder.end()?;
-    Ok((container, password))
+    if pkcs12 && password.contains('\0') {
+        return Err(WorkerError::Protocol);
+    }
+    Ok((pkcs12, container, password))
 }
 
 pub(crate) fn unlock(index: u8, password: &str) -> Result<Frame, WorkerError> {
@@ -72,18 +90,23 @@ pub(super) fn decode_unlock(bytes: &[u8]) -> Result<(u8, &str), WorkerError> {
     Ok((index, password))
 }
 
-fn certificates(store: &Store<'_>) -> Result<Frame, WorkerError> {
+fn certificates(
+    format: KeyStoreFormat,
+    entries: impl Iterator<Item = KeyStoreEntry>,
+) -> Result<Frame, WorkerError> {
     let mut reply = vec![
         LOADED,
-        match store.format {
-            JavaFormat::Jks => 1,
-            JavaFormat::Jceks => 2,
+        match format {
+            KeyStoreFormat::Java(JavaFormat::Jks) => 1,
+            KeyStoreFormat::Java(JavaFormat::Jceks) => 2,
+            KeyStoreFormat::Pkcs12 => 3,
         },
         0,
     ];
-    for entry in store.certificates() {
+    for entry in entries {
         reply.push(entry.index);
         reply.push(entry.algorithm.map_or(0, algorithm_code));
+        reply.push(u8::from(entry.needs_password));
         put(&mut reply, entry.alias.as_bytes())?;
         let identity = &entry.identity;
         reply.push((1 + identity.additional_certificates.len()) as u8);
@@ -104,7 +127,7 @@ fn certificates(store: &Store<'_>) -> Result<Frame, WorkerError> {
 
 pub(crate) fn decode_certificates(
     bytes: &[u8],
-) -> Result<(JavaFormat, Vec<JavaCertificate>), WorkerError> {
+) -> Result<(KeyStoreFormat, Vec<KeyStoreEntry>), WorkerError> {
     let mut decoder = Decoder(bytes);
     match decoder.byte()? {
         IMPORT_ERROR => {
@@ -116,20 +139,26 @@ pub(crate) fn decode_certificates(
         _ => return Err(WorkerError::Protocol),
     }
     let format = match decoder.byte()? {
-        1 => JavaFormat::Jks,
-        2 => JavaFormat::Jceks,
+        1 => KeyStoreFormat::Java(JavaFormat::Jks),
+        2 => KeyStoreFormat::Java(JavaFormat::Jceks),
+        3 => KeyStoreFormat::Pkcs12,
         _ => return Err(WorkerError::Protocol),
     };
     let count = usize::from(decoder.byte()?);
     if count > MAX_ENTRIES {
         return Err(WorkerError::Protocol);
     }
-    let mut entries: Vec<JavaCertificate> = Vec::with_capacity(count);
+    let mut entries: Vec<KeyStoreEntry> = Vec::with_capacity(count);
     for _ in 0..count {
         let index = decoder.byte()?;
         let algorithm = match decoder.byte()? {
             0 => None,
             code => Some(decode_algorithm(code)?),
+        };
+        let needs_password = match decoder.byte()? {
+            0 => false,
+            1 if algorithm.is_some() => true,
+            _ => return Err(WorkerError::Protocol),
         };
         let alias = std::str::from_utf8(decoder.blob(MAX_ALIAS_BYTES)?)
             .map_err(|_| WorkerError::Protocol)?;
@@ -148,13 +177,13 @@ pub(crate) fn decode_certificates(
         if usize::from(index) >= MAX_ENTRIES
             || alias.is_empty()
             || alias.chars().any(char::is_control)
-            || entries
-                .iter()
-                .any(|entry| entry.index == index || entry.alias == alias)
+            || entries.iter().any(|entry| {
+                entry.index == index || (format != KeyStoreFormat::Pkcs12 && entry.alias == alias)
+            })
         {
             return Err(WorkerError::Protocol);
         }
-        entries.push(JavaCertificate {
+        entries.push(KeyStoreEntry {
             index,
             alias: alias.into(),
             identity: CertificateIdentity {
@@ -162,10 +191,41 @@ pub(crate) fn decode_certificates(
                 additional_certificates: chain,
             },
             algorithm,
+            needs_password,
         });
     }
     decoder.end()?;
     Ok((format, entries))
+}
+
+enum Loaded<'a> {
+    Pkcs12(Snapshot),
+    Java(JavaStore<'a>),
+}
+
+impl Loaded<'_> {
+    fn metadata(&self) -> Result<Frame, WorkerError> {
+        match self {
+            Self::Pkcs12(store) => {
+                certificates(KeyStoreFormat::Pkcs12, store.certificates().cloned())
+            }
+            Self::Java(store) => {
+                certificates(KeyStoreFormat::Java(store.format), store.certificates())
+            }
+        }
+    }
+
+    fn open(self, index: u8, password: &str) -> Result<SoftwareKey, CertificateError> {
+        match self {
+            Self::Pkcs12(store) => {
+                if password.contains('\0') {
+                    return Err(CertificateError::InvalidPassword);
+                }
+                store.open(index, password)
+            }
+            Self::Java(store) => store.open(index, &SecretString::from(password)),
+        }
+    }
 }
 
 pub(super) fn serve(
@@ -173,15 +233,19 @@ pub(super) fn serve(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(), WorkerError> {
-    let (container, password) = decode_load(opening.expose_secret())?;
+    let (pkcs12, container, password) = decode_load(opening.expose_secret())?;
     let container = SecretBox::new(Box::new(container.to_vec()));
     let password = SecretString::from(password);
     drop(opening);
-    let protected = Store::parse(container.expose_secret(), &password);
+    let loaded = if pkcs12 {
+        Snapshot::parse(container.expose_secret(), password.expose_secret()).map(Loaded::Pkcs12)
+    } else {
+        JavaStore::parse(container.expose_secret(), &password).map(Loaded::Java)
+    };
     drop(password);
-    let key = match protected {
+    let key = match loaded {
         Ok(store) => {
-            match certificates(&store) {
+            match store.metadata() {
                 Ok(reply) => write_frame(output, reply.expose_secret())?,
                 Err(WorkerError::Import(error)) => {
                     return write_frame(output, &[IMPORT_ERROR, import_error(error)])
@@ -197,17 +261,10 @@ pub(super) fn serve(
                 return write_frame(output, &[CLOSED]);
             }
             let (index, password) = decode_unlock(reply.expose_secret())?;
-            store.open(index, &SecretString::from(password))
+            store.open(index, password)
         }
         Err(error) => Err(error),
     };
     drop(container);
-    let mut key = match key {
-        Ok(key) => key,
-        Err(error) => return write_frame(output, &[IMPORT_ERROR, import_error(error)]),
-    };
-    write_frame(output, identity_response(&key)?.expose_secret())?;
-    let result = signing_requests(&mut key, input, output)?;
-    drop(key);
-    result.reply(output)
+    serve_import(key.map_err(WorkerError::Import), input, output)
 }
