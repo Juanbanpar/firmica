@@ -1,4 +1,4 @@
-use crate::android::signing::{Action, Activity, Document, Failure, KeyChainKey, Reply};
+use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
 use firmica_signing::{
@@ -17,8 +17,8 @@ pub(crate) fn SignDocument() -> Element {
     let mut spanish = use_signal(|| true);
     let es = spanish();
     let mut document = use_signal(|| None::<Document>);
-    let mut key = use_signal(|| None::<KeyChainKey>);
-    let mut review = use_signal(|| None::<(SigningReview, KeyChainKey)>);
+    let mut key = use_signal(|| None::<AndroidKey>);
+    let mut review = use_signal(|| None::<(SigningReview, AndroidKey)>);
     let mut format = use_signal(|| "cades");
     let mut operation = use_signal(|| None::<(Task, Arc<AtomicBool>)>);
     let mut acknowledged = use_signal(|| false);
@@ -34,7 +34,7 @@ pub(crate) fn SignDocument() -> Element {
 
     let busy = operation.read().is_some();
 
-    let select = move |identity| {
+    let select = move |action: Action<'static>| {
         if operation.peek().is_some() || review.peek().is_some() {
             return;
         }
@@ -43,17 +43,10 @@ pub(crate) fn SignDocument() -> Element {
             return;
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        if identity {
-            key.set(None);
-        } else {
+        if matches!(action, Action::Open) {
             document.set(None);
         }
         let task = spawn(async move {
-            let action = if identity {
-                Action::ChooseIdentity
-            } else {
-                Action::Open
-            };
             match activity.request(action).await {
                 Ok(Reply::Identity(selected)) => {
                     key.set(Some(selected));
@@ -63,8 +56,16 @@ pub(crate) fn SignDocument() -> Element {
                     document.set(Some(selected));
                     status.set(Status::Idle);
                 }
+                Ok(Reply::Imported(selected)) => {
+                    key.set(Some(selected));
+                    status.set(Status::Imported);
+                }
+                Ok(Reply::Deleted) => {
+                    key.write().take_if(|selected| selected.managed());
+                    status.set(Status::Deleted);
+                }
                 Err(error) => status.set(Status::from(error)),
-                Ok(Reply::Exported) => status.set(Status::Failed),
+                Ok(_) => status.set(Status::Failed),
             }
             operation.set(None);
         });
@@ -73,6 +74,9 @@ pub(crate) fn SignDocument() -> Element {
     };
     let mut pick_document = select;
     let mut pick_key = select;
+    let mut import_key = select;
+    let mut select_imported = select;
+    let mut delete_imported = select;
 
     let prepare = move |_| {
         if operation.peek().is_some() || review.peek().is_some() {
@@ -135,6 +139,11 @@ pub(crate) fn SignDocument() -> Element {
         let signing = cancelled.clone();
         let mounted = mounted.clone();
         let task = spawn(async move {
+            if let Err(error) = key.authorize(es).await {
+                status.set(error.into());
+                operation.set(None);
+                return;
+            }
             key.begin_signing(signing.clone());
             let signed = tokio::task::spawn_blocking(move || pending.approve().sign(&mut key));
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), signed).await;
@@ -193,14 +202,14 @@ pub(crate) fn SignDocument() -> Element {
                 h1 { class: "text-2xl font-semibold", {tr(es, "Firmar un documento", "Sign a document")} }
                 button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
-            if let Some((pending, _)) = review.as_ref() {
+            if let Some((pending, key)) = review.as_ref() {
                 dl { class: "grid grid-cols-1 gap-2 sm:grid-cols-[9rem_1fr]",
                     dt { {tr(es, "Documento", "Document")} }
                     dd { class: "break-all", "{pending.document_name()} · {pending.document_size()} bytes" }
                     dt { "SHA-256" }
                     dd { class: "break-all font-mono text-xs", {hex(pending.document_hash())} }
                     dt { {tr(es, "Origen", "Source")} }
-                    dd { "Android KeyChain" }
+                    dd { {source_name(key, es)} }
                     dt { {tr(es, "Titular declarado", "Claimed subject")} }
                     dd { class: "break-all", "{pending.certificate().subject()}" }
                     dt { {tr(es, "Emisor declarado", "Claimed issuer")} }
@@ -225,17 +234,28 @@ pub(crate) fn SignDocument() -> Element {
                 button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar revisión", "Cancel review")} }
             } else {
                 if !busy {
-                    button { class: BUTTON, onclick: move |_| pick_document(false),
+                    button { class: BUTTON, onclick: move |_| pick_document(Action::Open),
                         {tr(es, "Seleccionar documento…", "Choose document…")}
                     }
                     if let Some(input) = document.read().as_ref() {
                         p { class: "break-all", "{input.name}" }
                     }
-                    button { class: BUTTON, onclick: move |_| pick_key(true),
+                    button { class: BUTTON, onclick: move |_| pick_key(Action::ChooseIdentity),
                         {tr(es, "Elegir certificado de Android…", "Choose Android certificate…")}
                     }
+                    div { class: "flex flex-wrap gap-3",
+                        button { class: BUTTON, onclick: move |_| select_imported(Action::ManagedIdentities { delete: false, spanish: es }),
+                            {tr(es, "Elegir identidad importada…", "Choose imported identity…")}
+                        }
+                        button { class: BUTTON, onclick: move |_| import_key(Action::Import { spanish: es }),
+                            {tr(es, "Importar PKCS#12…", "Import PKCS#12…")}
+                        }
+                        button { class: BUTTON, onclick: move |_| delete_imported(Action::ManagedIdentities { delete: true, spanish: es }),
+                            {tr(es, "Eliminar identidad importada…", "Delete imported identity…")}
+                        }
+                    }
                     if let Some(key) = key.read().as_ref() {
-                        p { "Android KeyChain · {algorithm_name(key.algorithm())}" }
+                        p { "{source_name(key, es)} · {algorithm_name(key.algorithm())}" }
                     }
                     label { class: "block", {tr(es, "Formato", "Format")}
                         select { class: "mt-2 block w-full rounded border bg-transparent px-3 py-2",
@@ -268,6 +288,14 @@ fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {
     }
 }
 
+fn source_name(key: &AndroidKey, es: bool) -> &'static str {
+    if key.managed() {
+        tr(es, "PKCS#12 importado", "Imported PKCS#12")
+    } else {
+        "Android KeyChain"
+    }
+}
+
 fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
@@ -295,6 +323,11 @@ enum Status {
     Failed,
     ReviewFailed,
     TooLarge,
+    Imported,
+    Deleted,
+    ImportFailed,
+    NoManagedIdentities,
+    ScreenLockRequired,
 }
 
 impl From<Failure> for Status {
@@ -303,6 +336,9 @@ impl From<Failure> for Status {
             Failure::Cancelled => Self::Cancelled,
             Failure::Unavailable => Self::Failed,
             Failure::TooLarge => Self::TooLarge,
+            Failure::ImportFailed => Self::ImportFailed,
+            Failure::NoManagedIdentities => Self::NoManagedIdentities,
+            Failure::ScreenLockRequired => Self::ScreenLockRequired,
         }
     }
 }
@@ -310,6 +346,11 @@ impl From<Failure> for Status {
 impl Status {
     fn text(self, es: bool) -> &'static str {
         match self {
+            Self::Imported => tr(es, "Identidad importada y seleccionada.", "Identity imported and selected."),
+            Self::Deleted => tr(es, "Identidad eliminada.", "Identity deleted."),
+            Self::ImportFailed => tr(es, "No se pudo importar el archivo. Comprueba la contraseña y que contenga una clave RSA o P-256 admitida.", "Import failed. Check the password and that the file contains a supported RSA or P-256 key."),
+            Self::NoManagedIdentities => tr(es, "No hay identidades importadas.", "There are no imported identities."),
+            Self::ScreenLockRequired => tr(es, "Activa el bloqueo de pantalla de Android para usar identidades importadas.", "Set an Android screen lock to use imported identities."),
             Self::Idle => "",
             Self::Waiting => tr(es, "Esperando…", "Waiting…"),
             Self::Signing => tr(

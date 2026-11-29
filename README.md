@@ -113,7 +113,9 @@ Choose a new destination: existing files and symlinks are never replaced. Output
 
 Open **Sign a document**, select a document up to 16 MiB and choose an identity through Android KeyChain. Android must already have the identity installed and grant Firmica access. Select CAdES (attached or detached), PAdES or enveloped XAdES, then authorize the reviewed document and certificate. Choose the export location through Android's document picker. Keep the original document for detached CAdES.
 
-Firmica supports RSA keys of at least 2048 bits and ECDSA P-256 through the system provider. It requests no persistent document grants and exports no private key. Android may deny access if the identity is removed, its grant is revoked or the key needs additional authentication. Activity destruction discards pending approval. Export failures may leave an incomplete file if the chosen document provider denies deletion.
+To keep an identity in Firmica, choose **Import PKCS#12**, select a `.p12` or `.pfx` file up to 8 MiB, enter its password, and select the identity to import. The same password must open the file and the selected key entry. Imported keys are stored in the app's Android Keystore namespace. Firmica does not save the password or original container. Set an Android screen lock to import an identity. Firmica prompts for the device credential after you approve each signature. Use **Choose imported identity** to reuse a saved identity or **Delete imported identity** to remove its key and certificate from Firmica.
+
+Firmica supports RSA keys of at least 2048 bits and ECDSA P-256. It requests no persistent document grants and exports no private key. Android may deny access if the identity is removed, its grant is revoked or the key needs additional authentication. Activity destruction discards pending approval. Export failures may leave an incomplete file if the chosen document provider denies deletion.
 
 ## Invocation
 

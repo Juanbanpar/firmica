@@ -32,6 +32,9 @@ pub(crate) enum Failure {
     Cancelled,
     Unavailable,
     TooLarge,
+    ImportFailed,
+    NoManagedIdentities,
+    ScreenLockRequired,
 }
 
 pub(crate) struct Document {
@@ -42,6 +45,16 @@ pub(crate) struct Document {
 pub(crate) enum Action<'a> {
     Open,
     ChooseIdentity,
+    Import {
+        spanish: bool,
+    },
+    ManagedIdentities {
+        delete: bool,
+        spanish: bool,
+    },
+    AuthorizeManaged {
+        spanish: bool,
+    },
     Export {
         filename: &'a str,
         mime: &'a str,
@@ -51,7 +64,10 @@ pub(crate) enum Action<'a> {
 
 pub(crate) enum Reply {
     Document(Document),
-    Identity(KeyChainKey),
+    Identity(AndroidKey),
+    Imported(AndroidKey),
+    Deleted,
+    Authorized,
     Exported,
 }
 
@@ -164,6 +180,28 @@ impl Activity {
                 Action::ChooseIdentity => {
                     env.call_method(object, "chooseSigningAlias", "(J)V", &[JValue::Long(id)])?
                 }
+                Action::Import { spanish } => env.call_method(
+                    object,
+                    "importSigningIdentity",
+                    "(JZ)V",
+                    &[JValue::Long(id), JValue::Bool(spanish.into())],
+                )?,
+                Action::ManagedIdentities { delete, spanish } => env.call_method(
+                    object,
+                    "chooseManagedIdentity",
+                    "(JZZ)V",
+                    &[
+                        JValue::Long(id),
+                        JValue::Bool(delete.into()),
+                        JValue::Bool(spanish.into()),
+                    ],
+                )?,
+                Action::AuthorizeManaged { spanish } => env.call_method(
+                    object,
+                    "authorizeManagedSigning",
+                    "(JZ)V",
+                    &[JValue::Long(id), JValue::Bool(spanish.into())],
+                )?,
                 Action::Export {
                     filename,
                     mime,
@@ -213,16 +251,39 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-pub(crate) struct KeyChainKey {
+pub(crate) struct AndroidKey {
     activity: Arc<Activity>,
     alias: String,
+    managed: bool,
+    authorized: bool,
     identity: CertificateIdentity,
     capability: [SigningCapability; 1],
     cancelled: Arc<AtomicBool>,
     deadline: Option<Instant>,
 }
 
-impl KeyChainKey {
+impl AndroidKey {
+    pub(crate) fn managed(&self) -> bool {
+        self.managed
+    }
+
+    pub(crate) async fn authorize(&mut self, spanish: bool) -> Result<()> {
+        if !self.activity.active() {
+            return Err(Failure::Cancelled);
+        }
+        if self.managed {
+            match self
+                .activity
+                .request(Action::AuthorizeManaged { spanish })
+                .await?
+            {
+                Reply::Authorized => self.authorized = true,
+                _ => return Err(Failure::Unavailable),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn algorithm(&self) -> SignatureAlgorithm {
         self.capability[0].algorithm
     }
@@ -239,7 +300,7 @@ impl KeyChainKey {
     }
 }
 
-impl SigningKey for KeyChainKey {
+impl SigningKey for AndroidKey {
     fn identity(&self) -> &CertificateIdentity {
         &self.identity
     }
@@ -258,6 +319,9 @@ impl SigningKey for KeyChainKey {
         };
         if self.algorithm() != algorithm {
             return Err(SigningError::UnsupportedOperation);
+        }
+        if self.managed && !std::mem::take(&mut self.authorized) {
+            return Err(SigningError::BackendFailure);
         }
         let Some(deadline) = self.deadline.filter(|_| self.active()) else {
             return Err(SigningError::BackendFailure);
@@ -282,10 +346,11 @@ impl SigningKey for KeyChainKey {
             let output = env
                 .call_method(
                     self.activity.object.as_obj(),
-                    "signWithKeyChain",
-                    "(JLjava/lang/String;Ljava/lang/String;[B[B)[B",
+                    "signWithAndroidKey",
+                    "(JZLjava/lang/String;Ljava/lang/String;[B[B)[B",
                     &[
                         JValue::Long(request.id),
+                        JValue::Bool(self.managed.into()),
                         JValue::Object(&alias),
                         JValue::Object(&kind),
                         JValue::Object(&certificate),
@@ -408,7 +473,33 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
         })()
         .ok_or(Failure::Unavailable),
         4 => Ok(Reply::Exported),
-        5 | 6 => decode_identity(&mut env, &label, &chain, activity.clone(), outcome == 5),
+        5..=10 => {
+            let algorithm = if outcome % 2 == 1 {
+                SignatureAlgorithm::RsaPkcs1v15Sha256
+            } else {
+                SignatureAlgorithm::EcdsaP256Sha256
+            };
+            decode_identity(
+                &mut env,
+                &label,
+                &chain,
+                activity.clone(),
+                algorithm,
+                outcome >= 7,
+            )
+            .map(|key| {
+                if outcome >= 9 {
+                    Reply::Imported(key)
+                } else {
+                    Reply::Identity(key)
+                }
+            })
+        }
+        11 => Ok(Reply::Deleted),
+        12 => Ok(Reply::Authorized),
+        13 => Err(Failure::ImportFailed),
+        14 => Err(Failure::NoManagedIdentities),
+        15 => Err(Failure::ScreenLockRequired),
         _ => Err(Failure::Unavailable),
     };
     if env.exception_check().unwrap_or(true) {
@@ -428,8 +519,9 @@ fn decode_identity<'a>(
     alias: &JString<'a>,
     chain: &JObjectArray<'a>,
     activity: Arc<Activity>,
-    rsa: bool,
-) -> Result<Reply> {
+    algorithm: SignatureAlgorithm,
+    managed: bool,
+) -> Result<AndroidKey> {
     let alias = bounded_string(env, alias).ok_or(Failure::Unavailable)?;
     if chain.is_null() || alias.is_empty() {
         return Err(Failure::Unavailable);
@@ -453,14 +545,11 @@ fn decode_identity<'a>(
         .ok_or(Failure::Unavailable)?
         .into_iter();
     let certificate_der = certificates.next().ok_or(Failure::Unavailable)?;
-    let algorithm = if rsa {
-        SignatureAlgorithm::RsaPkcs1v15Sha256
-    } else {
-        SignatureAlgorithm::EcdsaP256Sha256
-    };
-    Ok(Reply::Identity(KeyChainKey {
+    Ok(AndroidKey {
         activity,
         alias,
+        managed,
+        authorized: false,
         identity: CertificateIdentity {
             certificate_der,
             additional_certificates: certificates.collect(),
@@ -471,5 +560,5 @@ fn decode_identity<'a>(
         }],
         cancelled: Arc::new(AtomicBool::new(false)),
         deadline: None,
-    }))
+    })
 }
