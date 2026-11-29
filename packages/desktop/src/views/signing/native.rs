@@ -1,5 +1,6 @@
 use super::{
     review::{algorithm_name, hex},
+    selection::certificate_details,
     tr, BUTTON, FIELD,
 };
 use crate::signing::{
@@ -25,6 +26,7 @@ pub(super) struct Picker {
     selected: Option<usize>,
     load_error: Option<Error>,
     unavailable: bool,
+    loaded: bool,
 }
 
 struct Entry {
@@ -56,7 +58,7 @@ impl Entry {
             .map(|capability| capability.algorithm)
     }
 
-    fn label(&self, spanish: bool) -> String {
+    fn label(&self, source: NativeSource, spanish: bool) -> String {
         let subject = self.assessment.as_ref().map_or_else(
             || tr(spanish, "Certificado ilegible", "Unreadable certificate"),
             CertificateAssessment::subject,
@@ -89,6 +91,11 @@ impl Entry {
             "{subject} · {status} · {}",
             hex(self.candidate.fingerprint())
         );
+        let identity_source = source.identity_source(&self.candidate);
+        if identity_source != source {
+            label.push_str(" · ");
+            label.push_str(source_label(identity_source, spanish));
+        }
         if let Some(module) = &self.module_label {
             label.push_str(" · ");
             label.push_str(module);
@@ -104,6 +111,13 @@ impl Entry {
 }
 
 impl Picker {
+    pub(super) fn for_source(source: Option<NativeSource>) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn source(&self) -> Option<NativeSource> {
         self.source
     }
@@ -117,15 +131,26 @@ impl Picker {
     }
 
     pub(super) fn has_selection(&self) -> bool {
-        self.selected.is_some()
+        self.selected
+            .and_then(|index| self.entries.get(index))
+            .is_some_and(Entry::selectable)
     }
 
     pub(super) fn authentication(&self) -> Option<Authentication> {
-        Some(self.entries.get(self.selected?)?.candidate.authentication())
+        Some(
+            self.entries
+                .get(self.selected?)
+                .filter(|entry| entry.selectable())?
+                .candidate
+                .authentication(),
+        )
     }
 
     pub(super) fn algorithm(&self) -> Option<SignatureAlgorithm> {
-        self.entries.get(self.selected?)?.algorithm()
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.selectable())?
+            .algorithm()
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -137,7 +162,7 @@ impl Picker {
             .split_once(':')
             .filter(|(generation, _)| generation.parse::<u64>() == Ok(self.generation))
             .and_then(|(_, index)| index.parse::<usize>().ok())
-            .filter(|index| self.entries.get(*index).is_some_and(Entry::selectable));
+            .filter(|&index| self.entries.get(index).is_some());
     }
 }
 
@@ -153,6 +178,12 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
         NativeSource::LocalMachine => {
             tr(spanish, "Windows · Equipo local", "Windows · Local Machine")
         }
+        #[cfg(windows)]
+        NativeSource::WindowsPersonal => tr(
+            spanish,
+            "Almacenes personales de Windows",
+            "Windows personal stores",
+        ),
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => tr(spanish, "Llavero de macOS", "macOS Keychain"),
         #[cfg(target_os = "linux")]
@@ -163,12 +194,14 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
     }
 }
 
-fn source_value(source: NativeSource) -> &'static str {
+pub(super) fn source_value(source: NativeSource) -> &'static str {
     match source {
         #[cfg(windows)]
         NativeSource::CurrentUser => "user",
         #[cfg(windows)]
         NativeSource::LocalMachine => "machine",
+        #[cfg(windows)]
+        NativeSource::WindowsPersonal => "windows",
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => "keychain",
         #[cfg(target_os = "linux")]
@@ -190,22 +223,17 @@ pub(super) fn CertificatePicker(
     mut picker: Signal<Picker>,
     busy: Signal<bool>,
     spanish: bool,
-    source_locked: bool,
     browser_store: Option<BrowserStore>,
     on_report_store_error: EventHandler<ReviewOutcome>,
     on_selection_change: EventHandler<()>,
-    on_discover: EventHandler<Option<NativeSource>>,
+    on_refresh: EventHandler<MouseEvent>,
 ) -> Element {
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
-    let sources = browser_store.map_or(NativeSource::ALL, |request| {
-        NativeSource::for_browser(request.store)
-    });
-    let allows_file = browser_store.is_none_or(|request| browser_allows_file(request.store));
     let store_unavailable =
         state.load_error.is_some() || (state.unavailable && state.entries.is_empty());
-    let no_certificates = state.entries.iter().all(|entry| !entry.selectable());
+    let no_certificates = state.loaded && state.entries.iter().all(|entry| !entry.selectable());
     let selected = state
         .selected
         .map(|index| format!("{generation}:{index}"))
@@ -222,26 +250,6 @@ pub(super) fn CertificatePicker(
     #[cfg(not(target_os = "linux"))]
     let firefox_setup = VNode::empty();
     rsx! {
-        label { class: "block", {tr(spanish, "Origen del certificado", "Certificate source")}
-            select { id: "sign-certificate-source", class: FIELD, value: source.map_or("file", source_value), disabled: busy() || source_locked,
-                onchange: move |event| {
-                    if busy() || source_locked { return; }
-                    let value = event.value();
-                    let source = sources.iter().copied()
-                        .find(|source| source_value(*source) == value);
-                    on_selection_change.call(());
-                    on_discover.call(source);
-                },
-                if allows_file {
-                    option { value: "file", "PKCS#12 / PFX" }
-                } else {
-                    option { value: "file", disabled: true, {tr(spanish, "Selecciona un origen local", "Select a local source")} }
-                }
-                for source in sources.iter().copied() {
-                    option { key: "{source_value(source)}", value: source_value(source), {source_label(source, spanish)} }
-                }
-            }
-        }
         if let Some(source) = source {
             if browser_store.is_none() && source == NativeSource::Pkcs11 {
                 Link { class: "underline", to: crate::Route::Pkcs11Setup {},
@@ -250,7 +258,7 @@ pub(super) fn CertificatePicker(
             }
             {firefox_setup}
             if state.unavailable {
-                p { role: "alert", {tr(spanish, "Hay módulos PKCS#11 no disponibles. Comprueba la configuración y actualiza la lista.", "Some PKCS#11 modules are unavailable. Check configuration and refresh the list.")} }
+                p { role: "alert", {tr(spanish, "Hay almacenes no disponibles. Comprueba la configuración y actualiza la lista.", "Some certificate stores are unavailable. Check configuration and refresh the list.")} }
             }
             label { class: "block", {tr(spanish, "Certificado", "Certificate")}
                 select { id: "sign-native-certificate", class: FIELD, value: selected,
@@ -264,20 +272,17 @@ pub(super) fn CertificatePicker(
                     option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
                     for (index, entry) in state.entries.iter().enumerate() {
                         option { key: "{generation}:{index}", value: "{generation}:{index}",
-                            disabled: !entry.selectable(),
-                            {entry.label(spanish)}
+                            {entry.label(source, spanish)}
                         }
                     }
                 }
             }
             if let Some(entry) = state.selected.and_then(|index| state.entries.get(index)) {
-                if let Some(assessment) = &entry.assessment {
-                    dl { class: "grid grid-cols-1 gap-2 break-all sm:grid-cols-[10rem_1fr]",
-                        dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} }
-                        dd { "{assessment.issuer()}" }
-                        dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} }
-                        dd { class: "font-mono text-xs", {hex(entry.candidate.fingerprint())} }
-                    }
+                {
+                    let token = Pkcs11Provider::selection_label(&entry.candidate);
+                    let location = [entry.module_label.as_deref(), token.as_deref()]
+                        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    certificate_details(&entry.candidate, entry.assessment.as_ref(), source_label(source.identity_source(&entry.candidate), spanish), Some(&location), spanish)
                 }
                 if entry.candidate.authentication() == Authentication::ProviderManaged {
                     p { class: "text-sm", {tr(spanish,
@@ -296,20 +301,19 @@ pub(super) fn CertificatePicker(
                         {tr(spanish, "No se pudo leer el almacén de certificados.", "The certificate store could not be read.")}
                     }
                 }
-            } else if state.entries.iter().all(|entry| !entry.selectable()) {
+            } else if no_certificates {
                 p { role: "status", {tr(spanish,
                     "No hay certificados disponibles para firmar en este almacén.",
                     "This store has no certificates available for signing.")}
                 }
             }
             button { id: "sign-native-refresh", class: BUTTON, r#type: "button", disabled: busy(),
-                onclick: move |_| {
-                    if !busy() {
-                        on_selection_change.call(());
-                        on_discover.call(Some(source));
-                    }
-                },
-                {tr(spanish, "Actualizar certificados", "Refresh certificates")}
+                onclick: move |event| { if !busy() { on_refresh.call(event); } },
+                if state.loaded {
+                    {tr(spanish, "Actualizar certificados", "Refresh certificates")}
+                } else {
+                    {tr(spanish, "Cargar certificados", "Load certificates")}
+                }
             }
             if browser_store.is_some() && !busy() && (store_unavailable || no_certificates) {
                 button { class: BUTTON, r#type: "button",
@@ -369,9 +373,11 @@ pub(super) fn load(
                         .into_iter()
                         .filter(|entry| {
                             algorithm.is_none_or(|algorithm| {
-                                entry
-                                    .algorithm()
-                                    .is_none_or(|available| available == algorithm)
+                                let capabilities = entry.candidate.capabilities();
+                                capabilities.is_empty()
+                                    || capabilities
+                                        .iter()
+                                        .any(|capability| capability.algorithm == algorithm)
                             })
                         })
                         .collect::<Vec<_>>(),
@@ -389,6 +395,7 @@ pub(super) fn load(
                 .as_ref()
                 .is_some_and(|browser| browser.reply.is_closed());
         let mut state = picker.write();
+        state.loaded = true;
         let mut outcome = None;
         match entries {
             Err(
@@ -441,16 +448,15 @@ fn entries(
 ) -> Vec<Entry> {
     let mut key_counts = HashMap::new();
     for candidate in &candidates {
-        if candidate.authentication() != Authentication::Pin && !candidate.capabilities().is_empty()
-        {
-            *key_counts.entry(*candidate.fingerprint()).or_insert(0usize) += 1;
-        }
+        *key_counts
+            .entry(candidate.reference().clone())
+            .or_insert(0usize) += 1;
     }
     candidates
         .into_iter()
         .map(|candidate| {
             let duplicate = key_counts
-                .get(candidate.fingerprint())
+                .get(candidate.reference())
                 .is_some_and(|count| *count > 1);
             let assessment =
                 assess_document_signing(&candidate.identity().certificate_der, now).ok();
@@ -519,7 +525,9 @@ mod tests {
         picker.select("1:0");
         assert!(picker.selected().is_none());
         picker.select("2:1");
+        assert_eq!(picker.selected, Some(1));
         assert!(picker.selected().is_none());
+        assert!(!picker.has_selection());
         picker.select("2:0");
         let (store, selected) = picker.selected().unwrap();
         assert_eq!(store, NativeSource::ALL[0]);
@@ -528,12 +536,12 @@ mod tests {
     }
 
     #[test]
-    fn picker_rejects_indistinguishable_signing_rows() {
+    fn picker_distinguishes_key_references_for_the_same_certificate() {
         let time = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut picker = Picker {
             source: Some(NativeSource::ALL[0]),
             entries: entries(
-                vec![candidate(1, true), candidate(2, true)],
+                vec![candidate(1, true), candidate(2, true), candidate(1, true)],
                 &HashMap::new(),
                 time,
             ),
@@ -542,8 +550,9 @@ mod tests {
         picker.select("0:0");
         assert!(picker.selected().is_none());
         picker.select("0:1");
+        assert_eq!(picker.selected().unwrap().1.reference().key(), &[2]);
+        picker.select("0:2");
         assert!(picker.selected().is_none());
-        assert!(picker.entries.iter().all(|entry| entry.duplicate));
     }
 
     #[test]

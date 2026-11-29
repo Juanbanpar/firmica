@@ -6,7 +6,7 @@ use firmica_providers::{
     Authentication, Availability, CertificateCandidate, Credentials, Provider, Registry, Selection,
 };
 use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
-use firmica_validation::assess_document_signing;
+use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::SecretString;
 use std::{path::Path, time::SystemTime};
 
@@ -28,6 +28,7 @@ pub(crate) struct KeyStoreEntry {
     pub alias: String,
     pub candidate: CertificateCandidate,
     pub eligible: bool,
+    pub assessment: Option<CertificateAssessment>,
 }
 
 pub(crate) struct KeyStoreSelection {
@@ -86,16 +87,20 @@ impl KeyStoreSelection {
                     .alias(candidate.reference())
                     .unwrap_or_default()
                     .to_owned();
+                let assessment =
+                    assess_document_signing(&candidate.identity().certificate_der, now).ok();
                 let eligible = candidate.availability() != Availability::PublicOnly
                     && candidate.capabilities().iter().any(|capability| {
                         algorithm.is_none_or(|algorithm| capability.algorithm == algorithm)
                     })
-                    && assess_document_signing(&candidate.identity().certificate_der, now)
-                        .is_ok_and(|assessment| assessment.permits_local_signing());
+                    && assessment
+                        .as_ref()
+                        .is_some_and(CertificateAssessment::permits_local_signing);
                 KeyStoreEntry {
                     alias,
                     candidate,
                     eligible,
+                    assessment,
                 }
             })
             .collect::<Vec<_>>();
@@ -126,7 +131,8 @@ impl KeyStoreSelection {
 
     pub(crate) fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
-            .get(self.selected?)?
+            .get(self.selected?)
+            .filter(|entry| entry.eligible)?
             .candidate
             .capabilities()
             .first()
