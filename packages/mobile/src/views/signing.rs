@@ -5,9 +5,13 @@ use firmica_signing::{
     format::{ContentMode, Format, PdfOptions, XmlMode},
     SignatureAlgorithm,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
@@ -23,6 +27,8 @@ pub(crate) fn SignDocument() -> Element {
     let mut operation = use_signal(|| None::<(Task, Arc<AtomicBool>)>);
     let mut acknowledged = use_signal(|| false);
     let mut status = use_signal(|| Status::Idle);
+    let signing_view = use_hook(|| Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>)));
+    let await_signing_view = signing_view.clone();
     let mounted = use_hook(|| Arc::new(AtomicBool::new(true)));
     let lifetime = mounted.clone();
     use_drop(move || {
@@ -138,8 +144,15 @@ pub(crate) fn SignDocument() -> Element {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signing = cancelled.clone();
         let mounted = mounted.clone();
-        // Android can deliver the credential result while the WebView is resuming.
+        let (view_ready, wait_for_view) = tokio::sync::oneshot::channel();
+        *await_signing_view.borrow_mut() = Some(view_ready);
         let worker = tokio::spawn(async move {
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_view).await,
+                Ok(Ok(()))
+            ) {
+                return Status::Failed;
+            }
             if let Err(error) = key.authorize(es).await {
                 return error.into();
             }
@@ -278,7 +291,23 @@ pub(crate) fn SignDocument() -> Element {
                     button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
                 }
             }
-            p { role: "status", {status().text(es)} }
+            if matches!(status(), Status::Signing) {
+                p { role: "status",
+                    onmounted: move |_| {
+                        let Some(ready) = signing_view.borrow_mut().take() else { return; };
+                        spawn(async move {
+                            // Let Wry acknowledge the rendered view before another Activity covers it.
+                            let frame = dioxus::document::eval("await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));");
+                            if frame.await.is_ok() {
+                                let _ = ready.send(());
+                            }
+                        });
+                    },
+                    {status().text(es)}
+                }
+            } else {
+                p { role: "status", {status().text(es)} }
+            }
         }
     }
 }
