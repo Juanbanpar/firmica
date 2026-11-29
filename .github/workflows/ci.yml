@@ -48,6 +48,8 @@ jobs:
         run: cargo +stable test --locked -p firmica-key-worker --test nss -- --ignored
       - name: Verify Java keystores produced by the JDK
         run: cargo +stable test --locked -p firmica-key-worker --test java -- --ignored
+      - name: Verify multi-entry PKCS#12 and per-entry passwords
+        run: cargo +stable test --locked -p firmica-key-worker --test pkcs12_entries -- --ignored
       - name: Independently verify PDF revisions and XML signatures
         run: |
           cargo +stable test --locked -p firmica-pades --test encoding poppler_ -- --ignored

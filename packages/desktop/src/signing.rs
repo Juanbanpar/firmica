@@ -3,14 +3,18 @@
 
 use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_protocol::signing::SignResponse;
+use firmica_providers::SigningSession;
+#[cfg(test)]
 use firmica_providers::{
     pkcs12::{Pkcs12Provider, MAX_PKCS12_BYTES},
-    Credentials, Registry, Selection, SigningSession,
+    Credentials, Registry, Selection,
 };
 use firmica_signing::format::Format;
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 use firmica_signing::{SignatureAlgorithm, SigningKey};
-use secrecy::{ExposeSecretMut, SecretBox, SecretString};
+#[cfg(test)]
+use secrecy::SecretString;
+use secrecy::{ExposeSecretMut, SecretBox};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -20,7 +24,7 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
 
-pub mod java;
+pub mod keystore;
 pub mod native;
 pub mod pkcs8;
 
@@ -134,6 +138,7 @@ impl Prepared {
         )
     }
 
+    #[cfg(test)]
     pub fn open_if_active(
         executable: &Path,
         document: &Path,
@@ -177,6 +182,7 @@ impl Prepared {
         )
     }
 
+    #[cfg(test)]
     pub fn open_document_if_active(
         executable: &Path,
         (name, document): (String, Vec<u8>),

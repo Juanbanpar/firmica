@@ -10,6 +10,8 @@
 mod candidate;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod java;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod keystore;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "linux")]

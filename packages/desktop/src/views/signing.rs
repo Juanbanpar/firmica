@@ -1,8 +1,7 @@
 use super::home::{BrowserCompletion, BrowserOperation};
 use crate::signing::{
-    java::{requested_format, JavaSelection},
+    keystore::{requested_format, FileType, KeyStoreSelection},
     native::{browser_allows_file, NativeSource},
-    packaged_worker,
     pkcs8::Pkcs8Paths,
     read_document, Error, Prepared,
 };
@@ -10,7 +9,6 @@ use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::{pkcs11::Pkcs11Pins, Authentication, CertificateCandidate, Credentials};
 use firmica_signing::format::{ContentMode, Format};
-use firmica_signing::SignatureAlgorithm;
 use secrecy::SecretString;
 use std::{
     path::PathBuf,
@@ -37,8 +35,7 @@ const FIELD: &str = "mt-2 block w-full rounded border bg-transparent px-3 py-2";
 
 enum CertificateInput {
     Pkcs8(Pkcs8Paths, SecretString),
-    Java(JavaSelection, SecretString),
-    Pkcs12(PathBuf, SecretString),
+    KeyStore(KeyStoreSelection, SecretString),
     Native(
         crate::signing::native::NativeSource,
         CertificateCandidate,
@@ -62,9 +59,8 @@ pub fn LocalSigning(
     let mut context_pin = use_signal(|| None::<SecretString>);
     let mut password_generation = use_signal(|| 0_u64);
     let mut native_certificates = use_signal(native::Picker::default);
-    let algorithm = use_signal(|| SignatureAlgorithm::RsaPkcs1v15Sha256);
     let format = use_signal(|| Format::Cades(ContentMode::Detached));
-    let mut java = use_signal(|| None::<JavaSelection>);
+    let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut prepared = use_signal(|| None::<Prepared>);
     let mut busy = use_signal(|| false);
     let mut acknowledged = use_signal(|| false);
@@ -90,7 +86,7 @@ pub fn LocalSigning(
                     {
                         expiry_cancellation.store(true, Ordering::Release);
                         prepared.set(None);
-                        java.set(None);
+                        keystore.set(None);
                         if let Some(mut completion) = completion {
                             completion.set(Some(BrowserCompletion::Expired));
                         }
@@ -123,6 +119,15 @@ pub fn LocalSigning(
     let browser_store = browser_request.as_ref().map(|(_, _, _, store)| *store);
     let expected_java = browser_store.and_then(|request| requested_format(request.store));
     let java_mode = java_file || expected_java.is_some();
+    let pkcs12_mode = !java_mode
+        && !pkcs8_mode
+        && native_certificates.read().source().is_none()
+        && browser_store.is_none_or(|request| browser_allows_file(request.store));
+    let file_type = if java_mode {
+        FileType::Java(expected_java)
+    } else {
+        FileType::Pkcs12
+    };
     let request_reply = browser_reply(browser);
     let report_store_error = EventHandler::new(move |outcome| {
         finish_browser(browser, completion, request_reply.clone(), outcome);
@@ -306,24 +311,24 @@ pub fn LocalSigning(
         }
     };
 
-    let java_cancellation = cancelled.clone();
-    let change_java = move |_: MouseEvent| {
-        if busy() || !java_mode {
+    let keystore_cancellation = cancelled.clone();
+    let change_keystore = move |_: MouseEvent| {
+        if busy() || !(java_mode || pkcs12_mode) {
             return;
         }
         let reply = browser_reply(browser);
         if external && reply.as_ref().is_none_or(|reply| reply.is_closed()) {
             return;
         }
-        let closing = java.write().take();
+        let closing = keystore.write().take();
         let path = certificate.peek().clone();
         let Some(path) = path else {
             return;
         };
         let secret = std::mem::take(&mut *password.write());
         *password_generation.write() += 1;
-        java_cancellation.store(false, Ordering::Release);
-        let active = java_cancellation.clone();
+        keystore_cancellation.store(false, Ordering::Release);
+        let active = keystore_cancellation.clone();
         busy.set(true);
         status.set(if closing.is_some() {
             Status::Cancelling
@@ -338,10 +343,10 @@ pub fn LocalSigning(
                     closing.close()?;
                     return Ok(None);
                 }
-                JavaSelection::load(
+                KeyStoreSelection::load(
                     &path,
                     secret,
-                    expected_java,
+                    file_type,
                     browser_store.map(|request| request.algorithm),
                     &|| {
                         opening.load(Ordering::Acquire)
@@ -368,7 +373,7 @@ pub fn LocalSigning(
                     if loaded.is_none() {
                         certificate.set(None);
                     }
-                    java.set(loaded);
+                    keystore.set(loaded);
                     status.set(Status::Idle);
                 }
                 Err(Error::Cancelled) => {
@@ -383,7 +388,7 @@ pub fn LocalSigning(
 
     let discovery_cancellation = cancelled.clone();
     let on_discover = move |source: Option<NativeSource>| {
-        if busy() || java_mode || pkcs8_mode {
+        if busy() || java_mode || pkcs8_mode || keystore.peek().is_some() {
             return;
         }
         let browser_discovery = if let Some(requested) = browser_store {
@@ -437,12 +442,6 @@ pub fn LocalSigning(
         if external && inline.is_none() {
             return;
         }
-        let mut select_file = || {
-            let path = certificate.peek().clone()?;
-            let secret = std::mem::take(&mut *password.write());
-            *password_generation.write() += 1;
-            Some(CertificateInput::Pkcs12(path, secret))
-        };
         let input = if pkcs8_mode {
             let Some(key) = key_file.peek().clone() else {
                 return;
@@ -458,14 +457,18 @@ pub fn LocalSigning(
             let secret = std::mem::take(&mut *password.write());
             *password_generation.write() += 1;
             Some(CertificateInput::Pkcs8(paths, secret))
-        } else if java_mode {
-            if !java.peek().as_ref().is_some_and(JavaSelection::ready) {
+        } else if java_mode || pkcs12_mode {
+            if !keystore
+                .peek()
+                .as_ref()
+                .is_some_and(KeyStoreSelection::ready)
+            {
                 return;
             }
-            let loaded = java.write().take().expect("selected Java keystore");
+            let loaded = keystore.write().take().expect("selected keystore");
             let secret = std::mem::take(&mut *password.write());
             *password_generation.write() += 1;
-            Some(CertificateInput::Java(loaded, secret))
+            Some(CertificateInput::KeyStore(loaded, secret))
         } else if native_certificates.peek().source().is_some() {
             native_certificates
                 .peek()
@@ -490,15 +493,12 @@ pub fn LocalSigning(
                     };
                     CertificateInput::Native(source, candidate, credentials)
                 })
-        } else if browser_store.is_none_or(|request| browser_allows_file(request.store)) {
-            select_file()
         } else {
             None
         };
         let Some(input) = input else {
             return;
         };
-        let algorithm = algorithm();
         let format = format();
         open_cancellation.store(false, Ordering::Release);
         let cancellation = open_cancellation.clone();
@@ -521,7 +521,7 @@ pub fn LocalSigning(
                         format,
                         &invalidated,
                     ),
-                    CertificateInput::Java(keystore, secret) => {
+                    CertificateInput::KeyStore(keystore, secret) => {
                         if let Some((document, algorithm, format)) = inline {
                             keystore.prepare(
                                 (
@@ -536,33 +536,6 @@ pub fn LocalSigning(
                         } else {
                             let document = read_document(&document_path.ok_or(Error::ReadInput)?)?;
                             keystore.prepare(document, secret, format, None, &invalidated)
-                        }
-                    }
-                    CertificateInput::Pkcs12(certificate_path, secret) => {
-                        let worker = packaged_worker()?;
-                        if let Some((document, algorithm, format)) = inline {
-                            Prepared::open_document_if_active(
-                                &worker,
-                                (
-                                    "Browser document / Documento del navegador".into(),
-                                    document,
-                                ),
-                                &certificate_path,
-                                secret,
-                                algorithm,
-                                format,
-                                &invalidated,
-                            )
-                        } else {
-                            Prepared::open_if_active(
-                                &worker,
-                                &document_path.ok_or(Error::ReadInput)?,
-                                &certificate_path,
-                                secret,
-                                algorithm,
-                                format,
-                                &invalidated,
-                            )
                         }
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
@@ -655,10 +628,10 @@ pub fn LocalSigning(
             } else {
                 SigningForm {
                     inputs: Inputs {
-                        document, certificate, password, context_pin, password_generation, algorithm, format,
-                        native_certificates, java, key_file, chain_file,
+                        document, certificate, password, context_pin, password_generation, format,
+                        native_certificates, keystore, key_file, chain_file,
                     },
-                    spanish, external, busy, browser_store, java_mode, pkcs8_mode, on_change_java: change_java,
+                    spanish, external, busy, browser_store, java_mode, pkcs8_mode, on_change_keystore: change_keystore,
                     on_report_store_error: report_store_error, on_prepare: prepare, on_discover,
                 }
             }

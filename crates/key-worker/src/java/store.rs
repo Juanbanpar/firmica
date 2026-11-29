@@ -1,4 +1,8 @@
-use super::{protection, JavaCertificate, JavaFormat};
+use super::protection;
+use crate::{
+    keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
+    JavaCertificate, JavaFormat,
+};
 use firmica_certificates::{signature_algorithm, CertificateError, SoftwareKey};
 use firmica_signing::{
     limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES},
@@ -12,8 +16,6 @@ use openssl::{
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashSet;
 
-pub(crate) const MAX_ENTRIES: usize = 64;
-pub(crate) const MAX_ALIAS_BYTES: usize = 1024;
 const MAX_PROTECTED_KEY_BYTES: usize = 64 * 1024;
 const INTEGRITY_BYTES: usize = 20;
 
@@ -196,6 +198,7 @@ impl<'a> Store<'a> {
                             .collect(),
                     },
                     algorithm: entry.algorithm,
+                    needs_password: entry.algorithm.is_some(),
                 })
             })
     }
