@@ -1,8 +1,8 @@
-use super::{tr, BUTTON, FIELD};
-use crate::signing::{
-    keystore::KeyStoreSelection,
-    native::{browser_allows_file, NativeSource},
+use super::{
+    selection::{certificate_details, CertificateSource},
+    tr, BUTTON, FIELD,
 };
+use crate::signing::{keystore::KeyStoreSelection, native::NativeSource};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
@@ -31,12 +31,11 @@ pub(super) fn SigningForm(
     external: bool,
     busy: Signal<bool>,
     browser_store: Option<super::native::BrowserStore>,
-    java_mode: bool,
-    pkcs8_mode: bool,
+    source: CertificateSource,
     on_change_keystore: EventHandler<MouseEvent>,
     on_report_store_error: EventHandler<ReviewOutcome>,
     on_prepare: EventHandler<MouseEvent>,
-    on_discover: EventHandler<Option<NativeSource>>,
+    on_select_source: EventHandler<CertificateSource>,
 ) -> Element {
     let Inputs {
         document,
@@ -50,11 +49,10 @@ pub(super) fn SigningForm(
         key_file,
         mut chain_file,
     } = inputs;
-    let native_source = native_certificates.read().source();
-    let use_pkcs12 = !java_mode
-        && !pkcs8_mode
-        && native_source.is_none()
-        && browser_store.is_none_or(|request| browser_allows_file(request.store));
+    let native_source = source.native();
+    let java_mode = source == CertificateSource::Java;
+    let pkcs8_mode = source == CertificateSource::Pkcs8;
+    let use_pkcs12 = source == CertificateSource::Pkcs12;
     let selected_algorithm = if use_pkcs12 || java_mode {
         keystore
             .read()
@@ -66,9 +64,14 @@ pub(super) fn SigningForm(
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            if !java_mode && !pkcs8_mode && browser_store.is_none_or(|request| !NativeSource::for_browser(request.store).is_empty()) {
+            super::selection::SourcePicker {
+                source, busy: busy(), source_locked: keystore.read().is_some(),
+                store: browser_store.map(|request| request.store), spanish, on_select: on_select_source,
+            }
+            if let Some(source) = native_source {
                 super::native::CertificatePicker {
-                    picker: native_certificates, busy, spanish, browser_store, on_report_store_error, on_discover, source_locked: keystore.read().is_some(),
+                    picker: native_certificates, busy, spanish, browser_store, on_report_store_error,
+                    on_refresh: move |_| on_select_source.call(CertificateSource::Native(source)),
                     on_selection_change: move |_| {
                         password.set(SecretString::default());
                         context_pin.set(None);
@@ -90,12 +93,17 @@ pub(super) fn SigningForm(
     };
     rsx! {
         div { class: "space-y-5",
-            if !external {
+            if !external && source != CertificateSource::Public {
             label { class: "block", {tr(spanish, "Documento (hasta 16 MiB)", "Document (up to 16 MiB)")}
                 FileSelection { id: "sign-document", selected: document, busy, certificate: false, spanish }
             }
             }
             {sources}
+            if source == CertificateSource::Public {
+                Link { to: crate::Route::PublicCertificates {}, class: BUTTON,
+                    {tr(spanish, "Abrir inspector de certificados", "Open certificate inspector")}
+                }
+            }
             if pkcs8_mode {
                 label { class: "block", {tr(spanish, "Clave PKCS#8 cifrada", "Encrypted PKCS#8 key")}
                     FileSelection { id: "sign-pkcs8-key", selected: key_file, busy, certificate: false, spanish }
@@ -160,7 +168,7 @@ pub(super) fn SigningForm(
                     {tr(spanish, "Cancelar la selección", "Cancel selection")}
                 }
             }
-            if !external {
+            if !external && source != CertificateSource::Public {
             if let Some(algorithm) = selected_algorithm {
                 p { {tr(spanish, "Algoritmo de firma", "Signing algorithm")} " · " {super::review::algorithm_name(algorithm)} }
             }
@@ -223,8 +231,10 @@ pub(super) fn SigningForm(
                 }
             }
             }
+            if source != CertificateSource::Public {
             button { id: "sign-prepare", class: BUTTON, disabled: busy() || (!external && document.read().is_none()) || !certificate_ready,
                 onclick: move |event| on_prepare.call(event), {tr(spanish, "Abrir y revisar", "Open and review")}
+            }
             }
         }
     }
@@ -268,7 +278,7 @@ fn KeystoreCredentials(
                         if !busy() {
                             if let Some(loaded) = keystore.write().as_mut() {
                                 loaded.selected = event.value().parse().ok()
-                                    .filter(|index: &usize| loaded.entries.get(*index).is_some_and(|entry| entry.eligible));
+                                    .filter(|index: &usize| loaded.entries.get(*index).is_some());
                             }
                             password.set(SecretString::default());
                             *password_generation.write() += 1;
@@ -276,12 +286,15 @@ fn KeystoreCredentials(
                     },
                     option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
                     for (index, entry) in loaded.entries.iter().enumerate() {
-                        option { key: "{index}", value: "{index}", disabled: !entry.eligible,
+                        option { key: "{index}", value: "{index}",
                             "{entry.alias} · {super::review::hex(entry.candidate.fingerprint())}"
                             if !entry.eligible { " · " {tr(spanish, "No disponible para firmar", "Unavailable for signing")} }
                         }
                     }
                 }
+            }
+            if let Some(entry) = loaded.selected.and_then(|index| loaded.entries.get(index)) {
+                {certificate_details(&entry.candidate, entry.assessment.as_ref(), file_source(java_mode, spanish), Some(&entry.alias), spanish)}
             }
             if loaded.entries.iter().all(|entry| !entry.eligible) {
                 p { role: "status", {tr(spanish, "No hay certificados aptos en este almacén.", "This keystore has no eligible signing certificates.")} }
@@ -308,6 +321,14 @@ fn KeystoreCredentials(
                 {tr(spanish, "Cargar entradas", "Load entries")}
             }
         }
+    }
+}
+
+fn file_source(java_mode: bool, spanish: bool) -> &'static str {
+    if java_mode {
+        tr(spanish, "Almacén Java", "Java keystore")
+    } else {
+        "PKCS#12 / PFX"
     }
 }
 

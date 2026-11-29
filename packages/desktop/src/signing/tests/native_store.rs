@@ -44,7 +44,10 @@ pub(super) fn exercise(
             format.clone(),
         )
         .unwrap();
-        assert_eq!(pending.native_source(), Some(source));
+        assert_eq!(
+            pending.native_source(),
+            Some(source.identity_source(&candidate))
+        );
         assert_eq!(
             pending.review().certificate().fingerprint(),
             candidate.fingerprint()

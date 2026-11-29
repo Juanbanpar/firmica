@@ -2,7 +2,7 @@ use super::*;
 use crate::signing::native::NativeSource;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-const STORE: NativeSource = NativeSource::CurrentUser;
+const STORE: NativeSource = NativeSource::WindowsPersonal;
 
 #[test]
 #[ignore = "creates and removes synthetic keys and certificates in the Windows Current User MY store"]
@@ -14,6 +14,12 @@ fn windows_selection_reviews_and_saves_with_native_keys() {
             (RSA, false) => "cng-rsa",
             (EC, _) => "cng-p256",
         };
+        let candidate = crate::signing::native::discover(STORE)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.identity().certificate_der == der)
+            .unwrap();
+        assert_eq!(STORE.identity_source(&candidate), NativeSource::CurrentUser);
         super::native_store::exercise(STORE, algorithm, profile, &der, || fixture.remove());
     }
 }
