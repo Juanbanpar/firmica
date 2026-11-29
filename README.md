@@ -54,7 +54,7 @@ cargo xtask bundle
 
 The ZIP under `target/dx/firmica/bundle/windows/` includes the x64 application and worker, both OpenSSL 3 DLLs, their license, the project license, generated assets and `handler.ps1`. Extract it to a trusted directory and keep its contents together. Install the Evergreen WebView2 Runtime and the x64 Visual C++ Redistributable separately. Rebuild with patched OpenSSL to update the bundled DLLs. [WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution), [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
 
-Registration is an explicit per-user step using `handler.ps1`, which resolves the adjacent executable from the script's location. Windows dialogs use `rfd`, and file inputs must be regular files without reparse points. Local signing is unavailable on mobile.
+Registration is an explicit per-user step using `handler.ps1`, which resolves the adjacent executable from the script's location. Windows dialogs use `rfd`, and file inputs must be regular files without reparse points.
 
 On macOS 15 or later, install Xcode command-line tools and OpenSSL development libraries, then build natively for Apple Silicon or Intel:
 
@@ -108,6 +108,14 @@ The encoders use baseline B-B building blocks; no conformance assessment, truste
 The worker allows up to two minutes for a PKCS#11 opening or signing call that can include middleware authorization. Startup, request transfer, discovery, PKCS#12 work and checked cleanup retain ten-second deadlines. If cancellation requires terminating a worker, Firmica gives termination and reaping a separate ten seconds. Windows and macOS native signing results expire after two minutes. An OS authorization dialog can outlive the operation and may need to be dismissed. Stopping Firmica or its worker prevents publication of a late result. A token may still finish an operation already submitted to the device.
 
 Choose a new destination: existing files and symlinks are never replaced. Output is published only after signing and provider cleanup succeed. Linux and macOS outputs use mode 0600; Windows outputs inherit the destination directory ACL, so choose a private directory. For a detached signature, retain the exact original document alongside the `.csig` file. Changing the source file after review does not change the bytes signed. Browser requests use the separate browser review flow.
+
+## Android local signing
+
+Open **Sign a document**, select a document up to 16 MiB and choose an identity through Android KeyChain. Android must already have the identity installed and grant Firmica access. Select CAdES (attached or detached), PAdES or enveloped XAdES, then authorize the reviewed document and certificate. Choose the export location through Android's document picker. Keep the original document for detached CAdES.
+
+To keep an identity in Firmica, choose **Import PKCS#12**, select a `.p12` or `.pfx` file up to 8 MiB, enter its password, and select the identity to import. The same password must open the file and the selected key entry. Imported keys are stored in the app's Android Keystore namespace. Firmica does not save the password or original container. Set an Android screen lock to import an identity. Firmica prompts for the device credential after you approve each signature. Use **Choose imported identity** to reuse a saved identity or **Delete imported identity** to remove its key and certificate from Firmica.
+
+Firmica supports RSA keys of at least 2048 bits and ECDSA P-256. It requests no persistent document grants and exports no private key. Android may deny access if the identity is removed, its grant is revoked or the key needs additional authentication. Activity destruction discards pending approval. Export failures may leave an incomplete file if the chosen document provider denies deletion.
 
 ## Invocation
 

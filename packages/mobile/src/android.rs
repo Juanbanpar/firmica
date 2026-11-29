@@ -1,5 +1,9 @@
 //! JNI boundary called only by the Dioxus MainActivity override.
 
+mod request;
+#[cfg(target_os = "android")]
+pub(crate) mod signing;
+
 use firmica_protocol::MAX_URI_BYTES;
 use jni::{
     objects::{JObject, JString},

@@ -1,14 +1,63 @@
 package dev.dioxus.main
 
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.security.KeyChain
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import android.security.keystore.KeyProtection
+import android.text.InputFilter
+import android.text.InputType
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.util.Log
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.interfaces.RSAPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.cert.X509Certificate
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 typealias BuildConfig = org.firmica.client.BuildConfig
 
 class MainActivity : WryActivity() {
+    private var signingSession = 0L
+    private var picker: DocumentRequest? = null
+    private var abandonedExport = -1
+    private var credentialRequest: Pair<Long, Int>? = null
+    private var credentialResult: Pair<Long, Int>? = null
+    private var resumedForSigning = false
+    private var activeDialog: Pair<Long, AlertDialog>? = null
+    private val handler = Handler(Looper.getMainLooper())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        signingSession = attachSigningActivity()
+        abandonedExport = savedInstanceState?.getInt(EXPORT_REQUEST, -1) ?: -1
+        if (abandonedExport >= 0) nextPickerCode.accumulateAndGet(abandonedExport + 1, ::maxOf)
+
         // Do not replay a launch intent when Android recreates the activity.
         if (savedInstanceState == null) deliver(intent)
     }
@@ -18,6 +67,618 @@ class MainActivity : WryActivity() {
         setIntent(intent)
         deliver(intent)
     }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        resumedForSigning = true
+        deliverCredentialResult()
+    }
+
+    override fun onPause() {
+        resumedForSigning = false
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(EXPORT_REQUEST, picker?.takeIf { it.output != null }?.code ?: abandonedExport)
+    }
+
+    override fun onDestroy() {
+        detachSigningActivity(signingSession)
+        picker = null
+        credentialRequest = null
+        credentialResult = null
+        activeDialog?.second?.dismiss()
+        super.onDestroy()
+    }
+
+    @Suppress("unused")
+    private fun openSigningDocument(request: Long) {
+        openDocumentPicker(request, Intent.ACTION_OPEN_DOCUMENT, "*/*", null, null)
+    }
+
+    @Suppress("unused")
+    private fun exportSigningDocument(request: Long, filename: String, mime: String, bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > MAX_EXPORT_BYTES) {
+            reportSigningResult(request, FAILED, null, null, null)
+            return
+        }
+        openDocumentPicker(request, Intent.ACTION_CREATE_DOCUMENT, mime, filename, bytes)
+    }
+
+    private fun openDocumentPicker(
+        request: Long,
+        action: String,
+        mime: String,
+        filename: String?,
+        output: ByteArray?,
+        importSpanish: Boolean? = null,
+    ) = runOnUiThread {
+        if (!signingRequestActive(request)) return@runOnUiThread
+        if (picker != null) {
+            reportSigningResult(request, FAILED, null, null, null)
+            return@runOnUiThread
+        }
+        val intent = Intent(action).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
+        if (filename != null) intent.putExtra(Intent.EXTRA_TITLE, filename)
+        val code = nextPickerCode.getAndIncrement()
+        picker = DocumentRequest(request, code, output, importSpanish)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, code)
+        } catch (_: RuntimeException) {
+            picker = null
+            reportSigningResult(request, FAILED, null, null, null)
+        }
+    }
+
+    @Deprecated("WryActivity uses the platform Activity result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == abandonedExport) {
+            abandonedExport = -1
+            if (resultCode == Activity.RESULT_OK) {
+                writableDocument(data)?.let { uri -> Thread { deleteExport(uri) }.start() }
+            }
+            return
+        }
+        credentialRequest?.takeIf { it.second == requestCode }?.let { (request, _) ->
+            credentialRequest = null
+            credentialResult = request to if (resultCode == Activity.RESULT_OK) AUTHORIZED else CANCELLED
+            deliverCredentialResult()
+            return
+        }
+        val selected = picker?.takeIf { it.code == requestCode } ?: return
+        picker = null
+        if (resultCode != Activity.RESULT_OK) {
+            reportSigningResult(selected.request, CANCELLED, null, null, null)
+            return
+        }
+        val uri = if (selected.output == null) {
+            data?.data?.takeIf { it.scheme == "content" }
+        } else {
+            writableDocument(data)
+        }
+        if (uri == null) {
+            reportSigningResult(selected.request, FAILED, null, null, null)
+            return
+        }
+        if (selected.importSpanish != null) {
+            askImportPassword(selected.request, uri, selected.importSpanish)
+            return
+        }
+        Thread {
+            if (selected.output == null) {
+                try {
+                    check(signingRequestActive(selected.request))
+                    val bytes = readSigningDocument(selected.request, uri)
+                    reportSigningResult(selected.request, DOCUMENT, documentName(uri), bytes, null)
+                } catch (_: DocumentTooLarge) {
+                    reportSigningResult(selected.request, TOO_LARGE, null, null, null)
+                } catch (_: Exception) {
+                    reportSigningResult(selected.request, FAILED, null, null, null)
+                }
+            } else {
+                writeSigningDocument(selected.request, uri, selected.output)
+            }
+        }.start()
+    }
+
+    private fun deliverCredentialResult() {
+        if (!resumedForSigning || credentialResult == null) return
+        // Wait for the Wry view to resume before waking the pending Dioxus task.
+        window.decorView.postOnAnimation {
+            if (!resumedForSigning || isDestroyed) return@postOnAnimation
+            val (request, result) = credentialResult ?: return@postOnAnimation
+            credentialResult = null
+            reportSigningResult(request, result, null, null, null)
+        }
+    }
+
+    private fun readSigningDocument(request: Long, uri: Uri, limit: Int = MAX_DOCUMENT_BYTES): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("Document unavailable")
+        return input.use {
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                check(signingRequestActive(request))
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count == 0) error("Document stream made no progress")
+                if (count > limit - bytes.size()) throw DocumentTooLarge()
+                bytes.write(buffer, 0, count)
+            }
+            bytes.toByteArray()
+        }
+    }
+
+    private fun documentName(uri: Uri): String {
+        val column = OpenableColumns.DISPLAY_NAME
+        return contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(cursor.getColumnIndexOrThrow(column)) else null
+        }?.filterNot(Char::isISOControl)?.trim()?.take(512)?.takeIf(String::isNotEmpty) ?: "Document"
+    }
+
+    private fun writeSigningDocument(request: Long, uri: Uri, bytes: ByteArray) {
+        try {
+            check(signingRequestActive(request))
+            val stream = contentResolver.openOutputStream(uri, "w") ?: error("Export unavailable")
+            stream.use { output ->
+                for (offset in bytes.indices step 64 * 1024) {
+                    check(signingRequestActive(request))
+                    output.write(bytes, offset, minOf(64 * 1024, bytes.size - offset))
+                }
+            }
+            if (reportSigningResult(request, EXPORTED, null, null, null)) return
+        } catch (_: Exception) {
+            // Attempt to remove an incomplete file created by the document picker.
+        }
+        deleteExport(uri)
+        reportSigningResult(request, FAILED, null, null, null)
+    }
+
+    private fun writableDocument(data: Intent?): Uri? {
+        if (data == null || data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) return null
+        val uri = data.data?.takeIf { it.scheme == "content" } ?: return null
+        return try {
+            uri.takeIf { DocumentsContract.isDocumentUri(this, it) }
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun deleteExport(uri: Uri) {
+        try {
+            DocumentsContract.deleteDocument(contentResolver, uri)
+        } catch (_: Exception) {
+            // Providers can reject deletion. The export is reported as failed.
+        }
+    }
+
+    @Suppress("unused")
+    private fun chooseSigningAlias(request: Long) = runOnUiThread {
+        if (!signingRequestActive(request)) return@runOnUiThread
+        try {
+            val callback = android.security.KeyChainAliasCallback { alias ->
+                if (alias == null) {
+                    reportSigningResult(request, CANCELLED, null, null, null)
+                } else {
+                    Thread {
+                        try {
+                            check(signingRequestActive(request))
+                            val chain = KeyChain.getCertificateChain(applicationContext, alias)
+                                ?: error("Certificate unavailable")
+                            check(chain.size in 1..32)
+                            reportIdentity(request, SigningEntry(alias, chain, ""), managed = false)
+                        } catch (_: Exception) {
+                            reportSigningResult(request, FAILED, null, null, null)
+                        }
+                    }.start()
+                }
+            }
+            KeyChain.choosePrivateKeyAlias(this, callback, arrayOf("RSA", "EC"), null, null as Uri?, null)
+        } catch (_: RuntimeException) {
+            reportSigningResult(request, FAILED, null, null, null)
+        }
+    }
+
+    @Suppress("unused")
+    private fun importSigningIdentity(request: Long, spanish: Boolean) {
+        openDocumentPicker(request, Intent.ACTION_OPEN_DOCUMENT, "*/*", null, null, spanish)
+    }
+
+    private fun askImportPassword(request: Long, uri: Uri, spanish: Boolean) {
+        if (!signingRequestActive(request)) return
+        try {
+            check(getSystemService(KeyguardManager::class.java).isDeviceSecure)
+        } catch (_: Exception) {
+            reportSigningResult(request, SCREEN_LOCK_REQUIRED, null, null, null)
+            return
+        }
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            isSaveEnabled = false
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            filters = arrayOf(InputFilter.LengthFilter(4096))
+            hint = text(spanish, "Contraseña del archivo", "File password")
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(text(spanish, "Importar PKCS#12", "Import PKCS#12"))
+            .setView(field)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> cancelNative(request) }
+            .setPositiveButton(text(spanish, "Abrir", "Open")) { _, _ ->
+                if (signingRequestActive(request)) {
+                    val password = CharArray(field.text.length)
+                    field.text.getChars(0, password.size, password, 0)
+                    field.text.clear()
+                    readImport(request, uri, password, spanish)
+                }
+            }.create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        showRequestDialog(request, dialog) { field.text.clear() }
+    }
+
+    private fun readImport(request: Long, uri: Uri, password: CharArray, spanish: Boolean) {
+        Thread {
+            val opened = withImportWorker(request, password) {
+                val bytes = readSigningDocument(request, uri, MAX_IMPORT_BYTES)
+                val store = try {
+                    Pkcs12Import.open(bytes, password)
+                } finally {
+                    bytes.fill(0)
+                }
+                val entries = signingEntries(store, managed = false)
+                check(entries.isNotEmpty())
+                store to entries
+            } ?: return@Thread
+
+            val (store, entries) = opened
+            runOnUiThread {
+                if (!signingRequestActive(request) || isFinishing || isDestroyed) {
+                    password.fill('\u0000')
+                    return@runOnUiThread
+                }
+                try {
+                    chooseEntry(request, entries, text(spanish, "Identidad para importar", "Identity to import"),
+                        onDismiss = { password.fill('\u0000') }) { choice ->
+                        saveImport(request, store, choice, password.copyOf())
+                    }
+                } catch (_: RuntimeException) {
+                    password.fill('\u0000')
+                    reportSigningResult(request, IMPORT_FAILED, null, null, null)
+                }
+            }
+        }.start()
+    }
+
+    private fun <T> withImportWorker(request: Long, password: CharArray, operation: () -> T): T? {
+        if (!importWorker.compareAndSet(false, true)) {
+            password.fill('\u0000')
+            reportSigningResult(request, FAILED, null, null, null)
+            return null
+        }
+        return try {
+            check(signingRequestActive(request))
+            operation()
+        } catch (_: DocumentTooLarge) {
+            password.fill('\u0000')
+            reportSigningResult(request, TOO_LARGE, null, null, null)
+            null
+        } catch (_: Exception) {
+            password.fill('\u0000')
+            reportSigningResult(request, IMPORT_FAILED, null, null, null)
+            null
+        } finally {
+            importWorker.set(false)
+        }
+    }
+
+    private fun saveImport(request: Long, store: KeyStore, choice: SigningEntry, password: CharArray) {
+        Thread {
+            withImportWorker(request, password) {
+                val chain = choice.chain
+                val algorithm = signingAlgorithm(chain[0]) ?: error("Unsupported key")
+                val entry = try {
+                    Pkcs12Import.verifiedEntry(store, choice.alias, password, chain, algorithm)
+                } finally {
+                    password.fill('\u0000')
+                }
+                synchronized(managedLock) {
+                    val destination = managedStore()
+                    check(destination.aliases().asSequence().count { it.startsWith(MANAGED_PREFIX) } < MAX_MANAGED_IDENTITIES)
+                    val alias = MANAGED_PREFIX + UUID.randomUUID().toString()
+                    check(!destination.containsAlias(alias))
+                    check(signingRequestActive(request))
+                    var reported = false
+                    try {
+                        ManagedSigningKeys.install(destination, alias, entry, algorithm)
+                        val installed = readEntry(destination, alias) ?: error("Identity unavailable after import")
+                        check(installed.chain[0].encoded.contentEquals(chain[0].encoded))
+                        reported = reportIdentity(request, installed, managed = true, imported = true)
+                    } finally {
+                        if (!reported && destination.containsAlias(alias)) destination.deleteEntry(alias)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    @Suppress("unused")
+    private fun chooseManagedIdentity(request: Long, delete: Boolean, spanish: Boolean) {
+        Thread {
+            try {
+                check(signingRequestActive(request))
+                val entries = synchronized(managedLock) { signingEntries(managedStore(), managed = true) }
+                if (entries.isEmpty()) {
+                    reportSigningResult(request, NO_MANAGED_IDENTITIES, null, null, null)
+                    return@Thread
+                }
+                runOnUiThread {
+                    if (!signingRequestActive(request)) return@runOnUiThread
+                    chooseEntry(request, entries, text(spanish, "Identidades importadas", "Imported identities")) { choice ->
+                        if (delete) {
+                            confirmDeletion(request, choice, spanish)
+                        } else {
+                            reportIdentity(request, choice, managed = true)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                reportSigningResult(request, FAILED, null, null, null)
+            }
+        }.start()
+    }
+
+    private fun confirmDeletion(request: Long, choice: SigningEntry, spanish: Boolean) {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(text(spanish, "¿Eliminar la identidad?", "Delete this identity?"))
+            .setMessage(choice.label)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> cancelNative(request) }
+            .setPositiveButton(text(spanish, "Eliminar", "Delete")) { _, _ ->
+                Thread {
+                    try {
+                        synchronized(managedLock) {
+                            val store = managedStore()
+                            check(signingRequestActive(request))
+                            ManagedSigningKeys.delete(store, choice.alias, choice.chain[0].encoded)
+                        }
+                        reportSigningResult(request, DELETED, null, null, null)
+                    } catch (_: Exception) {
+                        reportSigningResult(request, FAILED, null, null, null)
+                    }
+                }.start()
+            }.create()
+        showRequestDialog(request, dialog)
+    }
+
+    @Suppress("unused", "DEPRECATION")
+    private fun authorizeManagedSigning(request: Long, spanish: Boolean) = runOnUiThread {
+        if (!signingRequestActive(request)) return@runOnUiThread
+        try {
+            val keyguard = getSystemService(KeyguardManager::class.java)
+            val intent = keyguard.createConfirmDeviceCredentialIntent(
+                "Firmica",
+                text(spanish, "Autorizar el uso de la identidad importada", "Authorize the imported signing identity"),
+            )
+            if (intent == null) {
+                reportSigningResult(request, SCREEN_LOCK_REQUIRED, null, null, null)
+                return@runOnUiThread
+            }
+            check(credentialRequest == null)
+            val code = nextPickerCode.getAndIncrement()
+            credentialRequest = request to code
+            try {
+                startActivityForResult(intent, code)
+            } catch (error: RuntimeException) {
+                credentialRequest = null
+                throw error
+            }
+        } catch (_: Exception) {
+            reportSigningResult(request, FAILED, null, null, null)
+        }
+    }
+
+    private fun signingEntries(store: KeyStore, managed: Boolean): List<SigningEntry> {
+        val aliases = store.aliases().asSequence()
+            .filter { !managed || it.startsWith(MANAGED_PREFIX) }
+            .take(MAX_MANAGED_IDENTITIES + 1).toList()
+        check(aliases.size <= MAX_MANAGED_IDENTITIES)
+        return aliases.mapNotNull { readEntry(store, it) }.sortedBy { it.label }
+    }
+
+    private fun readEntry(store: KeyStore, alias: String): SigningEntry? {
+        if (!store.isKeyEntry(alias)) return null
+        val chain = store.getCertificateChain(alias) ?: return null
+        if (chain.size !in 1..32 || chain.any { it !is X509Certificate || it.encoded.size !in 1..65536 }) return null
+        val certificates = Array(chain.size) { chain[it] as X509Certificate }
+        val leaf = certificates[0]
+        signingAlgorithm(leaf) ?: return null
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+            .joinToString("") { "%02X".format(it) }
+        val label = leaf.subjectX500Principal.name.filterNot(Char::isISOControl).take(200)
+        val displayAlias = if (alias.startsWith(MANAGED_PREFIX)) alias.takeLast(12) else alias
+        val entryLabel = displayAlias.filterNot(Char::isISOControl).take(100)
+        return SigningEntry(alias, certificates, "$label\n$entryLabel · $fingerprint")
+    }
+
+    private fun reportIdentity(request: Long, entry: SigningEntry, managed: Boolean, imported: Boolean = false): Boolean {
+        val outcome = when (signingAlgorithm(entry.chain[0])) {
+            RSA_SIGNATURE -> if (imported) IMPORTED_RSA else if (managed) MANAGED_RSA else IDENTITY_RSA
+            EC_SIGNATURE -> if (imported) IMPORTED_EC else if (managed) MANAGED_EC else IDENTITY_EC
+            else -> return reportSigningResult(request, FAILED, null, null, null)
+        }
+        check(entry.chain.size in 1..32)
+        val chain = entry.chain.map { it.encoded.also { encoded -> check(encoded.size in 1..65536) } }.toTypedArray()
+        return reportSigningResult(request, outcome, entry.alias, null, chain)
+    }
+
+    private fun chooseEntry(
+        request: Long,
+        entries: List<SigningEntry>,
+        title: String,
+        onDismiss: () -> Unit = {},
+        onSelect: (SigningEntry) -> Unit,
+    ) {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(entries.map { it.label }.toTypedArray()) { _, index ->
+                if (signingRequestActive(request)) onSelect(entries[index])
+            }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> cancelNative(request) }
+            .create()
+        showRequestDialog(request, dialog, onDismiss)
+    }
+
+    private fun showRequestDialog(request: Long, dialog: AlertDialog, onDismiss: () -> Unit = {}) {
+        if (!signingRequestActive(request) || isFinishing || isDestroyed) {
+            onDismiss()
+            return
+        }
+        activeDialog?.second?.dismiss()
+        activeDialog = request to dialog
+        val expire = object : Runnable {
+            override fun run() {
+                if (signingRequestActive(request)) handler.postDelayed(this, 500)
+                else dialog.dismiss()
+            }
+        }
+        dialog.setOnCancelListener { cancelNative(request) }
+        dialog.setOnDismissListener {
+            handler.removeCallbacks(expire)
+            if (activeDialog?.second === dialog) activeDialog = null
+            onDismiss()
+        }
+        try {
+            dialog.show()
+            handler.postDelayed(expire, 500)
+        } catch (_: RuntimeException) {
+            if (activeDialog?.second === dialog) activeDialog = null
+            onDismiss()
+            reportSigningResult(request, FAILED, null, null, null)
+        }
+    }
+
+    private fun cancelNative(request: Long) {
+        reportSigningResult(request, CANCELLED, null, null, null)
+    }
+
+    private fun managedStore(): KeyStore = ManagedSigningKeys.open()
+
+    private fun text(spanish: Boolean, es: String, en: String): String = if (spanish) es else en
+
+    private fun signingAlgorithm(certificate: X509Certificate): String? = when (val key = certificate.publicKey) {
+        is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() >= 2048 }
+        is ECPublicKey -> EC_SIGNATURE.takeIf { isP256(key.params) }
+        else -> null
+    }
+
+    private data class SigningEntry(val alias: String, val chain: Array<X509Certificate>, val label: String)
+
+    private fun isP256(parameters: ECParameterSpec): Boolean {
+        val standard = AlgorithmParameters.getInstance("EC")
+        standard.init(ECGenParameterSpec("secp256r1"))
+        val expected = standard.getParameterSpec(ECParameterSpec::class.java)
+        return parameters.curve == expected.curve &&
+            parameters.generator == expected.generator &&
+            parameters.order == expected.order &&
+            parameters.cofactor == expected.cofactor
+    }
+
+    @Suppress("unused")
+    private fun signWithAndroidKey(
+        request: Long,
+        managed: Boolean,
+        alias: String,
+        algorithm: String,
+        expectedLeaf: ByteArray,
+        message: ByteArray,
+    ): ByteArray? = try {
+        if (managed) {
+            check(alias.startsWith(MANAGED_PREFIX))
+            synchronized(managedLock) { signWithIdentity(request, managedStore(), alias, algorithm, expectedLeaf, message) }
+        } else {
+            signWithIdentity(request, null, alias, algorithm, expectedLeaf, message)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun signWithIdentity(
+        request: Long,
+        store: KeyStore?,
+        alias: String,
+        algorithm: String,
+        expectedLeaf: ByteArray,
+        message: ByteArray,
+    ): ByteArray {
+        check(signingRequestActive(request))
+        fun leafCertificate(): X509Certificate = if (store == null) {
+            KeyChain.getCertificateChain(applicationContext, alias)?.firstOrNull() ?: error("Certificate unavailable")
+        } else {
+            store.getCertificate(alias) as? X509Certificate ?: error("Certificate unavailable")
+        }
+        val leaf = leafCertificate()
+        check(leaf.encoded.contentEquals(expectedLeaf) && signingAlgorithm(leaf) == algorithm)
+        val key = if (store == null) KeyChain.getPrivateKey(applicationContext, alias) else store.getKey(alias, null) as? PrivateKey
+        checkNotNull(key)
+        val signing = Signature.getInstance(algorithm)
+        signing.initSign(key)
+        signing.update(message)
+        check(signingRequestActive(request))
+        val signature = signing.sign()
+        check(signingRequestActive(request))
+
+        // A changed or revoked grant, or a mismatched provider key, yields no signature.
+        check(leafCertificate().encoded.contentEquals(expectedLeaf))
+        check(Pkcs12Import.verifies(algorithm, leaf, message, signature))
+        return signature
+    }
+
+    private data class DocumentRequest(val request: Long, val code: Int, val output: ByteArray?, val importSpanish: Boolean?)
+    private class DocumentTooLarge : Exception()
+
+    private companion object {
+        val nextPickerCode = AtomicInteger(33937)
+        const val EXPORT_REQUEST = "firmica.export_request"
+        const val MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+        const val MANAGED_PREFIX = "firmica.pkcs12."
+        const val MAX_MANAGED_IDENTITIES = 64
+        const val MAX_IMPORT_BYTES = 8 * 1024 * 1024
+        const val RSA_SIGNATURE = "SHA256withRSA"
+        const val EC_SIGNATURE = "SHA256withECDSA"
+        val managedLock = Any()
+        val importWorker = AtomicBoolean()
+        const val MAX_EXPORT_BYTES = 32 * 1024 * 1024
+        const val FAILED = 0
+        const val CANCELLED = 1
+        const val TOO_LARGE = 2
+        const val DOCUMENT = 3
+        const val EXPORTED = 4
+        const val IDENTITY_RSA = 5
+        const val IDENTITY_EC = 6
+        const val MANAGED_RSA = 7
+        const val MANAGED_EC = 8
+        const val IMPORTED_RSA = 9
+        const val IMPORTED_EC = 10
+        const val DELETED = 11
+        const val AUTHORIZED = 12
+        const val IMPORT_FAILED = 13
+        const val NO_MANAGED_IDENTITIES = 14
+        const val SCREEN_LOCK_REQUIRED = 15
+    }
+
+    private external fun attachSigningActivity(): Long
+    private external fun detachSigningActivity(session: Long)
+    private external fun signingRequestActive(request: Long): Boolean
+    private external fun reportSigningResult(
+        request: Long,
+        outcome: Int,
+        label: String?,
+        bytes: ByteArray?,
+        certificates: Array<ByteArray>?,
+    ): Boolean
 
     private fun deliver(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
@@ -30,4 +691,75 @@ class MainActivity : WryActivity() {
     }
 
     private external fun receiveInvocation(uri: String): Boolean
+}
+
+internal object Pkcs12Import {
+    fun open(bytes: ByteArray, password: CharArray): KeyStore {
+        // AOSP's PKCS#12 implementations consult these limits when deriving keys.
+        // File size and the single background import operation also bound work on vendor providers.
+        System.setProperty("com.android.org.bouncycastle.pkcs12.max_it_count", "1000000")
+        System.setProperty("com.android.internal.org.bouncycastle.pkcs12.max_it_count", "1000000")
+        return KeyStore.getInstance("PKCS12").apply {
+            ByteArrayInputStream(bytes).use { load(it, password) }
+        }
+    }
+
+    fun verifiedEntry(
+        store: KeyStore,
+        alias: String,
+        password: CharArray,
+        chain: Array<X509Certificate>,
+        algorithm: String,
+    ): KeyStore.PrivateKeyEntry {
+        val key = store.getKey(alias, password) as? PrivateKey ?: error("Invalid key")
+        // Verify possession against the selected leaf before installing the key.
+        val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val proof = Signature.getInstance(algorithm).run {
+            initSign(key)
+            update(challenge)
+            sign()
+        }
+        check(verifies(algorithm, chain[0], challenge, proof))
+        return KeyStore.PrivateKeyEntry(key, chain)
+    }
+
+    fun verifies(algorithm: String, leaf: X509Certificate, message: ByteArray, signature: ByteArray): Boolean =
+        Signature.getInstance(algorithm).run {
+            initVerify(leaf.publicKey)
+            update(message)
+            verify(signature)
+        }
+}
+
+internal object ManagedSigningKeys {
+    private const val AUTH_SECONDS = 60
+
+    fun open(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    fun install(store: KeyStore, alias: String, entry: KeyStore.PrivateKeyEntry, algorithm: String) {
+        check(!store.containsAlias(alias))
+        val protection = KeyProtection.Builder(KeyProperties.PURPOSE_SIGN)
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setUserAuthenticationRequired(true)
+        if (Build.VERSION.SDK_INT >= 30) {
+            protection.setUserAuthenticationParameters(AUTH_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL)
+        } else {
+            @Suppress("DEPRECATION")
+            protection.setUserAuthenticationValidityDurationSeconds(AUTH_SECONDS)
+        }
+        if (algorithm == "SHA256withRSA") {
+            protection.setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+        }
+        store.setEntry(alias, entry, protection.build())
+        val key = store.getKey(alias, null) as? PrivateKey ?: error("Key unavailable after import")
+        val info = KeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java)
+        check(info.isUserAuthenticationRequired)
+    }
+
+    fun delete(store: KeyStore, alias: String, expectedLeaf: ByteArray) {
+        val current = store.getCertificate(alias) ?: error("Identity unavailable")
+        check(current.encoded.contentEquals(expectedLeaf))
+        store.deleteEntry(alias)
+        check(!store.containsAlias(alias))
+    }
 }

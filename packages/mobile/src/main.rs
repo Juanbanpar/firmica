@@ -1,6 +1,8 @@
 use dioxus::prelude::*;
 
 use ui::Navbar;
+#[cfg(target_os = "android")]
+use views::signing::SignDocument;
 use views::{Diagnostics, Home};
 
 mod views;
@@ -15,6 +17,9 @@ enum Route {
     #[layout(MobileNavbar)]
     #[route("/")]
     Home {},
+    #[cfg(target_os = "android")]
+    #[route("/sign")]
+    SignDocument {},
     #[route("/diagnostics")]
     Diagnostics {},
 }
@@ -71,6 +76,9 @@ fn MobileNavbar() -> Element {
                 to: Route::Home {},
                 "Home"
             }
+            if cfg!(target_os = "android") {
+                {signing_link()}
+            }
             Link {
                 to: Route::Diagnostics {},
                 "Diagnostics"
@@ -79,6 +87,16 @@ fn MobileNavbar() -> Element {
 
         Outlet::<Route> {}
     }
+}
+
+#[cfg(target_os = "android")]
+fn signing_link() -> Element {
+    rsx! { Link { to: Route::SignDocument {}, "Sign a document" } }
+}
+
+#[cfg(not(target_os = "android"))]
+fn signing_link() -> Element {
+    VNode::empty()
 }
 
 #[cfg(test)]
