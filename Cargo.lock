@@ -4095,7 +4095,9 @@ dependencies = [
  "dioxus",
  "firmica-core",
  "firmica-protocol",
+ "firmica-signing",
  "jni 0.21.1",
+ "tokio",
  "ui",
 ]
 
