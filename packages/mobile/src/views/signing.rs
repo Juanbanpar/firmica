@@ -138,16 +138,15 @@ pub(crate) fn SignDocument() -> Element {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signing = cancelled.clone();
         let mounted = mounted.clone();
-        let task = spawn(async move {
+        // Android can deliver the credential result while the WebView is resuming.
+        let worker = tokio::spawn(async move {
             if let Err(error) = key.authorize(es).await {
-                status.set(error.into());
-                operation.set(None);
-                return;
+                return error.into();
             }
             key.begin_signing(signing.clone());
             let signed = tokio::task::spawn_blocking(move || pending.approve().sign(&mut key));
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), signed).await;
-            let next = match outcome {
+            match outcome {
                 Ok(Ok(Ok(bytes)))
                     if !signing.load(Ordering::Acquire)
                         && mounted.load(Ordering::Acquire)
@@ -155,9 +154,9 @@ pub(crate) fn SignDocument() -> Element {
                 {
                     let filename = format!("signed.{}", format.extension());
                     let mime = match format {
-                        Format::Cades(_) => "application/pkcs7-mime",
                         Format::Pades(_) => "application/pdf",
-                        Format::Xades(_) => "application/xml",
+                        // Android can append its preferred extension for a known MIME type.
+                        Format::Cades(_) | Format::Xades(_) => "application/octet-stream",
                     };
                     match activity
                         .request(Action::Export {
@@ -177,8 +176,12 @@ pub(crate) fn SignDocument() -> Element {
                     Status::Cancelled
                 }
                 _ => Status::Failed,
-            };
-            status.set(next);
+            }
+        });
+        let abort = AbortWhenDropped(worker.abort_handle());
+        let task = spawn(async move {
+            let _abort = abort;
+            status.set(worker.await.unwrap_or(Status::Failed));
             operation.set(None);
         });
         operation.set(Some((task, cancelled)));
@@ -277,6 +280,14 @@ pub(crate) fn SignDocument() -> Element {
             }
             p { role: "status", {status().text(es)} }
         }
+    }
+}
+
+struct AbortWhenDropped(tokio::task::AbortHandle);
+
+impl Drop for AbortWhenDropped {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

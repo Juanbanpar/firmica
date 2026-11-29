@@ -47,6 +47,8 @@ class MainActivity : WryActivity() {
     private var picker: DocumentRequest? = null
     private var abandonedExport = -1
     private var credentialRequest: Pair<Long, Int>? = null
+    private var credentialResult: Pair<Long, Int>? = null
+    private var resumedForSigning = false
     private var activeDialog: Pair<Long, AlertDialog>? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -66,6 +68,17 @@ class MainActivity : WryActivity() {
         deliver(intent)
     }
 
+    override fun onPostResume() {
+        super.onPostResume()
+        resumedForSigning = true
+        deliverCredentialResult()
+    }
+
+    override fun onPause() {
+        resumedForSigning = false
+        super.onPause()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(EXPORT_REQUEST, picker?.takeIf { it.output != null }?.code ?: abandonedExport)
@@ -75,6 +88,7 @@ class MainActivity : WryActivity() {
         detachSigningActivity(signingSession)
         picker = null
         credentialRequest = null
+        credentialResult = null
         activeDialog?.second?.dismiss()
         super.onDestroy()
     }
@@ -131,7 +145,8 @@ class MainActivity : WryActivity() {
         }
         credentialRequest?.takeIf { it.second == requestCode }?.let { (request, _) ->
             credentialRequest = null
-            reportSigningResult(request, if (resultCode == Activity.RESULT_OK) AUTHORIZED else CANCELLED, null, null, null)
+            credentialResult = request to if (resultCode == Activity.RESULT_OK) AUTHORIZED else CANCELLED
+            deliverCredentialResult()
             return
         }
         val selected = picker?.takeIf { it.code == requestCode } ?: return
@@ -168,6 +183,17 @@ class MainActivity : WryActivity() {
                 writeSigningDocument(selected.request, uri, selected.output)
             }
         }.start()
+    }
+
+    private fun deliverCredentialResult() {
+        if (!resumedForSigning || credentialResult == null) return
+        // Wait for the Wry view to resume before waking the pending Dioxus task.
+        window.decorView.postOnAnimation {
+            if (!resumedForSigning || isDestroyed) return@postOnAnimation
+            val (request, result) = credentialResult ?: return@postOnAnimation
+            credentialResult = null
+            reportSigningResult(request, result, null, null, null)
+        }
     }
 
     private fun readSigningDocument(request: Long, uri: Uri, limit: Int = MAX_DOCUMENT_BYTES): ByteArray {
