@@ -4091,6 +4091,7 @@ dependencies = [
 name = "mobile"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cesu8",
  "core-foundation",
  "dioxus",
@@ -4101,10 +4102,12 @@ dependencies = [
  "secrecy",
  "security-framework",
  "security-framework-sys",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "ui",
  "x509-cert 0.2.5",
+ "zeroize",
 ]
 
 [[package]]

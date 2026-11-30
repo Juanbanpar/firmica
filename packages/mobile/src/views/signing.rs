@@ -1,10 +1,8 @@
+use super::signing_review::{algorithm_name, hex, tr, BUTTON};
 use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
-use firmica_signing::{
-    format::{ContentMode, Format, PdfOptions, XmlMode},
-    SignatureAlgorithm,
-};
+use firmica_signing::format::{ContentMode, Format, PdfOptions, XmlMode};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -13,8 +11,6 @@ use std::{
         Arc,
     },
 };
-
-const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
 
 #[component]
 pub(crate) fn SignDocument() -> Element {
@@ -320,37 +316,12 @@ impl Drop for AbortWhenDropped {
     }
 }
 
-fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {
-    if es {
-        spanish
-    } else {
-        english
-    }
-}
-
 fn source_name(key: &AndroidKey, es: bool) -> &'static str {
     if key.managed() {
         tr(es, "PKCS#12 importado", "Imported PKCS#12")
     } else {
         "Android KeyChain"
     }
-}
-
-fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
-    match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
-        SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut value, byte| {
-            let _ = write!(value, "{byte:02X}");
-            value
-        })
 }
 
 #[derive(Clone, Copy)]

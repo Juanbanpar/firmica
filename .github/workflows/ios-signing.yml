@@ -1,0 +1,110 @@
+name: iOS signing
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ios-signing.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'packages/mobile/**'
+      - 'packages/ui/**'
+      - 'tools/xtask/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ios-simulator:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-ios-sim
+      - name: Install Dioxus CLI and signature verifiers
+        run: |
+          cargo +stable xtask install-dx
+          brew install poppler libxmlsec1
+      - name: Discover and boot iOS Simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/firmica-ios"
+          cd "$RUNNER_TEMP/firmica-ios"
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          with Path("runtimes.json").open("w") as out:
+              subprocess.run(["xcrun", "simctl", "list", "runtimes", "--json"],
+                             timeout=180, stdout=out, check=True)
+          runtimes = json.loads(Path("runtimes.json").read_text())["runtimes"]
+          runtime = next(r["identifier"] for r in reversed(runtimes)
+                         if r["isAvailable"] and r["name"].startswith("iOS "))
+          device = subprocess.check_output(
+              ["xcrun", "simctl", "create", "Firmica signing",
+               "com.apple.CoreSimulator.SimDeviceType.iPhone-16", runtime],
+              timeout=60, text=True).strip()
+          Path("device").write_text(device)
+          subprocess.run(["xcrun", "simctl", "boot", device], timeout=120, check=True)
+          PY
+      - name: Build and lint the iOS app and tests
+        run: |
+          dx build --locked --package mobile --platform ios --target aarch64-apple-ios-sim
+          cargo +stable clippy --locked -p mobile --target aarch64-apple-ios-sim --all-targets -- -D warnings
+      - name: Launch Firmica and run native signing tests
+        run: |
+          evidence="$RUNNER_TEMP/firmica-ios"
+          device="$(cat "$evidence/device")"
+          app="$(find target/dx/mobile/debug/ios -maxdepth 1 -name '*.app' -print -quit)"
+          test -d "$app"
+          /usr/libexec/PlistBuddy -c 'Print NSFaceIDUsageDescription' "$app/Info.plist"
+          bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$app"
+          xcrun simctl launch "$device" "$bundle"
+          cargo +stable test --locked -p mobile --lib --target aarch64-apple-ios-sim --no-run \
+            --message-format=json > "$evidence/build.jsonl"
+          executable="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "mobile" and .profile.test and .executable != null) | .executable' "$evidence/build.jsonl")"
+          test -x "$executable"
+          xcrun simctl spawn "$device" "$executable" --nocapture 2>&1 | tee "$evidence/unit-tests.log"
+          export SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT="$evidence/output"
+          xcrun simctl spawn "$device" "$executable" ios::documents::tests::ios_simulator_signing_and_export_staging \
+            --ignored --exact --nocapture 2>&1 | tee "$evidence/signing.log"
+      - name: Verify exported CAdES, PAdES and XAdES
+        run: |
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          output="$RUNNER_TEMP/firmica-ios/output"
+          fixtures="packages/mobile/tests/fixtures"
+          for algorithm in rsa p256; do
+            folder="$output/$algorithm"
+            openssl pkcs12 -legacy -in "$fixtures/ios-$algorithm.p12" -passin pass:firmica-test \
+              -nokeys -clcerts -out "$folder/cert.pem"
+            openssl cms -verify -binary -inform DER -in "$folder/attached.csig" \
+              -nointern -certfile "$folder/cert.pem" -noverify -out "$folder/verified.txt"
+            cmp "$output/document.txt" "$folder/verified.txt"
+            openssl cms -verify -binary -inform DER -in "$folder/detached.csig" -content "$output/document.txt" \
+              -nointern -certfile "$folder/cert.pem" -noverify -out /dev/null
+            pdfsig -nocert "$folder/pdf.pdf" | tee "$folder/pdfsig.txt"
+            grep -F 'Signature is Valid' "$folder/pdfsig.txt"
+            xmlsec1 --verify --trusted-pem "$folder/cert.pem" --enabled-reference-uris empty,same-doc \
+              --id-attr:Id 'http://uri.etsi.org/01903/v1.3.2#:SignedProperties' \
+              --id-attr:Id 'http://www.w3.org/2000/09/xmldsig#:Object' "$folder/xml.xsig"
+          done
+      - name: Save simulator signing evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-simulator-signing
+          path: |
+            ${{ runner.temp }}/firmica-ios/runtimes.json
+            ${{ runner.temp }}/firmica-ios/*.log
+            ${{ runner.temp }}/firmica-ios/output/
+          if-no-files-found: warn

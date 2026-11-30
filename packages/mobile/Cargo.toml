@@ -33,6 +33,9 @@ cesu8.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 core-foundation = "0.10.1"
+sha2 = "0.10"
+tokio.workspace = true
+zeroize = "1"
 firmica-signing.workspace = true
 secrecy.workspace = true
 security-framework = "3.7.0"
@@ -43,3 +46,6 @@ x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 [dev-dependencies]
 jni.workspace = true
 cesu8.workspace = true
+
+[build-dependencies]
+cc = "1"

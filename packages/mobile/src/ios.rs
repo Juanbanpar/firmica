@@ -1,4 +1,9 @@
-//! Session-scoped iOS identities imported with Security.framework.
+//! iOS signing identities imported and stored with Security.framework.
+
+mod keychain;
+pub use keychain::{Keychain, KeychainError, StoredSigningIdentity};
+#[cfg(feature = "mobile")]
+pub mod documents;
 
 use core_foundation::{
     base::{CFType, TCFType},
@@ -29,7 +34,8 @@ use x509_cert::{
     Certificate,
 };
 
-const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum size of a PKCS#12 document accepted by the iOS provider.
+pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTITIES: usize = 64;
 
 /// Failure to load eligible identities from a user-selected container.
@@ -206,19 +212,28 @@ impl SigningKey for ImportedSigningIdentity {
             .native
             .private_key()
             .map_err(|_| SigningError::BackendFailure)?;
-        let native_algorithm = native_algorithm(algorithm);
-        let value = key
-            .create_signature(native_algorithm, message)
-            .map_err(|_| SigningError::BackendFailure)?;
-        if !public_key
-            .verify_signature(native_algorithm, message, &value)
-            .unwrap_or(false)
-        {
-            return Err(SigningError::InvalidSignature);
-        }
-
-        Ok(Signature { algorithm, value })
+        sign_and_verify(&key, &public_key, algorithm, message)
     }
+}
+
+fn sign_and_verify(
+    key: &SecKey,
+    public_key: &SecKey,
+    algorithm: SignatureAlgorithm,
+    message: &[u8],
+) -> Result<Signature, SigningError> {
+    let native_algorithm = native_algorithm(algorithm);
+    let value = key
+        .create_signature(native_algorithm, message)
+        .map_err(|_| SigningError::BackendFailure)?;
+    if !public_key
+        .verify_signature(native_algorithm, message, &value)
+        .unwrap_or(false)
+    {
+        return Err(SigningError::InvalidSignature);
+    }
+
+    Ok(Signature { algorithm, value })
 }
 
 #[cfg(test)]

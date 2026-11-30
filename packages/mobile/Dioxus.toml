@@ -15,3 +15,6 @@ schemes = ["afirma"]
 [android]
 lib_name = "main"
 min_sdk = 28
+
+[permissions.biometrics]
+description = "Authorize Firmica to sign with the certificate you reviewed."
