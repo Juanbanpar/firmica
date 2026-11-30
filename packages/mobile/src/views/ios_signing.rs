@@ -41,9 +41,13 @@ pub(crate) fn SignDocument() -> Element {
     let mut operation = use_signal(|| None::<Operation>);
     let mut status = use_signal(|| Status::Idle);
 
+    let authorization = use_hook(|| Rc::new(RefCell::new(None::<Arc<DeviceAuthorization>>)));
+    let start_authorization = authorization.clone();
+    let unmount_authorization = authorization.clone();
+
     use_drop(move || {
-        if let Some(operation) = operation.peek().as_ref() {
-            operation.invalidate();
+        if let Some(context) = unmount_authorization.borrow_mut().take() {
+            context.cancel();
         }
     });
     use_future(move || async move {
@@ -93,7 +97,7 @@ pub(crate) fn SignDocument() -> Element {
         let Some(input) = container.write().take() else {
             return;
         };
-        let password = SecretString::from(std::mem::take(&mut *password.write()).to_string());
+        let password = SecretString::from(std::mem::take(&mut **password.write()));
         let imported = pending_import.clone();
         let task = spawn(async move {
             match tokio::task::spawn_blocking(move || {
@@ -123,8 +127,12 @@ pub(crate) fn SignDocument() -> Element {
         accept_import.borrow_mut().clear();
         candidates.write().clear();
         let task = spawn(async move {
-            match tokio::task::spawn_blocking(move || Keychain::store(identity)).await {
-                Ok(Ok(item)) => {
+            match tokio::task::spawn_blocking(move || {
+                Keychain::store(identity).map(|item| (identity_label(&item), item))
+            })
+            .await
+            {
+                Ok(Ok((label, item))) => {
                     let fingerprint = *item.fingerprint();
                     selected.set(Some(item.clone()));
                     if !identities
@@ -132,7 +140,7 @@ pub(crate) fn SignDocument() -> Element {
                         .iter()
                         .any(|(_, candidate)| candidate.fingerprint() == &fingerprint)
                     {
-                        identities.write().push((identity_label(&item), item));
+                        identities.write().push((label, item));
                     }
                     status.set(Status::Imported);
                 }
@@ -224,6 +232,8 @@ pub(crate) fn SignDocument() -> Element {
             return;
         };
         let context = authorization.clone();
+        *start_authorization.borrow_mut() = Some(authorization);
+        let finish_authorization = start_authorization.clone();
         let extension = approved.format().extension();
         let approved = approved.approve();
         status.set(Status::Authorizing);
@@ -249,15 +259,12 @@ pub(crate) fn SignDocument() -> Element {
                 Ok(Err(error)) => error,
                 Err(_) => Status::Failed,
             };
+            finish_authorization.borrow_mut().take();
             review.set(None);
             status.set(result);
             operation.set(None);
         });
-        operation.set(Some(Operation {
-            task,
-            authorization: Some(authorization),
-            can_cancel: true,
-        }));
+        operation.set(Some(Operation::cancellable(task)));
     };
 
     let cancel = move |_| {
@@ -269,7 +276,9 @@ pub(crate) fn SignDocument() -> Element {
             return;
         }
         if let Some(active) = operation.write().take() {
-            active.invalidate();
+            if let Some(context) = authorization.borrow_mut().take() {
+                context.cancel();
+            }
             active.task.cancel();
         }
         container.set(None);
@@ -398,7 +407,6 @@ pub(crate) fn SignDocument() -> Element {
 
 struct Operation {
     task: Task,
-    authorization: Option<Arc<DeviceAuthorization>>,
     can_cancel: bool,
 }
 
@@ -406,7 +414,6 @@ impl Operation {
     fn cancellable(task: Task) -> Self {
         Self {
             task,
-            authorization: None,
             can_cancel: true,
         }
     }
@@ -415,12 +422,6 @@ impl Operation {
         Self {
             can_cancel: false,
             ..Self::cancellable(task)
-        }
-    }
-
-    fn invalidate(&self) {
-        if let Some(authorization) = &self.authorization {
-            authorization.cancel();
         }
     }
 }

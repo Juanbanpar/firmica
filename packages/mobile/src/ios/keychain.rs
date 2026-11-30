@@ -96,8 +96,11 @@ impl Keychain {
         let certificate = imported.certificate;
         let fingerprint: [u8; 32] = Sha256::digest(&certificate.certificate_der).into();
         let stored = Self::identities()?;
-        let exists = stored.iter().any(|item| item.fingerprint == fingerprint);
-        if !exists && stored.len() >= MAX_IDENTITIES {
+        let count = stored.len();
+        let existing = stored
+            .into_iter()
+            .find(|item| item.fingerprint == fingerprint);
+        if existing.is_none() && count >= MAX_IDENTITIES {
             return Err(KeychainError::Limit);
         }
         let key = imported
@@ -145,11 +148,11 @@ impl Keychain {
                 return Err(KeychainError::Unavailable);
             }
         }
-        Ok(StoredSigningIdentity {
+        Ok(existing.unwrap_or(StoredSigningIdentity {
             certificate,
             capability: imported.capability,
             fingerprint,
-        })
+        }))
     }
 
     /// Delete the selected identity, including its private key. Repeat calls are safe.
@@ -241,6 +244,10 @@ impl SigningKey for AuthorizedIdentity<'_> {
         if algorithm != self.identity.algorithm() || message.len() > MAX_CONTENT_BYTES {
             return Err(SigningError::UnsupportedOperation);
         }
+        let context = self
+            .authorization
+            .authorized_context()
+            .ok_or(SigningError::BackendFailure)?;
         let leaf = SecCertificate::from_der(&self.identity().certificate_der)
             .map_err(|_| SigningError::BackendFailure)?;
         let public = certificate_key(&leaf).ok_or(SigningError::BackendFailure)?;
@@ -251,10 +258,7 @@ impl SigningKey for AuthorizedIdentity<'_> {
                 private_query(self.identity.fingerprint()),
                 &[
                     (kSecReturnRef, CFBoolean::true_value().as_CFType()),
-                    (
-                        kSecUseAuthenticationContext,
-                        self.authorization.as_cf_type(),
-                    ),
+                    (kSecUseAuthenticationContext, context),
                 ],
             )
         };
@@ -394,4 +398,86 @@ fn decode(mut data: &[u8]) -> Result<StoredSigningIdentity, KeychainError> {
             input: InputKind::Message,
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ios::import_pkcs12;
+    use secrecy::SecretString;
+
+    #[test]
+    fn certificate_record_rejects_truncation_and_round_trips() {
+        let password = SecretString::from("firmica-test");
+        let keys = import_pkcs12(
+            include_bytes!("../../tests/fixtures/ios-p256.p12"),
+            &password,
+        )
+        .unwrap();
+        let bytes = encode(keys[0].identity());
+        let stored = decode(&bytes).unwrap();
+        assert!(stored.identity() == keys[0].identity());
+        assert_eq!(stored.capabilities(), keys[0].capabilities());
+        for length in [0, 3, bytes.len() - 1] {
+            assert!(matches!(
+                decode(&bytes[..length]),
+                Err(KeychainError::InvalidIdentity)
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated iOS Simulator Keychain access group"]
+    fn ios_simulator_keychain_round_trip() {
+        let password = SecretString::from("firmica-test");
+        let fixture = include_bytes!("../../tests/fixtures/ios-rsa.p12");
+        let import = || import_pkcs12(fixture, &password).unwrap().remove(0);
+        assert!(Keychain::identities().unwrap().is_empty());
+        let identity = Keychain::store(import()).unwrap();
+        let reimported = Keychain::store(import()).unwrap();
+        let mut saved = Keychain::identities().unwrap();
+        assert_eq!(saved.len(), 1);
+        let reopened = saved.pop().unwrap();
+        assert_eq!(reopened.fingerprint(), reimported.fingerprint());
+        assert!(reopened.identity() == identity.identity());
+
+        let query = unsafe {
+            with(
+                private_query(reopened.fingerprint()),
+                &[(kSecReturnAttributes, CFBoolean::true_value().as_CFType())],
+            )
+        };
+        assert!(find(&query).unwrap().is_some());
+        Keychain::delete(&reopened).unwrap();
+        Keychain::delete(&reopened).unwrap();
+        assert!(find(&query).unwrap().is_none());
+        assert!(Keychain::identities().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "mobile")]
+    #[test]
+    fn never_looks_up_a_key_with_a_fresh_or_cancelled_authorization() {
+        use crate::ios::documents::DeviceAuthorization;
+
+        let password = SecretString::from("firmica-test");
+        let keys = import_pkcs12(
+            include_bytes!("../../tests/fixtures/ios-rsa.p12"),
+            &password,
+        )
+        .unwrap();
+        let identity = decode(&encode(keys[0].identity())).unwrap();
+        let context = DeviceAuthorization::new(false).unwrap();
+        for _ in 0..2 {
+            assert!(context.authorized_context().is_none());
+            assert!(matches!(
+                identity.with_authorization(&context).sign(
+                    identity.algorithm(),
+                    SigningInput::Message(b"synthetic document"),
+                ),
+                Err(SigningError::BackendFailure)
+            ));
+            context.cancel();
+        }
+        assert!(!context.authorize());
+    }
 }

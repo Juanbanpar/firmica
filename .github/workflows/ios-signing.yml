@@ -23,7 +23,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     env:
-      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+      IPHONEOS_DEPLOYMENT_TARGET: '14.0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,10 +74,22 @@ jobs:
             --message-format=json > "$evidence/build.jsonl"
           executable="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "mobile" and .profile.test and .executable != null) | .executable' "$evidence/build.jsonl")"
           test -x "$executable"
+          # The probe has its own Simulator-only Keychain namespace.
+          cat > "$evidence/probe.entitlements" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>application-identifier</key>
+            <string>FIRMICATST.org.firmica.signing-probe</string>
+            <key>keychain-access-groups</key>
+            <array><string>FIRMICATST.org.firmica.signing-probe</string></array>
+          </dict></plist>
+          PLIST
+          codesign --force --sign - --entitlements "$evidence/probe.entitlements" "$executable"
           xcrun simctl spawn "$device" "$executable" --nocapture 2>&1 | tee "$evidence/unit-tests.log"
           export SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT="$evidence/output"
-          xcrun simctl spawn "$device" "$executable" ios::documents::tests::ios_simulator_signing_and_export_staging \
-            --ignored --exact --nocapture 2>&1 | tee "$evidence/signing.log"
+          xcrun simctl spawn "$device" "$executable" ios_simulator_ \
+            --ignored --nocapture 2>&1 | tee "$evidence/signing.log"
       - name: Verify exported CAdES, PAdES and XAdES
         run: |
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"

@@ -16,5 +16,6 @@ schemes = ["afirma"]
 lib_name = "main"
 min_sdk = 28
 
-[permissions.biometrics]
-description = "Authorize Firmica to sign with the certificate you reviewed."
+[ios.plist]
+MinimumOSVersion = "14.0"
+NSFaceIDUsageDescription = "Authorize Firmica to sign with the certificate you reviewed."

@@ -6,13 +6,14 @@ use std::{
     path::PathBuf,
     ptr::{self, NonNull},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Mutex,
     },
     time::Duration,
 };
 
 use core_foundation::base::{CFType, TCFType};
+use firmica_signing::limits::MAX_CONTENT_BYTES;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -42,6 +43,9 @@ pub enum PickerError {
 
 /// Select an iOS document and copy at most `limit` bytes while its URL is accessible.
 pub async fn open(limit: usize) -> Result<Document, PickerError> {
+    if !(1..=MAX_CONTENT_BYTES).contains(&limit) {
+        return Err(PickerError::Unavailable);
+    }
     request(limit, None).await?.ok_or(PickerError::Unavailable)
 }
 
@@ -173,7 +177,15 @@ extern "C" fn complete(token: u64, status: i32, name: *const c_char, data: *cons
 }
 
 /// A fresh iOS LocalAuthentication context for a single reviewed operation.
-pub struct DeviceAuthorization(NonNull<c_void>);
+pub struct DeviceAuthorization {
+    context: NonNull<c_void>,
+    state: AtomicU8,
+}
+
+const FRESH: u8 = 0;
+const AUTHORIZING: u8 = 1;
+const AUTHORIZED: u8 = 2;
+const INVALIDATED: u8 = 3;
 
 // LAContext is owned by this handle. LocalAuthentication supports invalidating
 // a context while its asynchronous evaluation is running.
@@ -183,28 +195,48 @@ unsafe impl Sync for DeviceAuthorization {}
 impl DeviceAuthorization {
     /// Create a context with the reason for the system prompt.
     pub fn new(spanish: bool) -> Option<Self> {
-        NonNull::new(unsafe { firmica_ios_authorization(spanish) }).map(Self)
+        let context = NonNull::new(unsafe { firmica_ios_authorization(spanish) })?;
+        Some(Self {
+            context,
+            state: AtomicU8::new(FRESH),
+        })
     }
 
     /// Request device-owner authorization. Must run on a blocking worker.
     pub fn authorize(&self) -> bool {
-        unsafe { firmica_ios_authorize(self.0.as_ptr()) }
+        if self
+            .state
+            .compare_exchange(FRESH, AUTHORIZING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if !unsafe { firmica_ios_authorize(self.context.as_ptr()) } {
+            self.cancel();
+            return false;
+        }
+        self.state
+            .compare_exchange(AUTHORIZING, AUTHORIZED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Invalidate the context and cancel its pending authentication.
     pub fn cancel(&self) {
-        unsafe { firmica_ios_invalidate(self.0.as_ptr()) }
+        if self.state.swap(INVALIDATED, Ordering::AcqRel) != INVALIDATED {
+            unsafe { firmica_ios_invalidate(self.context.as_ptr()) };
+        }
     }
 
-    pub(super) fn as_cf_type(&self) -> CFType {
+    pub(super) fn authorized_context(&self) -> Option<CFType> {
         // LAContext is an Objective-C object retained by Core Foundation collections.
-        unsafe { CFType::wrap_under_get_rule(self.0.as_ptr()) }
+        (self.state.load(Ordering::Acquire) == AUTHORIZED)
+            .then(|| unsafe { CFType::wrap_under_get_rule(self.context.as_ptr()) })
     }
 }
 
 impl Drop for DeviceAuthorization {
     fn drop(&mut self) {
-        unsafe { firmica_ios_release(self.0.as_ptr()) };
+        unsafe { firmica_ios_release(self.context.as_ptr()) };
     }
 }
 

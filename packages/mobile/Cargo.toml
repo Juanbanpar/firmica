@@ -23,19 +23,21 @@ mobile = [
     "dep:firmica-core",
     "dep:firmica-protocol",
     "dep:ui",
+    "dep:tokio",
+    "dep:zeroize",
 ]
 
 [target.'cfg(target_os = "android")'.dependencies]
 firmica-signing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 jni.workspace = true
 cesu8.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 core-foundation = "0.10.1"
 sha2 = "0.10"
-tokio.workspace = true
-zeroize = "1"
+tokio = { workspace = true, optional = true }
+zeroize = { version = "1", optional = true }
 firmica-signing.workspace = true
 secrecy.workspace = true
 security-framework = "3.7.0"
