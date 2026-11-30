@@ -93,6 +93,8 @@ fn verify_pdf_or_xml(directory: &Path, format: &Format, bytes: &[u8]) {
             .current_dir(directory)
             .args([
                 "--verify",
+                "--crypto",
+                "openssl",
                 "--trusted-pem",
                 "certificate.pem",
                 "--enabled-reference-uris",
