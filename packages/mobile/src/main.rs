@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use ui::Navbar;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use views::signing::SignDocument;
 use views::{Diagnostics, Home};
 
@@ -17,7 +17,7 @@ enum Route {
     #[layout(MobileNavbar)]
     #[route("/")]
     Home {},
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     #[route("/sign")]
     SignDocument {},
     #[route("/diagnostics")]
@@ -59,6 +59,21 @@ fn receive_invocation(uri: &str) -> bool {
 #[component]
 fn App() -> Element {
     use_context_provider(|| INBOX.get_or_init(Default::default).clone());
+    #[cfg(all(
+        target_os = "ios",
+        target_abi = "sim",
+        debug_assertions,
+        feature = "ios-simulator-checks"
+    ))]
+    use_future(|| async {
+        if let Some(output) = std::env::var_os("FIRMICA_IOS_TEST_OUTPUT") {
+            tokio::task::spawn_blocking(move || {
+                mobile::ios::run_simulator_checks(std::path::Path::new(&output));
+            })
+            .await
+            .expect("run simulator signing checks");
+        }
+    });
     rsx! {
         document::Link { rel: "stylesheet", href: MAIN_CSS }
 
@@ -76,7 +91,7 @@ fn MobileNavbar() -> Element {
                 to: Route::Home {},
                 "Home"
             }
-            if cfg!(target_os = "android") {
+            if cfg!(any(target_os = "android", target_os = "ios")) {
                 {signing_link()}
             }
             Link {
@@ -89,12 +104,12 @@ fn MobileNavbar() -> Element {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn signing_link() -> Element {
     rsx! { Link { to: Route::SignDocument {}, "Sign a document" } }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn signing_link() -> Element {
     VNode::empty()
 }

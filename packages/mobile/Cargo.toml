@@ -3,23 +3,52 @@ name = "mobile"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-dioxus = { workspace = true, features = ["router"] }
-ui = { workspace = true }
+[[bin]]
+name = "mobile"
+path = "src/main.rs"
+required-features = ["mobile"]
 
-firmica-core.workspace = true
-firmica-protocol.workspace = true
+[dependencies]
+dioxus = { workspace = true, features = ["router"], optional = true }
+ui = { workspace = true, optional = true }
+
+firmica-core = { workspace = true, optional = true }
+firmica-protocol = { workspace = true, optional = true }
 
 [features]
 default = ["mobile"]
-mobile = ["dioxus/mobile"]
+ios-simulator-checks = ["mobile"]
+mobile = [
+    "dep:dioxus",
+    "dioxus/mobile",
+    "dep:firmica-core",
+    "dep:firmica-protocol",
+    "dep:ui",
+    "dep:tokio",
+    "dep:zeroize",
+]
 
 [target.'cfg(target_os = "android")'.dependencies]
 firmica-signing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 jni.workspace = true
 cesu8.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation = "0.10.1"
+sha2 = "0.10"
+tokio = { workspace = true, optional = true }
+zeroize = { version = "1", optional = true }
+firmica-signing.workspace = true
+secrecy.workspace = true
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
+thiserror.workspace = true
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 jni.workspace = true
 cesu8.workspace = true
+
+[build-dependencies]
+cc = "1"

@@ -15,3 +15,7 @@ schemes = ["afirma"]
 [android]
 lib_name = "main"
 min_sdk = 28
+
+[ios.plist]
+MinimumOSVersion = "14.0"
+NSFaceIDUsageDescription = "Authorize Firmica to sign with the certificate you reviewed."

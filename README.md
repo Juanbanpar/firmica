@@ -117,6 +117,13 @@ To keep an identity in Firmica, choose **Import PKCS#12**, select a `.p12` or `.
 
 Firmica supports RSA keys of at least 2048 bits and ECDSA P-256. It requests no persistent document grants and exports no private key. Android may deny access if the identity is removed, its grant is revoked or the key needs additional authentication. Activity destruction discards pending approval. Export failures may leave an incomplete file if the chosen document provider denies deletion.
 
+
+## iOS local signing
+
+Open **Sign a document** and choose **Import PKCS#12** to add an RSA (2048 bits or greater) or ECDSA P-256 identity from a password-protected file up to 8 MiB. Select the identity to keep in Firmica’s Keychain. Import requires a device passcode. Firmica keeps the key and certificate on the device and discards the container and password. You can select or delete imported identities from the same screen.
+
+Choose a document up to 16 MiB in the iOS document picker and select attached or detached CAdES, PAdES, or enveloped XAdES. Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS export picker. Keep the original document for detached CAdES.
+
 ## Invocation
 
 On Linux, use the packaged executable with a quoted URI:
