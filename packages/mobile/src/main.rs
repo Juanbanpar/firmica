@@ -101,6 +101,14 @@ fn App() -> Element {
 /// which allows us to use the mobile-specific `Route` enum.
 #[component]
 fn MobileNavbar() -> Element {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let browser_redirect = if matches!(use_route::<Route>(), Route::Home {}) {
+        None
+    } else {
+        Some(rsx! { BrowserSigningRedirect {} })
+    };
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let browser_redirect = None::<Element>;
     rsx! {
         Navbar {
             Link {
@@ -116,8 +124,20 @@ fn MobileNavbar() -> Element {
             }
         }
 
+        {browser_redirect}
         Outlet::<Route> {}
     }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[component]
+fn BrowserSigningRedirect() -> Element {
+    let navigator = use_navigator();
+    use_future(move || async move {
+        browser_signing::wait_for_pending().await;
+        let _ = navigator.replace(Route::Home {});
+    });
+    VNode::empty()
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

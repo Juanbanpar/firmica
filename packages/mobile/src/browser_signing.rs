@@ -42,6 +42,7 @@ pub(crate) async fn wait_for_foreground(deadline: tokio::time::Instant) -> bool 
 struct Inbox {
     state: Mutex<State>,
     available: Notify,
+    route_requested: Notify,
 }
 
 #[derive(Default)]
@@ -79,6 +80,7 @@ pub(crate) fn receive(request: ProtocolRequest) -> bool {
         .push_back((invocation.session().clone(), received));
     state.pending = Some((invocation, received));
     inbox.available.notify_one();
+    inbox.route_requested.notify_one();
     true
 }
 
@@ -114,6 +116,24 @@ impl Pending {
         };
         let session = MobileSession::authorize(self.invocation, &endpoints, self.received)?;
         Ok((session, self.lease))
+    }
+}
+
+// The layout routes to Home without taking the request from its review component.
+pub(crate) async fn wait_for_pending() {
+    let inbox = INBOX.get_or_init(Default::default);
+    loop {
+        if inbox
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .is_some_and(|(_, received)| received.elapsed() < SESSION_LIFETIME)
+        {
+            return;
+        }
+        inbox.route_requested.notified().await;
     }
 }
 
@@ -153,6 +173,9 @@ mod tests {
         let second = invocation("second");
         assert!(receive(first.clone()));
         assert!(!receive(second.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait_for_pending())
+            .await
+            .expect("the route can detect a pending invocation without taking it");
         let pending = next().await;
         assert!(pending.received.elapsed() < SESSION_LIFETIME);
         let (session, lease) = pending.authorize().unwrap();
