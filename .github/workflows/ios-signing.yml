@@ -74,7 +74,13 @@ jobs:
             --message-format=json > "$evidence/build.jsonl"
           executable="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "mobile" and .profile.test and .executable != null) | .executable' "$evidence/build.jsonl")"
           test -x "$executable"
-          # The probe has its own Simulator-only Keychain namespace.
+          # An installed test app gives securityd the audit identity for Keychain calls.
+          probe="$evidence/SigningProbe.app"
+          probe_id="org.firmica.signing-probe"
+          ditto "$app" "$probe"
+          name="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$probe/Info.plist")"
+          /usr/libexec/PlistBuddy -c "Set CFBundleIdentifier $probe_id" "$probe/Info.plist"
+          cp "$executable" "$probe/$name"
           cat > "$evidence/probe.entitlements" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,11 +91,17 @@ jobs:
             <array><string>FIRMICATST.org.firmica.signing-probe</string></array>
           </dict></plist>
           PLIST
-          codesign --force --sign - --entitlements "$evidence/probe.entitlements" "$executable"
-          xcrun simctl spawn "$device" "$executable" --nocapture 2>&1 | tee "$evidence/unit-tests.log"
-          export SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT="$evidence/output"
-          xcrun simctl spawn "$device" "$executable" ios_simulator_ \
-            --ignored --nocapture 2>&1 | tee "$evidence/signing.log"
+          codesign --force --sign - --entitlements "$evidence/probe.entitlements" "$probe"
+          codesign --verify "$probe"
+          xcrun simctl install "$device" "$probe"
+          sandbox="$(xcrun simctl get_app_container "$device" "$probe_id" data)"
+          export SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT="$sandbox/tmp/signing-output"
+          xcrun simctl launch --console "$device" "$probe_id" --include-ignored --nocapture \
+            2>&1 | tee "$evidence/signing.log"
+          grep -F 'ios_simulator_keychain_round_trip ... ok' "$evidence/signing.log"
+          grep -F 'ios_simulator_signing_and_export_staging ... ok' "$evidence/signing.log"
+          grep -F 'test result: ok.' "$evidence/signing.log"
+          ditto "$SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT" "$evidence/output"
       - name: Verify exported CAdES, PAdES and XAdES
         run: |
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"

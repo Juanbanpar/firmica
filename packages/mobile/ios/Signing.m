@@ -21,6 +21,7 @@ bool firmica_ios_authorize(void *handle) {
     [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication
             localizedReason:context.localizedReason
                       reply:^(BOOL success, NSError *error) {
+        (void)error;
         approved = success;
         dispatch_semaphore_signal(done);
     }];
