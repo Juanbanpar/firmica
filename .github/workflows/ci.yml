@@ -65,7 +65,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - name: Test URI parsing, session handling, and WebSocket transport
-        run: cargo +stable test --locked -p firmica-protocol -p firmica-transport
+        run: cargo +stable test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/mobile
       - run: npm ci
       - name: Install headless browsers and NSS tools
         run: |
