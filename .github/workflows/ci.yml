@@ -130,6 +130,34 @@ jobs:
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - name: Install NSS and signature tools on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $packages = @(
+            'mingw-w64-ucrt-x86_64-nss',
+            'mingw-w64-ucrt-x86_64-poppler',
+            'mingw-w64-ucrt-x86_64-xmlsec'
+          )
+          & C:/msys64/usr/bin/pacman.exe -Sy --needed --noconfirm @packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = 'C:\msys64\ucrt64\bin'
+          # A separately installed runtime uses the same path as a local NSS installation.
+          $runtime = Join-Path $env:ProgramFiles 'NSS\bin'
+          New-Item -Force -ItemType Directory $runtime | Out-Null
+          foreach ($package in 'nss', 'nspr', 'sqlite3', 'gcc-libs', 'libwinpthread') {
+            $files = & C:/msys64/usr/bin/pacman.exe -Qlq "mingw-w64-ucrt-x86_64-$package"
+            foreach ($file in $files -match '^/ucrt64/bin/[^/]+[.]dll$') {
+              Copy-Item (Join-Path $bin (Split-Path -Leaf $file)) $runtime
+            }
+          }
+          "FIRMICA_TEST_NSS_TOOLS=$bin" >> $env:GITHUB_ENV
+          "FIRMICA_TEST_SIGNATURE_TOOLS=$bin" >> $env:GITHUB_ENV
+      - name: Install NSS and signature tools on macOS
+        if: runner.os == 'macOS' && !matrix.package_only
+        run: |
+          brew install nss poppler libxmlsec1
+          echo "FIRMICA_TEST_NSS_TOOLS=$(brew --prefix nss)/bin" >> "$GITHUB_ENV"
       - name: Verify Windows and macOS worker process controls
         if: runner.os != 'Linux' && !matrix.package_only
         run: cargo +stable test --locked -p firmica-key-worker
@@ -139,6 +167,9 @@ jobs:
       - name: Test macOS Keychain discovery and native signing
         if: runner.os == 'macOS' && !matrix.package_only
         run: cargo +stable test --locked -p firmica-providers
+      - name: Verify NSS software databases in Windows and macOS workers
+        if: runner.os != 'Linux' && !matrix.package_only
+        run: cargo +stable test --locked -p firmica-key-worker --test nss -- --ignored
       - name: Verify macOS worker pipe deadlines and cleanup
         if: runner.os == 'macOS' && !matrix.package_only
         run: cargo +stable test --locked -p firmica-key-worker --test worker -- --ignored

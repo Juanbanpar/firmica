@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use firmica_key_worker::{discover_nss, WorkerError, WorkerKey};
 use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
@@ -13,7 +13,22 @@ use openssl::{
     x509::{extension::BasicConstraints, X509Name, X509},
 };
 use secrecy::SecretString;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn nss_tool(name: &str) -> Command {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("FIRMICA_TEST_NSS_TOOLS").map_or_else(
+        || PathBuf::from(&file),
+        |dir| PathBuf::from(dir).join(&file),
+    );
+    Command::new(path)
+}
 
 fn worker() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_firmica-key-worker"))
@@ -35,9 +50,8 @@ fn setup_database(profile: &Path, password: &str) {
         "primary"
     });
     fs::write(&secret, format!("{password}\n")).unwrap();
-    let db = format!("sql:{}", profile.display());
-    let mut command = Command::new("certutil");
-    command.args(["-N", "-d", &db]);
+    let mut command = nss_tool("certutil");
+    command.current_dir(profile).args(["-N", "-d", "sql:."]);
     if password.is_empty() {
         command.arg("--empty-password");
     } else {
@@ -85,16 +99,20 @@ fn setup_database(profile: &Path, password: &str) {
                 .to_der()
                 .unwrap();
             fs::write(&file, container).unwrap();
-            let mut command = Command::new("pk12util");
-            command.args(["-d", &db, "-W", "fixture", "-i"]).arg(&file);
+            let mut command = nss_tool("pk12util");
+            command
+                .current_dir(profile)
+                .args(["-d", "sql:.", "-W", "fixture", "-i"])
+                .arg(&file);
             if !password.is_empty() {
                 command.arg("-k").arg(&secret);
             }
             run(&mut command);
         } else {
             fs::write(&file, certificate.to_der().unwrap()).unwrap();
-            run(Command::new("certutil")
-                .args(["-A", "-d", &db, "-n", name, "-t", ",,", "-i"])
+            run(nss_tool("certutil")
+                .current_dir(profile)
+                .args(["-A", "-d", "sql:.", "-n", name, "-t", ",,", "-i"])
                 .arg(&file));
         }
     }
@@ -111,7 +129,10 @@ fn setup_database(profile: &Path, password: &str) {
 fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
     let fixture = tempfile::tempdir().unwrap();
     let unlocked = fixture.path().join("standard SQL profile");
-    let locked = fixture.path().join("firefox 'profile' with spaces");
+    #[cfg(windows)]
+    let locked = fixture.path().join("firefox 'perfil' á 签名");
+    #[cfg(unix)]
+    let locked = fixture.path().join("firefox 'perfil' á 签名 > ]");
     fs::create_dir(&unlocked).unwrap();
     fs::create_dir(&locked).unwrap();
     setup_database(&unlocked, "");
@@ -128,6 +149,7 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
         files
     };
     let before = [snapshot(&unlocked), snapshot(&locked)];
+    #[cfg(unix)]
     for path in [&unlocked, &locked] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
     }
@@ -203,8 +225,50 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
         Err(WorkerError::Cancelled)
     ));
     assert_eq!([snapshot(&unlocked), snapshot(&locked)], before);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&unlocked, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    for path in [&unlocked, &locked] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for name in ["key4.db", "cert9.db"] {
+        let file = unlocked.join(name);
+        let original = fixture.path().join(name);
+        fs::rename(&file, &original).unwrap();
+        assert!(matches!(
+            discover_nss(worker(), &unlocked, &|| false),
+            Err(WorkerError::Unavailable)
+        ));
+        fs::copy(&original, &file).unwrap();
+        assert!(matches!(
+            open(&unlocked, &unlocked_certs[0].locator, ""),
+            Err(WorkerError::NssIdentity)
+        ));
+        fs::remove_file(&file).unwrap();
+        fs::rename(original, file).unwrap();
+    }
+    let signing_cert = unlocked_certs.iter().find(|cert| cert.has_key).unwrap();
+    let mut pending = open(&unlocked, &signing_cert.locator, "").unwrap();
+    let key_file = unlocked.join("key4.db");
+    let moved_key = fixture.path().join("active-key.db");
+    #[cfg(unix)]
+    {
+        fs::rename(&key_file, &moved_key).unwrap();
+        fs::copy(&moved_key, &key_file).unwrap();
+        assert!(pending
+            .sign(signing_cert.algorithm, SigningInput::Message(document))
+            .is_err());
+        assert!(pending.close().is_err());
+        fs::remove_file(&key_file).unwrap();
+        fs::rename(moved_key, key_file).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        assert!(fs::rename(key_file, moved_key).is_err());
+        pending
+            .sign(signing_cert.algorithm, SigningInput::Message(document))
+            .unwrap();
+        pending.close().unwrap();
+    }
+
     fs::rename(&unlocked, fixture.path().join("original")).unwrap();
     fs::create_dir(&unlocked).unwrap();
     for (name, bytes) in &before[0] {

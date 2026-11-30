@@ -188,7 +188,6 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
         NativeSource::Keychain => tr(spanish, "Llavero de macOS", "macOS Keychain"),
         #[cfg(target_os = "linux")]
         NativeSource::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
-        #[cfg(target_os = "linux")]
         NativeSource::Firefox => tr(spanish, "Perfil de Firefox", "Firefox profile"),
         NativeSource::Pkcs11 => tr(spanish, "Token PKCS#11", "PKCS#11 token"),
     }
@@ -206,7 +205,6 @@ pub(super) fn source_value(source: NativeSource) -> &'static str {
         NativeSource::Keychain => "keychain",
         #[cfg(target_os = "linux")]
         NativeSource::SharedNss => "shared-nss",
-        #[cfg(target_os = "linux")]
         NativeSource::Firefox => "firefox",
         NativeSource::Pkcs11 => "pkcs11",
     }
@@ -238,7 +236,6 @@ pub(super) fn CertificatePicker(
         .selected
         .map(|index| format!("{generation}:{index}"))
         .unwrap_or_default();
-    #[cfg(target_os = "linux")]
     let firefox_setup =
         (browser_store.is_none() && source == Some(NativeSource::Firefox)).then(|| {
             rsx! {
@@ -247,8 +244,7 @@ pub(super) fn CertificatePicker(
                 }
             }
         });
-    #[cfg(not(target_os = "linux"))]
-    let firefox_setup = VNode::empty();
+
     rsx! {
         if let Some(source) = source {
             if browser_store.is_none() && source == NativeSource::Pkcs11 {
@@ -297,6 +293,8 @@ pub(super) fn CertificatePicker(
                 p { role: "alert",
                     if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
                         {tr(spanish, "Desbloquea el almacén de certificados y actualiza la lista.", "Unlock the certificate store and refresh the list.")}
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::pkcs12::WorkerError::NssRuntime))) {
+                        {super::messages::nss_runtime_unavailable(spanish)}
                     } else {
                         {tr(spanish, "No se pudo leer el almacén de certificados.", "The certificate store could not be read.")}
                     }

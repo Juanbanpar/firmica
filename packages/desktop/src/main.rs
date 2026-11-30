@@ -8,7 +8,7 @@ mod invocation;
 mod local_tls;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod module_config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod nss_config;
 #[cfg(target_os = "macos")]
 mod private_fs;
@@ -41,7 +41,7 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/pkcs11")]
     Pkcs11Setup {},
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/firefox")]
     NssSetup {},
 }
@@ -116,7 +116,7 @@ fn Pkcs11Setup() -> Element {
     rsx! { views::Pkcs11Setup {} }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[component]
 fn NssSetup() -> Element {
     rsx! { views::NssSetup {} }

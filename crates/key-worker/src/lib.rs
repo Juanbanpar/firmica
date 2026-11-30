@@ -53,7 +53,7 @@ mod keystore;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod nss;
 mod pkcs11;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -75,7 +75,7 @@ pub use keystore::{
     JavaCertificate, JavaFormat, JavaStore, KeyStore, KeyStoreEntry, KeyStoreFormat,
     MAX_JAVA_STORE_BYTES,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use nss::{discover_nss, NssCertificate};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use pkcs11::fingerprint_pkcs11_module;
@@ -164,6 +164,9 @@ pub enum WorkerError {
     /// The selected NSS database or certificate changed or has no matching key.
     #[error("the selected NSS identity is unavailable")]
     NssIdentity,
+    /// A compatible NSS runtime could not be loaded or initialized.
+    #[error("NSS 3.98 or later is unavailable in the supported runtime locations")]
+    NssRuntime,
 }
 
 /// A signing-key proxy with no private-key export operation, `Clone` or `Debug`.
@@ -244,7 +247,12 @@ impl WorkerKey {
             let frame = wire::import_request(container.expose_secret(), password.expose_secret())?;
             drop(container);
             drop(password);
-            Self::connect(executable, frame, OPERATION_TIMEOUT, cancelled)
+            Self::connect(
+                || process::Process::spawn(executable),
+                frame,
+                OPERATION_TIMEOUT,
+                cancelled,
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         unreachable!()
@@ -252,7 +260,7 @@ impl WorkerKey {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn connect(
-        executable: &Path,
+        spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
         frame: SecretBox<Vec<u8>>,
         work_timeout: Duration,
         cancelled: &dyn Fn() -> bool,
@@ -260,7 +268,7 @@ impl WorkerKey {
         use deadline::Deadline;
         let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
         startup.remaining()?;
-        let mut process = process::Process::spawn(executable)?;
+        let mut process = spawn()?;
         let result = (|| {
             if process.receive(startup)?.expose_secret() != wire::HELLO {
                 return Err(WorkerError::Protocol);

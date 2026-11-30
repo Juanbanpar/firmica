@@ -3,26 +3,41 @@ use crate::signing::native::{register, NativeSource};
 use firmica_providers::nss::NssProvider;
 use openssl::cms::{CMSOptions, CmsContentInfo};
 
+fn nss_tool(name: &str) -> Command {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("FIRMICA_TEST_NSS_TOOLS").map_or_else(
+        || PathBuf::from(&file),
+        |dir| PathBuf::from(dir).join(&file),
+    );
+    Command::new(path)
+}
+
 #[test]
 #[ignore = "requires NSS CLI tools, packaged worker, Poppler and XMLSec"]
 fn nss_signs_all_desktop_formats_after_review() {
     let pdf = include_bytes!("../../../../../crates/pades/tests/fixtures/document.pdf");
-    for (source, algorithm) in [(NativeSource::SharedNss, RSA), (NativeSource::Firefox, EC)] {
+    for (source, algorithm, locked) in [
+        #[cfg(target_os = "linux")]
+        (NativeSource::SharedNss, RSA, false),
+        #[cfg(not(target_os = "linux"))]
+        (NativeSource::Firefox, RSA, false),
+        (NativeSource::Firefox, EC, true),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         fixture(temp.path(), algorithm, false);
-        let database = temp.path().join("profile");
+        let database = temp.path().join("perfíl");
         fs::create_dir(&database).unwrap();
-        let sql = format!("sql:{}", database.display());
         let password = temp.path().join("synthetic-primary-password.txt");
         fs::write(&password, format!("{PASSWORD}\n")).unwrap();
 
-        let mut init = Command::new("certutil");
-        init.args(["-N", "-d", &sql]);
-        let mut import = Command::new("pk12util");
+        let mut init = nss_tool("certutil");
+        init.current_dir(&database).args(["-N", "-d", "sql:."]);
+        let mut import = nss_tool("pk12util");
         import
-            .args(["-d", &sql, "-W", PASSWORD, "-i"])
+            .current_dir(&database)
+            .args(["-d", "sql:.", "-W", PASSWORD, "-i"])
             .arg(temp.path().join("identity.p12"));
-        if source == NativeSource::Firefox {
+        if locked {
             init.arg("-f").arg(&password);
             import.arg("-k").arg(&password);
         } else {
@@ -44,7 +59,7 @@ fn nss_signs_all_desktop_formats_after_review() {
         assert_eq!(candidates.len(), 1);
         let candidate = candidates.pop().unwrap();
         let credentials = || {
-            if source == NativeSource::Firefox {
+            if locked {
                 Credentials::Password(PASSWORD.into())
             } else {
                 Credentials::None

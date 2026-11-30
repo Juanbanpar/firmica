@@ -26,6 +26,7 @@ const UNSUPPORTED: u8 = 5;
 const MODULE_CHANGED: u8 = 6;
 const NSS_AUTH_FAILURE: u8 = 7;
 const NSS_IDENTITY_FAILURE: u8 = 8;
+const NSS_RUNTIME_FAILURE: u8 = 9;
 
 pub(super) fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
@@ -174,6 +175,7 @@ pub(super) fn error_reply(error: WorkerError) -> [u8; 2] {
         WorkerError::TokenModuleChanged => MODULE_CHANGED,
         WorkerError::NssAuthentication => NSS_AUTH_FAILURE,
         WorkerError::NssIdentity => NSS_IDENTITY_FAILURE,
+        WorkerError::NssRuntime => NSS_RUNTIME_FAILURE,
         _ => FAILURE,
     };
     [DISCOVERY_ERROR, code]
@@ -189,6 +191,7 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
         [DISCOVERY_ERROR, MODULE_CHANGED] => Some(WorkerError::TokenModuleChanged),
         [DISCOVERY_ERROR, NSS_AUTH_FAILURE] => Some(WorkerError::NssAuthentication),
         [DISCOVERY_ERROR, NSS_IDENTITY_FAILURE] => Some(WorkerError::NssIdentity),
+        [DISCOVERY_ERROR, NSS_RUNTIME_FAILURE] => Some(WorkerError::NssRuntime),
         _ => None,
     }
 }

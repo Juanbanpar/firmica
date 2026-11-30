@@ -126,6 +126,11 @@ impl Drop for Attributes {
 }
 
 impl Process {
+    pub(crate) fn spawn_nss(executable: &Path) -> Result<Self, WorkerError> {
+        // The NSS runtime sets a restricted dependency search policy before loading.
+        Self::spawn(executable)
+    }
+
     pub(crate) fn spawn(executable: &Path) -> Result<Self, WorkerError> {
         let mut image = executable.as_os_str().encode_wide().collect::<Vec<_>>();
         if image.contains(&0) {
