@@ -119,7 +119,7 @@ pub(crate) fn SignDocument() -> Element {
         operation.set(Some(Operation::cancellable(task)));
     };
 
-    let mut store = move |index: usize| {
+    let store = use_callback(move |index: usize| {
         if operation.peek().is_some() || index >= accept_import.borrow().len() {
             return;
         }
@@ -149,7 +149,7 @@ pub(crate) fn SignDocument() -> Element {
             operation.set(None);
         });
         operation.set(Some(Operation::maintenance(task)));
-    };
+    });
 
     let delete = move |_| {
         if operation.peek().is_some() || !delete_confirmation() {
@@ -355,7 +355,7 @@ pub(crate) fn SignDocument() -> Element {
                     ul { class: "space-y-2",
                         for (index, identity) in candidates.read().iter().enumerate() {
                             li { key: "{index}",
-                                button { class: "{BUTTON} w-full break-all text-start", onclick: move |_| store(index), "{identity}" }
+                                button { class: "{BUTTON} w-full break-all text-start", onclick: move |_| store.call(index), "{identity}" }
                             }
                         }
                     }

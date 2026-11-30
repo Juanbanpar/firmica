@@ -111,13 +111,15 @@ static FirmicaPicker *currentPicker;
 -(void)finish:(int)status name:(NSString *)name data:(NSData *)data {
     if (currentPicker != self) return;
     NSURL *directory = self.stagingDirectory;
+    FirmicaReply reply = self.reply;
+    uint64_t token = self.token;
     currentPicker = nil;
     if (directory) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
         });
     }
-    self.reply(self.token, status, name.UTF8String, data.bytes, data.length);
+    reply(token, status, name.UTF8String, data.bytes, data.length);
 }
 -(void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     [self finish:Cancelled name:nil data:nil];
