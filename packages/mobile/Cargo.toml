@@ -23,10 +23,14 @@ mobile = [
     "dioxus/mobile",
     "dep:firmica-core",
     "dep:firmica-protocol",
+    "dep:firmica-transport",
     "dep:ui",
     "dep:tokio",
     "dep:zeroize",
 ]
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 firmica-signing.workspace = true
@@ -47,6 +51,8 @@ thiserror.workspace = true
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+firmica-transport = { workspace = true, features = ["mobile"] }
+tokio.workspace = true
 jni.workspace = true
 cesu8.workspace = true
 

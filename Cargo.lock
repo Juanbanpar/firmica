@@ -4110,6 +4110,7 @@ dependencies = [
  "firmica-core",
  "firmica-protocol",
  "firmica-signing",
+ "firmica-transport",
  "jni 0.21.1",
  "secrecy",
  "security-framework",

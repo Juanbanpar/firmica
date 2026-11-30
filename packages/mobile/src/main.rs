@@ -5,6 +5,8 @@ use ui::Navbar;
 use views::signing::SignDocument;
 use views::{Diagnostics, Home};
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+mod browser_signing;
 mod views;
 
 // Host tests also compile the JNI API boundary; Android runtime tests remain separate.
@@ -30,6 +32,12 @@ static INBOX: std::sync::OnceLock<firmica_core::Inbox> = std::sync::OnceLock::ne
 
 fn main() {
     let config = dioxus::mobile::Config::new().with_custom_event_handler(|event, _| {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        match event {
+            dioxus::mobile::tao::event::Event::Resumed => browser_signing::foreground(true),
+            dioxus::mobile::tao::event::Event::Suspended => browser_signing::foreground(false),
+            _ => {}
+        }
         // Tao emits this for iOS custom URLs; Android uses the activity/JNI adapter.
         if let dioxus::mobile::tao::event::Event::Opened { urls } = event {
             for url in urls {
@@ -45,6 +53,14 @@ fn receive_invocation(uri: &str) -> bool {
     let Ok(request) = firmica_protocol::ProtocolRequest::parse(uri) else {
         return false;
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if request.operation == firmica_protocol::Operation::Sign
+        && ["id", "rid", "fileid", "rtservlet", "stservlet", "cipher"]
+            .into_iter()
+            .any(|field| request.parameter(field).is_some())
+    {
+        return browser_signing::receive(uri);
+    }
     INBOX
         .get_or_init(Default::default)
         .sender

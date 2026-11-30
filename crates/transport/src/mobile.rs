@@ -26,13 +26,24 @@ const MAX_ACKNOWLEDGEMENT_BYTES: usize = 128;
 /// authorization. Neither location represents an authenticated website origin.
 pub struct EndpointPair {
     storage: Servlet,
-    retrieval: Servlet,
+    retrieval: Option<Servlet>,
 }
 
 impl EndpointPair {
     /// Construct the pair from the exact destinations authorized by the user.
     pub fn new(storage: Servlet, retrieval: Servlet) -> Self {
-        Self { storage, retrieval }
+        Self {
+            storage,
+            retrieval: Some(retrieval),
+        }
+    }
+
+    /// Authorize only the storage servlet for an inline request.
+    pub fn storage_only(storage: Servlet) -> Self {
+        Self {
+            storage,
+            retrieval: None,
+        }
     }
 }
 
@@ -62,7 +73,7 @@ impl MobileSession {
     ) -> Result<Self, Error> {
         if invocation.storage() != &endpoints.storage
             || matches!(invocation.payload(), SigningPayload::Indirect(source)
-                if source.servlet() != &endpoints.retrieval)
+                if Some(source.servlet()) != endpoints.retrieval.as_ref())
         {
             return Err(Error::Endpoint);
         }
@@ -79,6 +90,11 @@ impl MobileSession {
     /// The bound request and its inline parameters or retrieval instruction.
     pub fn invocation(&self) -> &MobileInvocation {
         &self.invocation
+    }
+
+    /// Original monotonic deadline for native signing and result delivery.
+    pub fn deadline(&self) -> Instant {
+        self.expires
     }
 
     /// Invalidate this session and stop local retrieval or delivery. An HTTP
