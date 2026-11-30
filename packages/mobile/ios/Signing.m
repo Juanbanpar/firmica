@@ -108,6 +108,14 @@ static NSData *readDocument(NSURL *url, size_t limit, int *status) {
 // from a dismissed controller after the user starts a new request.
 static FirmicaPicker *currentPicker;
 
+static void removeStagingDirectory(NSURL *directory) {
+    if (directory) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
+        });
+    }
+}
+
 @implementation FirmicaPicker
 -(void)finish:(int)status name:(NSString *)name data:(NSData *)data {
     if (currentPicker != self) return;
@@ -115,11 +123,7 @@ static FirmicaPicker *currentPicker;
     FirmicaReply reply = self.reply;
     uint64_t token = self.token;
     currentPicker = nil;
-    if (directory) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
-        });
-    }
+    removeStagingDirectory(directory);
     reply(token, status, name.UTF8String, data.bytes, data.length);
 }
 -(void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -149,9 +153,8 @@ static FirmicaPicker *currentPicker;
 }
 @end
 
-static void presentPicker(uint64_t token, size_t limit, NSString *file, FirmicaReply reply) {
-    NSURL *url = file ? [NSURL fileURLWithPath:file] : nil;
-    NSURL *directory = url.URLByDeletingLastPathComponent;
+static void presentPicker(FirmicaPicker *request, NSURL *url, NSTimeInterval deadline) {
+    if (currentPicker != request) return;
     UIViewController *presenter = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (scene.activationState != UISceneActivationStateForegroundActive ||
@@ -170,34 +173,48 @@ static void presentPicker(uint64_t token, size_t limit, NSString *file, FirmicaR
         }
 #pragma clang diagnostic pop
     }
-    if (currentPicker || !presenter.view.window || presenter.presentedViewController) {
-        if (directory) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
+    if (!presenter.view.window || presenter.presentedViewController) {
+        // LocalAuthentication may return success while its system sheet still
+        // makes the app inactive. Keep this request cancellable during dismissal.
+        if (url && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground &&
+            NSProcessInfo.processInfo.systemUptime < deadline) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                presentPicker(request, url, deadline);
             });
+        } else {
+            [request finish:Unavailable name:nil data:nil];
         }
-        reply(token, Unavailable, NULL, NULL, 0);
         return;
     }
-    FirmicaPicker *delegate = [FirmicaPicker new];
-    delegate.token = token;
-    delegate.limit = limit;
-    delegate.reply = reply;
-    delegate.stagingDirectory = directory;
     UIDocumentPickerViewController *picker = url
         ? [[UIDocumentPickerViewController alloc] initForExportingURLs:@[url] asCopy:YES]
         : [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
     picker.allowsMultipleSelection = NO;
-    picker.delegate = delegate;
-    picker.presentationController.delegate = delegate;
-    delegate.controller = picker;
-    currentPicker = delegate;
+    picker.delegate = request;
+    picker.presentationController.delegate = request;
+    request.controller = picker;
     [presenter presentViewController:picker animated:YES completion:nil];
 }
 
 void firmica_ios_pick(uint64_t token, size_t limit, const char *path, FirmicaReply reply) {
     NSString *file = path ? @(path) : nil;
-    dispatch_async(dispatch_get_main_queue(), ^{ presentPicker(token, limit, file, reply); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *url = file ? [NSURL fileURLWithPath:file] : nil;
+        NSURL *directory = url.URLByDeletingLastPathComponent;
+        if (currentPicker) {
+            removeStagingDirectory(directory);
+            reply(token, Unavailable, NULL, NULL, 0);
+            return;
+        }
+        FirmicaPicker *request = [FirmicaPicker new];
+        request.token = token;
+        request.limit = limit;
+        request.reply = reply;
+        request.stagingDirectory = directory;
+        currentPicker = request;
+        presentPicker(request, url, NSProcessInfo.processInfo.systemUptime + 5.0);
+    });
 }
 
 void firmica_ios_cancel_picker(uint64_t token) {
