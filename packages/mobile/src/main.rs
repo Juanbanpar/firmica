@@ -59,7 +59,7 @@ fn receive_invocation(uri: &str) -> bool {
             .into_iter()
             .any(|field| request.parameter(field).is_some())
     {
-        return browser_signing::receive(uri);
+        return browser_signing::receive(request);
     }
     INBOX
         .get_or_init(Default::default)

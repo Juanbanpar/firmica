@@ -1,4 +1,7 @@
-use firmica_protocol::mobile::{MobileInvocation, SessionId, SigningPayload};
+use firmica_protocol::{
+    mobile::{MobileInvocation, SessionId, SigningPayload},
+    ProtocolRequest,
+};
 use firmica_transport::mobile::{EndpointPair, MobileSession, SESSION_LIFETIME};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,9 +51,9 @@ struct State {
     seen: VecDeque<(SessionId, Instant)>,
 }
 
-pub(crate) fn receive(uri: &str) -> bool {
+pub(crate) fn receive(request: ProtocolRequest) -> bool {
     let received = Instant::now();
-    let Ok(invocation) = MobileInvocation::parse(uri) else {
+    let Ok(invocation) = MobileInvocation::decode(request) else {
         return false;
     };
     let inbox = INBOX.get_or_init(Default::default);
@@ -138,27 +141,27 @@ pub(crate) async fn next() -> Pending {
 mod tests {
     use super::*;
 
-    fn invocation(session: &str) -> String {
+    fn invocation(session: &str) -> ProtocolRequest {
         let endpoint = "https%3A%2F%2Fsignature.example%2Fstore";
-        let cookie = "eyJhbGdvIjoiQUVTIiwia2V5IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0iLCJpdiI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUE9PSJ9";
-        format!("afirma://sign?op=sign&ver=4&jvc=4&id={session}&cipher={cookie}&stservlet={endpoint}&format=CAdES&algorithm=SHA256withRSA&dat=YQ%3D%3D")
+        let cipher = "eyJhbGdvIjoiQUVTIiwia2V5IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0iLCJpdiI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUE9PSJ9";
+        ProtocolRequest::parse(&format!("afirma://sign?op=sign&ver=4&jvc=4&id={session}&cipher={cipher}&stservlet={endpoint}&format=CAdES&algorithm=SHA256withRSA&dat=YQ%3D%3D")).unwrap()
     }
 
     #[tokio::test]
     async fn pending_and_active_invocations_are_exclusive_and_recent_sessions_cannot_replay() {
         let first = invocation("first");
         let second = invocation("second");
-        assert!(receive(&first));
-        assert!(!receive(&second));
+        assert!(receive(first.clone()));
+        assert!(!receive(second.clone()));
         let pending = next().await;
         assert!(pending.received.elapsed() < SESSION_LIFETIME);
         let (session, lease) = pending.authorize().unwrap();
         assert_eq!(session.invocation().session().as_str(), "first");
-        assert!(!receive(&second));
+        assert!(!receive(second.clone()));
         drop(lease);
 
-        assert!(!receive(&first));
-        assert!(receive(&second));
+        assert!(!receive(first));
+        assert!(receive(second));
         assert_eq!(next().await.invocation.session().as_str(), "second");
     }
 }

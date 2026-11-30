@@ -404,7 +404,7 @@ pub(super) fn BrowserSigning() -> Element {
         return rsx! {};
     }
     rsx! {
-        section { class: "mx-auto max-w-2xl space-y-4 p-5",
+        section { key: "{visible_generation}", class: "mx-auto max-w-2xl space-y-4 p-5",
             h1 { class: "text-2xl font-semibold", {tr(es, "Firma solicitada por el navegador", "Browser signing request")} }
             button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             if let Some(incoming) = pending.as_ref() {
