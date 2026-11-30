@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod envelope;
+pub mod mobile;
 mod operation;
 pub mod signing;
 
