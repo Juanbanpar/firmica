@@ -55,11 +55,13 @@ jobs:
           Path("device").write_text(device)
           subprocess.run(["xcrun", "simctl", "boot", device], timeout=120, check=True)
           PY
-      - name: Build and lint the iOS app and tests
+      - name: Build and lint the iOS app
         run: |
-          dx build --locked --package mobile --platform ios --target aarch64-apple-ios-sim
-          cargo +stable clippy --locked -p mobile --target aarch64-apple-ios-sim --all-targets -- -D warnings
+          dx build --locked --package mobile --platform ios --target aarch64-apple-ios-sim --features ios-simulator-checks
+          cargo +stable clippy --locked -p mobile --target aarch64-apple-ios-sim --all-targets \
+            --features ios-simulator-checks -- -D warnings
       - name: Launch Firmica and run native signing tests
+        id: simulator
         run: |
           evidence="$RUNNER_TEMP/firmica-ios"
           device="$(cat "$evidence/device")"
@@ -69,40 +71,26 @@ jobs:
           bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
-          xcrun simctl launch "$device" "$bundle"
-          cargo +stable test --locked -p mobile --lib --target aarch64-apple-ios-sim --no-run \
-            --message-format=json > "$evidence/build.jsonl"
-          executable="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "mobile" and .profile.test and .executable != null) | .executable' "$evidence/build.jsonl")"
-          test -x "$executable"
-          # An installed test app gives securityd the audit identity for Keychain calls.
-          probe="$evidence/SigningProbe.app"
-          probe_id="org.firmica.signing-probe"
-          ditto "$app" "$probe"
-          name="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$probe/Info.plist")"
-          /usr/libexec/PlistBuddy -c "Set CFBundleIdentifier $probe_id" "$probe/Info.plist"
-          cp "$executable" "$probe/$name"
-          cat > "$evidence/probe.entitlements" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>application-identifier</key>
-            <string>FIRMICATST.org.firmica.signing-probe</string>
-            <key>keychain-access-groups</key>
-            <array><string>FIRMICATST.org.firmica.signing-probe</string></array>
-          </dict></plist>
-          PLIST
-          codesign --force --sign - --entitlements "$evidence/probe.entitlements" "$probe"
-          codesign --verify "$probe"
-          xcrun simctl install "$device" "$probe"
-          sandbox="$(xcrun simctl get_app_container "$device" "$probe_id" data)"
+          sandbox="$(xcrun simctl get_app_container "$device" "$bundle" data)"
           export SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT="$sandbox/tmp/signing-output"
-          xcrun simctl launch --console "$device" "$probe_id" --include-ignored --nocapture \
-            2>&1 | tee "$evidence/signing.log"
-          grep -F 'ios_simulator_keychain_round_trip ... ok' "$evidence/signing.log"
-          grep -F 'ios_simulator_signing_and_export_staging ... ok' "$evidence/signing.log"
-          grep -F 'test result: ok.' "$evidence/signing.log"
+          mkdir -p "$SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT"
+          xcrun simctl launch --stdout="$evidence/app.log" --stderr="$evidence/app-error.log" "$device" "$bundle"
+          result="$SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT/result.txt"
+          for attempt in {1..60}; do
+            if test -f "$result"; then
+              break
+            fi
+            sleep 1
+          done
           ditto "$SIMCTL_CHILD_FIRMICA_IOS_TEST_OUTPUT" "$evidence/output"
+          cat "$result"
+          if grep -Fx 'signing=true' "$result"; then
+            echo 'staged=true' >> "$GITHUB_OUTPUT"
+          fi
+          grep -Fx 'signing=true' "$result"
+          grep -Fx 'keychain=true' "$result"
       - name: Verify exported CAdES, PAdES and XAdES
+        if: ${{ !cancelled() && steps.simulator.outputs.staged == 'true' }}
         run: |
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           output="$RUNNER_TEMP/firmica-ios/output"

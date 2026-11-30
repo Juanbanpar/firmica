@@ -400,12 +400,16 @@ fn decode(mut data: &[u8]) -> Result<StoredSigningIdentity, KeychainError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(
+    test,
+    all(target_abi = "sim", debug_assertions, feature = "ios-simulator-checks")
+))]
+pub(super) mod tests {
     use super::*;
     use crate::ios::import_pkcs12;
     use secrecy::SecretString;
 
+    #[cfg(test)]
     #[test]
     fn certificate_record_rejects_truncation_and_round_trips() {
         let password = SecretString::from("firmica-test");
@@ -426,9 +430,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires an isolated iOS Simulator Keychain access group"]
-    fn ios_simulator_keychain_round_trip() {
+    pub(in crate::ios) fn keychain_round_trip() {
         let password = SecretString::from("firmica-test");
         let fixture = include_bytes!("../../tests/fixtures/ios-rsa.p12");
         let import = || import_pkcs12(fixture, &password).unwrap().remove(0);
@@ -454,7 +456,14 @@ mod tests {
         assert!(Keychain::identities().unwrap().is_empty());
     }
 
-    #[cfg(feature = "mobile")]
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires an installed iOS Simulator app"]
+    fn ios_simulator_keychain_round_trip() {
+        keychain_round_trip();
+    }
+
+    #[cfg(all(test, feature = "mobile"))]
     #[test]
     fn never_looks_up_a_key_with_a_fresh_or_cancelled_authorization() {
         use crate::ios::documents::DeviceAuthorization;

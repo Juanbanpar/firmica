@@ -59,6 +59,21 @@ fn receive_invocation(uri: &str) -> bool {
 #[component]
 fn App() -> Element {
     use_context_provider(|| INBOX.get_or_init(Default::default).clone());
+    #[cfg(all(
+        target_os = "ios",
+        target_abi = "sim",
+        debug_assertions,
+        feature = "ios-simulator-checks"
+    ))]
+    use_future(|| async {
+        if let Some(output) = std::env::var_os("FIRMICA_IOS_TEST_OUTPUT") {
+            tokio::task::spawn_blocking(move || {
+                mobile::ios::run_simulator_checks(std::path::Path::new(&output));
+            })
+            .await
+            .expect("run simulator signing checks");
+        }
+    });
     rsx! {
         document::Link { rel: "stylesheet", href: MAIN_CSS }
 

@@ -17,6 +17,7 @@ firmica-protocol = { workspace = true, optional = true }
 
 [features]
 default = ["mobile"]
+ios-simulator-checks = ["mobile"]
 mobile = [
     "dep:dioxus",
     "dioxus/mobile",

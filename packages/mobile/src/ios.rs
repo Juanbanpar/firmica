@@ -236,6 +236,26 @@ fn sign_and_verify(
     Ok(Signature { algorithm, value })
 }
 
+/// Exercise Keychain storage and signature staging in a debug Simulator build.
+///
+/// This test entry point uses only synthetic credentials and a fresh Simulator.
+#[cfg(all(target_abi = "sim", debug_assertions, feature = "ios-simulator-checks"))]
+#[doc(hidden)]
+pub fn run_simulator_checks(output: &std::path::Path) {
+    // Keep both results even if the simulator rejects one of the native operations.
+    let signing = std::panic::catch_unwind(|| documents::tests::sign_and_stage(output));
+    let keychain = std::panic::catch_unwind(keychain::tests::keychain_round_trip);
+    let _ = std::fs::write(
+        output.join("result.tmp"),
+        format!(
+            "signing={}\nkeychain={}\n",
+            signing.is_ok(),
+            keychain.is_ok()
+        ),
+    )
+    .and_then(|()| std::fs::rename(output.join("result.tmp"), output.join("result.txt")));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

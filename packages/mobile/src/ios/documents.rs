@@ -251,18 +251,18 @@ extern "C" {
     fn free(ptr: *mut c_void);
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(
+    test,
+    all(target_abi = "sim", debug_assertions, feature = "ios-simulator-checks")
+))]
+pub(super) mod tests {
     use super::*;
     use crate::ios::import_pkcs12;
     use firmica_core::signing::SigningReview;
     use firmica_signing::format::{ContentMode, Format, PdfOptions, XmlMode};
     use secrecy::SecretString;
 
-    #[test]
-    #[ignore = "run inside iOS Simulator with FIRMICA_IOS_TEST_OUTPUT set"]
-    fn ios_simulator_signing_and_export_staging() {
-        let output = PathBuf::from(std::env::var_os("FIRMICA_IOS_TEST_OUTPUT").unwrap());
+    pub(in crate::ios) fn sign_and_stage(output: &std::path::Path) {
         let content = b"Firmica simulator signing test";
         let password = SecretString::from("firmica-test");
         for (label, pkcs12) in [
@@ -323,5 +323,12 @@ mod tests {
             }
         }
         std::fs::write(output.join("document.txt"), content).unwrap();
+    }
+    #[cfg(test)]
+    #[test]
+    #[ignore = "run inside iOS Simulator with FIRMICA_IOS_TEST_OUTPUT set"]
+    fn ios_simulator_signing_and_export_staging() {
+        let output = PathBuf::from(std::env::var_os("FIRMICA_IOS_TEST_OUTPUT").unwrap());
+        sign_and_stage(&output);
     }
 }
