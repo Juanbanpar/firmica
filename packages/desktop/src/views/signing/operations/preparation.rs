@@ -1,0 +1,336 @@
+use super::{
+    super::{native::BrowserStore, selection::CertificateSource},
+    Operations,
+};
+use crate::{
+    signing::{
+        keystore::{FileType, KeyStoreSelection},
+        native::NativeSource,
+        pkcs8::Pkcs8Paths,
+        read_document, Error, Prepared,
+    },
+    views::signing::{
+        browser::{browser_reply, finish_browser},
+        form::Inputs,
+        messages::Status,
+    },
+};
+use dioxus::prelude::*;
+use firmica_core::ReviewOutcome;
+use firmica_providers::{pkcs11::Pkcs11Pins, Authentication, CertificateCandidate, Credentials};
+use secrecy::SecretString;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+enum CertificateInput {
+    Pkcs8(Pkcs8Paths, SecretString),
+    KeyStore(KeyStoreSelection, SecretString),
+    Native(NativeSource, CertificateCandidate, Credentials),
+}
+
+impl Operations {
+    pub(in crate::views::signing) fn change_keystore(
+        &self,
+        inputs: Inputs,
+        source: CertificateSource,
+        file_type: FileType,
+        browser_store: Option<BrowserStore>,
+        keystore_cancellation: &Arc<AtomicBool>,
+    ) {
+        let Self {
+            browser,
+            completion,
+            mut busy,
+            mut status,
+            ..
+        } = *self;
+        let Inputs {
+            mut certificate,
+            mut keystore,
+            mut password,
+            mut password_generation,
+            ..
+        } = inputs;
+        let external = browser.is_some();
+        let java_mode = source == CertificateSource::Java;
+        let pkcs12_mode = source == CertificateSource::Pkcs12;
+        if busy() || !(java_mode || pkcs12_mode) {
+            return;
+        }
+        let reply = browser_reply(browser);
+        if external && reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+            return;
+        }
+        let closing = keystore.write().take();
+        let path = certificate.peek().clone();
+        let Some(path) = path else {
+            return;
+        };
+        let secret = std::mem::take(&mut *password.write());
+        *password_generation.write() += 1;
+        keystore_cancellation.store(false, Ordering::Release);
+        let active = keystore_cancellation.clone();
+        busy.set(true);
+        status.set(if closing.is_some() {
+            Status::Cancelling
+        } else {
+            Status::Opening
+        });
+        spawn(async move {
+            let original = reply.clone();
+            let opening = active.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if let Some(closing) = closing {
+                    closing.close()?;
+                    return Ok(None);
+                }
+                KeyStoreSelection::load(
+                    &path,
+                    secret,
+                    file_type,
+                    browser_store.map(|request| request.algorithm),
+                    &|| {
+                        opening.load(Ordering::Acquire)
+                            || original.as_ref().is_some_and(|reply| reply.is_closed())
+                    },
+                )
+                .map(Some)
+            })
+            .await
+            .unwrap_or(Err(Error::Task));
+            let invalidated = active.load(Ordering::Acquire)
+                || reply.as_ref().is_some_and(|reply| reply.is_closed());
+            let result = match result {
+                Ok(Some(loaded)) if invalidated => {
+                    let cleaned = tokio::task::spawn_blocking(move || loaded.close())
+                        .await
+                        .unwrap_or(Err(Error::Task));
+                    Err(cleaned.err().unwrap_or(Error::Cancelled))
+                }
+                result => result,
+            };
+            match result {
+                Ok(loaded) => {
+                    if loaded.is_none() {
+                        certificate.set(None);
+                    }
+                    keystore.set(loaded);
+                    status.set(Status::Idle);
+                }
+                Err(Error::Cancelled) => {
+                    status.set(Status::Cancelled);
+                    finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
+                }
+                Err(error) => status.set(Status::Failed(error)),
+            }
+            busy.set(false);
+        });
+    }
+
+    pub(in crate::views::signing) fn prepare(
+        &self,
+        inputs: Inputs,
+        source: CertificateSource,
+        browser_store: Option<BrowserStore>,
+        open_cancellation: &Arc<AtomicBool>,
+    ) {
+        let Self {
+            browser,
+            completion,
+            mut prepared,
+            mut busy,
+            mut status,
+            ..
+        } = *self;
+        let Inputs {
+            document,
+            certificate,
+            key_file,
+            chain_file,
+            mut password,
+            mut context_pin,
+            mut password_generation,
+            native_certificates,
+            mut keystore,
+            format,
+            ..
+        } = inputs;
+        let external = browser.is_some();
+        let java_mode = source == CertificateSource::Java;
+        let pkcs12_mode = source == CertificateSource::Pkcs12;
+        let pkcs8_mode = source == CertificateSource::Pkcs8;
+        if busy() {
+            return;
+        }
+        let document_path = document.peek().clone();
+        let inline = browser.and_then(|browser| {
+            browser
+                .peek()
+                .as_ref()
+                .filter(|operation| !operation.reply.is_closed())
+                .map(|operation| {
+                    (
+                        operation.request.document().to_vec(),
+                        operation.request.algorithm(),
+                        operation.request.format().clone(),
+                    )
+                })
+        });
+        if external && inline.is_none() {
+            return;
+        }
+        let input = if pkcs8_mode {
+            let Some(key) = key_file.peek().clone() else {
+                return;
+            };
+            let Some(leaf) = certificate.peek().clone() else {
+                return;
+            };
+            let paths = Pkcs8Paths {
+                key,
+                leaf,
+                additional: chain_file.peek().clone(),
+            };
+            let secret = std::mem::take(&mut *password.write());
+            *password_generation.write() += 1;
+            Some(CertificateInput::Pkcs8(paths, secret))
+        } else if java_mode || pkcs12_mode {
+            if !keystore
+                .peek()
+                .as_ref()
+                .is_some_and(KeyStoreSelection::ready)
+            {
+                return;
+            }
+            let loaded = keystore.write().take().expect("selected keystore");
+            let secret = std::mem::take(&mut *password.write());
+            *password_generation.write() += 1;
+            Some(CertificateInput::KeyStore(loaded, secret))
+        } else if native_certificates.peek().source().is_some() {
+            native_certificates
+                .peek()
+                .selected()
+                .filter(|(source, _)| {
+                    browser_store.is_none_or(|request| {
+                        NativeSource::for_browser(request.store).contains(source)
+                    })
+                })
+                .map(|(source, candidate)| {
+                    let credentials = if candidate.authentication() == Authentication::Pin {
+                        let user = std::mem::take(&mut *password.write());
+                        let context = context_pin.write().take();
+                        *password_generation.write() += 1;
+                        Credentials::Token(Pkcs11Pins { user, context })
+                    } else if candidate.authentication() == Authentication::Password {
+                        let secret = std::mem::take(&mut *password.write());
+                        *password_generation.write() += 1;
+                        Credentials::Password(secret)
+                    } else {
+                        Credentials::None
+                    };
+                    CertificateInput::Native(source, candidate, credentials)
+                })
+        } else {
+            None
+        };
+        let Some(input) = input else {
+            return;
+        };
+        let format = format();
+        open_cancellation.store(false, Ordering::Release);
+        let cancellation = open_cancellation.clone();
+        let reply = browser_reply(browser);
+        busy.set(true);
+        status.set(Status::Opening);
+        spawn(async move {
+            let opening = cancellation.clone();
+            let original = reply.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let invalidated = || {
+                    opening.load(Ordering::Acquire)
+                        || original.as_ref().is_some_and(|reply| reply.is_closed())
+                };
+                match input {
+                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8(
+                        &document_path.ok_or(Error::ReadInput)?,
+                        paths,
+                        secret,
+                        format,
+                        &invalidated,
+                    ),
+                    CertificateInput::KeyStore(keystore, secret) => {
+                        if let Some((document, algorithm, format)) = inline {
+                            keystore.prepare(
+                                (
+                                    "Browser document / Documento del navegador".into(),
+                                    document,
+                                ),
+                                secret,
+                                format,
+                                Some(algorithm),
+                                &invalidated,
+                            )
+                        } else {
+                            let document = read_document(&document_path.ok_or(Error::ReadInput)?)?;
+                            keystore.prepare(document, secret, format, None, &invalidated)
+                        }
+                    }
+                    CertificateInput::Native(source, candidate, credentials) => {
+                        if let Some((document, algorithm, format)) = inline {
+                            Prepared::open_browser_native(
+                                document,
+                                source,
+                                &candidate,
+                                credentials,
+                                algorithm,
+                                format,
+                                &invalidated,
+                            )
+                        } else {
+                            Prepared::open_native_if_active(
+                                &document_path.ok_or(Error::ReadInput)?,
+                                source,
+                                &candidate,
+                                credentials,
+                                format,
+                                &invalidated,
+                            )
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or(Err(Error::Task));
+            let result = match result {
+                Ok(pending) if cancellation.load(Ordering::Acquire) => {
+                    let cleanup = tokio::task::spawn_blocking(move || pending.cancel())
+                        .await
+                        .unwrap_or(Err(Error::Task));
+                    Err(cleanup.err().unwrap_or(Error::Cancelled))
+                }
+                result => result,
+            };
+            match result {
+                Ok(pending) => {
+                    prepared.set(Some(pending));
+                    status.set(Status::Ready);
+                }
+                Err(Error::Cancelled) => {
+                    status.set(Status::Cancelled);
+                    if external {
+                        finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
+                    }
+                }
+                Err(error) => {
+                    status.set(Status::Failed(error));
+                    if external && cancellation.load(Ordering::Acquire) {
+                        finish_browser(browser, completion, reply, ReviewOutcome::Failed);
+                    }
+                }
+            }
+            busy.set(false);
+        });
+    }
+}
