@@ -8,6 +8,7 @@ Adapted from the [official Dioxus 0.7 Workspace template instructions](https://g
 
 - Dioxus and its CLI are pinned to **0.7.10**. Use the workspace dependency and existing per-package features; do not substitute the template's older dependency examples or enable unrelated platforms.
 - Preserve the default WebView renderer, generated entry-point structure and shared Android/iOS mobile package. Do not add another application shell or experimental renderer.
+- Dioxus 0.7.10 stages the Kotlin override named by `android_main_activity`. Keep Android helper classes in that source and verify the resulting Gradle build when editing them.
 - Dioxus owns presentation, navigation and reactive UI state. Keep cryptography, protocol parsing, transport and certificate policy in the reusable crates; entry points provide native adapters.
 - This application does not use Dioxus Fullstack, server functions or SSR hydration. Do not add them merely because the upstream template documents them.
 

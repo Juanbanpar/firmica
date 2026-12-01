@@ -128,13 +128,17 @@ Firmica supports RSA keys of at least 2048 bits and ECDSA P-256. It requests no 
 
 Open **Sign a document** and choose **Import PKCS#12** to add an RSA (2048 bits or greater) or ECDSA P-256 identity from a password-protected file up to 8 MiB. Select the identity to keep in Firmica’s Keychain. Import requires a device passcode. Firmica keeps the key and certificate on the device and discards the container and password. You can select or delete imported identities from the same screen.
 
-Choose a document up to 16 MiB in the iOS document picker and select attached or detached CAdES, PAdES, or enveloped XAdES. Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS export picker. Keep the original document for detached CAdES.
+Choose a document up to 16 MiB in the iOS document picker and select attached or detached CAdES, PAdES, or enveloped XAdES. Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS Files picker after the authorization prompt closes. Keep the original document for detached CAdES.
 
 ## Mobile browser signing
 
-On Android and iOS, Firmica accepts AutoScript 1.10.1 version 4 signing requests sent through an intermediate server. In Firmica’s home view, check the HTTPS destination before authorizing communication. Choose an Android KeyChain or imported identity, or a stored iOS identity. Review the certificate, document hash, size, algorithm and format, then approve signing and delivery to the displayed destination. Firmica sends the encrypted result through the authorized server. The custom URI does not authenticate the requesting website.
+Firmica supports version 4 signing requests from the pinned AutoScript 1.10.1 on Android and iOS. In Firmica’s home view, approve the exact HTTPS storage destination and the retrieval destination if the document is stored on the intermediate server. Review the document and certificate before approving signing and delivery. A custom URI carries no verified website identity.
 
-The browser must support AES-CBC. The pinned script uses DES for its first indirect request until it has processed an AES response, so a first request requiring retrieval may fail. The pinned script also directs Chrome on Android to the official AutoFirma package. This launch path does not reach Firmica.
+Requests can omit the store or request `PKCS12`. On Android, the default offers KeyChain and app-managed identities, while `PKCS12` uses an imported identity. On iOS, both use an identity previously imported into Firmica’s Keychain. Requests cannot supply credentials, aliases or file paths. The review binds the selected certificate, document hash, size, algorithm and format. The session expires 60 seconds after receipt. Cancel before approving to avoid signing, or before authorizing endpoints to avoid any network request.
+
+The transport accepts only HTTPS hostnames with public addresses, validates TLS for the approved host and disables redirects and proxies. Firmica accepts AES-256-CBC with a 16-byte IV. It can read an inline document or retrieve an AES-encrypted request, then return the encrypted certificate and signature through the storage servlet. AES-CBC in this protocol provides no sender authentication. DES-only requests, batch signing, sticky certificates and remote document URLs are unsupported.
+
+The pinned script uses DES for its first indirect request until it processes an AES response. Use an inline request first to establish AES support. Its default Chrome launch on Android targets the official AutoFirma package. The tested Android browser was Firefox. See [provider compatibility](PROVIDER_COMPATIBILITY.md#mobile-autoscript-compatibility) for the simulator and emulator evidence.
 
 ## Invocation
 
@@ -199,7 +203,7 @@ AutoScript 1.10.1 advertises `v=4&jvc=4`, which selects asynchronous protocol 4.
 
 The signing screen shows the browser origin checked by the listener, the requested store, the selected local source and certificate, the document hash and the fixed signing choices. Direct URI invocations do not provide a verified browser origin. **Sign and send to browser** returns the reviewed certificate and signed result to that session after worker cleanup. Navigating away cancels the request. Each bootstrap admits one operation, its result can be retrieved once, and the listener expires after 120 seconds. A new bootstrap can start after the listener ends.
 
-Do not install test certificates globally. Chromium tests pin one ephemeral public key. The Firefox OS-handler test provisions TLS with `firmica tls init`, trusts its CA only in a disposable profile and checks that a fresh profile rejects it. Tests use an isolated XDG association without replacing the user's default handler.
+Keep test certificates scoped to the test browser. The headless Chromium test pins an ephemeral public key. The Firefox wire test imports a temporary CA into a disposable profile using `certutil`. The headless tests exercise browser traffic without using the operating-system handler.
 
 Supported format properties are deliberately limited:
 
@@ -231,6 +235,8 @@ npm ci
 npx playwright install --with-deps chromium firefox
 cargo build --locked -p firmica-transport --example probe
 npm run test:autoscript
+cargo build --locked -p firmica-protocol --example mobile_probe
+npm run test:autoscript-mobile
 cargo test --locked -p firmica-transport protocol_41_in_chromium_and_firefox -- --ignored --nocapture
 ```
 
@@ -243,7 +249,7 @@ FIRMICA_DEB="$PWD/target/dx/firmica/bundle/linux/deb/firmica_0.1.0_amd64.deb" \
     cargo test --locked -p xtask --test debian -- --ignored
 ```
 
-Native dialog behavior, operating-system handler registration and delivery, browser-to-desktop signing, and Android and iOS invocation require manual verification.
+Use native acceptance checks for UI and operating-system delivery. The [iOS signing workflow](.github/workflows/ios-signing.yml) exercises synthetic Keychain identities and verifies CAdES, PAdES and XAdES on a simulator. See [provider compatibility](PROVIDER_COMPATIBILITY.md#mobile-providers) for additional Android and iOS acceptance results. Physical-device and smart-card verification are deferred.
 
 ### Parser regression corpus and fuzzing
 
@@ -305,7 +311,7 @@ Original code targets GPL-3.0-or-later. Third-party dependencies and reference a
 
 ### CI baseline
 
-CI runs for pull requests and pushes to `main`. Linux runs the shared Rust tests, independent cryptographic verification and headless browser interoperability. The build matrix verifies release packages on Ubuntu 24.04, x64 Windows, Apple Silicon and Intel macOS. Worker integration tests run on Linux, Windows and Apple Silicon. Linux also tests PKCS#11 desktop signing and discovery against disposable SoftHSM tokens, builds the web app and checks the mobile host entry point.
+CI runs for pull requests and pushes to `main`. The desktop build matrix covers Ubuntu 24.04, x64 Windows, Apple Silicon and Intel macOS. Linux runs independent cryptographic verification, headless browser interoperability and signing against disposable SoftHSM tokens. The separate iOS simulator workflow builds the app and verifies native signing with synthetic keys.
 
 Record the commit SHA, run URLs and attempt numbers when comparing baselines. For a cancelled job, inspect its check annotations and step list. A runner-acquisition error before any steps start has no test logs or artifacts. Retry that job on the same SHA with `gh run rerun RUN_ID --job JOB_ID`. The Linux interoperability job uploads protocol 4.1 evidence as `protocol41-browsers`.
 
