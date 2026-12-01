@@ -1,7 +1,5 @@
-use crate::{
-    pbe::{Algorithm, Pbes2, Pbkdf2, PBES2, PBKDF2},
-    wire, WorkerError, WorkerKey, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, OPERATION_TIMEOUT,
-};
+use super::pbe::{Algorithm, Pbes2, Pbkdf2, PBES2};
+use crate::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
 use der::{
     asn1::{ObjectIdentifier, OctetStringRef},
     Decode, Sequence, Tag, Tagged,
@@ -9,8 +7,7 @@ use der::{
 use firmica_certificates::{CertificateError, SoftwareKey};
 use firmica_signing::CertificateIdentity;
 use openssl::{pkey::PKey, x509::X509};
-use secrecy::{ExposeSecret, SecretBox, SecretString};
-use std::{borrow::Cow, path::Path};
+use std::borrow::Cow;
 
 /// Maximum size of an encrypted PKCS#8 key file, including PEM armor.
 pub const MAX_PKCS8_KEY_BYTES: usize = 128 * 1024;
@@ -25,42 +22,6 @@ pub struct Pkcs8Certificates {
     pub leaf: Vec<u8>,
     /// A PEM certificate bundle or one DER certificate. May be empty.
     pub additional: Vec<u8>,
-}
-
-impl WorkerKey {
-    /// Import an encrypted PKCS#8 key with the explicitly paired certificate.
-    /// The worker validates the public-key association without signing a probe.
-    ///
-    /// # Errors
-    /// Rejects malformed or unsupported protection, an invalid password, a key
-    /// mismatch, oversized inputs and worker failures.
-    pub fn import_pkcs8(
-        executable: &Path,
-        encrypted: SecretBox<Vec<u8>>,
-        certificates: Pkcs8Certificates,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, WorkerError> {
-        if cancelled() {
-            return Err(WorkerError::Cancelled);
-        }
-        if !executable.is_absolute() {
-            return Err(WorkerError::InvalidInput);
-        }
-        let request = wire::pkcs8::request(
-            encrypted.expose_secret(),
-            &certificates,
-            password.expose_secret(),
-        )?;
-        drop(encrypted);
-        drop(password);
-        Self::connect(
-            || crate::process::Process::spawn(executable),
-            request,
-            OPERATION_TIMEOUT,
-            cancelled,
-        )
-    }
 }
 
 const AES128: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2");
@@ -94,14 +55,7 @@ fn validate_protection(der: &[u8]) -> Result<(), der::Error> {
         .parameters
         .ok_or_else(|| Tag::Sequence.value_error())?
         .decode_as()?;
-    if pbes2.derivation.oid != PBKDF2 {
-        return Err(Tag::Sequence.value_error());
-    }
-    let params: Pbkdf2<'_> = pbes2
-        .derivation
-        .parameters
-        .ok_or_else(|| Tag::Sequence.value_error())?
-        .decode_as()?;
+    let params = Pbkdf2::from_algorithm(pbes2.derivation)?;
     let expected_key_length = match pbes2.cipher.oid {
         AES128 => 16,
         AES192 => 24,
@@ -223,6 +177,7 @@ pub(crate) fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::pbe::PBKDF2;
     use der::{asn1::AnyRef, Encode};
 
     fn protected(iterations: u32) -> Vec<u8> {

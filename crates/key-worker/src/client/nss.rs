@@ -1,15 +1,7 @@
-use crate::{
-    deadline::Deadline, process::Process, wire, WorkerError, WorkerKey, OPERATION_TIMEOUT,
-};
+use crate::{process::Process, wire, WorkerError, WorkerKey, OPERATION_TIMEOUT};
 use firmica_signing::SignatureAlgorithm;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::Path;
-
-#[allow(unsafe_code)]
-pub(crate) mod native;
-mod profile;
-#[allow(unsafe_code)]
-mod runtime;
 
 /// The public identity and availability reported by a read-only NSS database.
 pub struct NssCertificate {
@@ -42,22 +34,12 @@ pub fn discover_nss(
         return Err(WorkerError::InvalidInput);
     }
     let request = wire::nss::discovery(database)?;
-    let mut process = Process::spawn_nss(executable)?;
-    let result = (|| {
-        if process
-            .receive(Deadline::new(OPERATION_TIMEOUT, cancelled))?
-            .expose_secret()
-            != wire::HELLO
-        {
-            return Err(WorkerError::Protocol);
-        }
-        let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
-        process.send(&request, deadline)?;
-        let reply = process.receive(deadline)?;
-        process.finish(Deadline::new(OPERATION_TIMEOUT, cancelled))?;
-        wire::nss::decode_reply(reply.expose_secret())
-    })();
-    result.map_err(|error| process.abort(error))
+    super::discover(
+        || Process::spawn_nss(executable),
+        request,
+        cancelled,
+        wire::nss::decode_reply,
+    )
 }
 
 impl WorkerKey {

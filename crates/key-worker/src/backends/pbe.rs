@@ -1,6 +1,6 @@
 use der::{
     asn1::{AnyRef, ObjectIdentifier, OctetStringRef},
-    Sequence,
+    Sequence, Tag,
 };
 
 pub(crate) const PBES2: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.13");
@@ -24,4 +24,14 @@ pub(crate) struct Pbkdf2<'a> {
     pub iterations: u32,
     pub key_length: Option<u16>,
     pub prf: Option<Algorithm<'a>>,
+}
+
+impl<'a> Pbkdf2<'a> {
+    pub(super) fn from_algorithm(algorithm: Algorithm<'a>) -> Result<Self, der::Error> {
+        let invalid = || Tag::Sequence.value_error();
+        if algorithm.oid != PBKDF2 {
+            return Err(invalid());
+        }
+        algorithm.parameters.ok_or_else(invalid)?.decode_as()
+    }
 }

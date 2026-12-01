@@ -1,5 +1,5 @@
 use super::{ffi, Bag, Error, Pkcs12};
-use crate::pbe::{Algorithm, Pbes2, Pbkdf2, PBES2, PBKDF2};
+use crate::backends::pbe::{Algorithm, Pbes2, Pbkdf2, PBES2};
 use der::{
     asn1::{ObjectIdentifier, OctetStringRef},
     Decode, Sequence,
@@ -206,10 +206,7 @@ fn encryption_iterations(bytes: &[u8]) -> Result<u64, der::Error> {
 
 fn pbkdf2_iterations(kdf: Algorithm<'_>) -> Result<u64, der::Error> {
     let invalid = || der::Tag::Sequence.value_error();
-    if kdf.oid != PBKDF2 {
-        return Err(invalid());
-    }
-    let pbkdf2: Pbkdf2<'_> = kdf.parameters.ok_or_else(invalid)?.decode_as()?;
+    let pbkdf2 = Pbkdf2::from_algorithm(kdf)?;
     if !valid_salt(pbkdf2.salt.as_bytes().len())
         || pbkdf2
             .key_length

@@ -80,13 +80,8 @@ impl KeyStore {
             wire::keystore::load(format, container.expose_secret(), password.expose_secret())?;
         drop(container);
         drop(password);
-        let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
-        startup.remaining()?;
-        let mut process = Process::spawn(executable)?;
+        let mut process = crate::client::start(|| Process::spawn(executable), cancelled)?;
         let result = (|| {
-            if process.receive(startup)?.expose_secret() != wire::HELLO {
-                return Err(WorkerError::Protocol);
-            }
             let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
             process.send(&request, deadline)?;
             drop(request);
@@ -157,13 +152,12 @@ impl KeyStore {
             Ok((identity, capabilities))
         })();
         match outcome {
-            Ok((identity, capabilities)) => Ok(WorkerKey {
+            Ok((identity, capabilities)) => Ok(WorkerKey::from_open_process(
                 identity,
                 capabilities,
-                process: Some(self.process),
-                failure: None,
-                work_timeout: OPERATION_TIMEOUT,
-            }),
+                self.process,
+                OPERATION_TIMEOUT,
+            )),
             Err(error) => Err(self.process.abort(error)),
         }
     }

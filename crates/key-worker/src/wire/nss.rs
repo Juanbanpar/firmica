@@ -1,18 +1,17 @@
 use super::{
-    algorithm_code, decode_algorithm, frame, identity_response, pkcs11, put, signing_requests,
-    write_frame, Decoder, Frame, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_REPLY_BYTES,
+    fields::{put, Decoder},
+    frame::{frame, Frame, MAX_REPLY_BYTES},
+    pkcs11,
+    signing::{algorithm_code, decode_algorithm},
 };
-use crate::{nss::native, NssCertificate, WorkerError};
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretString};
-use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
+use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES};
+use secrecy::{ExposeSecretMut, SecretString};
+use std::path::{Path, PathBuf};
 
-pub(super) const DISCOVER: u8 = 13;
-pub(super) const OPEN: u8 = 14;
-pub(super) const DISCOVERED: u8 = 15;
-const MAX_ENTRIES: usize = 128;
+pub(crate) const DISCOVER: u8 = 13;
+pub(crate) const OPEN: u8 = 14;
+pub(crate) const DISCOVERED: u8 = 15;
+pub(crate) const MAX_ENTRIES: usize = 128;
 
 pub(crate) fn discovery(database: &Path) -> Result<Frame, WorkerError> {
     let mut bytes = vec![DISCOVER];
@@ -20,7 +19,7 @@ pub(crate) fn discovery(database: &Path) -> Result<Frame, WorkerError> {
     Ok(frame(bytes))
 }
 
-pub(super) fn decode_discovery(bytes: &[u8]) -> Result<&Path, WorkerError> {
+pub(crate) fn decode_discovery(bytes: &[u8]) -> Result<&Path, WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != DISCOVER {
         return Err(WorkerError::Protocol);
@@ -50,13 +49,13 @@ pub(crate) fn open(
     Ok(bytes)
 }
 
-pub(super) struct OpenRequest {
-    path: PathBuf,
-    locator: [u8; 48],
-    password: SecretString,
+pub(crate) struct OpenRequest {
+    pub(crate) path: PathBuf,
+    pub(crate) locator: [u8; 48],
+    pub(crate) password: SecretString,
 }
 
-pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
+pub(crate) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != OPEN {
         return Err(WorkerError::Protocol);
@@ -83,30 +82,22 @@ fn locator(decoder: &mut Decoder<'_>) -> Result<[u8; 48], WorkerError> {
         .map_err(|_| WorkerError::Protocol)
 }
 
-pub(super) fn serve_discovery(bytes: &[u8], output: &mut impl Write) -> Result<(), WorkerError> {
-    let database = decode_discovery(bytes)?;
-    let outcome =
-        native::with_db(database, |db| db.discover(MAX_ENTRIES)).and_then(|certificates| {
-            let mut bytes = vec![DISCOVERED, certificates.len() as u8];
-            for certificate in certificates {
-                bytes.push(if certificate.locked {
-                    2
-                } else {
-                    u8::from(certificate.has_key)
-                });
-                bytes.push(algorithm_code(certificate.algorithm));
-                put(&mut bytes, &certificate.locator)?;
-                put(&mut bytes, &certificate.der)?;
-                if bytes.len() > MAX_REPLY_BYTES {
-                    return Err(WorkerError::Protocol);
-                }
-            }
-            Ok(bytes)
+pub(crate) fn encode_reply(certificates: Vec<NssCertificate>) -> Result<Vec<u8>, WorkerError> {
+    let mut bytes = vec![DISCOVERED, certificates.len() as u8];
+    for certificate in certificates {
+        bytes.push(if certificate.locked {
+            2
+        } else {
+            u8::from(certificate.has_key)
         });
-    match outcome {
-        Ok(reply) => write_frame(output, &reply),
-        Err(error) => write_frame(output, &pkcs11::error_reply(error)),
+        bytes.push(algorithm_code(certificate.algorithm));
+        put(&mut bytes, &certificate.locator)?;
+        put(&mut bytes, &certificate.der)?;
+        if bytes.len() > MAX_REPLY_BYTES {
+            return Err(WorkerError::Protocol);
+        }
     }
+    Ok(bytes)
 }
 
 pub(crate) fn decode_reply(bytes: &[u8]) -> Result<Vec<NssCertificate>, WorkerError> {
@@ -141,20 +132,4 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> Result<Vec<NssCertificate>, WorkerEr
     }
     decoder.end()?;
     Ok(certificates)
-}
-
-pub(super) fn serve_open(
-    request: OpenRequest,
-    input: &mut impl Read,
-    output: &mut impl Write,
-) -> Result<(), WorkerError> {
-    let outcome = native::with_db(&request.path, |db| {
-        let mut key = db.open(&request.locator, request.password)?;
-        write_frame(output, identity_response(&key)?.expose_secret())?;
-        signing_requests(&mut key, input, output)
-    });
-    match outcome {
-        Ok(end) => end.reply(output),
-        Err(error) => write_frame(output, &pkcs11::error_reply(error)),
-    }
 }

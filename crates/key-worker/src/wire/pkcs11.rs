@@ -1,23 +1,23 @@
 use super::{
-    frame, identity_response, put, signing_requests, write_frame, Decoder, Frame,
-    MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_REPLY_BYTES,
+    fields::{put, Decoder},
+    frame::{frame, Frame, MAX_REPLY_BYTES},
 };
-use crate::{pkcs11::signing::with_key, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token, WorkerError};
+use crate::{
+    Pkcs11Certificate, Pkcs11Pins, Pkcs11Token, WorkerError, MAX_CERTIFICATE_BYTES,
+    MAX_PASSWORD_BYTES,
+};
 use pkcs11_client::SecretText;
 use secrecy::ExposeSecret;
-use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-pub(super) const DISCOVER: u8 = 9;
-pub(super) const DISCOVERED: u8 = 10;
-pub(super) const DISCOVERY_ERROR: u8 = 11;
-pub(super) const OPEN: u8 = 12;
+pub(crate) const DISCOVER: u8 = 9;
+pub(crate) const DISCOVERED: u8 = 10;
+pub(crate) const DISCOVERY_ERROR: u8 = 11;
+pub(crate) const OPEN: u8 = 12;
 const MAX_MODULE_PATH_BYTES: usize = 4096;
 const MAX_URI_BYTES: usize = 4096;
-const MAX_TOKENS: usize = 32;
-const MAX_OBJECTS: usize = 128;
+pub(crate) const MAX_TOKENS: usize = 32;
+pub(crate) const MAX_OBJECTS: usize = 128;
 const FAILURE: u8 = 1;
 const CLEANUP_FAILURE: u8 = 2;
 const AUTH_FAILURE: u8 = 3;
@@ -28,7 +28,7 @@ const NSS_AUTH_FAILURE: u8 = 7;
 const NSS_IDENTITY_FAILURE: u8 = 8;
 const NSS_RUNTIME_FAILURE: u8 = 9;
 
-pub(super) fn module_text(module: &Path) -> Result<&str, WorkerError> {
+pub(crate) fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
         .to_str()
         .filter(|path| module.is_absolute() && path.len() <= MAX_MODULE_PATH_BYTES)
@@ -60,7 +60,7 @@ fn decode_fingerprint(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, Wor
     }
 }
 
-pub(super) fn decode_request(bytes: &[u8]) -> Result<(&Path, Option<[u8; 32]>), WorkerError> {
+pub(crate) fn decode_request(bytes: &[u8]) -> Result<(&Path, Option<[u8; 32]>), WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != DISCOVER {
         return Err(WorkerError::Protocol);
@@ -105,15 +105,15 @@ pub(crate) fn open_request(
     Ok(frame(bytes))
 }
 
-pub(super) struct OpenRequest {
-    module: PathBuf,
-    fingerprint: Option<[u8; 32]>,
-    locator: String,
-    user: SecretText,
-    context: Option<SecretText>,
+pub(crate) struct OpenRequest {
+    pub(crate) module: PathBuf,
+    pub(crate) fingerprint: Option<[u8; 32]>,
+    pub(crate) locator: String,
+    pub(crate) user: SecretText,
+    pub(crate) context: Option<SecretText>,
 }
 
-pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
+pub(crate) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != OPEN {
         return Err(WorkerError::Protocol);
@@ -138,42 +138,11 @@ pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     })
 }
 
-#[cfg(feature = "fuzzing")]
-pub(super) fn accepts_open(bytes: &[u8]) -> bool {
-    decode_open(bytes)
-        .is_ok_and(|open| crate::pkcs11::signing::certificate_references(&open.locator).is_ok())
-}
-
 fn valid_pin(pin: &str) -> bool {
     pin.len() <= MAX_PASSWORD_BYTES && !pin.contains('\0')
 }
 
-pub(super) fn serve_open(
-    request: OpenRequest,
-    input: &mut impl Read,
-    output: &mut impl Write,
-) -> Result<(), WorkerError> {
-    let outcome = crate::pkcs11::verify_module(&request.module, request.fingerprint).and_then(
-        |_verified_file| {
-            with_key(
-                &request.module,
-                &request.locator,
-                request.user,
-                request.context,
-                |mut key| {
-                    write_frame(output, identity_response(&key)?.expose_secret())?;
-                    signing_requests(&mut key, input, output)
-                },
-            )
-        },
-    );
-    match outcome {
-        Ok(end) => end.reply(output),
-        Err(error) => write_frame(output, &error_reply(error)),
-    }
-}
-
-pub(super) fn error_reply(error: WorkerError) -> [u8; 2] {
+pub(crate) fn error_reply(error: WorkerError) -> [u8; 2] {
     let code = match error {
         WorkerError::CleanupFailed => CLEANUP_FAILURE,
         WorkerError::TokenAuthentication => AUTH_FAILURE,
@@ -203,17 +172,7 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
     }
 }
 
-pub(super) fn discover_reply(module: &Path, fingerprint: Option<[u8; 32]>) -> Frame {
-    match crate::pkcs11::verify_module(module, fingerprint)
-        .and_then(|_verified_file| crate::pkcs11::discover(module, MAX_TOKENS, MAX_OBJECTS))
-        .and_then(|tokens| encode_reply(&tokens))
-    {
-        Ok(response) => response,
-        Err(error) => frame(error_reply(error).to_vec()),
-    }
-}
-
-fn encode_reply(tokens: &[Pkcs11Token]) -> Result<Frame, WorkerError> {
+pub(crate) fn encode_reply(tokens: &[Pkcs11Token]) -> Result<Frame, WorkerError> {
     let mut bytes = vec![DISCOVERED, tokens.len() as u8];
     for token in tokens {
         put(&mut bytes, token.uri.as_bytes())?;

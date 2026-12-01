@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-use crate::macos::SupervisedChild as Child;
+use super::macos::SupervisedChild as Child;
 use crate::{deadline::Deadline, wire, WorkerError};
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
@@ -163,7 +163,7 @@ impl Process {
                 if child.kill().is_err() && child.try_wait().ok().flatten().is_none() {
                     return Err(WorkerError::CleanupFailed);
                 }
-                let deadline = Instant::now() + crate::TERMINATION_TIMEOUT;
+                let deadline = Instant::now() + crate::limits::TERMINATION_TIMEOUT;
                 while child
                     .try_wait()
                     .map_err(|_| WorkerError::CleanupFailed)?

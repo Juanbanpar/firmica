@@ -1,24 +1,22 @@
 use super::{
-    algorithm_code, decode_algorithm, decode_import_error, frame, import_error, put, read_frame,
-    serve_import, write_frame, Decoder, Frame, CLOSE, CLOSED, IMPORT_ERROR, MAX_CERTIFICATES,
-    MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES, MAX_REPLY_BYTES,
-    MAX_REQUEST_BYTES,
+    fields::{put, Decoder},
+    frame::{frame, Frame, MAX_REPLY_BYTES},
+    signing::{
+        algorithm_code, decode_algorithm, decode_certificate_identity, decode_import_error,
+        IMPORT_ERROR,
+    },
 };
 use crate::{
-    java::store::Store as JavaSnapshot,
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
-    pkcs12_bags::Snapshot,
     JavaFormat, KeyStoreEntry, KeyStoreFormat, WorkerError, MAX_JAVA_STORE_BYTES,
+    MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES,
 };
-use firmica_certificates::{CertificateError, SoftwareKey};
-use firmica_signing::CertificateIdentity;
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
-use std::io::{Read, Write};
+use secrecy::ExposeSecretMut;
 
-pub(super) const LOAD: u8 = 16;
-pub(super) const LOAD_PFX: u8 = 20;
-pub(super) const LOADED: u8 = 17;
-pub(super) const UNLOCK: u8 = 18;
+pub(crate) const LOAD: u8 = 16;
+pub(crate) const LOAD_PFX: u8 = 20;
+pub(crate) const LOADED: u8 = 17;
+pub(crate) const UNLOCK: u8 = 18;
 
 pub(crate) fn load(
     format: KeyStoreFormat,
@@ -44,7 +42,7 @@ pub(crate) fn load(
     Ok(request)
 }
 
-pub(super) fn decode_load(bytes: &[u8]) -> Result<(bool, &[u8], &str), WorkerError> {
+pub(crate) fn decode_load(bytes: &[u8]) -> Result<(bool, &[u8], &str), WorkerError> {
     let mut decoder = Decoder(bytes);
     let (pkcs12, maximum) = match decoder.byte()? {
         LOAD => (false, MAX_JAVA_STORE_BYTES),
@@ -75,7 +73,7 @@ pub(crate) fn unlock(index: u8, password: &str) -> Result<Frame, WorkerError> {
     Ok(request)
 }
 
-pub(super) fn decode_unlock(bytes: &[u8]) -> Result<(u8, &str), WorkerError> {
+pub(crate) fn decode_unlock(bytes: &[u8]) -> Result<(u8, &str), WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != UNLOCK {
         return Err(WorkerError::Protocol);
@@ -90,7 +88,7 @@ pub(super) fn decode_unlock(bytes: &[u8]) -> Result<(u8, &str), WorkerError> {
     Ok((index, password))
 }
 
-fn certificates(
+pub(crate) fn encode_certificates(
     format: KeyStoreFormat,
     entries: impl Iterator<Item = KeyStoreEntry>,
 ) -> Result<Frame, WorkerError> {
@@ -162,18 +160,7 @@ pub(crate) fn decode_certificates(
         };
         let alias = std::str::from_utf8(decoder.blob(MAX_ALIAS_BYTES)?)
             .map_err(|_| WorkerError::Protocol)?;
-        let count = usize::from(decoder.byte()?);
-        if !(1..=MAX_CERTIFICATES).contains(&count) {
-            return Err(WorkerError::Protocol);
-        }
-        let mut chain = Vec::with_capacity(count);
-        for _ in 0..count {
-            let certificate = decoder.blob(MAX_CERTIFICATE_BYTES)?;
-            if certificate.is_empty() {
-                return Err(WorkerError::Protocol);
-            }
-            chain.push(certificate.to_vec());
-        }
+        let identity = decode_certificate_identity(&mut decoder)?;
         if usize::from(index) >= MAX_ENTRIES
             || alias.is_empty()
             || alias.chars().any(char::is_control)
@@ -186,85 +173,11 @@ pub(crate) fn decode_certificates(
         entries.push(KeyStoreEntry {
             index,
             alias: alias.into(),
-            identity: CertificateIdentity {
-                certificate_der: chain.remove(0),
-                additional_certificates: chain,
-            },
+            identity,
             algorithm,
             needs_password,
         });
     }
     decoder.end()?;
     Ok((format, entries))
-}
-
-enum Loaded<'a> {
-    Pkcs12(Snapshot),
-    Java(JavaSnapshot<'a>),
-}
-
-impl Loaded<'_> {
-    fn metadata(&self) -> Result<Frame, WorkerError> {
-        match self {
-            Self::Pkcs12(store) => {
-                certificates(KeyStoreFormat::Pkcs12, store.certificates().cloned())
-            }
-            Self::Java(store) => {
-                certificates(KeyStoreFormat::Java(store.format), store.certificates())
-            }
-        }
-    }
-
-    fn open(self, index: u8, password: &str) -> Result<SoftwareKey, CertificateError> {
-        match self {
-            Self::Pkcs12(store) => {
-                if password.contains('\0') {
-                    return Err(CertificateError::InvalidPassword);
-                }
-                store.open(index, password)
-            }
-            Self::Java(store) => store.open(index, &SecretString::from(password)),
-        }
-    }
-}
-
-pub(super) fn serve(
-    opening: Frame,
-    input: &mut impl Read,
-    output: &mut impl Write,
-) -> Result<(), WorkerError> {
-    let (pkcs12, container, password) = decode_load(opening.expose_secret())?;
-    let container = SecretBox::new(Box::new(container.to_vec()));
-    let password = SecretString::from(password);
-    drop(opening);
-    let loaded = if pkcs12 {
-        Snapshot::parse(container.expose_secret(), password.expose_secret()).map(Loaded::Pkcs12)
-    } else {
-        JavaSnapshot::parse(container.expose_secret(), &password).map(Loaded::Java)
-    };
-    drop(password);
-    let key = match loaded {
-        Ok(store) => {
-            match store.metadata() {
-                Ok(reply) => write_frame(output, reply.expose_secret())?,
-                Err(WorkerError::Import(error)) => {
-                    return write_frame(output, &[IMPORT_ERROR, import_error(error)])
-                }
-                Err(error) => return Err(error),
-            }
-            let Some(reply) = read_frame(input, MAX_REQUEST_BYTES)? else {
-                return Ok(());
-            };
-            if reply.expose_secret().as_slice() == [CLOSE] {
-                drop(store);
-                drop(container);
-                return write_frame(output, &[CLOSED]);
-            }
-            let (index, password) = decode_unlock(reply.expose_secret())?;
-            store.open(index, password)
-        }
-        Err(error) => Err(error),
-    };
-    drop(container);
-    serve_import(key.map_err(WorkerError::Import), input, output)
 }

@@ -1,7 +1,7 @@
 //! Windows process/handle ownership. Unsafe calls stay inside this adapter.
 use crate::{
-    deadline::Deadline, wire, WorkerError, MAX_COMMITTED_MEMORY_BYTES, MAX_CPU_SECONDS,
-    TERMINATION_TIMEOUT,
+    deadline::Deadline, limits::TERMINATION_TIMEOUT, wire, WorkerError, MAX_COMMITTED_MEMORY_BYTES,
+    MAX_CPU_SECONDS,
 };
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use std::{
@@ -395,7 +395,7 @@ impl Drop for Process {
     }
 }
 
-pub(crate) fn verify_controls() -> Result<(), WorkerError> {
+pub(crate) fn install_controls() -> Result<(), WorkerError> {
     let mut actual = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     // SAFETY: NULL selects this process's immediate job; the output buffer is
     // correctly sized. A standalone or insufficiently controlled worker fails.
