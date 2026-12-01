@@ -32,9 +32,11 @@ pub enum CertificateStore {
     Apple,
     /// A shared Linux NSS database.
     SharedNss,
-    /// The unified Mozilla store. Browser callers map it to the combined Mozilla store.
+    /// The unified Mozilla store. Desktop browser requests use the same local
+    /// sources as [`Self::MozillaWithOs`].
     Mozilla,
-    /// The unified Mozilla store with the native OS store where supported.
+    /// The selected Firefox profile and authorized PKCS#11 modules. Desktop
+    /// adds Current User personal on Windows and Keychain on macOS.
     MozillaWithOs,
     /// A user-authorized PKCS#11 module.
     Pkcs11,

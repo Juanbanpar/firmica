@@ -1,13 +1,15 @@
 //! Intermediate-server signing messages for the mobile AutoScript 1.10.1 service.
 //!
-//! The wire format follows the pinned clienteafirma revision
-//! `0d7f3cf01fb65d2be5b245622d2c8f490f36e718`. AES-CBC provides compatibility,
-//! with no sender authentication. Endpoint authorization, deadlines and signing
-//! consent belong to the transport and application.
+//! The version 4 wire format follows the pinned clienteafirma revision
+//! `0d7f3cf01fb65d2be5b245622d2c8f490f36e718`. The AES configuration uses a
+//! 256-bit key and 128-bit IV. The parser accepts inline signing parameters
+//! or an indirect request with an HTTPS retrieval servlet. AES-CBC provides
+//! wire compatibility without sender authentication. Endpoint authorization,
+//! deadlines and signing consent belong to the transport and application.
 //!
-//! AutoScript 1.10.1 only encrypts indirect requests with AES after it has
-//! decrypted an AES response. A first indirect request can therefore contain
-//! DES ciphertext even when the invocation advertises AES parameters.
+//! The pinned script enables AES for indirect requests after processing an AES
+//! response. Its first indirect request can contain DES ciphertext even when
+//! the invocation advertises AES parameters.
 
 mod cipher;
 
