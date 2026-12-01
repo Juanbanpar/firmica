@@ -1,4 +1,4 @@
-use crate::Decision;
+use super::Decision;
 use firmica_protocol::ProtocolVersion;
 
 /// Protocol-level errors used by the prototype. Codes come from the pinned upstream.

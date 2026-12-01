@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod envelope;
+#[cfg(feature = "mobile")]
 pub mod mobile;
 mod operation;
 pub mod signing;

@@ -30,6 +30,8 @@ mobile = [
 ]
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+firmica-core = { workspace = true, optional = true, features = ["signing"] }
+firmica-protocol = { workspace = true, optional = true, features = ["mobile"] }
 firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -50,6 +52,7 @@ thiserror.workspace = true
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+firmica-protocol = { workspace = true, features = ["mobile"] }
 firmica-transport = { workspace = true, features = ["mobile"] }
 tokio.workspace = true
 jni.workspace = true

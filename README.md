@@ -221,9 +221,11 @@ Generate the required assets before Cargo checks. The mobile build checks its ho
 dx build --locked --package desktop --platform desktop
 dx build --locked --package mobile --platform desktop --features mobile
 cargo fmt --all --check
-cargo test --locked -p firmica-protocol -p firmica-core -p firmica-transport -p xtask -p desktop -p mobile
-cargo clippy --locked -p firmica-protocol -p firmica-core -p firmica-transport -p xtask -p ui -p desktop -p mobile --all-targets -- -D warnings
-cargo doc --locked -p firmica-protocol -p firmica-core -p firmica-transport --no-deps
+cargo test --locked -p firmica-core -p xtask -p desktop -p mobile --features firmica-core/signing
+cargo test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/desktop
+cargo test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/mobile
+cargo clippy --locked -p firmica-protocol -p firmica-core -p firmica-transport -p xtask -p ui -p desktop -p mobile --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile --all-targets -- -D warnings
+cargo doc --locked -p firmica-protocol -p firmica-core -p firmica-transport --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile --no-deps
 ```
 
 Rust tests cover signing review, certificate validation, worker cleanup and safe output. Transport tests use the OpenSSL CLI to create ephemeral TLS credentials and exercise authentication, deadlines, replay, message size limits and fragmentation.
@@ -233,11 +235,11 @@ On Linux, run the headless browser protocol checks:
 ```sh
 npm ci
 npx playwright install --with-deps chromium firefox
-cargo build --locked -p firmica-transport --example probe
+cargo build --locked -p firmica-transport --features desktop --example probe
 npm run test:autoscript
-cargo build --locked -p firmica-protocol --example mobile_probe
+cargo build --locked -p firmica-protocol --features mobile --example mobile_probe
 npm run test:autoscript-mobile
-cargo test --locked -p firmica-transport protocol_41_in_chromium_and_firefox -- --ignored --nocapture
+cargo test --locked -p firmica-transport --features desktop protocol_41_in_chromium_and_firefox -- --ignored --nocapture
 ```
 
 The AutoScript test captures the URI emitted by unmodified AutoScript and hands it to a headless Rust peer. The fixture is checksum-verified and cached under `.test-artifacts/`. Set `FIRMICA_AUTOSCRIPT` to an existing copy to use it offline. The Chromium and Firefox wire tests exercise protocol 4.1 outcomes, reconnects and one-time result delivery. Firefox needs `certutil` (NSS tools) for its temporary trust store. Results are saved under `.test-artifacts/protocol41/`.
@@ -305,7 +307,7 @@ Native worker tests build their process-control fixture through Cargo and locate
 
 `firmica-validation` checks local leaf-certificate restrictions for document signing, including validity, key usage, extended key usage, CA usage and private-key usage periods. It accepts the Microsoft Document Signing EKU used by FNMT citizen profiles and blocks certificates declaring the DNIe authentication policy. It rejects unhandled critical extensions and malformed constraints. Issuer signatures, chain trust, revocation and legal qualification remain outside the assessment. [FNMT citizen profiles](https://www.sede.fnmt.gob.es/documents/10445900/10575386/perfiles_certificados_ac_usuarios.pdf), [DNIe certificate profiles](https://www.dnielectronico.es/PDFs/Politicas_de_certificacion_v3.4.pdf)
 
-The core signing review API binds approval to the selected document bytes, certificate identity, algorithm and format choices, then rechecks the certificate before using the key. The desktop keeps the selected provider and key reference in a `firmica-providers` signing session through review and signing. Checked session cleanup must succeed before publishing output. The Linux, macOS and Windows desktop signing screens use this review API.
+The `signing` feature of `firmica-core` enables document review and approval. A review binds the selected document bytes, public certificate identity, algorithm and format choices. Signing consumes approval and rechecks the identity, capabilities and certificate restrictions before using the key. The desktop keeps the selected provider and key reference in a `firmica-providers` signing session through review and signing. Checked session cleanup must succeed before publishing output.
 
 Original code targets GPL-3.0-or-later. Third-party dependencies and reference assets retain their own licences.
 

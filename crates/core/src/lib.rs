@@ -1,6 +1,8 @@
 //! Invocation review and explicit local signing approval, independent of Dioxus.
 //! Browser invocation review never authorizes a signature.
+//! Enable `signing` for document review, approval and encoding.
 
+#[cfg(feature = "signing")]
 pub mod signing;
 
 use firmica_protocol::ProtocolRequest;

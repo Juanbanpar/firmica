@@ -15,7 +15,7 @@ libfuzzer = ["dep:libfuzzer-sys"]
 
 [dependencies]
 base64 = "0.22"
-firmica-protocol = { path = "../crates/protocol" }
+firmica-protocol = { path = "../crates/protocol", features = ["mobile"] }
 firmica-transport = { path = "../crates/transport", features = ["fuzzing"] }
 firmica-key-worker = { path = "../crates/key-worker", features = ["fuzzing"] }
 firmica-pades = { path = "../crates/pades" }

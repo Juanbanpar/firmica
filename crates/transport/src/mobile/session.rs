@@ -1,15 +1,9 @@
-//! Deadline-bounded intermediate-server exchange for locally authorized mobile signing.
-
-mod network;
-
+use super::{network, Error};
 use firmica_protocol::{
-    mobile::{
-        Delivery, MobileError, MobileInvocation, Servlet, SigningPayload, MAX_RETRIEVAL_BYTES,
-    },
+    mobile::{Delivery, MobileInvocation, Servlet, SigningPayload, MAX_RETRIEVAL_BYTES},
     signing::SignRequest,
 };
 use std::{future::Future, sync::Arc, time::Duration};
-use thiserror::Error;
 use tokio::{
     sync::Mutex,
     time::{timeout_at, Instant},
@@ -203,40 +197,111 @@ impl MobileSession {
     }
 }
 
-/// Static exchange failures. Remote response bodies and URLs are excluded from diagnostics.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum Error {
-    /// The destinations do not match the locally approved pair.
-    #[error("intermediate-server destination was not authorized")]
-    Endpoint,
-    /// A resolved address is local, private or otherwise unsuitable.
-    #[error("intermediate-server address is not public")]
-    Address,
-    /// The request or result belongs to a different session.
-    #[error("intermediate-server session did not match")]
-    Binding,
-    /// The storage servlet already acknowledged this session.
-    #[error("mobile signing result was already acknowledged")]
-    Completed,
-    /// The original local invocation deadline elapsed.
-    #[error("mobile signing session expired")]
-    Expired,
-    /// Local cancellation invalidated the session.
-    #[error("mobile signing session was cancelled")]
-    Cancelled,
-    /// A single exchange timed out before the session expired.
-    #[error("intermediate-server operation timed out")]
-    Timeout,
-    /// DNS, TLS or I/O failed.
-    #[error("cannot connect to the intermediate server")]
-    Connection,
-    /// The server returned an unexpected HTTP status, body or acknowledgement.
-    #[error("invalid intermediate-server response")]
-    Response,
-    /// The encrypted signing parameters did not pass protocol validation.
-    #[error(transparent)]
-    Protocol(#[from] MobileError),
-}
-
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    fn invocation(session: &str) -> MobileInvocation {
+        let cipher = STANDARD.encode(
+            serde_json::json!({
+                "algo": "AES",
+                "key": STANDARD.encode([1u8; 32]),
+                "iv": STANDARD.encode([2u8; 16])
+            })
+            .to_string(),
+        );
+        let mut url = url::Url::parse("afirma://sign").unwrap();
+        url.query_pairs_mut()
+            .append_pair("jvc", "4")
+            .append_pair("stservlet", "https://signature.example/store")
+            .append_pair("rtservlet", "https://signature.example/read")
+            .append_pair("fileid", "document123")
+            .append_pair("rid", session)
+            .append_pair("cipher", &cipher);
+        MobileInvocation::parse(url.as_str()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorization_binds_destinations_session_cancellation_and_expiry() {
+        let storage = Servlet::parse("https://signature.example/store").unwrap();
+        let accepted = Servlet::parse("https://signature.example/read").unwrap();
+        let wrong = Servlet::parse("https://signature.example/different").unwrap();
+        let received = Instant::now().into_std();
+        assert!(matches!(
+            MobileSession::authorize(
+                invocation("first123"),
+                &EndpointPair::new(storage.clone(), wrong),
+                received
+            ),
+            Err(Error::Endpoint)
+        ));
+        let pair = EndpointPair::new(storage, accepted);
+        let session = MobileSession::authorize(invocation("first123"), &pair, received).unwrap();
+        let foreign = invocation("other123").encode_cancellation();
+        assert_eq!(
+            session.deliver(Arc::new(foreign)).await,
+            Err(Error::Binding)
+        );
+
+        let cancellation = session.invocation().encode_cancellation();
+        session.cancel();
+        assert_eq!(
+            session.deliver(Arc::new(cancellation)).await,
+            Err(Error::Cancelled)
+        );
+
+        tokio::time::advance(SESSION_LIFETIME).await;
+        assert!(matches!(
+            MobileSession::authorize(invocation("first123"), &pair, received),
+            Err(Error::Expired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_can_retry_only_the_original_result() {
+        let pair = EndpointPair::new(
+            Servlet::parse("https://signature.example/store").unwrap(),
+            Servlet::parse("https://signature.example/read").unwrap(),
+        );
+        let active =
+            MobileSession::authorize(invocation("first123"), &pair, Instant::now().into_std())
+                .unwrap();
+        let original = Arc::new(
+            active
+                .invocation()
+                .encode_signature(b"synthetic certificate", b"signature")
+                .unwrap(),
+        );
+        let other = Arc::new(active.invocation().encode_cancellation());
+        assert_eq!(
+            active
+                .deliver_with(original.clone(), |_| async { Err(Error::Connection) })
+                .await,
+            Err(Error::Connection)
+        );
+        assert_eq!(
+            active
+                .deliver_with(other, |_| async {
+                    panic!("a different result reached the network")
+                })
+                .await,
+            Err(Error::Binding)
+        );
+        active
+            .deliver_with(original.clone(), |message| async move {
+                assert!(message.message().contains('|'));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            active
+                .deliver_with(original, |_| async {
+                    panic!("an acknowledged result reached the network")
+                })
+                .await,
+            Err(Error::Completed)
+        );
+    }
+}
