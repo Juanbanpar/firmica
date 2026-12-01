@@ -126,6 +126,12 @@ Open **Sign a document** and choose **Import PKCS#12** to add an RSA (2048 bits 
 
 Choose a document up to 16 MiB in the iOS document picker and select attached or detached CAdES, PAdES, or enveloped XAdES. Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS export picker. Keep the original document for detached CAdES.
 
+## Mobile browser signing
+
+On Android and iOS, Firmica accepts AutoScript 1.10.1 version 4 signing requests sent through an intermediate server. In Firmica’s home view, check the HTTPS destination before authorizing communication. Choose an Android KeyChain or imported identity, or a stored iOS identity. Review the certificate, document hash, size, algorithm and format, then approve signing and delivery to the displayed destination. Firmica sends the encrypted result through the authorized server. The custom URI does not authenticate the requesting website.
+
+The browser must support AES-CBC. The pinned script uses DES for its first indirect request until it has processed an AES response, so a first request requiring retrieval may fail. The pinned script also directs Chrome on Android to the official AutoFirma package. This launch path does not reach Firmica.
+
 ## Invocation
 
 On Linux, use the packaged executable with a quoted URI:

@@ -460,7 +460,7 @@ fn identity_label(key: &dyn SigningKey) -> String {
     format!("{subject} · {}", hex(&Sha256::digest(der)))
 }
 
-fn load_identities() -> Result<Identities, mobile::ios::KeychainError> {
+pub(super) fn load_identities() -> Result<Identities, mobile::ios::KeychainError> {
     Keychain::identities().map(|items| {
         items
             .into_iter()

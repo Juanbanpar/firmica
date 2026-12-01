@@ -8,3 +8,6 @@ pub use home::Home;
 pub use ui::Diagnostics;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod signing_review;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod browser_signing;

@@ -34,6 +34,8 @@ jobs:
         run: |
           cargo +stable xtask install-dx
           brew install poppler libxmlsec1
+      - name: Fetch locked workspace dependencies
+        run: cargo +stable fetch --locked
       - name: Discover and boot iOS Simulator
         run: |
           mkdir -p "$RUNNER_TEMP/firmica-ios"
@@ -57,8 +59,8 @@ jobs:
           PY
       - name: Build and lint the iOS app
         run: |
-          dx build --locked --package mobile --platform ios --target aarch64-apple-ios-sim --features ios-simulator-checks
-          cargo +stable clippy --locked -p mobile --target aarch64-apple-ios-sim --all-targets \
+          dx build --frozen --package mobile --platform ios --target aarch64-apple-ios-sim --features ios-simulator-checks
+          cargo +stable clippy --frozen -p mobile --target aarch64-apple-ios-sim --all-targets \
             --features ios-simulator-checks -- -D warnings
       - name: Launch Firmica and run native signing tests
         id: simulator

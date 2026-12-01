@@ -131,7 +131,12 @@ impl MobileInvocation {
     /// Accepts the pinned AutoScript v4 AES signing flow. Unknown fields, DES-only
     /// requests, desktop session fields and mixed inline/indirect parameters fail.
     pub fn parse(uri: &str) -> Result<Self, MobileError> {
-        let request = ProtocolRequest::parse(uri)?;
+        Self::decode(ProtocolRequest::parse(uri)?)
+    }
+
+    /// Consume a parsed native envelope so its AES settings are not copied
+    /// into a second parameter map.
+    pub fn decode(request: ProtocolRequest) -> Result<Self, MobileError> {
         let mut fields = request.parameters;
         let cipher = Cipher::take(&mut fields)?;
         if request.operation != Operation::Sign || take(&mut fields, "jvc")? != "4" {
