@@ -2,6 +2,8 @@
 //! results or errors; the transport never accesses documents or private keys.
 
 mod connection;
+#[cfg(feature = "mobile")]
+pub mod mobile;
 mod server;
 mod session;
 mod tls;

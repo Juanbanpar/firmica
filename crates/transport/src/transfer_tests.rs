@@ -56,6 +56,77 @@ pub(super) struct Peer {
     task: tokio::task::JoinHandle<()>,
 }
 
+pub(super) fn ephemeral_tls(
+    directory: &std::path::Path,
+    subject_alt_name: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let certificate = directory.join("tls.pem");
+    let key = directory.join("tls.key");
+    let authority = directory.join("ca.pem");
+    let authority_key = directory.join("ca.key");
+    let request = directory.join("tls.csr");
+    let extensions = directory.join("tls.ext");
+    std::fs::write(&extensions, format!("subjectAltName={subject_alt_name}\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")).unwrap();
+    for command in [
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=Firmica synthetic transport CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+            ])
+            .arg(&authority_key)
+            .arg("-out")
+            .arg(&authority),
+        Command::new("openssl")
+            .args([
+                "req",
+                "-new",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=Firmica synthetic transport test",
+                "-keyout",
+            ])
+            .arg(&key)
+            .arg("-out")
+            .arg(&request),
+        Command::new("openssl")
+            .args(["x509", "-req", "-days", "1", "-in"])
+            .arg(&request)
+            .arg("-CA")
+            .arg(&authority)
+            .arg("-CAkey")
+            .arg(&authority_key)
+            .arg("-CAcreateserial")
+            .arg("-extfile")
+            .arg(&extensions)
+            .arg("-out")
+            .arg(&certificate),
+    ] {
+        assert!(
+            command
+                .output()
+                .expect("OpenSSL CLI is required for transport tests")
+                .status
+                .success(),
+            "cannot generate synthetic TLS credentials"
+        );
+    }
+    (certificate, key, authority)
+}
+
 impl Peer {
     async fn start() -> Self {
         Self::configured("4", ORIGIN).await
@@ -67,70 +138,7 @@ impl Peer {
 
     async fn with_origins(version: &str, jvc: u8, origins: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let certificate = directory.path().join("tls.pem");
-        let key = directory.path().join("tls.key");
-        let authority = directory.path().join("ca.pem");
-        let authority_key = directory.path().join("ca.key");
-        let request = directory.path().join("tls.csr");
-        let extensions = directory.path().join("tls.ext");
-        std::fs::write(&extensions, "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n").unwrap();
-        for command in [
-            Command::new("openssl")
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=Firmica synthetic transport CA",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE",
-                    "-addext",
-                    "keyUsage=critical,keyCertSign,cRLSign",
-                    "-keyout",
-                ])
-                .arg(&authority_key)
-                .arg("-out")
-                .arg(&authority),
-            Command::new("openssl")
-                .args([
-                    "req",
-                    "-new",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-subj",
-                    "/CN=Firmica synthetic transport test",
-                    "-keyout",
-                ])
-                .arg(&key)
-                .arg("-out")
-                .arg(&request),
-            Command::new("openssl")
-                .args(["x509", "-req", "-days", "1", "-in"])
-                .arg(&request)
-                .arg("-CA")
-                .arg(&authority)
-                .arg("-CAkey")
-                .arg(&authority_key)
-                .arg("-CAcreateserial")
-                .arg("-extfile")
-                .arg(&extensions)
-                .arg("-out")
-                .arg(&certificate),
-        ] {
-            assert!(
-                command
-                    .output()
-                    .expect("OpenSSL CLI is required for transport tests")
-                    .status
-                    .success(),
-                "cannot generate synthetic TLS credentials"
-            );
-        }
+        let (certificate, key, authority) = ephemeral_tls(directory.path(), "IP:127.0.0.1");
         let tls = load_tls(&certificate, &key).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         for certificate in CertificateDer::pem_file_iter(&authority).unwrap() {

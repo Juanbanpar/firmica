@@ -65,7 +65,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - name: Test URI parsing, session handling, and WebSocket transport
-        run: cargo +stable test --locked -p firmica-protocol -p firmica-transport
+        run: cargo +stable test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/mobile
       - run: npm ci
       - name: Install headless browsers and NSS tools
         run: |
@@ -73,6 +73,8 @@ jobs:
           sudo apt-get install -y libnss3-tools
       - run: cargo +stable build --locked -p firmica-transport --example probe
       - run: npm run test:autoscript
+      - run: cargo +stable build --locked -p firmica-protocol --example mobile_probe
+      - run: npm run test:autoscript-mobile
       - name: Verify protocol 4.1 with Chromium and Firefox
         run: cargo +stable test --locked -p firmica-transport protocol_41_in_chromium_and_firefox -- --ignored --nocapture
       - name: Save protocol 4.1 browser evidence
