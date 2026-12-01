@@ -525,7 +525,7 @@ mod tests {
             first_candidate.fingerprint(),
             second_candidate.fingerprint()
         );
-        assert_ne!(first_candidate.reference(), second_candidate.reference());
+        assert!(first_candidate.reference() != second_candidate.reference());
         assert_eq!(second_candidate.reference().provider(), &later_module);
         let (source, mut registry) = sources().select(second_candidate).unwrap();
         assert_eq!(source, NativeSource::Pkcs11);
