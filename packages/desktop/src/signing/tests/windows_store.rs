@@ -14,13 +14,22 @@ fn windows_selection_reviews_and_saves_with_native_keys() {
             (RSA, false) => "cng-rsa",
             (EC, _) => "cng-p256",
         };
-        let candidate = crate::signing::native::discover(STORE)
-            .unwrap()
+        let discovery = crate::signing::native::discover_if_active(STORE, &|| false).unwrap();
+        let candidate = discovery
+            .certificates
             .into_iter()
             .find(|candidate| candidate.identity().certificate_der == der)
             .unwrap();
-        assert_eq!(STORE.identity_source(&candidate), NativeSource::CurrentUser);
-        super::native_store::exercise(STORE, algorithm, profile, &der, || fixture.remove());
+        assert_eq!(
+            discovery.locations[candidate.reference().provider()].source,
+            NativeSource::CurrentUser
+        );
+        let source = if algorithm == RSA && !legacy {
+            NativeSource::MozillaWithOs
+        } else {
+            STORE
+        };
+        super::native_store::exercise(source, algorithm, profile, &der, || fixture.remove());
     }
 }
 

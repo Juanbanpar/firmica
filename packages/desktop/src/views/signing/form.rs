@@ -2,7 +2,7 @@ use super::{
     selection::{certificate_details, CertificateSource},
     tr, BUTTON, FIELD,
 };
-use crate::signing::{keystore::KeyStoreSelection, native::NativeSource};
+use crate::signing::keystore::KeyStoreSelection;
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
@@ -50,6 +50,7 @@ pub(super) fn SigningForm(
         mut chain_file,
     } = inputs;
     let native_source = source.native();
+    let authentication = native_certificates.read().authentication();
     let java_mode = source == CertificateSource::Java;
     let pkcs8_mode = source == CertificateSource::Pkcs8;
     let use_pkcs12 = source == CertificateSource::Pkcs12;
@@ -130,7 +131,7 @@ pub(super) fn SigningForm(
             if java_mode || use_pkcs12 {
                 KeystoreCredentials { keystore, certificate, password, password_generation, spanish, busy, on_change_keystore, java_mode }
             }
-            if native_source.is_some() && native_certificates.read().authentication() == Some(Authentication::Password) {
+            if native_source.is_some() && authentication == Some(Authentication::Password) {
                 label { class: "block", {tr(spanish, "Contraseña principal de NSS", "NSS primary password")}
                     for generation in [password_generation()] {
                         input { key: "nss-password-{generation}", id: "sign-nss-password", class: FIELD, r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
@@ -139,7 +140,7 @@ pub(super) fn SigningForm(
                     }
                 }
             }
-            if native_source == Some(NativeSource::Pkcs11) && certificate_ready {
+            if native_source.is_some() && authentication == Some(Authentication::Pin) {
                 label { class: "block", {tr(spanish, "PIN del token (deja en blanco para usar el lector)", "Token PIN (leave blank to use the reader)")}
                     for generation in [password_generation()] {
                         input { key: "token-pin-{generation}", id: "sign-token-pin", class: FIELD, r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),

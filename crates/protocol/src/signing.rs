@@ -32,8 +32,10 @@ pub enum CertificateStore {
     Apple,
     /// A shared Linux NSS database.
     SharedNss,
-    /// Mozilla selection, including OS stores where the browser mapping uses them.
+    /// The unified Mozilla store. Browser callers map it to the combined Mozilla store.
     Mozilla,
+    /// The unified Mozilla store with the native OS store where supported.
+    MozillaWithOs,
     /// A user-authorized PKCS#11 module.
     Pkcs11,
     /// A locally selected Java KeyStore.
@@ -62,7 +64,8 @@ impl CertificateStore {
             "WINDOWS" => Ok(Self::Windows),
             "APPLE" => Ok(Self::Apple),
             "SHARED_NSS" => Ok(Self::SharedNss),
-            "MOZ_UNI" | "MOZ_UNI_WITH_OS" => Ok(Self::Mozilla),
+            "MOZ_UNI" => Ok(Self::Mozilla),
+            "MOZ_UNI_WITH_OS" => Ok(Self::MozillaWithOs),
             "PKCS11" => Ok(Self::Pkcs11),
             "JAVA" => Ok(Self::Java),
             "JAVACE" => Ok(Self::JavaCaseExact),
