@@ -1,16 +1,17 @@
 //! Local PKCS#11 provider. Native modules and sessions live in the controlled worker.
 
+use super::worker::WorkerProviderKey;
 use crate::{
-    session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
-    Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
+    Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
+    Provider, ProviderId, ProviderKey, Selection,
 };
-use firmica_key_worker::{discover_pkcs11_with_fingerprint, WorkerError, WorkerKey};
+use firmica_key_worker::{discover_pkcs11_with_fingerprint, Pkcs11Pins, WorkerError, WorkerKey};
 use firmica_signing::CertificateIdentity;
 use pkcs11_client::Pkcs11Uri;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-pub use firmica_key_worker::{fingerprint_pkcs11_module, Pkcs11Pins};
+pub use firmica_key_worker::fingerprint_pkcs11_module;
 
 /// One user-configured trusted local module.
 pub struct Pkcs11Provider {
@@ -159,11 +160,7 @@ impl Provider for Pkcs11Provider {
         }
         let locator = std::str::from_utf8(reference.key()).map_err(|_| Error::StaleIdentity)?;
         let pins = match credentials {
-            Credentials::Pin(user) => Pkcs11Pins {
-                user,
-                context: None,
-            },
-            Credentials::Token(pins) => pins,
+            Credentials::Token { user, context } => Pkcs11Pins { user, context },
             _ => return Err(Error::AuthenticationRequired),
         };
         let key = WorkerKey::open_pkcs11_with_fingerprint(

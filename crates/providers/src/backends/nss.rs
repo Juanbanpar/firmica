@@ -4,9 +4,10 @@
 //! architecture. The directory must contain `cert9.db` and `key4.db`. The worker
 //! uses the software slot. Configure external modules with the PKCS#11 provider.
 
+use super::worker::WorkerProviderKey;
 use crate::{
-    session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
-    Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
+    Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
+    Provider, ProviderId, ProviderKey, Selection,
 };
 use firmica_key_worker::{discover_nss, WorkerError, WorkerKey};
 use firmica_signing::{CertificateIdentity, InputKind, SigningCapability};

@@ -17,7 +17,7 @@ use crate::{
 };
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
-use firmica_providers::{pkcs11::Pkcs11Pins, Authentication, CertificateCandidate, Credentials};
+use firmica_providers::{Authentication, CertificateCandidate, Credentials};
 use secrecy::SecretString;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -222,7 +222,7 @@ impl Operations {
                         let user = std::mem::take(&mut *password.write());
                         let context = context_pin.write().take();
                         *password_generation.write() += 1;
-                        Credentials::Token(Pkcs11Pins { user, context })
+                        Credentials::Token { user, context }
                     } else if candidate.authentication() == Authentication::Password {
                         let secret = std::mem::take(&mut *password.write());
                         *password_generation.write() += 1;

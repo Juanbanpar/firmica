@@ -1,8 +1,9 @@
 //! Selection from immutable keystore snapshots held by the controlled worker.
 
+use super::worker::WorkerProviderKey;
 use crate::{
-    session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
-    Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
+    Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
+    Provider, ProviderId, ProviderKey, Selection,
 };
 use firmica_key_worker::{KeyStore, WorkerError};
 use firmica_signing::{InputKind, SigningCapability};

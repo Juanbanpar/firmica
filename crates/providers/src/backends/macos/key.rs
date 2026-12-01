@@ -1,23 +1,9 @@
-//! Read-only macOS Keychain identity discovery and signing through Security.framework.
-//!
-//! Discovery and review use certificates and persistent item references. The private
-//! key is opened by Security.framework only during the authorized signing operation,
-//! which may display native authentication UI. Handles are released on that thread.
-
-#[allow(unsafe_code)]
-mod native;
-#[cfg(test)]
-#[allow(unsafe_code)]
-mod tests;
-
-use crate::{
-    Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
-    Provider, ProviderId, ProviderKey, Selection,
-};
+use super::native::{self, certificate_der};
+use crate::{CertificateCandidate, Error, IdentityReference, ProviderKey};
 use firmica_certificates::{signature_algorithm, verify_sha256_signature};
 use firmica_signing::{
-    limits::MAX_CERTIFICATE_BYTES, CertificateIdentity, InputKind, Signature, SignatureAlgorithm,
-    SigningCapability, SigningError, SigningInput, SigningKey,
+    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
+    SigningInput, SigningKey,
 };
 use openssl::{bn::BigNumContext, ec::PointConversionForm, x509::X509};
 use security_framework::{
@@ -26,97 +12,7 @@ use security_framework::{
     os::macos::keychain::SecKeychain,
 };
 
-/// Keychain identities from the current macOS Keychain search list.
-pub struct KeychainProvider {
-    id: ProviderId,
-    keychains: Vec<SecKeychain>,
-}
-
-impl Default for KeychainProvider {
-    fn default() -> Self {
-        Self {
-            id: ProviderId::new("macos-keychain"),
-            keychains: Vec::new(),
-        }
-    }
-}
-
-impl Provider for KeychainProvider {
-    fn id(&self) -> &ProviderId {
-        &self.id
-    }
-
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn discover(&self) -> Result<Vec<CertificateCandidate>, Error> {
-        Ok(native::identities(&self.keychains)?
-            .into_iter()
-            .filter_map(|item| {
-                let der = certificate_der(&item.identity).ok()?;
-                let capabilities = profile(&der)
-                    .map_or_else(|_| Vec::new(), |(_, algorithm)| capabilities(algorithm));
-                let (authentication, availability) = if capabilities.is_empty() {
-                    (Authentication::None, Availability::Unavailable)
-                } else {
-                    (Authentication::ProviderManaged, Availability::Locked)
-                };
-                Some(CertificateCandidate::new(
-                    IdentityReference::new(self.id.clone(), item.reference),
-                    CertificateIdentity {
-                        certificate_der: der,
-                        additional_certificates: Vec::new(),
-                    },
-                    capabilities,
-                    authentication,
-                    availability,
-                ))
-            })
-            .collect())
-    }
-
-    fn open(
-        &mut self,
-        selection: Selection<'_>,
-        credentials: Credentials,
-    ) -> Result<Box<dyn ProviderKey>, Error> {
-        let Selection::Candidate(candidate) = selection else {
-            return Err(Error::StaleIdentity);
-        };
-        if !matches!(credentials, Credentials::None) {
-            return Err(Error::AuthenticationRequired);
-        }
-        if candidate.reference().provider() != &self.id
-            || !candidate.identity().additional_certificates.is_empty()
-        {
-            return Err(Error::StaleIdentity);
-        }
-        let (certificate, algorithm) = profile(&candidate.identity().certificate_der)?;
-        let key = KeychainKey {
-            keychains: self.keychains.clone(),
-            candidate: candidate.clone(),
-            certificate,
-            algorithm,
-            capabilities: capabilities(algorithm),
-        };
-        key.resolve()?;
-        Ok(Box::new(key))
-    }
-}
-
-fn certificate_der(identity: &SecIdentity) -> Result<Vec<u8>, Error> {
-    let der = identity
-        .certificate()
-        .map_err(|_| Error::StaleIdentity)?
-        .to_der();
-    if der.is_empty() || der.len() > MAX_CERTIFICATE_BYTES {
-        return Err(Error::NotSigningIdentity);
-    }
-    Ok(der)
-}
-
-fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
+pub(super) fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
     let certificate = X509::from_der(der).map_err(|_| Error::NotSigningIdentity)?;
     let key = certificate
         .public_key()
@@ -125,13 +21,13 @@ fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
     Ok((certificate, algorithm))
 }
 
-fn capabilities(algorithm: SignatureAlgorithm) -> Vec<SigningCapability> {
+pub(super) fn capabilities(algorithm: SignatureAlgorithm) -> Vec<SigningCapability> {
     [InputKind::Message, InputKind::Sha256Digest]
         .map(|input| SigningCapability { algorithm, input })
         .into()
 }
 
-struct KeychainKey {
+pub(super) struct KeychainKey {
     keychains: Vec<SecKeychain>,
     candidate: CertificateCandidate,
     certificate: X509,
@@ -140,6 +36,22 @@ struct KeychainKey {
 }
 
 impl KeychainKey {
+    pub(super) fn open(
+        keychains: &[SecKeychain],
+        candidate: &CertificateCandidate,
+    ) -> Result<Self, Error> {
+        let (certificate, algorithm) = profile(&candidate.identity().certificate_der)?;
+        let key = Self {
+            keychains: keychains.to_vec(),
+            candidate: candidate.clone(),
+            certificate,
+            algorithm,
+            capabilities: capabilities(algorithm),
+        };
+        key.resolve()?;
+        Ok(key)
+    }
+
     fn resolve(&self) -> Result<SecIdentity, Error> {
         let mut items = native::identities(&self.keychains)?
             .into_iter()

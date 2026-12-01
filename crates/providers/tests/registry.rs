@@ -1,4 +1,7 @@
-use super::*;
+use firmica_providers::{
+    Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
+    Provider, ProviderId, ProviderKey, Registry, Selection, SigningSession,
+};
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -89,7 +92,7 @@ impl Provider for FakeProvider {
             .find(|candidate| candidate.reference() == selected.reference())
             .ok_or(Error::StaleIdentity)?;
         if candidate.authentication() == Authentication::Pin
-            && !matches!(credentials, Credentials::Pin(_))
+            && !matches!(credentials, Credentials::Token { .. })
         {
             return Err(Error::AuthenticationRequired);
         }
@@ -275,7 +278,13 @@ fn public_only_candidates_cannot_open_and_locked_candidates_require_explicit_cre
     ));
     assert_eq!(state.opens.load(SeqCst), 0);
     let session = registry
-        .open(locked, Credentials::Pin("synthetic".into()))
+        .open(
+            locked,
+            Credentials::Token {
+                user: "synthetic".into(),
+                context: None,
+            },
+        )
         .unwrap();
     assert_eq!(session.candidate().availability(), Availability::Available);
     session.close().unwrap();
@@ -355,7 +364,7 @@ fn cancellation_during_revalidation_prevents_signing_and_abandonment_closes() {
     state.cancel_on_validation.store(true, SeqCst);
     assert_eq!(
         session
-            .cancellable(&state.cancelled)
+            .cancellable_with(|| state.cancelled.load(SeqCst))
             .sign(RSA, MESSAGE)
             .err(),
         Some(SigningError::BackendFailure)
@@ -386,7 +395,9 @@ fn a_late_native_signature_is_discarded_even_if_the_provider_succeeds() {
     let mut session = open_first(&mut registry, &id);
     state.cancel_on_signing.store(true, SeqCst);
     assert!(matches!(
-        session.cancellable(&state.cancelled).sign(RSA, MESSAGE),
+        session
+            .cancellable_with(|| state.cancelled.load(SeqCst))
+            .sign(RSA, MESSAGE),
         Err(SigningError::BackendFailure)
     ));
     assert_eq!(state.signs.load(SeqCst), 1);

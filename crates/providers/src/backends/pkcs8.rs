@@ -1,8 +1,9 @@
 //! Explicit file pairing for an encrypted PKCS#8 identity.
 
+use super::worker::WorkerProviderKey;
 use crate::{
-    session::WorkerProviderKey, CertificateCandidate, Credentials, Error, IdentityReference,
-    Provider, ProviderId, ProviderKey, Selection,
+    CertificateCandidate, Credentials, Error, IdentityReference, Provider, ProviderId, ProviderKey,
+    Selection,
 };
 use firmica_key_worker::{WorkerError, WorkerKey};
 use secrecy::{ExposeSecret, SecretBox};

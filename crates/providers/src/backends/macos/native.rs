@@ -7,6 +7,7 @@ use core_foundation::{
     dictionary::CFDictionary,
     string::{CFString, CFStringRef},
 };
+use firmica_signing::limits::MAX_CERTIFICATE_BYTES;
 use security_framework::{
     identity::SecIdentity,
     key::{Algorithm, SecKey},
@@ -128,4 +129,15 @@ pub(super) fn supports_signing(key: &SecKey, algorithm: Algorithm) -> bool {
             algorithm.into(),
         ) != 0
     }
+}
+
+pub(super) fn certificate_der(identity: &SecIdentity) -> Result<Vec<u8>, Error> {
+    let der = identity
+        .certificate()
+        .map_err(|_| Error::StaleIdentity)?
+        .to_der();
+    if der.is_empty() || der.len() > MAX_CERTIFICATE_BYTES {
+        return Err(Error::NotSigningIdentity);
+    }
+    Ok(der)
 }

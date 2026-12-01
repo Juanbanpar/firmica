@@ -1,8 +1,7 @@
 use super::*;
 use crate::signing::native::{register, NativeSource};
 use firmica_providers::{
-    pkcs11::{Pkcs11Pins, Pkcs11Provider},
-    CertificateCandidate, Error as ProviderError, Selection, WorkerError,
+    pkcs11::Pkcs11Provider, CertificateCandidate, Error as ProviderError, Selection, WorkerError,
 };
 use firmica_signing::SigningInput;
 use openssl::{
@@ -168,7 +167,13 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
     ));
     let (mut registry, _) = store.registry();
     let mut key = registry
-        .open(Selection::Candidate(raw_rsa), Credentials::Pin(PIN.into()))
+        .open(
+            Selection::Candidate(raw_rsa),
+            Credentials::Token {
+                user: PIN.into(),
+                context: None,
+            },
+        )
         .unwrap();
     let digest = openssl::sha::sha256(DOCUMENT);
     let signature = key.sign(RSA, SigningInput::Sha256Digest(&digest)).unwrap();
@@ -371,7 +376,7 @@ impl Store {
         context: Option<&str>,
         format: Format,
     ) -> Result<Prepared, Error> {
-        let pins = Pkcs11Pins {
+        let pins = Credentials::Token {
             user: pin.into(),
             context: context.map(SecretString::from),
         };
@@ -379,7 +384,7 @@ impl Store {
             document,
             NativeSource::Pkcs11,
             candidate,
-            Credentials::Token(pins),
+            pins,
             format,
             self.registry(),
         )

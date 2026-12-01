@@ -1,102 +1,8 @@
 use crate::{
-    Authentication, Availability, CertificateCandidate, Error, IdentityReference, ProviderId,
-    ProviderKey, SigningSession,
+    Authentication, Availability, CertificateCandidate, Credentials, Error, Provider, ProviderId,
+    Selection, SigningSession,
 };
-use secrecy::SecretString;
 use std::collections::HashSet;
-
-/// Explicit user selection to open in the owning provider.
-#[derive(Clone, Copy)]
-pub enum Selection<'a> {
-    /// Public metadata previously returned by discovery.
-    Candidate(&'a CertificateCandidate),
-    /// A user-selected file whose identity cannot be discovered before unlocking.
-    /// Only a provider configured with that exact file may accept this selection.
-    Import(&'a IdentityReference),
-}
-
-impl Selection<'_> {
-    /// Reference to reopen and bind to the signing session.
-    pub fn reference(&self) -> &IdentityReference {
-        match self {
-            Self::Candidate(candidate) => candidate.reference(),
-            Self::Import(reference) => reference,
-        }
-    }
-}
-
-/// Credentials obtained through explicit user action. Never used in discovery.
-pub enum Credentials {
-    /// No application-supplied credential, including provider-managed authentication.
-    None,
-    /// A file or store password.
-    Password(SecretString),
-    /// A token PIN.
-    Pin(SecretString),
-    /// Explicit USER and optional context-specific authentication input.
-    Token(firmica_key_worker::Pkcs11Pins),
-}
-
-/// One configured provider source. Discovery must never prompt or use a private
-/// key. Opening may authenticate but must never sign or export key material.
-pub trait Provider {
-    /// Stable source identifier used by every identity returned by this provider.
-    fn id(&self) -> &ProviderId;
-
-    /// Whether this provider can be used on this host. Must never prompt.
-    fn is_available(&self) -> bool;
-
-    /// List public candidates without authentication or private-key operations.
-    ///
-    /// # Errors
-    /// Return a provider error if discovery cannot be completed.
-    fn discover(&self) -> Result<Vec<CertificateCandidate>, Error>;
-
-    /// Open exactly the selected reference and return an independently owned key.
-    /// Backends must check the reference and reject replacement or ambiguity.
-    /// The registry compares the returned certificates with the selected candidate.
-    ///
-    /// # Errors
-    /// Return a provider error if the identity cannot be opened or authenticated.
-    /// Clean up any resources acquired before returning an error.
-    fn open(
-        &mut self,
-        selection: Selection<'_>,
-        credentials: Credentials,
-    ) -> Result<Box<dyn ProviderKey>, Error>;
-
-    /// Discover with a cancellation check. A synchronous native call may finish
-    /// after cancellation. The registry discards its results.
-    ///
-    /// # Errors
-    /// Reports the provider failure or cancellation.
-    fn discover_if_active(
-        &self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Vec<CertificateCandidate>, Error> {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        self.discover()
-    }
-
-    /// Open with a cancellation check. Worker-backed providers can abort IPC.
-    ///
-    /// # Errors
-    /// Reports the provider failure or cancellation. The registry closes keys
-    /// arriving after cancellation before returning.
-    fn open_if_active(
-        &mut self,
-        selection: Selection<'_>,
-        credentials: Credentials,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Box<dyn ProviderKey>, Error> {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        self.open(selection, credentials)
-    }
-}
 
 /// Locally configured providers. A registry does not hold active signing sessions.
 #[derive(Default)]
@@ -217,7 +123,7 @@ impl Registry {
                 let authentication = match &credentials {
                     Credentials::None => Authentication::None,
                     Credentials::Password(_) => Authentication::Password,
-                    Credentials::Pin(_) | Credentials::Token(_) => Authentication::Pin,
+                    Credentials::Token { .. } => Authentication::Pin,
                 };
                 (None, authentication)
             }
