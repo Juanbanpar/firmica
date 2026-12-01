@@ -191,9 +191,11 @@ mod tests {
     }
 
     fn probe(mode: &str) -> SupervisedChild {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::control_probe");
         SupervisedChild::new(
             Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "macos::tests::control_probe", "--nocapture"])
+                .args(["--exact", &test, "--nocapture"])
                 .env("FIRMICA_WORKER_CONTROL_PROBE", mode)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

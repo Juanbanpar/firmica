@@ -594,8 +594,10 @@ mod tests {
     fn abrupt_parent_exit_closes_its_job_and_kills_the_worker() {
         let (directory, path) = fixture("silent");
         let report = directory.path().join("pid");
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::abandon_fixture");
         let mut parent = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process::tests::abandon_fixture", "--nocapture"])
+            .args(["--exact", &test, "--nocapture"])
             .env("FIRMICA_TEST_ABANDON_REPORT", &report)
             .env("FIRMICA_TEST_ABANDON_WORKER", path)
             .stdin(Stdio::null())
