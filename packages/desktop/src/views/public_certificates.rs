@@ -1,8 +1,4 @@
-use super::signing::{
-    form::file_dialog,
-    review::{date, hex},
-    tr,
-};
+use super::signing::{form::file_dialog, review::date};
 use crate::{signing::read_bounded, Route};
 use dioxus::prelude::*;
 #[cfg(windows)]
@@ -14,6 +10,7 @@ use firmica_providers::{
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::ExposeSecret;
 use std::{path::Path, time::SystemTime};
+use ui::{hex_lower as hex, tr};
 
 enum Inspection {
     Empty,

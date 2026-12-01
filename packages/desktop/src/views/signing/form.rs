@@ -9,6 +9,7 @@ use firmica_providers::Authentication;
 use firmica_signing::format::{Appearance, ContentMode, Format, PdfOptions, XmlMode};
 use secrecy::SecretString;
 use std::path::PathBuf;
+use ui::{algorithm_name, hex_lower};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Inputs {
@@ -171,7 +172,7 @@ pub(super) fn SigningForm(
             }
             if !external && source != CertificateSource::Public {
             if let Some(algorithm) = selected_algorithm {
-                p { {tr(spanish, "Algoritmo de firma", "Signing algorithm")} " · " {super::review::algorithm_name(algorithm)} }
+                p { {tr(spanish, "Algoritmo de firma", "Signing algorithm")} " · " {algorithm_name(algorithm)} }
             }
             label { class: "block", {tr(spanish, "Formato", "Format")}
                 select { id: "sign-format", class: FIELD, disabled: busy(), value: format_value(&format()),
@@ -288,7 +289,7 @@ fn KeystoreCredentials(
                     option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
                     for (index, entry) in loaded.entries.iter().enumerate() {
                         option { key: "{index}", value: "{index}",
-                            "{entry.alias} · {super::review::hex(entry.candidate.fingerprint())}"
+                            "{entry.alias} · {hex_lower(entry.candidate.fingerprint())}"
                             if !entry.eligible { " · " {tr(spanish, "No disponible para firmar", "Unavailable for signing")} }
                         }
                     }

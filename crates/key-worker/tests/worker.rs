@@ -1,33 +1,25 @@
-use firmica_key_worker::{WorkerError, WorkerKey};
-use secrecy::{SecretBox, SecretString};
-use std::path::Path;
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
-fn unsupported_platforms_reject_import_without_launching_a_worker() {
+fn unsupported_platforms_reject_worker_startup() {
     assert_eq!(
-        WorkerKey::import(
-            Path::new(env!("CARGO_BIN_EXE_firmica-key-worker")),
-            SecretBox::new(Box::new(vec![1])),
-            SecretString::from("synthetic")
-        )
-        .err(),
-        Some(WorkerError::UnsupportedPlatform)
+        firmica_key_worker::serve(),
+        Err(firmica_key_worker::WorkerError::UnsupportedPlatform)
     );
-    assert!(firmica_key_worker::serve().is_err());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native {
-    use super::*;
     use der::{Any, Decode, Encode, Sequence};
     use firmica_cades::ContentMode;
-    use firmica_certificates::{CertificateError, MAX_PKCS12_BYTES};
+    use firmica_certificates::CertificateError;
     use firmica_core::signing::SigningReview;
-    use firmica_key_worker::{MAX_PASSWORD_BYTES, MAX_SIGNING_INPUT_BYTES, OPERATION_TIMEOUT};
+    use firmica_key_worker::{
+        KeyStore, KeyStoreFormat, WorkerError, WorkerKey, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES,
+        MAX_SIGNING_INPUT_BYTES,
+    };
     use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput, SigningKey};
     use openssl::{
         asn1::{Asn1Integer, Asn1Time},
@@ -41,12 +33,20 @@ mod native {
         sha::sha256,
         x509::{extension::KeyUsage, X509Name, X509},
     };
-    use std::{fs, process::Command, time::Instant};
+    use secrecy::SecretBox;
+    use std::path::Path;
+    use std::{fs, process::Command};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use {firmica_key_worker::OPERATION_TIMEOUT, std::time::Instant};
 
     #[cfg(target_os = "linux")]
     use firmica_key_worker::{MAX_ADDRESS_SPACE_BYTES, MAX_CPU_SECONDS};
     #[cfg(target_os = "linux")]
-    use std::{io::Read, os::unix::ffi::OsStrExt, process::Stdio};
+    use std::{
+        io::{Read, Write},
+        os::unix::ffi::OsStrExt,
+        process::Stdio,
+    };
 
     const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
     const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
@@ -56,11 +56,31 @@ mod native {
     fn executable() -> &'static Path {
         Path::new(env!("CARGO_BIN_EXE_firmica-key-worker"))
     }
-    fn secret(bytes: Vec<u8>) -> SecretBox<Vec<u8>> {
-        SecretBox::new(Box::new(bytes))
+    fn load(
+        executable: &Path,
+        container: Vec<u8>,
+        password: &str,
+    ) -> Result<KeyStore, WorkerError> {
+        KeyStore::load(
+            KeyStoreFormat::Pkcs12,
+            executable,
+            SecretBox::new(Box::new(container)),
+            password.into(),
+            &|| false,
+        )
     }
 
-    fn fixture(algorithm: SignatureAlgorithm) -> (Vec<u8>, X509) {
+    fn unlock(store: KeyStore, algorithm: SignatureAlgorithm) -> WorkerKey {
+        let index = store
+            .certificates()
+            .iter()
+            .find(|entry| entry.algorithm == Some(algorithm))
+            .unwrap()
+            .index;
+        store.unlock(index, "".into(), &|| false).unwrap()
+    }
+
+    fn identity(algorithm: SignatureAlgorithm) -> (PKey<openssl::pkey::Private>, X509) {
         let key = match algorithm {
             RSA => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
             EC => PKey::from_ec_key(
@@ -90,13 +110,14 @@ mod native {
             .append_extension(KeyUsage::new().digital_signature().build().unwrap())
             .unwrap();
         certificate.sign(&key, MessageDigest::sha256()).unwrap();
-        let certificate = certificate.build();
-        let mut additional = openssl::stack::Stack::new().unwrap();
-        additional.push(certificate.clone()).unwrap();
+        (key, certificate.build())
+    }
+
+    fn fixture(algorithm: SignatureAlgorithm) -> (Vec<u8>, X509) {
+        let (key, certificate) = identity(algorithm);
         let container = Pkcs12::builder()
             .pkey(&key)
             .cert(&certificate)
-            .ca(additional)
             .build2(PASSWORD)
             .unwrap()
             .to_der()
@@ -140,21 +161,13 @@ mod native {
     fn imported_keys_sign_cades_and_digests_before_confirmed_close() {
         for algorithm in [RSA, EC] {
             let (container, certificate) = fixture(algorithm);
-            let mut worker = WorkerKey::import(
-                executable(),
-                secret(container),
-                SecretString::from(PASSWORD),
-            )
-            .unwrap();
+            let mut worker = unlock(load(executable(), container, PASSWORD).unwrap(), algorithm);
             assert_eq!(
                 worker.identity().certificate_der,
                 certificate.to_der().unwrap()
             );
             assert_eq!(worker.capabilities().len(), 2);
-            assert_eq!(
-                worker.identity().additional_certificates,
-                vec![certificate.to_der().unwrap()]
-            );
+            assert!(worker.identity().additional_certificates.is_empty());
             let other = if algorithm == RSA { EC } else { RSA };
             assert_eq!(
                 worker.sign(other, SigningInput::Message(MESSAGE)).err(),
@@ -178,7 +191,8 @@ mod native {
                 let review = SigningReview::prepare(
                     "synthetic.bin".into(),
                     MESSAGE.to_vec(),
-                    &worker,
+                    worker.identity(),
+                    worker.capabilities(),
                     algorithm,
                     mode,
                 )
@@ -239,47 +253,105 @@ mod native {
             (vec![1], "x".repeat(MAX_PASSWORD_BYTES + 1)),
         ] {
             assert_eq!(
-                WorkerKey::import(executable(), secret(bytes), SecretString::from(password)).err(),
+                load(executable(), bytes, &password).err(),
                 Some(WorkerError::InvalidInput)
             );
         }
         assert_eq!(
-            WorkerKey::import(
-                Path::new("relative-worker"),
-                secret(vec![1]),
-                SecretString::from("")
-            )
-            .err(),
+            load(Path::new("relative-worker"), vec![1], "").err(),
             Some(WorkerError::InvalidInput)
         );
         assert_eq!(
-            WorkerKey::import(
+            load(
                 &executable().with_file_name("nonexistent-firmica-worker.exe"),
-                secret(vec![1]),
-                SecretString::from("")
+                vec![1],
+                ""
             )
             .err(),
             Some(WorkerError::Unavailable)
         );
         assert_eq!(
-            WorkerKey::import(
-                executable(),
-                secret(vec![1, 2]),
-                SecretString::from(PASSWORD)
-            )
-            .err(),
+            load(executable(), vec![1, 2], PASSWORD).err(),
             Some(WorkerError::Import(CertificateError::InvalidContainer))
         );
         let (container, _) = fixture(EC);
         assert_eq!(
-            WorkerKey::import(
-                executable(),
-                secret(container),
-                SecretString::from("wrong password")
-            )
-            .err(),
+            load(executable(), container.clone(), "wrong password").err(),
             Some(WorkerError::Import(CertificateError::UnlockFailed))
         );
+        let mut trailing = container.clone();
+        trailing.push(0);
+        assert_eq!(
+            load(executable(), trailing, PASSWORD).err(),
+            Some(WorkerError::Import(CertificateError::InvalidContainer))
+        );
+        let mut pfx = Pfx::from_der(&container).unwrap();
+        let mut digest = pfx.mac.digest.to_der().unwrap();
+        *digest.last_mut().unwrap() ^= 1;
+        pfx.mac.digest = Any::from_der(&digest).unwrap();
+        assert_eq!(
+            load(executable(), pfx.to_der().unwrap(), PASSWORD).err(),
+            Some(WorkerError::Import(CertificateError::UnlockFailed))
+        );
+    }
+
+    #[test]
+    fn public_only_container_has_no_unlockable_entry() {
+        let (_, certificate) = identity(EC);
+        let mut certificates = openssl::stack::Stack::new().unwrap();
+        certificates.push(certificate).unwrap();
+        let container = Pkcs12::builder().ca(certificates).build2(PASSWORD).unwrap();
+        let store = load(executable(), container.to_der().unwrap(), PASSWORD).unwrap();
+        let [entry] = store.certificates() else {
+            panic!("expected one public certificate");
+        };
+        assert_eq!(entry.algorithm, None);
+        let index = entry.index;
+        assert_eq!(
+            store.unlock(index, "".into(), &|| false).err(),
+            Some(WorkerError::Import(CertificateError::MissingIdentity))
+        );
+    }
+
+    #[test]
+    fn single_entry_supports_empty_password_and_triple_des_key_encryption() {
+        let (key, certificate) = identity(RSA);
+        for password in ["", PASSWORD] {
+            let container = Pkcs12::builder()
+                .pkey(&key)
+                .cert(&certificate)
+                .key_algorithm(Nid::PBE_WITHSHA1AND3_KEY_TRIPLEDES_CBC)
+                .build2(password)
+                .unwrap();
+            let store = load(executable(), container.to_der().unwrap(), password).unwrap();
+            let mut worker = unlock(store, RSA);
+            let signature = worker.sign(RSA, SigningInput::Message(MESSAGE)).unwrap();
+            worker.close().unwrap();
+            let public = certificate.public_key().unwrap();
+            let mut verifier =
+                openssl::sign::Verifier::new(MessageDigest::sha256(), &public).unwrap();
+            assert!(verifier.verify_oneshot(&signature.value, MESSAGE).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_rejects_retired_pkcs12_import_opcode() {
+        let mut child = Command::new(executable())
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(include_bytes!("../../../fuzz/corpus/worker_ipc/import"))
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"\0\0\0\x07FRMKEY\x01");
     }
 
     #[cfg(target_os = "linux")]
@@ -321,12 +393,7 @@ mod native {
             let (_directory, launcher) = pipe_fixture(mode);
             let start = Instant::now();
             assert_eq!(
-                WorkerKey::import(
-                    &launcher,
-                    secret(vec![0; MAX_PKCS12_BYTES]),
-                    SecretString::from(PASSWORD)
-                )
-                .err(),
+                load(&launcher, vec![0; MAX_PKCS12_BYTES], PASSWORD).err(),
                 Some(WorkerError::TimedOut)
             );
             assert!(start.elapsed() < OPERATION_TIMEOUT + std::time::Duration::from_secs(3));
@@ -339,7 +406,7 @@ mod native {
     fn malformed_replies_fail_before_allocating_unbounded_output() {
         let (_directory, launcher) = pipe_fixture("malformed");
         assert_eq!(
-            WorkerKey::import(&launcher, secret(vec![1]), SecretString::from(PASSWORD)).err(),
+            load(&launcher, vec![1], PASSWORD).err(),
             Some(WorkerError::Protocol)
         );
         gone(pid(&launcher));
@@ -351,9 +418,7 @@ mod native {
         for killed in [false, true] {
             let (_directory, launcher) = pipe_fixture("forward");
             let (container, _) = fixture(EC);
-            let mut key =
-                WorkerKey::import(&launcher, secret(container), SecretString::from(PASSWORD))
-                    .unwrap();
+            let mut key = unlock(load(&launcher, container, PASSWORD).unwrap(), EC);
             let pid = pid(&launcher);
             let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
             assert!(!String::from_utf8_lossy(&args).contains(PASSWORD));
@@ -443,12 +508,7 @@ mod native {
             fs::copy(fixture, &launcher).expect("cannot copy the worker fixture");
             let start = Instant::now();
             assert_eq!(
-                WorkerKey::import(
-                    &launcher,
-                    secret(vec![0; MAX_PKCS12_BYTES]),
-                    SecretString::from(PASSWORD)
-                )
-                .err(),
+                load(&launcher, vec![0; MAX_PKCS12_BYTES], PASSWORD).err(),
                 Some(expected)
             );
             assert!(start.elapsed() < OPERATION_TIMEOUT + std::time::Duration::from_secs(3));
@@ -479,27 +539,18 @@ mod native {
     }
 
     #[test]
-    fn excessive_native_mac_kdf_work_is_terminated() {
+    fn excessive_mac_kdf_work_is_rejected_before_derivation() {
         let (container, _) = fixture(EC);
         let mut pfx = Pfx::from_der(&container).unwrap();
-        // The MAC value is unchanged: native verification must derive its key before
-        // detecting the mismatch. Encoding this integer does not perform expensive work.
         pfx.mac.iterations = 1_000_000_000;
         #[cfg(target_os = "linux")]
         let (_directory, launcher) = pipe_fixture("forward");
         #[cfg(any(windows, target_os = "macos"))]
         let launcher = executable().to_path_buf();
-        let start = Instant::now();
-        assert!(matches!(
-            WorkerKey::import(
-                &launcher,
-                secret(pfx.to_der().unwrap()),
-                SecretString::from(PASSWORD)
-            )
-            .err(),
-            Some(WorkerError::Unavailable | WorkerError::TimedOut)
-        ));
-        assert!(start.elapsed() < OPERATION_TIMEOUT + std::time::Duration::from_secs(3));
+        assert_eq!(
+            load(&launcher, pfx.to_der().unwrap(), PASSWORD).err(),
+            Some(WorkerError::Import(CertificateError::InvalidContainer))
+        );
         #[cfg(target_os = "linux")]
         gone(pid(&launcher));
     }

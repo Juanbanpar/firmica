@@ -1,6 +1,12 @@
-//! Shared feasibility UI. Native entry points supply requests through a bounded inbox.
+//! Shared application UI. Native entry points supply requests through a bounded inbox.
 use dioxus::prelude::*;
 use firmica_core::{Inbox, Review, ReviewOutcome, ReviewState};
+
+mod diagnostics;
+mod presentation;
+
+pub use diagnostics::{Capabilities, Diagnostics};
+pub use presentation::{algorithm_name, hex_lower, hex_upper, tr};
 
 /// Shared screen, with no cryptographic or transport logic.
 #[component]
@@ -155,15 +161,4 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
 #[component]
 pub fn Navbar(children: Element) -> Element {
     rsx! { nav { class: "mx-auto flex max-w-3xl gap-4 px-6 pt-6 sm:px-12", aria_label: "Navigation", {children} } }
-}
-
-/// Scope of this build, shared by platform diagnostics routes.
-#[component]
-pub fn Diagnostics() -> Element {
-    rsx! { main { class: "mx-auto max-w-3xl p-6 sm:p-12",
-        h1 { class: "mb-4 text-2xl font-semibold", "Diagnostics / Diagnóstico" }
-        p { "Linux, macOS and Windows support local CAdES, PAdES and XAdES signing with PKCS#12 certificates. Supported browser signing requests require local TLS setup, browser trust and explicit consent. Bare URI requests permit review and cancellation only. / Linux, macOS y Windows admiten firmas locales CAdES, PAdES y XAdES con certificados PKCS#12. Las solicitudes de firma desde el navegador requieren configurar TLS local, la confianza del navegador y el consentimiento explícito. Las invocaciones URI directas solo permiten revisión y cancelación." }
-        p { class: "mt-4", "Android and iOS support invocation review and cancellation; document signing is unavailable. / Android e iOS permiten revisar y cancelar invocaciones; la firma de documentos no está disponible." }
-        p { class: "mt-4", "Certificate trust, revocation and legal qualification are not validated. / No se validan la confianza del certificado, su revocación ni su cualificación legal." }
-    } }
 }

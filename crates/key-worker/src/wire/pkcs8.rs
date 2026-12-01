@@ -1,11 +1,15 @@
-use super::{frame, put, Decoder, Frame, MAX_PASSWORD_BYTES};
+use super::{
+    fields::{put, Decoder},
+    frame::{frame, Frame},
+};
+use crate::MAX_PASSWORD_BYTES;
 use crate::{
     Pkcs8Certificates, WorkerError, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES,
     MAX_PKCS8_LEAF_BYTES,
 };
 use secrecy::ExposeSecretMut;
 
-pub(super) const IMPORT: u8 = 19;
+pub(crate) const IMPORT: u8 = 19;
 
 pub(crate) fn request(
     key: &[u8],
@@ -38,14 +42,14 @@ pub(crate) fn request(
     Ok(request)
 }
 
-pub(super) struct Import<'a> {
+pub(crate) struct Import<'a> {
     pub key: &'a [u8],
     pub leaf: &'a [u8],
     pub additional: &'a [u8],
     pub password: &'a str,
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Import<'_>, WorkerError> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Import<'_>, WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != IMPORT {
         return Err(WorkerError::Protocol);

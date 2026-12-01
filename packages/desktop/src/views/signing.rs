@@ -25,11 +25,11 @@ mod selection;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
 use form::{Inputs, SigningForm};
-pub(super) use messages::tr;
 use messages::Status;
 use operations::Operations;
-use review::{algorithm_name, Details, Review};
+use review::{Details, Review};
 use selection::CertificateSource;
+use ui::{algorithm_name, tr};
 
 const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
 const FIELD: &str = "mt-2 block w-full rounded border bg-transparent px-3 py-2";

@@ -14,10 +14,13 @@ use firmica_protocol::{
     mobile::{Delivery, SigningPayload},
     signing::{CertificateStore, SignRequest},
 };
+#[cfg(target_os = "android")]
+use firmica_signing::SigningKey;
 use firmica_transport::mobile::{Error as TransportError, MobileSession, SESSION_LIFETIME};
 use std::{future::Future, sync::Arc, time::Duration};
+use ui::tr;
 
-use super::signing_review::{algorithm_name, hex, tr, BUTTON};
+use super::signing_review::{ReviewDetails, ReviewSummary, BUTTON};
 
 enum NativeError {
     Cancelled,
@@ -164,34 +167,36 @@ pub(super) fn BrowserSigning() -> Element {
         operation.set(Some(task));
     };
 
-    let prepare =
-        move |identity, active: Arc<MobileSession>, indirect: Option<Arc<SignRequest>>| {
-            let active_session = Arc::clone(&active);
-            async move {
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let request = signing_request(&active, indirect.as_deref()).ok_or(())?;
-                    SigningReview::prepare(
-                        "AutoScript".into(),
-                        request.document().to_vec(),
-                        &identity,
-                        request.algorithm(),
-                        request.format().clone(),
-                    )
-                    .map(|prepared| (prepared, identity))
-                    .map_err(|_| ())
-                })
-                .await;
-                if active_session.check_active().is_err() {
-                    finish(Status::Expired);
-                } else if let Ok(Ok(prepared)) = prepared {
-                    consent.set(false);
-                    review.set(Some(prepared));
-                    status.set(Status::Idle);
-                } else {
-                    status.set(Status::ReviewFailed);
-                }
+    let prepare = move |identity: native::Identity,
+                        active: Arc<MobileSession>,
+                        indirect: Option<Arc<SignRequest>>| {
+        let active_session = Arc::clone(&active);
+        async move {
+            let prepared = tokio::task::spawn_blocking(move || {
+                let request = signing_request(&active, indirect.as_deref()).ok_or(())?;
+                SigningReview::prepare(
+                    "AutoScript".into(),
+                    request.document().to_vec(),
+                    identity.identity(),
+                    identity.capabilities(),
+                    request.algorithm(),
+                    request.format().clone(),
+                )
+                .map(|prepared| (prepared, identity))
+                .map_err(|_| ())
+            })
+            .await;
+            if active_session.check_active().is_err() {
+                finish(Status::Expired);
+            } else if let Ok(Ok(prepared)) = prepared {
+                consent.set(false);
+                review.set(Some(prepared));
+                status.set(Status::Idle);
+            } else {
+                status.set(Status::ReviewFailed);
             }
-        };
+        }
+    };
 
     #[cfg(target_os = "android")]
     let mut select = move |managed: bool| {
@@ -418,14 +423,7 @@ pub(super) fn BrowserSigning() -> Element {
             if let Some(active) = active.as_ref() {
                 p { {tr(es, "Destino del resultado", "Result destination")} " · " "{active.invocation().storage().url()}" }
                 if let Some((prepared, _)) = prepared.as_ref() {
-                    dl { class: "space-y-2 break-all",
-                        dt { {tr(es, "Documento", "Document")} }
-                        dd { "{prepared.document_size()} bytes · SHA-256 " {hex(prepared.document_hash())} }
-                        dt { {tr(es, "Certificado y huella", "Certificate and fingerprint")} }
-                        dd { "{prepared.certificate().subject()} · " {hex(prepared.certificate().fingerprint())} }
-                        dt { {tr(es, "Formato y algoritmo", "Format and algorithm")} }
-                        dd { "{prepared.format().label()} · " {algorithm_name(prepared.algorithm())} }
-                    }
+                    ReviewSummary { review: ReviewDetails::from(prepared), es }
                     label { class: "flex gap-3",
                         input { r#type: "checkbox", checked: consent(), onchange: move |event| {
                             if *generation.peek() == visible_generation {

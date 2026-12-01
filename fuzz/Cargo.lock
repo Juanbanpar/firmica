@@ -672,7 +672,6 @@ dependencies = [
  "firmica-signing",
  "openssl",
  "pem-rfc7468 0.7.0",
- "secrecy",
  "thiserror",
 ]
 
@@ -743,6 +742,7 @@ dependencies = [
 name = "firmica-signing"
 version = "0.1.0"
 dependencies = [
+ "sha2 0.10.9",
  "thiserror",
 ]
 

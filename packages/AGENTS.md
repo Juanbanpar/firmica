@@ -28,6 +28,7 @@ Adapted from the [official Dioxus 0.7 Workspace template instructions](https://g
 - Reference assets through `asset!` and the existing document stylesheet components. Paths are relative to the owning package's asset configuration.
 - Use Tailwind CSS 4 through the existing Dioxus asset pipeline. Preserve shared theme imports and scanning of `packages/ui`; do not edit generated `assets/tailwind.css` or introduce a CDN dependency.
 - Share reusable Rust components and styles in `packages/ui`. Keep platform-specific file, key and lifecycle integration in the native entry points.
+- Keep shared diagnostics scoped to the capabilities supplied by the running application.
 - Keep Spanish and English behavior consistent. Preserve semantic controls, labels, keyboard operation, visible focus, responsive layouts and light/dark styles.
 - Keep the reviewed document and signing choices visible and fixed during consent. Navigation, cancellation or session expiry must invalidate the corresponding pending operation.
 

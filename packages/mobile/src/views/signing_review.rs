@@ -4,33 +4,9 @@ use firmica_signing::{
     format::{ContentMode, Format, PdfOptions, XmlMode},
     SignatureAlgorithm,
 };
+use ui::{algorithm_name, hex_upper as hex, tr};
 
 pub(super) const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
-
-pub(super) fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {
-    if es {
-        spanish
-    } else {
-        english
-    }
-}
-
-pub(super) fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
-    match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
-        SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
-    }
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut value, byte| {
-            let _ = write!(value, "{byte:02X}");
-            value
-        })
-}
 
 pub(super) fn signing_format(value: &str) -> Format {
     match value {
@@ -69,15 +45,21 @@ impl From<&SigningReview> for ReviewDetails {
 }
 
 #[component]
-pub(super) fn ReviewSummary(review: ReviewDetails, source: &'static str, es: bool) -> Element {
+pub(super) fn ReviewSummary(
+    review: ReviewDetails,
+    source: Option<&'static str>,
+    es: bool,
+) -> Element {
     rsx! {
         dl { class: "grid grid-cols-1 gap-2 sm:grid-cols-[9rem_1fr]",
             dt { {tr(es, "Documento", "Document")} }
             dd { class: "break-all", "{review.document} · {review.size} bytes" }
             dt { "SHA-256" }
             dd { class: "break-all font-mono text-xs", "{review.hash}" }
-            dt { {tr(es, "Origen", "Source")} }
-            dd { "{source}" }
+            if let Some(source) = source {
+                dt { {tr(es, "Origen", "Source")} }
+                dd { "{source}" }
+            }
             dt { {tr(es, "Titular declarado", "Claimed subject")} }
             dd { class: "break-all", "{review.subject}" }
             dt { {tr(es, "Emisor declarado", "Claimed issuer")} }

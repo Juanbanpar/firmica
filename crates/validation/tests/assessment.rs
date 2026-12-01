@@ -3,9 +3,9 @@ use der::{
     oid::AssociatedOid,
     Any, Decode, Encode,
 };
-use firmica_validation::{
-    assess_document_signing, AssessmentError, Restriction, UncheckedCheck, MAX_CERTIFICATE_BYTES,
-};
+use firmica_signing::limits::MAX_CERTIFICATE_BYTES;
+use firmica_validation::{assess_document_signing, AssessmentError, Restriction, UncheckedCheck};
+use openssl::sha::sha256;
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
     bn::BigNum,
@@ -15,7 +15,6 @@ use openssl::{
     pkey::PKey,
     x509::{X509Name, X509},
 };
-use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_cert::{
     ext::{
@@ -105,10 +104,7 @@ fn reports_claims_and_exact_fingerprint_without_implying_trust() {
     assert_eq!(report.subject(), "CN=Synthetic\\, untrusted subject");
     assert_eq!(report.issuer(), report.subject());
     assert_eq!(report.serial(), &[17]);
-    assert_eq!(
-        report.fingerprint(),
-        &<[u8; 32]>::from(Sha256::digest(&encoded))
-    );
+    assert_eq!(report.fingerprint(), &sha256(&encoded));
     assert_eq!(report.not_before(), instant(NOW - 60));
     assert_eq!(report.not_after(), instant(NOW + 60));
     assert_eq!(report.assessed_at(), instant(NOW));

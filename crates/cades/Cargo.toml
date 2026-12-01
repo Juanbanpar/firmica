@@ -9,12 +9,11 @@ firmica-signing.workspace = true
 cms = { version = "0.2.3", features = ["std"] }
 der = { version = "0.7", features = ["std", "derive"] }
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
-sha2 = "0.10"
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 firmica-certificates.workspace = true
 openssl.workspace = true
-secrecy.workspace = true
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

@@ -1,8 +1,4 @@
-use super::{
-    review::{algorithm_name, hex},
-    selection::certificate_details,
-    tr, BUTTON, FIELD,
-};
+use super::{selection::certificate_details, tr, BUTTON, FIELD};
 use crate::signing::{
     native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
     Error,
@@ -17,6 +13,7 @@ use firmica_providers::{
 use firmica_signing::SignatureAlgorithm;
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use std::{collections::HashMap, time::SystemTime};
+use ui::{algorithm_name, hex_lower as hex};
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -314,7 +311,7 @@ pub(super) fn CertificatePicker(
                 p { role: "alert",
                     if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
                         {tr(spanish, "Desbloquea el almacén de certificados y actualiza la lista.", "Unlock the certificate store and refresh the list.")}
-                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::pkcs12::WorkerError::NssRuntime))) {
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::WorkerError::NssRuntime))) {
                         {super::messages::nss_runtime_unavailable(spanish)}
                     } else {
                         {tr(spanish, "No se pudo leer el almacén de certificados.", "The certificate store could not be read.")}
@@ -420,7 +417,7 @@ pub(super) fn load(
             Err(
                 error @ Error::Provider(
                     ProviderError::Cleanup
-                    | ProviderError::Worker(firmica_providers::pkcs12::WorkerError::CleanupFailed),
+                    | ProviderError::Worker(firmica_providers::WorkerError::CleanupFailed),
                 ),
             ) => {
                 status.set(Status::Failed(error));
@@ -498,7 +495,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     const CERTIFICATE: &[u8] =
-        include_bytes!("../../../../../crates/core/src/signing/fixtures/document-signer.der");
+        include_bytes!("../../../../../tests/fixtures/certificates/document-signer.der");
     const ALGORITHM: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
 
     fn candidate(key: u8, signable: bool) -> CertificateCandidate {

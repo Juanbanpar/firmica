@@ -18,7 +18,7 @@ ui = { workspace = true }
 firmica-core.workspace = true
 firmica-protocol.workspace = true
 
-firmica-transport.workspace = true
+firmica-transport = { workspace = true, features = ["desktop"] }
 tokio.workspace = true
 async-channel = "2"
 clap = { version = "4", features = ["derive"] }
@@ -27,6 +27,7 @@ clap = { version = "4", features = ["derive"] }
 rustix = { version = "1", features = ["process", "fs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+firmica-core = { workspace = true, features = ["signing"] }
 firmica-providers.workspace = true
 firmica-signing.workspace = true
 firmica-validation.workspace = true
@@ -44,7 +45,7 @@ x509-cert = "0.2.5"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemServices"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemServices"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 core-foundation = "0.10.1"
@@ -55,7 +56,7 @@ security-framework-sys = "2.17.0"
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-pkcs11-client = "0.1.1"
+pkcs11-client.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 base64 = "0.22"

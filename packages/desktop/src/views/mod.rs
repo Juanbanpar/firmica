@@ -25,5 +25,3 @@ pub use signing::LocalSigning;
 mod signing_unavailable;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use signing_unavailable::LocalSigning;
-
-pub use ui::Diagnostics;

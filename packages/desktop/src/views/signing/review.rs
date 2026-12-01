@@ -5,6 +5,7 @@ use firmica_signing::{
     format::{Format, XmlMode},
     SignatureAlgorithm,
 };
+use ui::{algorithm_name, hex_lower as hex};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Details {
@@ -118,17 +119,8 @@ pub(super) fn Review(
     }
 }
 
-pub(in crate::views) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 pub(in crate::views) fn date(time: std::time::SystemTime) -> String {
     der::DateTime::from_system_time(time)
         .expect("assessed X.509 time")
         .to_string()
-}
-pub(super) fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
-    match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
-        SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
-    }
 }

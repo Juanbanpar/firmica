@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use ui::Navbar;
-use views::{Diagnostics, Home};
+use views::Home;
 
 mod views;
 
@@ -20,6 +20,11 @@ const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
     dioxus::launch(App);
+}
+
+#[component]
+fn Diagnostics() -> Element {
+    rsx! { ui::Diagnostics { capabilities: ui::Capabilities::Web } }
 }
 
 #[component]

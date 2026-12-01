@@ -1,10 +1,8 @@
-use super::signing_review::{
-    algorithm_name, signing_format, tr, ReviewDetails, ReviewSummary, BUTTON,
-};
+use super::signing_review::{signing_format, ReviewDetails, ReviewSummary, BUTTON};
 use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
-use firmica_signing::format::Format;
+use firmica_signing::{format::Format, SigningKey};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -13,6 +11,7 @@ use std::{
         Arc,
     },
 };
+use ui::{algorithm_name, tr};
 
 #[component]
 pub(crate) fn SignDocument() -> Element {
@@ -100,7 +99,8 @@ pub(crate) fn SignDocument() -> Element {
                 SigningReview::prepare(
                     input.name,
                     input.bytes,
-                    &selected,
+                    selected.identity(),
+                    selected.capabilities(),
                     selected.algorithm(),
                     mode,
                 )

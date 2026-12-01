@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod envelope;
+#[cfg(feature = "mobile")]
 pub mod mobile;
 mod operation;
 pub mod signing;
@@ -14,6 +15,3 @@ pub use envelope::{
     MAX_WEBSOCKET_REQUEST_BYTES,
 };
 pub use operation::{Operation, ProtocolVersion};
-
-#[cfg(test)]
-mod tests;

@@ -1,0 +1,176 @@
+use super::restrictions::restrictions;
+use der::{asn1::UintRef, Decode, Encode};
+use firmica_signing::{certificate_fingerprint, limits::MAX_CERTIFICATE_BYTES};
+use std::time::SystemTime;
+use x509_cert::Certificate;
+
+/// Checks deliberately outside the local assessment's scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UncheckedCheck {
+    /// The issuer's signature over this certificate has not been verified.
+    CertificateSignature,
+    /// No certification path to a configured trust anchor has been validated.
+    CertificationPath,
+    /// No OCSP or CRL evidence has been checked.
+    Revocation,
+    /// No trusted-list or legal qualification assessment has been performed.
+    Qualification,
+}
+
+/// Conditions that block local document signing without claiming a trust decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Restriction {
+    /// The assessment time precedes the certificate's notBefore value.
+    #[error("certificate is not yet valid")]
+    NotYetValid,
+    /// The assessment time follows the certificate's notAfter value.
+    #[error("certificate has expired")]
+    Expired,
+    /// Basic constraints or key usage designate a certification authority key.
+    #[error("CA keys are not permitted for document signing")]
+    CertificateAuthority,
+    /// KU omits both signing bits or the certificate declares the DNIe authentication policy.
+    #[error("key usage does not permit document signing")]
+    KeyUsage,
+    /// EKU is present without a recognized document-signing purpose or anyExtendedKeyUsage.
+    #[error("extended key usage does not permit document signing")]
+    ExtendedKeyUsage,
+    /// A critical extension has not been processed by this assessment.
+    #[error("certificate has an unhandled critical extension")]
+    UnhandledCriticalExtension,
+    /// The private-key usage period has not begun.
+    #[error("private-key usage period has not begun")]
+    PrivateKeyNotYetValid,
+    /// The private-key usage period has ended.
+    #[error("private-key usage period has ended")]
+    PrivateKeyExpired,
+}
+
+/// Failures to obtain a reliable local assessment; contains no certificate data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum AssessmentError {
+    /// Encoded certificate exceeds the bound checked before parsing.
+    #[error("certificate exceeds the assessment size limit")]
+    InputTooLarge,
+    /// Invalid DER, duplicate extensions, malformed processed constraints or inverted dates.
+    #[error("invalid certificate or signing constraints")]
+    InvalidCertificate,
+}
+
+/// Immutable certificate claims and local restrictions at one instant.
+///
+/// Deliberately has no `Debug` implementation to avoid logging personal names.
+pub struct CertificateAssessment {
+    subject: String,
+    issuer: String,
+    serial: Vec<u8>,
+    fingerprint: [u8; 32],
+    not_before: SystemTime,
+    not_after: SystemTime,
+    assessed_at: SystemTime,
+    restrictions: Vec<Restriction>,
+}
+
+impl CertificateAssessment {
+    /// Claimed subject in RFC 4514 form. Treat as untrusted display text.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// Claimed issuer in RFC 4514 form; does not establish a certification path.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// Unsigned, big-endian serial bytes as represented by the X.509 parser.
+    pub fn serial(&self) -> &[u8] {
+        &self.serial
+    }
+
+    /// SHA-256 of the exact, complete DER certificate, suitable for review binding.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
+    }
+
+    /// Inclusive start of the claimed certificate validity period.
+    pub fn not_before(&self) -> SystemTime {
+        self.not_before
+    }
+
+    /// Inclusive end of the claimed certificate validity period.
+    pub fn not_after(&self) -> SystemTime {
+        self.not_after
+    }
+
+    /// Clock instant supplied to [`assess_document_signing`].
+    pub fn assessed_at(&self) -> SystemTime {
+        self.assessed_at
+    }
+
+    /// All detected local restrictions, without duplicates.
+    pub fn restrictions(&self) -> &[Restriction] {
+        &self.restrictions
+    }
+
+    /// Whether local constraints permit signing at the assessment instant.
+    /// This does not establish trust, revocation status or authorization.
+    pub fn permits_local_signing(&self) -> bool {
+        self.restrictions.is_empty()
+    }
+
+    /// Unperformed checks that must remain visible when presenting the assessment.
+    pub fn unchecked_checks(&self) -> &'static [UncheckedCheck] {
+        &[
+            UncheckedCheck::CertificateSignature,
+            UncheckedCheck::CertificationPath,
+            UncheckedCheck::Revocation,
+            UncheckedCheck::Qualification,
+        ]
+    }
+}
+
+/// Assess a leaf at an explicit clock instant without authorizing a signature.
+///
+/// Reassess immediately before signing; an assessment is not a durable permission.
+/// Validity and private-key usage endpoints are inclusive, with the supplied clock's
+/// precision. Unknown noncritical extensions are ignored. Known constraints are
+/// parsed regardless of criticality. Malformed constraints never become permission.
+///
+/// # Errors
+/// Returns an error for oversize/noncanonical DER, any duplicate extension, an empty
+/// KU/EKU/private-key period, malformed noncritical certificate policies, negative serial,
+/// or inverted validity/usage periods. Other blocking conditions are retained in
+/// [`CertificateAssessment::restrictions`]. The parser's UTCTime support begins in 1970.
+pub fn assess_document_signing(
+    encoded: &[u8],
+    now: SystemTime,
+) -> Result<CertificateAssessment, AssessmentError> {
+    use AssessmentError::InvalidCertificate;
+    if encoded.len() > MAX_CERTIFICATE_BYTES {
+        return Err(AssessmentError::InputTooLarge);
+    }
+    let certificate = Certificate::from_der(encoded).map_err(|_| InvalidCertificate)?;
+    if certificate.to_der().map_err(|_| InvalidCertificate)? != encoded {
+        return Err(InvalidCertificate);
+    }
+    let tbs = &certificate.tbs_certificate;
+    // x509-cert also decodes negative serials for compatibility. Do not expose
+    // their two's-complement bytes as an unsigned serial in the review metadata.
+    let serial_der = tbs.serial_number.to_der().map_err(|_| InvalidCertificate)?;
+    let serial = UintRef::from_der(&serial_der).map_err(|_| InvalidCertificate)?;
+    let not_before = tbs.validity.not_before.to_system_time();
+    let not_after = tbs.validity.not_after.to_system_time();
+    if not_before > not_after {
+        return Err(InvalidCertificate);
+    }
+    Ok(CertificateAssessment {
+        subject: tbs.subject.to_string(),
+        issuer: tbs.issuer.to_string(),
+        serial: serial.as_bytes().to_vec(),
+        fingerprint: certificate_fingerprint(encoded),
+        not_before,
+        not_after,
+        assessed_at: now,
+        restrictions: restrictions(tbs, not_before, not_after, now)?,
+    })
+}

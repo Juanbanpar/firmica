@@ -1,6 +1,5 @@
 use super::NativeError;
 use firmica_core::signing::SigningReview;
-use firmica_signing::SigningKey;
 use firmica_transport::mobile::MobileSession;
 use mobile::ios::{documents::DeviceAuthorization, StoredSigningIdentity};
 use std::sync::{Arc, Mutex};

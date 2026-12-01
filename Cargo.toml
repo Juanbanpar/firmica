@@ -37,9 +37,12 @@ firmica-xades = { path = "crates/xades" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { path = "crates/validation" }
 openssl = "0.10.82"
+sha2 = "0.10"
 secrecy = "0.10.3"
 thiserror = "2"
 percent-encoding = "2.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 jni = "0.21"
 cesu8 = "1.1"
+pkcs11-client = "0.1.1"
+windows-sys = "0.61"

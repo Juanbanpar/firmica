@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use firmica_certificates::Pkcs12Key;
+use firmica_certificates::SoftwareKey;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -11,16 +11,14 @@ use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkcs12::Pkcs12,
     pkey::PKey,
     rsa::Rsa,
     x509::{X509Name, X509},
 };
-use secrecy::SecretString;
 use std::{fs, process::Command, time::SystemTime};
 
 struct DigestOnly {
-    key: Pkcs12Key,
+    key: SoftwareKey,
     capabilities: Vec<SigningCapability>,
 }
 impl SigningKey for DigestOnly {
@@ -203,7 +201,7 @@ fn xmlsec_independently_verifies_all_placements_rsa_ec_and_rejects_tampering() {
     }
 }
 
-fn key(algorithm: SignatureAlgorithm) -> Pkcs12Key {
+fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
@@ -229,12 +227,12 @@ fn key(algorithm: SignatureAlgorithm) -> Pkcs12Key {
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
     cert.sign(&private, MessageDigest::sha256()).unwrap();
-    let pfx = Pkcs12::builder()
-        .pkey(&private)
-        .cert(&cert.build())
-        .build2("test")
-        .unwrap()
-        .to_der()
-        .unwrap();
-    Pkcs12Key::from_der(&pfx, &SecretString::from("test")).unwrap()
+    SoftwareKey::with_certificate(
+        private,
+        CertificateIdentity {
+            certificate_der: cert.build().to_der().unwrap(),
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap()
 }

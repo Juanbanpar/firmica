@@ -1,0 +1,17 @@
+//! Bounded local WSS service. The application supplies the authorized results.
+
+mod connection;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+mod server;
+mod session;
+mod tls;
+mod types;
+mod wire;
+
+pub use server::Server;
+pub use tls::{load_tls, validate_origin};
+pub use tokio_rustls::rustls::ServerConfig;
+pub use types::{Decision, PendingRequest, TransportError};
+pub use wire::ProtocolError;

@@ -4,13 +4,24 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
+[features]
+signing = [
+    "dep:firmica-signing",
+    "dep:firmica-cades",
+    "dep:firmica-pades",
+    "dep:firmica-xades",
+    "dep:firmica-validation",
+    "dep:sha2",
+    "dep:thiserror",
+]
+
 [dependencies]
 firmica-protocol.workspace = true
 async-channel = "2"
-firmica-signing.workspace = true
-firmica-cades.workspace = true
-firmica-pades.workspace = true
-firmica-xades.workspace = true
-firmica-validation.workspace = true
-sha2 = "0.10"
-thiserror.workspace = true
+firmica-signing = { workspace = true, optional = true }
+firmica-cades = { workspace = true, optional = true }
+firmica-pades = { workspace = true, optional = true }
+firmica-xades = { workspace = true, optional = true }
+firmica-validation = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }

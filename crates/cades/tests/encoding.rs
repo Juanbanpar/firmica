@@ -12,7 +12,7 @@ use firmica_cades::{
     sign, CadesError, ContentMode, SigningOptions, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES,
     MAX_CONTENT_BYTES,
 };
-use firmica_certificates::Pkcs12Key;
+use firmica_certificates::SoftwareKey;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -29,7 +29,6 @@ use openssl::{
     sha::sha256,
     x509::{extension::KeyUsage, X509Name, X509},
 };
-use secrecy::SecretString;
 use std::{
     fs,
     process::Command,
@@ -53,7 +52,7 @@ fn options(algorithm: SignatureAlgorithm, mode: ContentMode) -> SigningOptions {
 }
 
 struct Fixture {
-    provider: Pkcs12Key,
+    provider: SoftwareKey,
     certificate: X509,
     private_pem: Vec<u8>,
     pkcs12: Vec<u8>,
@@ -97,10 +96,19 @@ fn fixture(algorithm: SignatureAlgorithm) -> Fixture {
         .unwrap()
         .to_der()
         .unwrap();
+    let private_pem = private.private_key_to_pem_pkcs8().unwrap();
+    let provider = SoftwareKey::with_certificate(
+        private,
+        CertificateIdentity {
+            certificate_der: certificate.to_der().unwrap(),
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap();
     Fixture {
-        provider: Pkcs12Key::from_der(&pfx, &SecretString::from("synthetic-test")).unwrap(),
+        provider,
         certificate,
-        private_pem: private.private_key_to_pem_pkcs8().unwrap(),
+        private_pem,
         pkcs12: pfx,
     }
 }
@@ -403,7 +411,7 @@ fn openssl_cades_reference_has_matching_content_digest_and_certificate_binding()
 }
 
 struct RestrictedKey {
-    provider: Pkcs12Key,
+    provider: SoftwareKey,
     identity: CertificateIdentity,
     capabilities: Vec<SigningCapability>,
     calls: usize,

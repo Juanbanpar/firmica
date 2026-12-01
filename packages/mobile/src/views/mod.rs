@@ -5,7 +5,6 @@ pub(crate) mod signing;
 #[path = "ios_signing.rs"]
 pub(crate) mod signing;
 pub use home::Home;
-pub use ui::Diagnostics;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod signing_review;
 

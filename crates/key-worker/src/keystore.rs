@@ -11,6 +11,9 @@ pub(crate) const MAX_ALIAS_BYTES: usize = 1024;
 /// Maximum encrypted Java keystore size accepted by the controlled worker.
 pub const MAX_JAVA_STORE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum encoded PKCS#12 size (8 MiB).
+pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
+
 /// Format authenticated by the key worker. JKS and CaseExactJKS share a format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JavaFormat {
@@ -55,6 +58,8 @@ pub struct KeyStore {
 impl KeyStore {
     /// Load a selected keystore in the packaged worker. A Java request detects
     /// the exact Java file type. Only public metadata returns to the caller.
+    /// The executable must be the absolute path to the trusted packaged worker
+    /// from this build. The supplied bytes and password are consumed.
     ///
     /// # Errors
     /// Rejects malformed or unsupported entries, failed integrity and worker failures.
@@ -75,13 +80,8 @@ impl KeyStore {
             wire::keystore::load(format, container.expose_secret(), password.expose_secret())?;
         drop(container);
         drop(password);
-        let startup = Deadline::new(OPERATION_TIMEOUT, cancelled);
-        startup.remaining()?;
-        let mut process = Process::spawn(executable)?;
+        let mut process = crate::client::start(|| Process::spawn(executable), cancelled)?;
         let result = (|| {
-            if process.receive(startup)?.expose_secret() != wire::HELLO {
-                return Err(WorkerError::Protocol);
-            }
             let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
             process.send(&request, deadline)?;
             drop(request);
@@ -152,13 +152,12 @@ impl KeyStore {
             Ok((identity, capabilities))
         })();
         match outcome {
-            Ok((identity, capabilities)) => Ok(WorkerKey {
+            Ok((identity, capabilities)) => Ok(WorkerKey::from_open_process(
                 identity,
                 capabilities,
-                process: Some(self.process),
-                failure: None,
-                work_timeout: OPERATION_TIMEOUT,
-            }),
+                self.process,
+                OPERATION_TIMEOUT,
+            )),
             Err(error) => Err(self.process.abort(error)),
         }
     }
@@ -178,66 +177,5 @@ impl KeyStore {
             self.process.finish(deadline)
         })();
         result.map_err(|error| self.process.abort(error))
-    }
-}
-
-/// Public metadata for an entry of a Java keystore.
-pub type JavaCertificate = KeyStoreEntry;
-
-/// A loaded Java keystore, retaining the original Java-only worker API.
-pub struct JavaStore(KeyStore);
-
-impl JavaStore {
-    /// Load and authenticate a Java keystore.
-    ///
-    /// # Errors
-    /// Rejects malformed or unsupported stores, failed integrity and worker failures.
-    pub fn load(
-        executable: &Path,
-        container: SecretBox<Vec<u8>>,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, WorkerError> {
-        Ok(Self(KeyStore::load(
-            KeyStoreFormat::Java(JavaFormat::Jks),
-            executable,
-            container,
-            password,
-            cancelled,
-        )?))
-    }
-
-    /// Detected Java format.
-    pub fn format(&self) -> JavaFormat {
-        let KeyStoreFormat::Java(format) = self.0.format() else {
-            unreachable!()
-        };
-        format
-    }
-
-    /// Public certificates from the authenticated snapshot.
-    pub fn certificates(&self) -> &[JavaCertificate] {
-        self.0.certificates()
-    }
-
-    /// Unlock the chosen entry and consume the snapshot.
-    ///
-    /// # Errors
-    /// Rejects bad passwords, unknown entries and worker failures.
-    pub fn unlock(
-        self,
-        index: u8,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<WorkerKey, WorkerError> {
-        self.0.unlock(index, password, cancelled)
-    }
-
-    /// Close the worker without opening a key.
-    ///
-    /// # Errors
-    /// Reports an unconfirmed worker exit.
-    pub fn close(self) -> Result<(), WorkerError> {
-        self.0.close()
     }
 }

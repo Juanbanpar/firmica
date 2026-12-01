@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use ui::Navbar;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use views::signing::SignDocument;
-use views::{Diagnostics, Home};
+use views::Home;
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 mod browser_signing;
@@ -127,6 +127,18 @@ fn MobileNavbar() -> Element {
         {browser_redirect}
         Outlet::<Route> {}
     }
+}
+
+#[component]
+fn Diagnostics() -> Element {
+    let capabilities = if cfg!(target_os = "android") {
+        ui::Capabilities::Android
+    } else if cfg!(target_os = "ios") {
+        ui::Capabilities::Ios
+    } else {
+        ui::Capabilities::ReviewOnly
+    };
+    rsx! { ui::Diagnostics { capabilities } }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

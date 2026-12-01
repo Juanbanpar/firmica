@@ -1,0 +1,143 @@
+use crate::{AssessmentError, Restriction};
+use der::{asn1::ObjectIdentifier, Decode, Encode};
+use std::{collections::BTreeSet, time::SystemTime};
+use x509_cert::{
+    ext::pkix::{
+        BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, PrivateKeyUsagePeriod,
+    },
+    TbsCertificate,
+};
+
+const DOCUMENT_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.36");
+const MICROSOFT_DOCUMENT_SIGNING: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.3.12");
+const ANY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
+const DNIE_AUTHENTICATION_POLICY: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("2.16.724.1.2.2.2.4");
+
+pub(super) fn restrictions(
+    tbs: &TbsCertificate,
+    not_before: SystemTime,
+    not_after: SystemTime,
+    now: SystemTime,
+) -> Result<Vec<Restriction>, AssessmentError> {
+    use AssessmentError::InvalidCertificate;
+    let mut restrictions = Vec::new();
+    let mut restrict = |restriction| {
+        if !restrictions.contains(&restriction) {
+            restrictions.push(restriction);
+        }
+    };
+    if now < not_before {
+        restrict(Restriction::NotYetValid);
+    }
+    if now > not_after {
+        restrict(Restriction::Expired);
+    }
+    let mut seen = BTreeSet::new();
+    for extension in tbs.extensions.iter().flatten() {
+        if !seen.insert(extension.extn_id) {
+            return Err(InvalidCertificate);
+        }
+        let bytes = extension.extn_value.as_bytes();
+        match extension.extn_id {
+            <KeyUsage as der::oid::AssociatedOid>::OID => {
+                let usage = decode_constraint::<KeyUsage>(bytes)?;
+                if usage.0.is_empty()
+                    || ((usage.encipher_only() || usage.decipher_only()) && !usage.key_agreement())
+                {
+                    return Err(InvalidCertificate);
+                }
+                if usage.key_cert_sign() {
+                    restrict(Restriction::CertificateAuthority);
+                }
+                if !usage.digital_signature() && !usage.non_repudiation() {
+                    restrict(Restriction::KeyUsage);
+                }
+            }
+            <BasicConstraints as der::oid::AssociatedOid>::OID => {
+                let constraints = decode_constraint::<BasicConstraints>(bytes)?;
+                if !constraints.ca && constraints.path_len_constraint.is_some() {
+                    return Err(InvalidCertificate);
+                }
+                if constraints.ca {
+                    restrict(Restriction::CertificateAuthority);
+                }
+            }
+            <ExtendedKeyUsage as der::oid::AssociatedOid>::OID => {
+                let usage = decode_constraint::<ExtendedKeyUsage>(bytes)?;
+                if usage.0.is_empty() {
+                    return Err(InvalidCertificate);
+                }
+                if !usage.0.iter().any(|purpose| {
+                    matches!(
+                        *purpose,
+                        DOCUMENT_SIGNING | MICROSOFT_DOCUMENT_SIGNING | ANY_USAGE
+                    )
+                }) {
+                    restrict(Restriction::ExtendedKeyUsage);
+                }
+            }
+            // A local purpose check cannot interpret critical certificate policy
+            // semantics. Leave critical policies to the unhandled-extension rule.
+            <CertificatePolicies as der::oid::AssociatedOid>::OID if !extension.critical => {
+                if declares_dnie_authentication(bytes)? {
+                    restrict(Restriction::KeyUsage);
+                }
+            }
+            <PrivateKeyUsagePeriod as der::oid::AssociatedOid>::OID => {
+                let period = decode_constraint::<PrivateKeyUsagePeriod>(bytes)?;
+                let start = period.not_before.map(|time| time.to_system_time());
+                let end = period.not_after.map(|time| time.to_system_time());
+                if (start.is_none() && end.is_none())
+                    || matches!((start, end), (Some(start), Some(end)) if start > end)
+                {
+                    return Err(InvalidCertificate);
+                }
+                if start.is_some_and(|start| now < start) {
+                    restrict(Restriction::PrivateKeyNotYetValid);
+                }
+                if end.is_some_and(|end| now > end) {
+                    restrict(Restriction::PrivateKeyExpired);
+                }
+            }
+            _ if extension.critical => restrict(Restriction::UnhandledCriticalExtension),
+            _ => {}
+        }
+    }
+    Ok(restrictions)
+}
+
+// Extension OCTET STRING contents are opaque to the outer certificate decoder.
+// In particular FlagSet decoding truncates unknown KU bits; round-trip the value
+// itself so unknown bits and noncanonical constraint encodings cannot disappear.
+fn decode_constraint<'a, T: Decode<'a> + Encode>(bytes: &'a [u8]) -> Result<T, AssessmentError> {
+    let value = T::from_der(bytes).map_err(|_| AssessmentError::InvalidCertificate)?;
+    if value
+        .to_der()
+        .map_err(|_| AssessmentError::InvalidCertificate)?
+        != bytes
+    {
+        return Err(AssessmentError::InvalidCertificate);
+    }
+    Ok(value)
+}
+
+fn declares_dnie_authentication(bytes: &[u8]) -> Result<bool, AssessmentError> {
+    use AssessmentError::InvalidCertificate;
+    let policies = decode_constraint::<CertificatePolicies>(bytes)?;
+    let mut identifiers = BTreeSet::new();
+    if policies.0.is_empty() {
+        return Err(InvalidCertificate);
+    }
+    for policy in policies.0 {
+        if !identifiers.insert(policy.policy_identifier)
+            || policy.policy_qualifiers.is_some_and(|qualifiers| {
+                qualifiers.is_empty() || qualifiers.iter().any(|q| q.qualifier.is_none())
+            })
+        {
+            return Err(InvalidCertificate);
+        }
+    }
+    Ok(identifiers.contains(&DNIE_AUTHENTICATION_POLICY))
+}

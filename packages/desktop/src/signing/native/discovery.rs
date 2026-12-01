@@ -6,8 +6,8 @@ use firmica_providers::nss::NssProvider;
 #[cfg(windows)]
 use firmica_providers::windows::{SystemStore, WindowsProvider};
 use firmica_providers::{
-    pkcs11::Pkcs11Provider, pkcs12::WorkerError, CertificateCandidate, Error as ProviderError,
-    Provider, ProviderId, Registry,
+    pkcs11::Pkcs11Provider, CertificateCandidate, Error as ProviderError, Provider, ProviderId,
+    Registry, WorkerError,
 };
 use std::collections::HashMap;
 

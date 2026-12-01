@@ -5,23 +5,44 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [features]
-fuzzing = []
-mobile = ["dep:reqwest", "dep:tokio-util"]
+desktop = [
+    "dep:firmica-protocol",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:futures-util",
+    "dep:tokio-tungstenite",
+    "dep:tokio-rustls",
+    "dep:url",
+]
+mobile = [
+    "firmica-protocol/mobile",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:url",
+    "dep:reqwest",
+    "dep:tokio-util",
+]
+fuzzing = ["desktop"]
+
+[[example]]
+name = "probe"
+required-features = ["desktop"]
 
 [dependencies]
-firmica-protocol.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-futures-util = { version = "0.3", features = ["sink"] }
-tokio-tungstenite = "0.30"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-url = "2"
+firmica-protocol = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+tokio-tungstenite = { version = "0.30", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+url = { version = "2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 tokio-util = { version = "0.7", features = ["rt"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tempfile = "3"
 base64 = "0.22"
 serde_json = "1"
-sha2 = "0.10"
+sha2.workspace = true
