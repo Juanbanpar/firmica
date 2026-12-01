@@ -33,25 +33,17 @@ impl crate::WorkerKey {
         if cancelled() {
             return Err(WorkerError::Cancelled);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            if !executable.is_absolute() {
-                return Err(WorkerError::InvalidInput);
-            }
-            let frame = crate::wire::pkcs11::open_request(module, fingerprint, certificate, &pins)?;
-            drop(pins);
-            Self::connect(
-                || crate::process::Process::spawn(executable),
-                frame,
-                crate::TOKEN_INTERACTION_TIMEOUT,
-                cancelled,
-            )
+        if !executable.is_absolute() {
+            return Err(WorkerError::InvalidInput);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            let _ = (executable, module, fingerprint, certificate, pins);
-            Err(WorkerError::UnsupportedPlatform)
-        }
+        let frame = crate::wire::pkcs11::open_request(module, fingerprint, certificate, &pins)?;
+        drop(pins);
+        Self::connect(
+            || crate::process::Process::spawn(executable),
+            frame,
+            crate::TOKEN_INTERACTION_TIMEOUT,
+            cancelled,
+        )
     }
 }
 
@@ -97,24 +89,16 @@ pub fn discover_pkcs11(
     if cancelled() {
         return Err(WorkerError::Cancelled);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
-        use crate::{process::Process, wire};
+    use crate::{process::Process, wire};
 
-        if !executable.is_absolute() {
-            return Err(WorkerError::InvalidInput);
-        }
-        let request = wire::pkcs11::request(module, fingerprint)?;
-        super::discover(
-            || Process::spawn(executable),
-            request,
-            cancelled,
-            wire::pkcs11::decode_reply,
-        )
+    if !executable.is_absolute() {
+        return Err(WorkerError::InvalidInput);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = (executable, module, fingerprint);
-        Err(WorkerError::UnsupportedPlatform)
-    }
+    let request = wire::pkcs11::request(module, fingerprint)?;
+    super::discover(
+        || Process::spawn(executable),
+        request,
+        cancelled,
+        wire::pkcs11::decode_reply,
+    )
 }

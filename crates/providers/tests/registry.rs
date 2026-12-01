@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
 use firmica_providers::{
     Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
     Provider, ProviderId, ProviderKey, Registry, Selection, SigningSession,

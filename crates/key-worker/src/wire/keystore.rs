@@ -115,9 +115,7 @@ pub(crate) fn encode_certificates(
         }
         reply[2] += 1;
         if reply.len() > MAX_REPLY_BYTES {
-            return Err(WorkerError::Import(
-                firmica_certificates::CertificateError::InvalidContainer,
-            ));
+            return Err(WorkerError::Import(crate::ImportError::InvalidContainer));
         }
     }
     Ok(frame(reply))

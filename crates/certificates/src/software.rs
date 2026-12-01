@@ -31,7 +31,7 @@ impl SoftwareKey {
         identity: CertificateIdentity,
     ) -> Result<Self, CertificateError> {
         let key = PKey::private_key_from_pkcs8(private_key_der)
-            .map_err(|_| CertificateError::InvalidContainer)?;
+            .map_err(|_| CertificateError::InvalidEncoding)?;
         Self::with_certificate(key, identity)
     }
 
@@ -44,13 +44,13 @@ impl SoftwareKey {
         identity: CertificateIdentity,
     ) -> Result<Self, CertificateError> {
         let certificate = X509::from_der(&identity.certificate_der)
-            .map_err(|_| CertificateError::InvalidContainer)?;
+            .map_err(|_| CertificateError::InvalidEncoding)?;
         if certificate
             .to_der()
             .map_err(|_| CertificateError::BackendFailure)?
             != identity.certificate_der
         {
-            return Err(CertificateError::InvalidContainer);
+            return Err(CertificateError::InvalidEncoding);
         }
         let public = certificate
             .public_key()

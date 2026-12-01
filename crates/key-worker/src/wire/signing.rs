@@ -3,8 +3,8 @@ use super::{
     frame::{frame, Frame},
     pkcs11,
 };
+use crate::ImportError;
 use crate::{WorkerError, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_SIGNING_INPUT_BYTES};
-use firmica_certificates::CertificateError;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningInput,
 };
@@ -171,26 +171,26 @@ pub(crate) fn decode_signature(
     })
 }
 
-fn import_error_code(error: CertificateError) -> u8 {
+fn import_error_code(error: ImportError) -> u8 {
     match error {
-        CertificateError::InvalidContainer => 1,
-        CertificateError::InvalidPassword => 2,
-        CertificateError::UnlockFailed => 3,
-        CertificateError::MissingIdentity => 4,
-        CertificateError::KeyMismatch => 5,
-        CertificateError::UnsupportedKey => 6,
-        CertificateError::BackendFailure => 7,
+        ImportError::InvalidContainer => 1,
+        ImportError::InvalidPassword => 2,
+        ImportError::UnlockFailed => 3,
+        ImportError::MissingIdentity => 4,
+        ImportError::KeyMismatch => 5,
+        ImportError::UnsupportedKey => 6,
+        ImportError::BackendFailure => 7,
     }
 }
-pub(super) fn decode_import_error(code: u8) -> Result<CertificateError, WorkerError> {
+pub(super) fn decode_import_error(code: u8) -> Result<ImportError, WorkerError> {
     match code {
-        1 => Ok(CertificateError::InvalidContainer),
-        2 => Ok(CertificateError::InvalidPassword),
-        3 => Ok(CertificateError::UnlockFailed),
-        4 => Ok(CertificateError::MissingIdentity),
-        5 => Ok(CertificateError::KeyMismatch),
-        6 => Ok(CertificateError::UnsupportedKey),
-        7 => Ok(CertificateError::BackendFailure),
+        1 => Ok(ImportError::InvalidContainer),
+        2 => Ok(ImportError::InvalidPassword),
+        3 => Ok(ImportError::UnlockFailed),
+        4 => Ok(ImportError::MissingIdentity),
+        5 => Ok(ImportError::KeyMismatch),
+        6 => Ok(ImportError::UnsupportedKey),
+        7 => Ok(ImportError::BackendFailure),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -215,7 +215,7 @@ pub(crate) fn decode_sign_request(
     Ok((algorithm, input))
 }
 
-pub(crate) fn encode_import_error(error: CertificateError) -> [u8; 2] {
+pub(crate) fn encode_import_error(error: ImportError) -> [u8; 2] {
     [IMPORT_ERROR, import_error_code(error)]
 }
 

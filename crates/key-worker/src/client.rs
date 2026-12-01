@@ -1,16 +1,12 @@
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::{deadline::Deadline, process, wire, Pkcs8Certificates, OPERATION_TIMEOUT};
 use crate::{WorkerError, MAX_SIGNING_INPUT_BYTES};
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use secrecy::{ExposeSecret, SecretBox, SecretString};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::{path::Path, time::Duration};
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod nss;
 pub(crate) mod pkcs11;
 
@@ -21,15 +17,12 @@ pub(crate) mod pkcs11;
 pub struct WorkerKey {
     identity: CertificateIdentity,
     capabilities: Vec<SigningCapability>,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     process: Option<process::Process>,
     failure: Option<WorkerError>,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     work_timeout: Duration,
 }
 
 impl WorkerKey {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn connect(
         spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
         frame: SecretBox<Vec<u8>>,
@@ -57,7 +50,6 @@ impl WorkerKey {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn from_open_process(
         identity: CertificateIdentity,
         capabilities: Vec<SigningCapability>,
@@ -91,29 +83,21 @@ impl WorkerKey {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            let mut this = self;
-            let mut process = this.process.take().ok_or(WorkerError::Unavailable)?;
-            let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
-            let result = (|| {
-                process.send(&SecretBox::new(Box::new(vec![wire::CLOSE])), deadline)?;
-                let reply = process.receive(deadline)?;
-                if reply.expose_secret() != &[wire::CLOSED] {
-                    return Err(wire::pkcs11::decode_error(reply.expose_secret())
-                        .unwrap_or(WorkerError::Protocol));
-                }
-                process.finish(deadline)
-            })();
-            match result {
-                Ok(()) => Ok(()),
-                Err(error) => Err(process.abort(error)),
+        let mut this = self;
+        let mut process = this.process.take().ok_or(WorkerError::Unavailable)?;
+        let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
+        let result = (|| {
+            process.send(&SecretBox::new(Box::new(vec![wire::CLOSE])), deadline)?;
+            let reply = process.receive(deadline)?;
+            if reply.expose_secret() != &[wire::CLOSED] {
+                return Err(wire::pkcs11::decode_error(reply.expose_secret())
+                    .unwrap_or(WorkerError::Protocol));
             }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            let _ = cancelled;
-            Err(WorkerError::UnsupportedPlatform)
+            process.finish(deadline)
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(process.abort(error)),
         }
     }
 }
@@ -155,34 +139,25 @@ impl WorkerKey {
         {
             return Err(SigningError::UnsupportedOperation);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            let process = self.process.as_mut().ok_or(SigningError::BackendFailure)?;
-            let result = (|| {
-                process.send(
-                    &wire::sign_request(algorithm, input)?,
-                    Deadline::new(OPERATION_TIMEOUT, cancelled),
-                )?;
-                let work = Deadline::new(self.work_timeout, cancelled);
-                wire::decode_signature(process.receive(work)?.expose_secret(), algorithm)
-            })();
-            match result {
-                Ok(signature) => Ok(signature),
-                Err(error) => {
-                    self.failure = Some(self.process.take().expect("active worker").abort(error));
-                    Err(SigningError::BackendFailure)
-                }
+        let process = self.process.as_mut().ok_or(SigningError::BackendFailure)?;
+        let result = (|| {
+            process.send(
+                &wire::sign_request(algorithm, input)?,
+                Deadline::new(OPERATION_TIMEOUT, cancelled),
+            )?;
+            let work = Deadline::new(self.work_timeout, cancelled);
+            wire::decode_signature(process.receive(work)?.expose_secret(), algorithm)
+        })();
+        match result {
+            Ok(signature) => Ok(signature),
+            Err(error) => {
+                self.failure = Some(self.process.take().expect("active worker").abort(error));
+                Err(SigningError::BackendFailure)
             }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            let _ = cancelled;
-            Err(SigningError::UnsupportedOperation)
         }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl WorkerKey {
     /// Import an encrypted PKCS#8 key with the explicitly paired certificate.
     /// The worker validates the public-key association without signing a probe.
@@ -219,7 +194,6 @@ impl WorkerKey {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn start(
     spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
     cancelled: &dyn Fn() -> bool,
@@ -234,7 +208,6 @@ pub(crate) fn start(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn discover<T>(
     spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
     request: wire::Frame,

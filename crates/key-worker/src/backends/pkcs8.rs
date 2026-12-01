@@ -1,10 +1,11 @@
 use super::pbe::{Algorithm, Pbes2, Pbkdf2, PBES2};
+use crate::ImportError;
 use crate::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
 use der::{
     asn1::{ObjectIdentifier, OctetStringRef},
     Decode, Sequence, Tag, Tagged,
 };
-use firmica_certificates::{CertificateError, SoftwareKey};
+use firmica_certificates::SoftwareKey;
 use firmica_signing::CertificateIdentity;
 use openssl::{pkey::PKey, x509::X509};
 use std::borrow::Cow;
@@ -85,36 +86,32 @@ fn validate_protection(der: &[u8]) -> Result<(), der::Error> {
     Ok(())
 }
 
-fn pem_or_der<'a>(bytes: &'a [u8], expected: &str) -> Result<Cow<'a, [u8]>, CertificateError> {
+fn pem_or_der<'a>(bytes: &'a [u8], expected: &str) -> Result<Cow<'a, [u8]>, ImportError> {
     if bytes.first() == Some(&0x30) {
         return Ok(Cow::Borrowed(bytes));
     }
-    let (label, der) = pem_rfc7468::decode_vec(bytes.trim_ascii())
-        .map_err(|_| CertificateError::InvalidContainer)?;
+    let (label, der) =
+        pem_rfc7468::decode_vec(bytes.trim_ascii()).map_err(|_| ImportError::InvalidContainer)?;
     if label != expected {
-        return Err(CertificateError::InvalidContainer);
+        return Err(ImportError::InvalidContainer);
     }
     Ok(Cow::Owned(der))
 }
 
-fn certificate(bytes: &[u8]) -> Result<Vec<u8>, CertificateError> {
+fn certificate(bytes: &[u8]) -> Result<Vec<u8>, ImportError> {
     const LABEL: &str = "CERTIFICATE";
     let der = pem_or_der(bytes, LABEL)?;
     if der.len() > MAX_CERTIFICATE_BYTES {
-        return Err(CertificateError::InvalidContainer);
+        return Err(ImportError::InvalidContainer);
     }
-    let parsed = X509::from_der(&der).map_err(|_| CertificateError::InvalidContainer)?;
-    if parsed
-        .to_der()
-        .map_err(|_| CertificateError::InvalidContainer)?
-        != der.as_ref()
-    {
-        return Err(CertificateError::InvalidContainer);
+    let parsed = X509::from_der(&der).map_err(|_| ImportError::InvalidContainer)?;
+    if parsed.to_der().map_err(|_| ImportError::InvalidContainer)? != der.as_ref() {
+        return Err(ImportError::InvalidContainer);
     }
     Ok(der.into_owned())
 }
 
-fn additional_certificates(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, CertificateError> {
+fn additional_certificates(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, ImportError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -126,16 +123,16 @@ fn additional_certificates(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, Certificate
     const END: &[u8] = b"-----END CERTIFICATE-----";
     bytes = bytes.trim_ascii();
     if bytes.is_empty() {
-        return Err(CertificateError::InvalidContainer);
+        return Err(ImportError::InvalidContainer);
     }
     while !bytes.is_empty() {
         if certificates.len() == MAX_CERTIFICATES - 1 || !bytes.starts_with(BEGIN) {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         let end = bytes
             .windows(END.len())
             .position(|window| window == END)
-            .ok_or(CertificateError::InvalidContainer)?
+            .ok_or(ImportError::InvalidContainer)?
             + END.len();
         let (block, remaining) = bytes.split_at(end);
         certificates.push(certificate(block)?);
@@ -144,12 +141,12 @@ fn additional_certificates(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, Certificate
     Ok(certificates)
 }
 
-fn encrypted_der(encrypted: &[u8]) -> Result<Cow<'_, [u8]>, CertificateError> {
+fn encrypted_der(encrypted: &[u8]) -> Result<Cow<'_, [u8]>, ImportError> {
     if encrypted.len() > MAX_PKCS8_KEY_BYTES {
-        return Err(CertificateError::InvalidContainer);
+        return Err(ImportError::InvalidContainer);
     }
     let der = pem_or_der(encrypted, "ENCRYPTED PRIVATE KEY")?;
-    validate_protection(&der).map_err(|_| CertificateError::InvalidContainer)?;
+    validate_protection(&der).map_err(|_| ImportError::InvalidContainer)?;
     Ok(der)
 }
 
@@ -163,15 +160,15 @@ pub(crate) fn import(
     leaf: &[u8],
     additional: &[u8],
     password: &str,
-) -> Result<SoftwareKey, CertificateError> {
+) -> Result<SoftwareKey, ImportError> {
     let der = encrypted_der(encrypted)?;
     let identity = CertificateIdentity {
         certificate_der: certificate(leaf)?,
         additional_certificates: additional_certificates(additional)?,
     };
     let key = PKey::private_key_from_pkcs8_passphrase(&der, password.as_bytes())
-        .map_err(|_| CertificateError::UnlockFailed)?;
-    SoftwareKey::with_certificate(key, identity)
+        .map_err(|_| ImportError::UnlockFailed)?;
+    SoftwareKey::with_certificate(key, identity).map_err(ImportError::from)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@
 //! workers above 256 MiB, including while idle. This threshold permits brief
 //! overshoot; it is not a hard allocation cap. Native crash reports and privileged
 //! inspection remain outside this guarantee.
-//! Other platforms fail closed; no in-process fallback is used.
+//! The worker runs on Linux, macOS and Windows.
 //!
 //! The worker keeps the unlocked private key until explicit close or abandonment.
 //! Only public identity metadata and verified signatures return over anonymous
@@ -26,6 +26,7 @@
 //! Operations block. Call outside the UI loop. Obtain consent and apply certificate
 //! policy separately, then **close successfully before publishing any signature**.
 
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -33,51 +34,41 @@
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod backends;
 mod client;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod deadline;
 mod error;
-#[cfg(all(
-    feature = "fuzzing",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod keystore;
 mod limits;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod process;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod server;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod wire;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use backends::{
     pkcs11::fingerprint_pkcs11_module,
     pkcs8::{Pkcs8Certificates, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES, MAX_PKCS8_LEAF_BYTES},
 };
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use client::nss::{discover_nss, NssCertificate};
 pub use client::{
     pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token},
     WorkerKey,
 };
-pub use error::WorkerError;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use error::{ImportError, WorkerError};
 use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use keystore::{
     JavaFormat, KeyStore, KeyStoreEntry, KeyStoreFormat, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,
 };
-pub use limits::{
-    MAX_ADDRESS_SPACE_BYTES, MAX_COMMITTED_MEMORY_BYTES, MAX_CPU_SECONDS, MAX_PASSWORD_BYTES,
-    MAX_PHYSICAL_FOOTPRINT_BYTES, MAX_SIGNING_INPUT_BYTES, OPERATION_TIMEOUT,
-    TOKEN_INTERACTION_TIMEOUT,
-};
+#[cfg(target_os = "linux")]
+pub use limits::MAX_ADDRESS_SPACE_BYTES;
+#[cfg(windows)]
+use limits::MAX_COMMITTED_MEMORY_BYTES;
+#[cfg(target_os = "macos")]
+use limits::MAX_PHYSICAL_FOOTPRINT_BYTES;
+use limits::TOKEN_INTERACTION_TIMEOUT;
+pub use limits::{MAX_CPU_SECONDS, MAX_PASSWORD_BYTES, MAX_SIGNING_INPUT_BYTES, OPERATION_TIMEOUT};
 
 /// Run the worker's stdio protocol; only call from a dedicated child-process entry point.
 ///
@@ -87,16 +78,9 @@ pub use limits::{
 /// All complete before reading credentials. Do not call from the application process or UI.
 ///
 /// # Errors
-/// Fails closed on other platforms or if controls cannot be installed, and rejects
-/// malformed/oversized commands. EOF destroys any imported key. No diagnostics are
+/// Fails if native controls cannot be installed or input is malformed or oversized.
+/// EOF destroys any imported key. No diagnostics are
 /// written to stdout/stderr. The binary exits nonzero on protocol/system failures.
 pub fn serve() -> Result<(), WorkerError> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
-        server::serve()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        Err(WorkerError::UnsupportedPlatform)
-    }
+    server::serve()
 }

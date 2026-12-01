@@ -18,19 +18,10 @@ pub struct Pkcs11Provider {
     executable: PathBuf,
     module: PathBuf,
     id: ProviderId,
-    fingerprint: Option<[u8; 32]>,
+    fingerprint: [u8; 32],
 }
 
 impl Pkcs11Provider {
-    /// Set up a source without loading code. Use the packaged worker and a module
-    /// chosen through explicit, trusted local configuration.
-    ///
-    /// # Errors
-    /// Rejects relative paths. The worker validates path encoding and length.
-    pub fn new(executable: PathBuf, module: PathBuf) -> Result<Self, Error> {
-        Self::for_path(executable, module, None)
-    }
-
     /// Configure a module with an already checked file fingerprint. Including the
     /// fingerprint in its provider reference invalidates selections after an upgrade.
     ///
@@ -41,23 +32,13 @@ impl Pkcs11Provider {
         module: PathBuf,
         fingerprint: [u8; 32],
     ) -> Result<Self, Error> {
-        Self::for_path(executable, module, Some(fingerprint))
-    }
-
-    fn for_path(
-        executable: PathBuf,
-        module: PathBuf,
-        fingerprint: Option<[u8; 32]>,
-    ) -> Result<Self, Error> {
         if !executable.is_absolute() || !module.is_absolute() {
             return Err(WorkerError::InvalidInput.into());
         }
         let mut hash = Sha256::new();
         hash.update(module.as_os_str().as_encoded_bytes());
-        if let Some(fingerprint) = fingerprint {
-            hash.update(b"\0");
-            hash.update(fingerprint);
-        }
+        hash.update(b"\0");
+        hash.update(fingerprint);
         let hash = hash.finalize();
         Ok(Self {
             executable,
@@ -109,7 +90,12 @@ impl Provider for Pkcs11Provider {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CertificateCandidate>, Error> {
         let mut candidates = Vec::new();
-        for token in discover_pkcs11(&self.executable, &self.module, self.fingerprint, cancelled)? {
+        for token in discover_pkcs11(
+            &self.executable,
+            &self.module,
+            Some(self.fingerprint),
+            cancelled,
+        )? {
             for certificate in token.certificates {
                 let uri: Pkcs11Uri = certificate.uri.parse().map_err(|_| Error::Backend)?;
                 let availability = if uri.path_attribute("id").is_some_and(|id| !id.is_empty()) {
@@ -161,7 +147,7 @@ impl Provider for Pkcs11Provider {
         let key = WorkerKey::open_pkcs11(
             &self.executable,
             &self.module,
-            self.fingerprint,
+            Some(self.fingerprint),
             locator,
             pins,
             cancelled,

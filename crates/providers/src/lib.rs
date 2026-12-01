@@ -4,6 +4,7 @@
 //! The caller applies certificate policy and obtains consent before signing, then
 //! checks session cleanup before publishing output. Provider operations can block.
 
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -20,7 +21,6 @@ pub use backends::macos;
 pub use backends::public_file;
 #[cfg(windows)]
 pub use backends::windows;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use backends::{keystore, nss, pkcs11, pkcs8};
 pub use candidate::{
     Authentication, Availability, CertificateCandidate, IdentityReference, ProviderId,

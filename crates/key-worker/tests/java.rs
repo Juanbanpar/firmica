@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-use firmica_certificates::CertificateError;
+use firmica_key_worker::ImportError;
 use firmica_key_worker::{JavaFormat, KeyStore, KeyStoreFormat, WorkerError};
 use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
 use openssl::{hash::MessageDigest, sign::Verifier, x509::X509};
@@ -125,13 +125,13 @@ fn jdk_stores_discover_and_unlock_only_the_selected_signing_key() {
         let index = public.index;
         assert!(matches!(
             opened.unlock(index, STORE_PASSWORD.into(), &|| false),
-            Err(WorkerError::Import(CertificateError::MissingIdentity))
+            Err(WorkerError::Import(ImportError::MissingIdentity))
         ));
         let reopened = load(bytes.clone(), STORE_PASSWORD).unwrap();
         reopened.close().unwrap();
         assert!(matches!(
             load(bytes.clone(), "wrong"),
-            Err(WorkerError::Import(CertificateError::UnlockFailed))
+            Err(WorkerError::Import(ImportError::UnlockFailed))
         ));
         let mut changed = bytes.clone();
         changed[13] ^= 1;
@@ -193,7 +193,7 @@ fn jdk_stores_discover_and_unlock_only_the_selected_signing_key() {
             );
             assert!(matches!(
                 load(fs::read(&store).unwrap(), STORE_PASSWORD),
-                Err(WorkerError::Import(CertificateError::InvalidContainer))
+                Err(WorkerError::Import(ImportError::InvalidContainer))
             ));
         }
     }

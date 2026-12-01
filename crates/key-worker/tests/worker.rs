@@ -1,21 +1,12 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-#[test]
-fn unsupported_platforms_reject_worker_startup() {
-    assert_eq!(
-        firmica_key_worker::serve(),
-        Err(firmica_key_worker::WorkerError::UnsupportedPlatform)
-    );
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native {
     use der::{Any, Decode, Encode, Sequence};
     use firmica_cades::ContentMode;
-    use firmica_certificates::CertificateError;
     use firmica_core::signing::SigningReview;
+    use firmica_key_worker::ImportError;
     use firmica_key_worker::{
         KeyStore, KeyStoreFormat, WorkerError, WorkerKey, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES,
         MAX_SIGNING_INPUT_BYTES,
@@ -272,18 +263,18 @@ mod native {
         );
         assert_eq!(
             load(executable(), vec![1, 2], PASSWORD).err(),
-            Some(WorkerError::Import(CertificateError::InvalidContainer))
+            Some(WorkerError::Import(ImportError::InvalidContainer))
         );
         let (container, _) = fixture(EC);
         assert_eq!(
             load(executable(), container.clone(), "wrong password").err(),
-            Some(WorkerError::Import(CertificateError::UnlockFailed))
+            Some(WorkerError::Import(ImportError::UnlockFailed))
         );
         let mut trailing = container.clone();
         trailing.push(0);
         assert_eq!(
             load(executable(), trailing, PASSWORD).err(),
-            Some(WorkerError::Import(CertificateError::InvalidContainer))
+            Some(WorkerError::Import(ImportError::InvalidContainer))
         );
         let mut pfx = Pfx::from_der(&container).unwrap();
         let mut digest = pfx.mac.digest.to_der().unwrap();
@@ -291,7 +282,7 @@ mod native {
         pfx.mac.digest = Any::from_der(&digest).unwrap();
         assert_eq!(
             load(executable(), pfx.to_der().unwrap(), PASSWORD).err(),
-            Some(WorkerError::Import(CertificateError::UnlockFailed))
+            Some(WorkerError::Import(ImportError::UnlockFailed))
         );
     }
 
@@ -309,7 +300,7 @@ mod native {
         let index = entry.index;
         assert_eq!(
             store.unlock(index, "".into(), &|| false).err(),
-            Some(WorkerError::Import(CertificateError::MissingIdentity))
+            Some(WorkerError::Import(ImportError::MissingIdentity))
         );
     }
 
@@ -551,7 +542,7 @@ mod native {
         let launcher = executable().to_path_buf();
         assert_eq!(
             load(&launcher, pfx.to_der().unwrap(), PASSWORD).err(),
-            Some(WorkerError::Import(CertificateError::InvalidContainer))
+            Some(WorkerError::Import(ImportError::InvalidContainer))
         );
         #[cfg(target_os = "linux")]
         gone(pid(&launcher));

@@ -3,7 +3,7 @@
 #[path = "../../../tests/support/pkcs12_entries.rs"]
 mod fixtures;
 
-use firmica_certificates::CertificateError;
+use firmica_key_worker::ImportError;
 use firmica_key_worker::{KeyStore, KeyStoreFormat, WorkerError};
 use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
 use fixtures::{Fixtures, ENTRY_PASSWORD, PASSWORD};
@@ -52,17 +52,17 @@ fn java_pkcs12_keeps_distinct_keys_chains_and_optional_entry_password() {
         .index;
     assert!(matches!(
         store.unlock(public, "".into(), &|| false),
-        Err(WorkerError::Import(CertificateError::MissingIdentity))
+        Err(WorkerError::Import(ImportError::MissingIdentity))
     ));
     assert!(matches!(
         load(&bytes, "wrong"),
-        Err(WorkerError::Import(CertificateError::UnlockFailed))
+        Err(WorkerError::Import(ImportError::UnlockFailed))
     ));
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(matches!(
         load(&trailing, PASSWORD),
-        Err(WorkerError::Import(CertificateError::InvalidContainer))
+        Err(WorkerError::Import(ImportError::InvalidContainer))
     ));
     load(&bytes, PASSWORD).unwrap().close().unwrap();
 
@@ -115,7 +115,7 @@ fn java_pkcs12_keeps_distinct_keys_chains_and_optional_entry_password() {
             let store = load(&bytes, PASSWORD).unwrap();
             assert!(matches!(
                 store.unlock(index, "wrong".into(), &|| false),
-                Err(WorkerError::Import(CertificateError::UnlockFailed))
+                Err(WorkerError::Import(ImportError::UnlockFailed))
             ));
         }
     }

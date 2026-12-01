@@ -12,11 +12,12 @@ use native::{
     PKCS12_unpack_authsafes, PKCS12_unpack_p7data, PKCS12_unpack_p7encdata, PKCS12_verify_mac,
 };
 
+use crate::ImportError as Error;
 use crate::{
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
     KeyStoreEntry, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES,
 };
-use firmica_certificates::{CertificateError as Error, SoftwareKey};
+use firmica_certificates::SoftwareKey;
 use foreign_types::ForeignType;
 use openssl::{
     error::ErrorStack,
@@ -364,7 +365,7 @@ impl Snapshot {
                             Err(error)
                         }
                     })?;
-                SoftwareKey::with_certificate(key, entry.metadata.identity)
+                SoftwareKey::with_certificate(key, entry.metadata.identity).map_err(Error::from)
             }
             EntryKey::Public => Err(Error::MissingIdentity),
         }

@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-use firmica_certificates::CertificateError;
+use firmica_key_worker::ImportError;
 use firmica_key_worker::{Pkcs8Certificates, WorkerError, WorkerKey};
 use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
 use openssl::{
@@ -98,7 +98,7 @@ fn encrypted_der_and_pem_pair_with_explicit_certificates_and_sign() {
         assert!(verify.verify_oneshot(&result.value, document).unwrap());
         assert!(matches!(
             import(&encrypted, &public, &[], "wrong", &|| false),
-            Err(WorkerError::Import(CertificateError::UnlockFailed))
+            Err(WorkerError::Import(ImportError::UnlockFailed))
         ));
         assert!(matches!(
             import(&encrypted, &public, &[], "embedded\0nul", &|| false),
@@ -117,12 +117,12 @@ fn encrypted_der_and_pem_pair_with_explicit_certificates_and_sign() {
                 PASSWORD,
                 &|| false
             ),
-            Err(WorkerError::Import(CertificateError::KeyMismatch))
+            Err(WorkerError::Import(ImportError::KeyMismatch))
         ));
         let bad_chain = [chain.as_slice(), b"unexpected content"].concat();
         assert!(matches!(
             import(&encrypted, &public, &bad_chain, PASSWORD, &|| false),
-            Err(WorkerError::Import(CertificateError::InvalidContainer))
+            Err(WorkerError::Import(ImportError::InvalidContainer))
         ));
         assert!(matches!(
             import(
@@ -132,7 +132,7 @@ fn encrypted_der_and_pem_pair_with_explicit_certificates_and_sign() {
                 PASSWORD,
                 &|| false
             ),
-            Err(WorkerError::Import(CertificateError::InvalidContainer))
+            Err(WorkerError::Import(ImportError::InvalidContainer))
         ));
     }
 }
