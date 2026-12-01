@@ -1,8 +1,10 @@
-use super::signing_review::{algorithm_name, hex, tr, BUTTON};
+use super::signing_review::{
+    algorithm_name, signing_format, tr, ReviewDetails, ReviewSummary, BUTTON,
+};
 use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
-use firmica_signing::format::{ContentMode, Format, PdfOptions, XmlMode};
+use firmica_signing::format::Format;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -91,12 +93,7 @@ pub(crate) fn SignDocument() -> Element {
             document.set(Some(input));
             return;
         };
-        let mode = match format() {
-            "pades" => Format::Pades(PdfOptions::default()),
-            "xades" => Format::Xades(XmlMode::Enveloped),
-            "detached" => Format::Cades(ContentMode::Detached),
-            _ => Format::Cades(ContentMode::Attached),
-        };
+        let mode = signing_format(format());
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -215,28 +212,10 @@ pub(crate) fn SignDocument() -> Element {
                 button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
             if let Some((pending, key)) = review.as_ref() {
-                dl { class: "grid grid-cols-1 gap-2 sm:grid-cols-[9rem_1fr]",
-                    dt { {tr(es, "Documento", "Document")} }
-                    dd { class: "break-all", "{pending.document_name()} · {pending.document_size()} bytes" }
-                    dt { "SHA-256" }
-                    dd { class: "break-all font-mono text-xs", {hex(pending.document_hash())} }
-                    dt { {tr(es, "Origen", "Source")} }
-                    dd { {source_name(key, es)} }
-                    dt { {tr(es, "Titular declarado", "Claimed subject")} }
-                    dd { class: "break-all", "{pending.certificate().subject()}" }
-                    dt { {tr(es, "Emisor declarado", "Claimed issuer")} }
-                    dd { class: "break-all", "{pending.certificate().issuer()}" }
-                    dt { {tr(es, "Huella del certificado", "Certificate fingerprint")} }
-                    dd { class: "break-all font-mono text-xs", {hex(pending.certificate().fingerprint())} }
-                    dt { {tr(es, "Formato", "Format")} }
-                    dd { "{pending.format().label()}" }
-                    dt { {tr(es, "Algoritmo", "Algorithm")} }
-                    dd { {algorithm_name(pending.algorithm())} }
-                }
-                p {
-                    {tr(es,
-                        "La revisión comprueba las restricciones locales. La aplicación no comprueba la cadena de confianza, la revocación ni la cualificación legal.",
-                        "Review checks local certificate restrictions. The app does not check chain trust, revocation, or legal qualification.")}
+                ReviewSummary {
+                    review: ReviewDetails::from(pending),
+                    source: source_name(key, es),
+                    es,
                 }
                 label { class: "flex gap-3",
                     input { r#type: "checkbox", checked: acknowledged(), onchange: move |event| acknowledged.set(event.checked()) }

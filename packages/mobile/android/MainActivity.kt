@@ -3,6 +3,7 @@ package dev.dioxus.main
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -43,6 +44,8 @@ import java.util.concurrent.atomic.AtomicInteger
 typealias BuildConfig = org.firmica.client.BuildConfig
 
 class MainActivity : WryActivity() {
+    private val documents = SigningDocuments(this, ::signingRequestActive)
+    private val signingKeys = AndroidSigningKeys(this, ::signingRequestActive)
     private var signingSession = 0L
     private var picker: DocumentRequest? = null
     private var abandonedExport = -1
@@ -139,7 +142,7 @@ class MainActivity : WryActivity() {
         if (requestCode == abandonedExport) {
             abandonedExport = -1
             if (resultCode == Activity.RESULT_OK) {
-                writableDocument(data)?.let { uri -> Thread { deleteExport(uri) }.start() }
+                documents.writable(data)?.let { uri -> Thread { documents.delete(uri) }.start() }
             }
             return
         }
@@ -158,7 +161,7 @@ class MainActivity : WryActivity() {
         val uri = if (selected.output == null) {
             data?.data?.takeIf { it.scheme == "content" }
         } else {
-            writableDocument(data)
+            documents.writable(data)
         }
         if (uri == null) {
             reportSigningResult(selected.request, FAILED, null, null, null)
@@ -172,15 +175,15 @@ class MainActivity : WryActivity() {
             if (selected.output == null) {
                 try {
                     check(signingRequestActive(selected.request))
-                    val bytes = readSigningDocument(selected.request, uri)
-                    reportSigningResult(selected.request, DOCUMENT, documentName(uri), bytes, null)
+                    val bytes = documents.read(selected.request, uri)
+                    reportSigningResult(selected.request, DOCUMENT, documents.name(uri), bytes, null)
                 } catch (_: DocumentTooLarge) {
                     reportSigningResult(selected.request, TOO_LARGE, null, null, null)
                 } catch (_: Exception) {
                     reportSigningResult(selected.request, FAILED, null, null, null)
                 }
             } else {
-                writeSigningDocument(selected.request, uri, selected.output)
+                completeExport(selected.request, uri, selected.output)
             }
         }.start()
     }
@@ -196,64 +199,15 @@ class MainActivity : WryActivity() {
         }
     }
 
-    private fun readSigningDocument(request: Long, uri: Uri, limit: Int = MAX_DOCUMENT_BYTES): ByteArray {
-        val input = contentResolver.openInputStream(uri) ?: error("Document unavailable")
-        return input.use {
-            val bytes = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                check(signingRequestActive(request))
-                val count = input.read(buffer)
-                if (count < 0) break
-                if (count == 0) error("Document stream made no progress")
-                if (count > limit - bytes.size()) throw DocumentTooLarge()
-                bytes.write(buffer, 0, count)
-            }
-            bytes.toByteArray()
-        }
-    }
-
-    private fun documentName(uri: Uri): String {
-        val column = OpenableColumns.DISPLAY_NAME
-        return contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(cursor.getColumnIndexOrThrow(column)) else null
-        }?.filterNot(Char::isISOControl)?.trim()?.take(512)?.takeIf(String::isNotEmpty) ?: "Document"
-    }
-
-    private fun writeSigningDocument(request: Long, uri: Uri, bytes: ByteArray) {
+    private fun completeExport(request: Long, uri: Uri, bytes: ByteArray) {
         try {
-            check(signingRequestActive(request))
-            val stream = contentResolver.openOutputStream(uri, "w") ?: error("Export unavailable")
-            stream.use { output ->
-                for (offset in bytes.indices step 64 * 1024) {
-                    check(signingRequestActive(request))
-                    output.write(bytes, offset, minOf(64 * 1024, bytes.size - offset))
-                }
-            }
+            documents.write(request, uri, bytes)
             if (reportSigningResult(request, EXPORTED, null, null, null)) return
         } catch (_: Exception) {
             // Attempt to remove an incomplete file created by the document picker.
         }
-        deleteExport(uri)
+        documents.delete(uri)
         reportSigningResult(request, FAILED, null, null, null)
-    }
-
-    private fun writableDocument(data: Intent?): Uri? {
-        if (data == null || data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) return null
-        val uri = data.data?.takeIf { it.scheme == "content" } ?: return null
-        return try {
-            uri.takeIf { DocumentsContract.isDocumentUri(this, it) }
-        } catch (_: RuntimeException) {
-            null
-        }
-    }
-
-    private fun deleteExport(uri: Uri) {
-        try {
-            DocumentsContract.deleteDocument(contentResolver, uri)
-        } catch (_: Exception) {
-            // Providers can reject deletion. The export is reported as failed.
-        }
     }
 
     @Suppress("unused")
@@ -323,7 +277,7 @@ class MainActivity : WryActivity() {
     private fun readImport(request: Long, uri: Uri, password: CharArray, spanish: Boolean) {
         Thread {
             val opened = withImportWorker(request, password) {
-                val bytes = readSigningDocument(request, uri, MAX_IMPORT_BYTES)
+                val bytes = documents.read(request, uri, MAX_IMPORT_BYTES)
                 val store = try {
                     Pkcs12Import.open(bytes, password)
                 } finally {
@@ -379,7 +333,7 @@ class MainActivity : WryActivity() {
         Thread {
             withImportWorker(request, password) {
                 val chain = choice.chain
-                val algorithm = signingAlgorithm(chain[0]) ?: error("Unsupported key")
+                val algorithm = signingKeys.algorithm(chain[0]) ?: error("Unsupported key")
                 val entry = try {
                     Pkcs12Import.verifiedEntry(store, choice.alias, password, chain, algorithm)
                 } finally {
@@ -494,7 +448,7 @@ class MainActivity : WryActivity() {
         if (chain.size !in 1..32 || chain.any { it !is X509Certificate || it.encoded.size !in 1..65536 }) return null
         val certificates = Array(chain.size) { chain[it] as X509Certificate }
         val leaf = certificates[0]
-        signingAlgorithm(leaf) ?: return null
+        signingKeys.algorithm(leaf) ?: return null
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
             .joinToString("") { "%02X".format(it) }
         val label = leaf.subjectX500Principal.name.filterNot(Char::isISOControl).take(200)
@@ -504,7 +458,7 @@ class MainActivity : WryActivity() {
     }
 
     private fun reportIdentity(request: Long, entry: SigningEntry, managed: Boolean, imported: Boolean = false): Boolean {
-        val outcome = when (signingAlgorithm(entry.chain[0])) {
+        val outcome = when (signingKeys.algorithm(entry.chain[0])) {
             RSA_SIGNATURE -> if (imported) IMPORTED_RSA else if (managed) MANAGED_RSA else IDENTITY_RSA
             EC_SIGNATURE -> if (imported) IMPORTED_EC else if (managed) MANAGED_EC else IDENTITY_EC
             else -> return reportSigningResult(request, FAILED, null, null, null)
@@ -568,23 +522,7 @@ class MainActivity : WryActivity() {
 
     private fun text(spanish: Boolean, es: String, en: String): String = if (spanish) es else en
 
-    private fun signingAlgorithm(certificate: X509Certificate): String? = when (val key = certificate.publicKey) {
-        is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() >= 2048 }
-        is ECPublicKey -> EC_SIGNATURE.takeIf { isP256(key.params) }
-        else -> null
-    }
-
     private data class SigningEntry(val alias: String, val chain: Array<X509Certificate>, val label: String)
-
-    private fun isP256(parameters: ECParameterSpec): Boolean {
-        val standard = AlgorithmParameters.getInstance("EC")
-        standard.init(ECGenParameterSpec("secp256r1"))
-        val expected = standard.getParameterSpec(ECParameterSpec::class.java)
-        return parameters.curve == expected.curve &&
-            parameters.generator == expected.generator &&
-            parameters.order == expected.order &&
-            parameters.cofactor == expected.cofactor
-    }
 
     @Suppress("unused")
     private fun signWithAndroidKey(
@@ -594,61 +532,15 @@ class MainActivity : WryActivity() {
         algorithm: String,
         expectedLeaf: ByteArray,
         message: ByteArray,
-    ): ByteArray? = try {
-        if (managed) {
-            check(alias.startsWith(MANAGED_PREFIX))
-            synchronized(managedLock) { signWithIdentity(request, managedStore(), alias, algorithm, expectedLeaf, message) }
-        } else {
-            signWithIdentity(request, null, alias, algorithm, expectedLeaf, message)
-        }
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun signWithIdentity(
-        request: Long,
-        store: KeyStore?,
-        alias: String,
-        algorithm: String,
-        expectedLeaf: ByteArray,
-        message: ByteArray,
-    ): ByteArray {
-        check(signingRequestActive(request))
-        fun leafCertificate(): X509Certificate = if (store == null) {
-            KeyChain.getCertificateChain(applicationContext, alias)?.firstOrNull() ?: error("Certificate unavailable")
-        } else {
-            store.getCertificate(alias) as? X509Certificate ?: error("Certificate unavailable")
-        }
-        val leaf = leafCertificate()
-        check(leaf.encoded.contentEquals(expectedLeaf) && signingAlgorithm(leaf) == algorithm)
-        val key = if (store == null) KeyChain.getPrivateKey(applicationContext, alias) else store.getKey(alias, null) as? PrivateKey
-        checkNotNull(key)
-        val signing = Signature.getInstance(algorithm)
-        signing.initSign(key)
-        signing.update(message)
-        check(signingRequestActive(request))
-        val signature = signing.sign()
-        check(signingRequestActive(request))
-
-        // A changed or revoked grant, or a mismatched provider key, yields no signature.
-        check(leafCertificate().encoded.contentEquals(expectedLeaf))
-        check(Pkcs12Import.verifies(algorithm, leaf, message, signature))
-        return signature
-    }
+    ): ByteArray? = signingKeys.sign(request, managed, alias, algorithm, expectedLeaf, message)
 
     private data class DocumentRequest(val request: Long, val code: Int, val output: ByteArray?, val importSpanish: Boolean?)
-    private class DocumentTooLarge : Exception()
 
     private companion object {
         val nextPickerCode = AtomicInteger(33937)
         const val EXPORT_REQUEST = "firmica.export_request"
-        const val MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
-        const val MANAGED_PREFIX = "firmica.pkcs12."
         const val MAX_MANAGED_IDENTITIES = 64
         const val MAX_IMPORT_BYTES = 8 * 1024 * 1024
-        const val RSA_SIGNATURE = "SHA256withRSA"
-        const val EC_SIGNATURE = "SHA256withECDSA"
-        val managedLock = Any()
         val importWorker = AtomicBoolean()
         const val MAX_EXPORT_BYTES = 32 * 1024 * 1024
         const val FAILED = 0
@@ -691,6 +583,146 @@ class MainActivity : WryActivity() {
     }
 
     private external fun receiveInvocation(uri: String): Boolean
+}
+
+// Dioxus 0.7.10 stages one MainActivity override, so its support classes live here.
+private const val MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+private const val MANAGED_PREFIX = "firmica.pkcs12."
+private const val RSA_SIGNATURE = "SHA256withRSA"
+private const val EC_SIGNATURE = "SHA256withECDSA"
+private val managedLock = Any()
+private class DocumentTooLarge : Exception()
+
+private class SigningDocuments(
+    private val context: Context,
+    private val signingRequestActive: (Long) -> Boolean,
+) {
+    private val contentResolver get() = context.contentResolver
+
+    fun read(request: Long, uri: Uri, limit: Int = MAX_DOCUMENT_BYTES): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("Document unavailable")
+        return input.use {
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                check(signingRequestActive(request))
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count == 0) error("Document stream made no progress")
+                if (count > limit - bytes.size()) throw DocumentTooLarge()
+                bytes.write(buffer, 0, count)
+            }
+            bytes.toByteArray()
+        }
+    }
+
+    fun name(uri: Uri): String {
+        val column = OpenableColumns.DISPLAY_NAME
+        return contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(cursor.getColumnIndexOrThrow(column)) else null
+        }?.filterNot(Char::isISOControl)?.trim()?.take(512)?.takeIf(String::isNotEmpty) ?: "Document"
+    }
+
+    fun write(request: Long, uri: Uri, bytes: ByteArray) {
+        check(signingRequestActive(request))
+        val stream = contentResolver.openOutputStream(uri, "w") ?: error("Export unavailable")
+        stream.use { output ->
+            for (offset in bytes.indices step 64 * 1024) {
+                check(signingRequestActive(request))
+                output.write(bytes, offset, minOf(64 * 1024, bytes.size - offset))
+            }
+        }
+    }
+
+    fun writable(data: Intent?): Uri? {
+        if (data == null || data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) return null
+        val uri = data.data?.takeIf { it.scheme == "content" } ?: return null
+        return try {
+            uri.takeIf { DocumentsContract.isDocumentUri(context, it) }
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    fun delete(uri: Uri) {
+        try {
+            DocumentsContract.deleteDocument(contentResolver, uri)
+        } catch (_: Exception) {
+            // Providers can reject deletion. The export is reported as failed.
+        }
+    }
+}
+
+private class AndroidSigningKeys(
+    private val activity: Activity,
+    private val signingRequestActive: (Long) -> Boolean,
+) {
+    private val context get() = activity.applicationContext
+
+    fun algorithm(certificate: X509Certificate): String? = when (val key = certificate.publicKey) {
+        is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() >= 2048 }
+        is ECPublicKey -> EC_SIGNATURE.takeIf { isP256(key.params) }
+        else -> null
+    }
+
+    private fun isP256(parameters: ECParameterSpec): Boolean {
+        val standard = AlgorithmParameters.getInstance("EC")
+        standard.init(ECGenParameterSpec("secp256r1"))
+        val expected = standard.getParameterSpec(ECParameterSpec::class.java)
+        return parameters.curve == expected.curve &&
+            parameters.generator == expected.generator &&
+            parameters.order == expected.order &&
+            parameters.cofactor == expected.cofactor
+    }
+
+    fun sign(
+        request: Long,
+        managed: Boolean,
+        alias: String,
+        algorithm: String,
+        expectedLeaf: ByteArray,
+        message: ByteArray,
+    ): ByteArray? = try {
+        if (managed) {
+            check(alias.startsWith(MANAGED_PREFIX))
+            synchronized(managedLock) { signWithIdentity(request, ManagedSigningKeys.open(), alias, algorithm, expectedLeaf, message) }
+        } else {
+            signWithIdentity(request, null, alias, algorithm, expectedLeaf, message)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun signWithIdentity(
+        request: Long,
+        store: KeyStore?,
+        alias: String,
+        algorithm: String,
+        expectedLeaf: ByteArray,
+        message: ByteArray,
+    ): ByteArray {
+        check(signingRequestActive(request))
+        fun leafCertificate(): X509Certificate = if (store == null) {
+            KeyChain.getCertificateChain(context, alias)?.firstOrNull() ?: error("Certificate unavailable")
+        } else {
+            store.getCertificate(alias) as? X509Certificate ?: error("Certificate unavailable")
+        }
+        val leaf = leafCertificate()
+        check(leaf.encoded.contentEquals(expectedLeaf) && this.algorithm(leaf) == algorithm)
+        val key = if (store == null) KeyChain.getPrivateKey(context, alias) else store.getKey(alias, null) as? PrivateKey
+        checkNotNull(key)
+        val signing = Signature.getInstance(algorithm)
+        signing.initSign(key)
+        signing.update(message)
+        check(signingRequestActive(request))
+        val signature = signing.sign()
+        check(signingRequestActive(request))
+
+        // A changed or revoked grant, or a mismatched provider key, yields no signature.
+        check(leafCertificate().encoded.contentEquals(expectedLeaf))
+        check(Pkcs12Import.verifies(algorithm, leaf, message, signature))
+        return signature
+    }
 }
 
 internal object Pkcs12Import {
