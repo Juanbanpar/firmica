@@ -43,7 +43,13 @@ fn stalled_token_authentication_times_out_and_reaps_the_worker() {
     let request =
         wire::pkcs11::open_request(Path::new(MODULE), None, CERTIFICATE, &pins()).unwrap();
     assert_eq!(
-        WorkerKey::connect(&worker, request, Duration::from_millis(250), &|| false).err(),
+        WorkerKey::connect(
+            || crate::process::Process::spawn(&worker),
+            request,
+            Duration::from_millis(250),
+            &|| false,
+        )
+        .err(),
         Some(WorkerError::TimedOut)
     );
     assert!(worker.with_extension("waiting").exists());

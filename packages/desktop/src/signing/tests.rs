@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(target_os = "linux")]
 mod java;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod nss;
 #[cfg(target_os = "linux")]
 mod pkcs12_entries;
@@ -62,11 +62,18 @@ fn pdf_and_xml_use_the_controlled_worker_and_cleanup_before_publication() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn verify_pdf_or_xml(directory: &Path, format: &Format, bytes: &[u8]) {
+    let verifier = |name| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let path = std::env::var_os("FIRMICA_TEST_SIGNATURE_TOOLS").map_or_else(
+            || PathBuf::from(&file),
+            |dir| PathBuf::from(dir).join(&file),
+        );
+        Command::new(path)
+    };
     if matches!(format, Format::Pades(_)) {
         fs::write(directory.join("signature.pdf"), bytes).unwrap();
-        let output = Command::new("pdfsig")
+        let output = verifier("pdfsig")
             .env("LC_ALL", "C")
             .env_remove("SOFTHSM2_CONF")
             .current_dir(directory)
@@ -81,11 +88,13 @@ fn verify_pdf_or_xml(directory: &Path, format: &Format, bytes: &[u8]) {
         );
     } else {
         fs::write(directory.join("signature.xml"), bytes).unwrap();
-        let output = Command::new("xmlsec1")
+        let output = verifier("xmlsec1")
             .env_remove("SOFTHSM2_CONF")
             .current_dir(directory)
             .args([
                 "--verify",
+                "--crypto",
+                "openssl",
                 "--trusted-pem",
                 "certificate.pem",
                 "--enabled-reference-uris",

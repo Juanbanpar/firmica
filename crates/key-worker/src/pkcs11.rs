@@ -85,7 +85,7 @@ impl crate::WorkerKey {
             let frame = crate::wire::pkcs11::open_request(module, fingerprint, certificate, &pins)?;
             drop(pins);
             Self::connect(
-                executable,
+                || crate::process::Process::spawn(executable),
                 frame,
                 crate::TOKEN_INTERACTION_TIMEOUT,
                 cancelled,

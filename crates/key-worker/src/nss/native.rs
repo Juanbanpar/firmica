@@ -1,22 +1,19 @@
 //! Narrow bindings to Mozilla NSS's public softoken, certificate and signing APIs.
 
+use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-use libloading::Library;
 use openssl::{bn::BigNum, ecdsa::EcdsaSig, sha::sha256};
 use pkcs11_client::{
     Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism,
 };
-use rustix::fs::{open, openat, FileType, Mode, OFlags};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use std::{
-    ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString},
-    fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
     path::Path,
     ptr::{self, NonNull},
     slice,
@@ -55,17 +52,14 @@ macro_rules! nss_api {
     ($($name:ident = $symbol:literal ($($arg:ty),*) $(-> $ret:ty)?;)+) => {
         struct Api {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)+
-            _library: Library,
+            _runtime: runtime::Runtime,
         }
         impl Api {
-            fn load() -> Result<Self, WorkerError> {
-                // Only the system soname is supplied, never a path from the database.
-                let library = unsafe { Library::new("libnss3.so") }
-                    .map_err(|_| WorkerError::Unavailable)?;
+            fn from_runtime(runtime: runtime::Runtime) -> Result<Self, WorkerError> {
                 Ok(Self {
-                    $($name: *unsafe { library.get(concat!($symbol, "\0").as_bytes()) }
-                        .map_err(|_| WorkerError::Unavailable)?,)+
-                    _library: library,
+                    $($name: *unsafe { runtime.library.get(concat!($symbol, "\0").as_bytes()) }
+                        .map_err(|_| WorkerError::NssRuntime)?,)+
+                    _runtime: runtime,
                 })
             }
         }
@@ -96,52 +90,30 @@ pub(crate) fn with_db<T>(
     path: &Path,
     operation: impl FnOnce(&Database<'_>) -> Result<T, WorkerError>,
 ) -> Result<T, WorkerError> {
-    let directory = File::from(
-        open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| WorkerError::Unavailable)?,
-    );
-    for name in ["cert9.db", "key4.db"] {
-        let file = openat(
-            &directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| WorkerError::Unavailable)?;
-        let metadata = rustix::fs::fstat(file).map_err(|_| WorkerError::Unavailable)?;
-        if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
-            return Err(WorkerError::Unavailable);
-        }
-    }
-    let metadata = directory.metadata().map_err(|_| WorkerError::Unavailable)?;
-    let mut id = [0; 16];
-    id[..8].copy_from_slice(&metadata.dev().to_be_bytes());
-    id[8..].copy_from_slice(&metadata.ino().to_be_bytes());
+    let profile = Profile::open(path)?;
+    let api = runtime::libraries()
+        .find_map(|library| {
+            let api = Api::from_runtime(library).ok()?;
+            // SAFETY: the version API requires a terminated version string and no NSS context.
+            (unsafe { (api.version)(c"3.98".as_ptr()) } != 0).then_some(api)
+        })
+        .ok_or(WorkerError::NssRuntime)?;
 
-    // NSS parses this as a module argument. A process-owned descriptor gives
-    // it a fixed, injection-free SQL path and binds it to the opened directory.
-    let spec = CString::new(format!(
-        "configDir='sql:/proc/self/fd/{}' flags=readOnly",
-        directory.as_raw_fd()
-    ))
-    .map_err(|_| WorkerError::Unavailable)?;
-    let api = Api::load()?;
-    // A fresh worker initializes NSS with no module database or root module.
-    // OpenUserDB subsequently opens a slot only in the internal software module.
-    if unsafe { (api.version)(c"3.98".as_ptr()) == 0 || (api.init)(ptr::null()) != 0 } {
-        return Err(WorkerError::Unavailable);
+    // NSS_NoDB_Init excludes the module database and the built-in root
+    // module. OpenUserDB adds a slot only to the internal software token.
+    let spec = profile.spec()?;
+    if unsafe { (api.init)(ptr::null()) } != 0 {
+        return Err(WorkerError::NssRuntime);
     }
     let slot = NonNull::new(unsafe { (api.open_db)(spec.as_ptr()) });
     let outcome = match slot {
         Some(slot) => {
-            let outcome = operation(&Database {
-                api: &api,
-                slot,
-                id,
+            let outcome = profile.check().and_then(|()| {
+                operation(&Database {
+                    api: &api,
+                    slot,
+                    profile: &profile,
+                })
             });
             let closed = unsafe {
                 let closed = (api.close_db)(slot.as_ptr());
@@ -159,13 +131,16 @@ pub(crate) fn with_db<T>(
     if unsafe { (api.shutdown)() } != 0 {
         return Err(WorkerError::CleanupFailed);
     }
-    outcome
+    outcome.and_then(|value| {
+        profile.check()?;
+        Ok(value)
+    })
 }
 
 pub(crate) struct Database<'a> {
     api: &'a Api,
     slot: NonNull<c_void>,
-    id: [u8; 16],
+    profile: &'a Profile,
 }
 
 struct CertList<'a> {
@@ -245,7 +220,7 @@ impl Database<'_> {
             if let Ok(parsed) = Certificate::from_der(der.to_vec()) {
                 if let Some((algorithm, _)) = profile(&parsed) {
                     let mut locator = [0; 48];
-                    locator[..16].copy_from_slice(&self.id);
+                    locator[..16].copy_from_slice(&self.profile.id());
                     locator[16..].copy_from_slice(&sha256(der));
                     certificates.push(NssCertificate {
                         locator,
@@ -266,7 +241,7 @@ impl Database<'_> {
         locator: &[u8; 48],
         password: SecretString,
     ) -> Result<NssKey<'_>, WorkerError> {
-        if locator[..16] != self.id {
+        if locator[..16] != self.profile.id() {
             return Err(WorkerError::NssIdentity);
         }
         let list = self.certificates()?;
@@ -304,6 +279,7 @@ impl Database<'_> {
                 return Err(WorkerError::NssIdentity);
             }
             Ok(Some(NssKey {
+                profile: self.profile,
                 identity: CertificateIdentity {
                     certificate_der: der.to_vec(),
                     additional_certificates: Vec::new(),
@@ -346,6 +322,7 @@ impl Drop for PrivateKey<'_> {
 }
 
 pub(crate) struct NssKey<'a> {
+    profile: &'a Profile,
     identity: CertificateIdentity,
     cert: Certificate,
     key: PrivateKey<'a>,
@@ -377,6 +354,9 @@ impl SigningKey for NssKey<'_> {
         {
             return Err(SigningError::UnsupportedOperation);
         }
+        self.profile
+            .check()
+            .map_err(|_| SigningError::BackendFailure)?;
         self.used = true;
         let digest = match input {
             SigningInput::Message(bytes) => sha256(bytes),

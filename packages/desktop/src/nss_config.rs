@@ -1,9 +1,8 @@
-//! Local selection of a Firefox NSS SQL profile on Linux.
+//! Local selection of a Firefox NSS SQL profile.
 
 use crate::local_tls::{self, app_config};
 use secrecy::ExposeSecret;
 use std::{
-    env,
     fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -54,9 +53,10 @@ fn valid_sql_db(path: &Path) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn shared_database() -> Option<PathBuf> {
-    let home = env::home_dir();
-    let data = env::var_os("XDG_DATA_HOME")
+    let home = std::env::home_dir();
+    let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
@@ -79,8 +79,9 @@ pub(crate) struct Profile {
     pub available: bool,
 }
 
-pub(crate) fn profiles() -> Vec<Profile> {
-    let Some(home) = env::home_dir() else {
+#[cfg(target_os = "linux")]
+fn profile_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::home_dir() else {
         return Vec::new();
     };
     let roots = [
@@ -90,9 +91,31 @@ pub(crate) fn profiles() -> Vec<Profile> {
         ".var/app/org.mozilla.firefox/config/mozilla/firefox",
         "snap/firefox/common/.mozilla/firefox",
     ];
+    roots
+        .into_iter()
+        .map(|relative| home.join(relative))
+        .collect()
+}
+
+#[cfg(windows)]
+fn profile_roots() -> Vec<PathBuf> {
+    dirs::config_dir()
+        .map(|base| base.join("Mozilla").join("Firefox"))
+        .into_iter()
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn profile_roots() -> Vec<PathBuf> {
+    dirs::data_dir()
+        .map(|base| base.join("Firefox"))
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn profiles() -> Vec<Profile> {
     let mut profiles = Vec::new();
-    for relative in roots {
-        let directory = home.join(relative);
+    for directory in profile_roots() {
         let ini = directory.join("profiles.ini");
         if !ini.metadata().is_ok_and(|metadata| metadata.is_file()) {
             continue;
@@ -101,7 +124,8 @@ pub(crate) fn profiles() -> Vec<Profile> {
         let result =
             File::open(ini).and_then(|file| file.take(MAX_INI_BYTES + 1).read_to_string(&mut text));
         if result.is_ok() && text.len() as u64 <= MAX_INI_BYTES {
-            for profile in parse(&directory, &text) {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            for profile in parse(&directory, text) {
                 if !profiles
                     .iter()
                     .any(|entry: &Profile| entry.path == profile.path)
@@ -177,15 +201,20 @@ mod tests {
 
     #[test]
     fn reads_named_relative_and_custom_profiles_without_scanning_directories() {
-        let text = "[Profile0]\nName=First\nPath=abc.default\nIsRelative=1\n\n[Profile1]\nName=Second\nIsRelative=0\nPath=/custom/profile\n[InstallABC]\nDefault=ignored\n[Profile2]\nPath=../outside\nIsRelative=1\n";
-        let profiles = parse(Path::new("/home/example/.mozilla/firefox"), text);
+        #[cfg(windows)]
+        let (root, custom) = (r"C:\Users\example\Firefox", r"D:\Custom\签名");
+        #[cfg(unix)]
+        let (root, custom) = ("/home/example/.mozilla/firefox", "/custom/签名");
+
+        let text = format!("[Profile0]\nName=First\nPath=Profiles/perfíl.default\nIsRelative=1\n\n[Profile1]\nName=Second\nIsRelative=0\nPath={custom}\n[InstallABC]\nDefault=ignored\n[Profile2]\nPath=../outside\nIsRelative=1\n");
+        let profiles = parse(Path::new(root), &text);
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].name, "First");
         assert_eq!(
             profiles[0].path,
-            Path::new("/home/example/.mozilla/firefox/abc.default")
+            Path::new(root).join("Profiles").join("perfíl.default")
         );
-        assert_eq!(profiles[1].path, Path::new("/custom/profile"));
+        assert_eq!(profiles[1].path, Path::new(custom));
         assert!(profiles.iter().all(|profile| !profile.available));
     }
 }

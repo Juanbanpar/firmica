@@ -53,7 +53,12 @@ impl WorkerKey {
         )?;
         drop(encrypted);
         drop(password);
-        Self::connect(executable, request, OPERATION_TIMEOUT, cancelled)
+        Self::connect(
+            || crate::process::Process::spawn(executable),
+            request,
+            OPERATION_TIMEOUT,
+            cancelled,
+        )
     }
 }
 

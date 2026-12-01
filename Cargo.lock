@@ -1351,6 +1351,7 @@ dependencies = [
  "core-foundation",
  "der 0.7.10",
  "dioxus",
+ "dirs",
  "firmica-core",
  "firmica-protocol",
  "firmica-providers",

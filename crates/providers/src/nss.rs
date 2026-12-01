@@ -1,4 +1,4 @@
-//! Read-only NSS software certificate provider backed by the Linux key worker.
+//! Read-only NSS software certificate provider backed by the controlled key worker.
 
 use crate::{
     session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,

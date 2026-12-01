@@ -24,7 +24,31 @@ pub(crate) struct Process {
 
 impl Process {
     pub(crate) fn spawn(executable: &Path) -> Result<Self, WorkerError> {
-        let mut child = Command::new(executable)
+        Self::start(&mut Command::new(executable))
+    }
+
+    pub(crate) fn spawn_nss(executable: &Path) -> Result<Self, WorkerError> {
+        let mut command = Command::new(executable);
+        // NSS loads companion libraries itself, after the worker starts.
+        command.current_dir("/");
+        #[cfg(target_os = "linux")]
+        for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"] {
+            command.env_remove(name);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for (name, _) in std::env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"DYLD_") {
+                    command.env_remove(name);
+                }
+            }
+            command.env("DYLD_FALLBACK_LIBRARY_PATH", "/usr/lib");
+        }
+        Self::start(&mut command)
+    }
+
+    fn start(command: &mut Command) -> Result<Self, WorkerError> {
+        let mut child = command
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

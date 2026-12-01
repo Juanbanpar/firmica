@@ -3,7 +3,6 @@ use crate::module_config;
 use firmica_protocol::signing::CertificateStore;
 #[cfg(target_os = "macos")]
 use firmica_providers::macos::KeychainProvider;
-#[cfg(target_os = "linux")]
 use firmica_providers::nss::NssProvider;
 #[cfg(windows)]
 use firmica_providers::windows::{SystemStore, WindowsProvider};
@@ -26,7 +25,6 @@ pub enum NativeSource {
     Keychain,
     #[cfg(target_os = "linux")]
     SharedNss,
-    #[cfg(target_os = "linux")]
     Firefox,
     Pkcs11,
 }
@@ -41,7 +39,6 @@ impl NativeSource {
         Self::Keychain,
         #[cfg(target_os = "linux")]
         Self::SharedNss,
-        #[cfg(target_os = "linux")]
         Self::Firefox,
         Self::Pkcs11,
     ];
@@ -115,6 +112,22 @@ struct Sources {
     unavailable: bool,
 }
 
+fn register_nss(
+    registry: &mut Registry,
+    labels: &mut HashMap<ProviderId, String>,
+    path: std::path::PathBuf,
+) -> Result<(), Error> {
+    let location = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let provider = NssProvider::new(packaged_worker()?, path)?;
+    if let Some(location) = location {
+        labels.insert(provider.id().clone(), location);
+    }
+    registry.register(provider)?;
+    Ok(())
+}
+
 fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Sources, Error> {
     let mut registry = Registry::default();
     let mut labels = HashMap::new();
@@ -140,22 +153,16 @@ fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Source
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => registry.register(KeychainProvider::default())?,
         #[cfg(target_os = "linux")]
-        NativeSource::SharedNss | NativeSource::Firefox => {
-            let path = if source == NativeSource::SharedNss {
-                crate::nss_config::shared_database()
-            } else {
-                crate::nss_config::selected_profile()
-                    .map_err(|_| firmica_providers::Error::Unavailable)?
-            }
-            .ok_or(firmica_providers::Error::Unavailable)?;
-            let location = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned());
-            let provider = NssProvider::new(packaged_worker()?, path)?;
-            if let Some(location) = location {
-                labels.insert(provider.id().clone(), location);
-            }
-            registry.register(provider)?;
+        NativeSource::SharedNss => {
+            let path = crate::nss_config::shared_database()
+                .ok_or(firmica_providers::Error::Unavailable)?;
+            register_nss(&mut registry, &mut labels, path)?;
+        }
+        NativeSource::Firefox => {
+            let path = crate::nss_config::selected_profile()
+                .map_err(|_| firmica_providers::Error::Unavailable)?
+                .ok_or(firmica_providers::Error::Unavailable)?;
+            register_nss(&mut registry, &mut labels, path)?;
         }
         NativeSource::Pkcs11 => {
             let worker = packaged_worker()?;
@@ -190,7 +197,7 @@ fn registry(source: NativeSource, cancelled: &dyn Fn() -> bool) -> Result<Source
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(super) fn register(provider: impl Provider + 'static) -> Result<(Registry, ProviderId), Error> {
     let id = provider.id().clone();
     let mut registry = Registry::default();
@@ -301,7 +308,7 @@ impl Prepared {
         )
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn open_native_from_registry(
         document: &Path,
         source: NativeSource,

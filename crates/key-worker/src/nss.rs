@@ -7,10 +7,13 @@ use std::path::Path;
 
 #[allow(unsafe_code)]
 pub(crate) mod native;
+mod profile;
+#[allow(unsafe_code)]
+mod runtime;
 
 /// The public identity and availability reported by a read-only NSS database.
 pub struct NssCertificate {
-    /// Opaque reference binding the certificate to the opened database directory.
+    /// Opaque reference binding the certificate to the opened database files and directory.
     pub locator: [u8; 48],
     /// Exact certificate bytes.
     pub der: Vec<u8>,
@@ -39,7 +42,7 @@ pub fn discover_nss(
         return Err(WorkerError::InvalidInput);
     }
     let request = wire::nss::discovery(database)?;
-    let mut process = Process::spawn(executable)?;
+    let mut process = Process::spawn_nss(executable)?;
     let result = (|| {
         if process
             .receive(Deadline::new(OPERATION_TIMEOUT, cancelled))?
@@ -79,6 +82,11 @@ impl WorkerKey {
         }
         let request = wire::nss::open(database, locator, password.expose_secret())?;
         drop(password);
-        Self::connect(executable, request, OPERATION_TIMEOUT, cancelled)
+        Self::connect(
+            || Process::spawn_nss(executable),
+            request,
+            OPERATION_TIMEOUT,
+            cancelled,
+        )
     }
 }

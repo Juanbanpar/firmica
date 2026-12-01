@@ -11,7 +11,7 @@ use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use std::io::{Read, Write};
 
 pub(crate) mod keystore;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod nss;
 pub(crate) mod pkcs11;
 pub(crate) mod pkcs8;
@@ -360,7 +360,7 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
     if let Some(keystore::LOAD | keystore::LOAD_PFX) = bytes.first().copied() {
         return keystore::serve(opening, &mut input, &mut output);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     match bytes.first().copied() {
         Some(nss::DISCOVER) => return nss::serve_discovery(bytes, &mut output),
         Some(nss::OPEN) => {

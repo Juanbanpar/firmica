@@ -14,7 +14,7 @@ pub mod java;
 pub mod keystore;
 #[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod nss;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod pkcs11;
