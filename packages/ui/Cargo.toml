@@ -7,4 +7,5 @@ edition = "2021"
 dioxus = { workspace = true }
 
 firmica-core.workspace = true
+firmica-signing.workspace = true
 async-channel = "2"

@@ -1,8 +1,4 @@
-use super::{
-    review::{algorithm_name, hex},
-    selection::certificate_details,
-    tr, BUTTON, FIELD,
-};
+use super::{selection::certificate_details, tr, BUTTON, FIELD};
 use crate::signing::{
     native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
     Error,
@@ -17,6 +13,7 @@ use firmica_providers::{
 use firmica_signing::SignatureAlgorithm;
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use std::{collections::HashMap, time::SystemTime};
+use ui::{algorithm_name, hex_lower as hex};
 
 #[derive(Default)]
 pub(super) struct Picker {

@@ -1,0 +1,37 @@
+use firmica_signing::SignatureAlgorithm;
+
+/// Choose the Spanish or English label for the current view.
+pub fn tr(spanish: bool, es: &'static str, en: &'static str) -> &'static str {
+    if spanish {
+        es
+    } else {
+        en
+    }
+}
+
+/// Display label for a review's selected signature algorithm.
+pub fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
+    match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
+        SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
+    }
+}
+
+/// Display digest or certificate bytes in lowercase hexadecimal.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    hex(bytes, b"0123456789abcdef")
+}
+
+/// Display digest or certificate bytes in uppercase hexadecimal.
+pub fn hex_upper(bytes: &[u8]) -> String {
+    hex(bytes, b"0123456789ABCDEF")
+}
+
+fn hex(bytes: &[u8], digits: &[u8; 16]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(char::from(digits[usize::from(byte >> 4)]));
+        output.push(char::from(digits[usize::from(byte & 0x0f)]));
+    }
+    output
+}

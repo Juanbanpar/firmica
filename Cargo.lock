@@ -6913,6 +6913,7 @@ dependencies = [
  "async-channel",
  "dioxus",
  "firmica-core",
+ "firmica-signing",
 ]
 
 [[package]]

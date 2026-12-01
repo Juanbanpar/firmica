@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use ui::Navbar;
-use views::{Diagnostics, Home};
+use views::Home;
 
 mod invocation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -97,6 +97,16 @@ fn DesktopNavbar() -> Element {
 
         Outlet::<Route> {}
     }
+}
+
+#[component]
+fn Diagnostics() -> Element {
+    let capabilities = if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        ui::Capabilities::Desktop
+    } else {
+        ui::Capabilities::ReviewOnly
+    };
+    rsx! { ui::Diagnostics { capabilities } }
 }
 
 #[component]

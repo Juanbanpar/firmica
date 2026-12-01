@@ -9,9 +9,10 @@ use mobile::ios::{
 };
 use secrecy::SecretString;
 use security_framework::certificate::SecCertificate;
+use ui::{hex_upper as hex, tr};
 use zeroize::Zeroizing;
 
-use super::signing_review::{hex, signing_format, tr, ReviewDetails, ReviewSummary, BUTTON};
+use super::signing_review::{signing_format, ReviewDetails, ReviewSummary, BUTTON};
 
 type Identities = Vec<(String, StoredSigningIdentity)>;
 

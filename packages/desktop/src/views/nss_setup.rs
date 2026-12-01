@@ -1,7 +1,7 @@
-use super::signing::tr;
 use crate::{nss_config, Route};
 use dioxus::prelude::*;
 use std::path::PathBuf;
+use ui::tr;
 
 const BUTTON: &str = "rounded border px-3 py-2 disabled:opacity-50";
 

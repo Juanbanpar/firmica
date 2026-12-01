@@ -18,8 +18,9 @@ use firmica_protocol::{
 use firmica_signing::SigningKey;
 use firmica_transport::mobile::{Error as TransportError, MobileSession, SESSION_LIFETIME};
 use std::{future::Future, sync::Arc, time::Duration};
+use ui::tr;
 
-use super::signing_review::{algorithm_name, hex, tr, BUTTON};
+use super::signing_review::{ReviewDetails, ReviewSummary, BUTTON};
 
 enum NativeError {
     Cancelled,
@@ -422,14 +423,7 @@ pub(super) fn BrowserSigning() -> Element {
             if let Some(active) = active.as_ref() {
                 p { {tr(es, "Destino del resultado", "Result destination")} " · " "{active.invocation().storage().url()}" }
                 if let Some((prepared, _)) = prepared.as_ref() {
-                    dl { class: "space-y-2 break-all",
-                        dt { {tr(es, "Documento", "Document")} }
-                        dd { "{prepared.document_size()} bytes · SHA-256 " {hex(prepared.document_hash())} }
-                        dt { {tr(es, "Certificado y huella", "Certificate and fingerprint")} }
-                        dd { "{prepared.certificate().subject()} · " {hex(prepared.certificate().fingerprint())} }
-                        dt { {tr(es, "Formato y algoritmo", "Format and algorithm")} }
-                        dd { "{prepared.format().label()} · " {algorithm_name(prepared.algorithm())} }
-                    }
+                    ReviewSummary { review: ReviewDetails::from(prepared), es }
                     label { class: "flex gap-3",
                         input { r#type: "checkbox", checked: consent(), onchange: move |event| {
                             if *generation.peek() == visible_generation {
