@@ -9,15 +9,15 @@ firmica-certificates.workspace = true
 firmica-key-worker.workspace = true
 firmica-signing.workspace = true
 secrecy.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-pkcs11-client = "0.1.1"
+pkcs11-client.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 openssl.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"

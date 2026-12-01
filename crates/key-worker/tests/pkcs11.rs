@@ -1,8 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use firmica_key_worker::{
-    discover_pkcs11, discover_pkcs11_with_fingerprint, fingerprint_pkcs11_module, WorkerError,
-};
+use firmica_key_worker::{discover_pkcs11, fingerprint_pkcs11_module, WorkerError};
 use pkcs11_client::{
     Authentication, CertificateDocument, Pin, Pkcs11Uri, Provider, SecretText, SessionMode,
 };
@@ -14,7 +12,7 @@ fn worker() -> &'static Path {
 
 #[test]
 fn discovery_rejects_a_relative_module_path_before_starting_the_worker() {
-    let result = discover_pkcs11(worker(), Path::new("relative-module.so"));
+    let result = discover_pkcs11(worker(), Path::new("relative-module.so"), None, &|| false);
     assert!(matches!(result, Err(WorkerError::InvalidInput)));
 }
 
@@ -25,7 +23,7 @@ fn discovery_rejects_replaced_module_bytes_in_the_worker() {
     fs::write(&module, b"previously authorized").unwrap();
     let fingerprint = fingerprint_pkcs11_module(&module).unwrap();
     fs::write(&module, b"replacement").unwrap();
-    let result = discover_pkcs11_with_fingerprint(worker(), &module, Some(fingerprint), &|| false);
+    let result = discover_pkcs11(worker(), &module, Some(fingerprint), &|| false);
     assert!(matches!(result, Err(WorkerError::TokenModuleChanged)));
 }
 
@@ -48,7 +46,7 @@ fn discovery_returns_visible_certificates_from_a_disposable_token_store(
     )?;
     // This integration binary has no other test that opens a module or reads this variable.
     env::set_var("SOFTHSM2_CONF", &config);
-    assert!(discover_pkcs11(worker(), module)?.is_empty());
+    assert!(discover_pkcs11(worker(), module, None, &|| false)?.is_empty());
     const PIN: &str = "synthetic-user-1234";
     for label in ["firmica-discovery", "firmica-empty"] {
         let output = Command::new("softhsm2-util")
@@ -88,7 +86,7 @@ fn discovery_returns_visible_certificates_from_a_disposable_token_store(
     session.close()?;
     provider.finalize()?;
 
-    let discovered = discover_pkcs11(worker(), module)?;
+    let discovered = discover_pkcs11(worker(), module, None, &|| false)?;
     assert_eq!(discovered.len(), 2);
     let mut ids = Vec::new();
     for token in discovered {
@@ -133,7 +131,7 @@ fn discovery_returns_visible_certificates_from_a_disposable_token_store(
     session.close()?;
     provider.finalize()?;
     assert!(matches!(
-        discover_pkcs11(worker(), module),
+        discover_pkcs11(worker(), module, None, &|| false),
         Err(WorkerError::Unavailable)
     ));
     Ok(())

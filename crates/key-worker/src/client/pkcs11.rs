@@ -15,40 +15,14 @@ impl crate::WorkerKey {
     ///
     /// Only the packaged worker loads the explicitly trusted module. The certificate URI
     /// must have a nonempty binary object ID. The worker resolves a unique private key
-    /// with that ID and performs no signing probe. Call `close` after signing or
+    /// with that ID and performs no signing probe. If provided, the worker verifies
+    /// the approved module fingerprint before loading. Call `close` after signing or
     /// cancellation and check its result before publishing any signature.
     ///
     /// # Errors
     /// Fails for invalid paths or locators, unavailable or ambiguous objects, authentication
-    /// or policy failures, or worker IPC and cleanup errors.
+    /// or policy failures, module replacement, cancellation, or worker IPC and cleanup errors.
     pub fn open_pkcs11(
-        executable: &Path,
-        module: &Path,
-        certificate: &str,
-        pins: Pkcs11Pins,
-    ) -> Result<Self, WorkerError> {
-        Self::open_pkcs11_if_active(executable, module, certificate, pins, &|| false)
-    }
-
-    /// Open an authenticated token session while observing cancellation.
-    ///
-    /// # Errors
-    /// Also reports cancellation or failure to reap the cancelled worker.
-    pub fn open_pkcs11_if_active(
-        executable: &Path,
-        module: &Path,
-        certificate: &str,
-        pins: Pkcs11Pins,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, WorkerError> {
-        Self::open_pkcs11_with_fingerprint(executable, module, None, certificate, pins, cancelled)
-    }
-
-    /// Open a module, checking its approved fingerprint in the controlled worker.
-    ///
-    /// # Errors
-    /// Includes module replacement, authentication, cancellation and worker failures.
-    pub fn open_pkcs11_with_fingerprint(
         executable: &Path,
         module: &Path,
         fingerprint: Option<[u8; 32]>,
@@ -103,38 +77,18 @@ pub struct Pkcs11Token {
 ///
 /// Both paths must be absolute, and the module path must be UTF-8. Use the
 /// packaged worker from the same build and a trusted module from local
-/// configuration. Never derive the
-/// module path from an invocation or an object URI. Enumeration uses read-only
-/// sessions, requires no PIN and performs no signing operation. A certificate's
-/// presence establishes neither access to a matching key nor certificate trust.
+/// configuration. Never derive the module path from an invocation or an object URI.
+/// If provided, the worker verifies the approved fingerprint before loading.
+/// Enumeration uses read-only sessions and public certificates. Access to the
+/// private key and certificate trust require separate checks.
 /// Discovery with no initialized tokens succeeds with an empty list.
 ///
 /// # Errors
 /// Fails on unsupported platforms, invalid paths, module or token errors,
-/// ambiguous selectors, oversized replies, or a worker failure. The child
-/// must close its sessions, finalize the module and exit successfully before
-/// discovery results are returned.
-pub fn discover_pkcs11(executable: &Path, module: &Path) -> Result<Vec<Pkcs11Token>, WorkerError> {
-    discover_pkcs11_if_active(executable, module, &|| false)
-}
-
-/// Discover public token certificates while observing cancellation.
-///
-/// # Errors
-/// Also reports cancellation or failure to reap the cancelled worker.
-pub fn discover_pkcs11_if_active(
-    executable: &Path,
-    module: &Path,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<Pkcs11Token>, WorkerError> {
-    discover_pkcs11_with_fingerprint(executable, module, None, cancelled)
-}
-
-/// Discover a module, checking its approved fingerprint in the controlled worker.
-///
-/// # Errors
-/// Includes module replacement, cancellation and worker failures.
-pub fn discover_pkcs11_with_fingerprint(
+/// ambiguous selectors, module replacement, oversized replies, cancellation or
+/// worker failure. The child must close its sessions, finalize the module and
+/// exit successfully before discovery results are returned.
+pub fn discover_pkcs11(
     executable: &Path,
     module: &Path,
     fingerprint: Option<[u8; 32]>,

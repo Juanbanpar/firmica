@@ -17,10 +17,10 @@ thiserror.workspace = true
 openssl.workspace = true
 openssl-sys = "0.9"
 foreign-types = "0.3"
-cesu8 = "1.1"
+cesu8.workspace = true
 der = { version = "0.7", features = ["std", "derive", "oid"] }
 pem-rfc7468 = { version = "0.7", features = ["alloc"] }
-pkcs11-client = "0.1.1"
+pkcs11-client.workspace = true
 libloading = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -30,7 +30,7 @@ rustix = { version = "1", features = ["process", "fs", "event"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ErrorReporting", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ErrorReporting", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com"] }
 
 [dev-dependencies]
 firmica-core = { workspace = true, features = ["signing"] }

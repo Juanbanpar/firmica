@@ -5,7 +5,7 @@ use crate::{
     Authentication, Availability, CertificateCandidate, Credentials, Error, IdentityReference,
     Provider, ProviderId, ProviderKey, Selection,
 };
-use firmica_key_worker::{discover_pkcs11_with_fingerprint, Pkcs11Pins, WorkerError, WorkerKey};
+use firmica_key_worker::{discover_pkcs11, Pkcs11Pins, WorkerError, WorkerKey};
 use firmica_signing::CertificateIdentity;
 use pkcs11_client::Pkcs11Uri;
 use sha2::{Digest, Sha256};
@@ -109,12 +109,7 @@ impl Provider for Pkcs11Provider {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CertificateCandidate>, Error> {
         let mut candidates = Vec::new();
-        for token in discover_pkcs11_with_fingerprint(
-            &self.executable,
-            &self.module,
-            self.fingerprint,
-            cancelled,
-        )? {
+        for token in discover_pkcs11(&self.executable, &self.module, self.fingerprint, cancelled)? {
             for certificate in token.certificates {
                 let uri: Pkcs11Uri = certificate.uri.parse().map_err(|_| Error::Backend)?;
                 let availability = if uri.path_attribute("id").is_some_and(|id| !id.is_empty()) {
@@ -163,7 +158,7 @@ impl Provider for Pkcs11Provider {
             Credentials::Token { user, context } => Pkcs11Pins { user, context },
             _ => return Err(Error::AuthenticationRequired),
         };
-        let key = WorkerKey::open_pkcs11_with_fingerprint(
+        let key = WorkerKey::open_pkcs11(
             &self.executable,
             &self.module,
             self.fingerprint,

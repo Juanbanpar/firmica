@@ -190,7 +190,7 @@ fn open_first(registry: &mut Registry, id: &ProviderId) -> SigningSession {
 #[test]
 fn discovery_and_selection_use_references_even_with_identical_certificates() {
     let (mut registry, id, state) = registered(FakeProvider::new());
-    assert_eq!(registry.providers().collect::<Vec<_>>(), [(&id, true)]);
+    assert_eq!(registry.provider_ids().collect::<Vec<_>>(), [&id]);
     assert_eq!(
         registry.register(FakeProvider::new()),
         Err(Error::DuplicateProvider)

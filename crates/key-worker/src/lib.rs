@@ -63,14 +63,12 @@ pub use backends::{
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use client::nss::{discover_nss, NssCertificate};
 pub use client::{
-    pkcs11::{
-        discover_pkcs11, discover_pkcs11_if_active, discover_pkcs11_with_fingerprint,
-        Pkcs11Certificate, Pkcs11Pins, Pkcs11Token,
-    },
+    pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token},
     WorkerKey,
 };
 pub use error::WorkerError;
-pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use keystore::{
     JavaFormat, KeyStore, KeyStoreEntry, KeyStoreFormat, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,

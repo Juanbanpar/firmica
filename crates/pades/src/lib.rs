@@ -19,7 +19,7 @@ mod revision;
 
 pub use error::PadesError;
 pub use firmica_signing::format::{Appearance, PdfOptions};
-pub use firmica_signing::limits::MAX_CONTENT_BYTES;
+use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 pub use revision::sign;
 

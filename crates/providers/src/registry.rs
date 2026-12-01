@@ -32,13 +32,6 @@ impl Registry {
         self.providers.iter().map(|provider| provider.id())
     }
 
-    /// Registered identifiers and availability, in registration order.
-    pub fn providers(&self) -> impl Iterator<Item = (&ProviderId, bool)> {
-        self.providers
-            .iter()
-            .map(|provider| (provider.id(), provider.is_available()))
-    }
-
     /// Enumerate public candidates from one available source.
     ///
     /// # Errors

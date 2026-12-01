@@ -20,7 +20,7 @@ mod preflight;
 pub use encoding::sign;
 pub use error::XadesError;
 pub use firmica_signing::format::XmlMode;
-pub use firmica_signing::limits::MAX_CONTENT_BYTES;
+use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";

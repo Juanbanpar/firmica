@@ -5,6 +5,7 @@ Firmica is a Rust electronic-signature client targeting existing AutoFirma integ
 ## Workspace
 
 - `crates/` contains reusable protocol, domain, transport, certificate, signing and validation libraries. Keep these independent of Dioxus.
+- Keep desktop and mobile transport features independently buildable. Core invocation review is available without the optional signing feature.
 - `packages/` contains the Dioxus desktop, mobile, web and shared UI packages. Follow `packages/AGENTS.md` there.
 - `tools/xtask/` contains the Rust packaging tasks and static package tests. `tests/interop/` contains headless browser protocol fixtures.
 - Keep the official Dioxus Workspace structure. Add crates only when an implemented responsibility needs one.
@@ -22,6 +23,7 @@ Firmica is a Rust electronic-signature client targeting existing AutoFirma integ
 - Organize modules by cohesive responsibilities. Keep `mod.rs` files to module documentation, module declarations and their attributes, and explicit re-exports. This applies to test support too. Put implementations in named modules and keep substantial crate roots focused on their public API.
 - Default to private visibility. Use `pub(super)` for the parent module, `pub(crate)` for internal crate consumers, and `pub` for intentional public contracts. Keep public re-exports explicit and tied to actual consumers.
 - Place standalone Rust tests and their support and fixtures under the owning crate or package's `tests/` directory. Exercise public APIs in integration tests. Keep tests requiring private access inline in the implementation file under `#[cfg(test)] mod tests`.
+- Use `tests/fixtures/` at the workspace root for synthetic fixtures shared by multiple crates or application packages.
 - Prefer concrete types, explicit ownership, typed errors and straightforward state transitions. Factor shared behavior when it has the same contract at each call site. Preserve checks performed at distinct trust boundaries.
 
 ## Signing and native integration

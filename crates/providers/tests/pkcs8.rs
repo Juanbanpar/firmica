@@ -36,5 +36,5 @@ fn pkcs8_explicit_import_checks_reference_and_credentials_before_unlocking() {
         registry.open(Selection::Import(&reference), Credentials::None),
         Err(Error::AuthenticationRequired)
     ));
-    assert_eq!(registry.providers().collect::<Vec<_>>(), [(id, true)]);
+    assert_eq!(registry.provider_ids().collect::<Vec<_>>(), [id]);
 }

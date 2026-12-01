@@ -255,7 +255,7 @@ fn discover<T>(
 #[cfg(all(test, target_os = "linux"))]
 mod lifecycle_tests {
     use super::*;
-    use crate::{discover_pkcs11_if_active, Pkcs11Pins};
+    use crate::{discover_pkcs11, Pkcs11Pins};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -290,10 +290,17 @@ mod lifecycle_tests {
     fn token_authentication_may_finish_after_the_software_deadline() {
         let (_directory, worker) = fixture("token-slow");
         let start = Instant::now();
-        WorkerKey::open_pkcs11(&worker, Path::new(MODULE), CERTIFICATE, pins())
-            .unwrap()
-            .close()
-            .unwrap();
+        WorkerKey::open_pkcs11(
+            &worker,
+            Path::new(MODULE),
+            None,
+            CERTIFICATE,
+            pins(),
+            &|| false,
+        )
+        .unwrap()
+        .close()
+        .unwrap();
         assert!(start.elapsed() > OPERATION_TIMEOUT);
         assert_reaped(&worker);
     }
@@ -326,18 +333,17 @@ mod lifecycle_tests {
             let start = Instant::now();
             let module = Path::new(MODULE);
             let error = match mode {
-                "token-discovery" => discover_pkcs11_if_active(&worker, module, &cancelled).err(),
-                "token-open" => WorkerKey::open_pkcs11_if_active(
-                    &worker,
-                    module,
-                    CERTIFICATE,
-                    pins(),
-                    &cancelled,
-                )
-                .err(),
+                "token-discovery" => discover_pkcs11(&worker, module, None, &cancelled).err(),
+                "token-open" => {
+                    WorkerKey::open_pkcs11(&worker, module, None, CERTIFICATE, pins(), &cancelled)
+                        .err()
+                }
                 _ => {
                     let mut key =
-                        WorkerKey::open_pkcs11(&worker, module, CERTIFICATE, pins()).unwrap();
+                        WorkerKey::open_pkcs11(&worker, module, None, CERTIFICATE, pins(), &|| {
+                            false
+                        })
+                        .unwrap();
                     let result =
                         key.sign_if_active(ALGORITHM, SigningInput::Message(b"test"), &cancelled);
                     assert_eq!(result.is_err(), mode == "token-sign");

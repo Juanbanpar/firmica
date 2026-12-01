@@ -16,6 +16,8 @@ dx serve --platform desktop
 
 Native applications and shared UI live in `packages/desktop`, `packages/mobile`, `packages/web`, and `packages/ui`. Reusable Rust libraries live in `crates/`.
 
+`firmica-protocol` parses AutoFirma requests and `firmica-transport` supplies the desktop WebSocket and mobile HTTPS paths through separate features. `firmica-core` handles invocation review and, with its `signing` feature, binds consent to a document, certificate and signature format. The three format crates encode signatures through the shared `firmica-signing` key contract. Desktop provider adapters select identities and let `firmica-key-worker` control software and token keys in a companion process where required.
+
 ```sh
 # From the workspace root:
 dx build --package desktop --platform desktop --release
@@ -255,7 +257,7 @@ Use native acceptance checks for UI and operating-system delivery. The [iOS sign
 
 ### Parser regression corpus and fuzzing
 
-Ordinary CI checks synthetic accepted and rejected inputs for invocation URIs, signing properties, WebSocket messages, worker IPC, and PDF and XML preflight.
+Ordinary CI checks synthetic accepted and rejected inputs for invocation URIs, signing properties, WebSocket messages, worker IPC, PDF and XML preflight, and keystore parsing.
 
 ```sh
 cargo test --locked --manifest-path fuzz/Cargo.toml --test corpus
