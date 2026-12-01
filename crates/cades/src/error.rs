@@ -1,0 +1,27 @@
+use firmica_signing::SigningError;
+
+/// Static failures without document bytes, identities or native diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CadesError {
+    /// Content, certificate count or certificate size exceeds the documented limits.
+    #[error("CAdES input exceeds a resource limit")]
+    InputTooLarge,
+    /// A supplied certificate is malformed or does not round-trip as canonical DER.
+    #[error("invalid DER certificate")]
+    InvalidCertificate,
+    /// Claimed time is outside the encoder's supported range.
+    #[error("unsupported signing time")]
+    InvalidTime,
+    /// The provider rejected the operation or returned invalid output.
+    #[error(transparent)]
+    Signing(#[from] SigningError),
+    /// ASN.1 encoding failed; no partial signature is returned.
+    #[error("CAdES encoding failed")]
+    Encoding,
+}
+
+impl From<der::Error> for CadesError {
+    fn from(_: der::Error) -> Self {
+        Self::Encoding
+    }
+}

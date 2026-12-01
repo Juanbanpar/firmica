@@ -1,0 +1,143 @@
+use crate::{PadesError, PdfOptions, MAX_CONTENT_BYTES};
+use lopdf::{Dictionary, Document, LoadOptions, Object};
+
+/// Validate the PDF and appearance without accessing a private key.
+///
+/// Uses strict parsing, a 16-MiB per-structural-stream decompression limit and
+/// rejects more than 100,000 loaded objects. These are parser limits, not a
+/// process memory/CPU sandbox. No streams containing page graphics are decoded.
+pub fn preflight(pdf: &[u8], options: &PdfOptions) -> Result<(), PadesError> {
+    parse(pdf, options).map(|_| ())
+}
+
+pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
+    if pdf.len() > MAX_CONTENT_BYTES {
+        return Err(PadesError::InputTooLarge);
+    }
+    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
+        return Err(PadesError::InvalidPdf);
+    }
+    let doc = Document::load_mem_with_options(
+        pdf,
+        LoadOptions {
+            strict: true,
+            max_decompressed_size: Some(MAX_CONTENT_BYTES),
+            ..Default::default()
+        },
+    )?;
+    if doc.objects.len() > 100_000 {
+        return Err(PadesError::InputTooLarge);
+    }
+    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") || doc.encryption_state.is_some() {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    if !matches!(
+        doc.version.as_str(),
+        "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "2.0"
+    ) {
+        return Err(PadesError::InvalidPdf);
+    }
+    let catalog = doc.catalog()?;
+    if catalog.has(b"Perms") {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    if dictionary_value(&doc, catalog, b"AcroForm")?.has(b"XFA") {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    inspect_objects(&doc, None)?;
+    let pages = doc.get_pages();
+    if pages.is_empty() {
+        return Err(PadesError::InvalidPdf);
+    }
+    if let Some(appearance) = &options.appearance {
+        let page = *pages
+            .get(&appearance.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        let [x0, y0, x1, y1] = appearance.rectangle;
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
+            || x1 <= x0
+            || y1 <= y0
+            || appearance.text.is_empty()
+            || appearance.text.len() > 120
+            || !appearance.text.bytes().all(|b| (32..=126).contains(&b))
+        {
+            return Err(PadesError::InvalidAppearance);
+        }
+        // Resolve inherited page geometry with a bounded parent walk.
+        let mut current = page;
+        let mut media_box = None;
+        for _ in 0..100 {
+            let dict = doc.get_dictionary(current)?;
+            if let Ok(value) = dict.get(b"MediaBox") {
+                let (_, value) = doc.dereference(value)?;
+                let values = value.as_array()?;
+                if values.len() != 4 {
+                    return Err(PadesError::InvalidPdf);
+                }
+                media_box = Some([
+                    values[0].as_float()?,
+                    values[1].as_float()?,
+                    values[2].as_float()?,
+                    values[3].as_float()?,
+                ]);
+                break;
+            }
+            current = dict.get(b"Parent")?.as_reference()?;
+        }
+        let [mx0, my0, mx1, my1] = media_box.ok_or(PadesError::InvalidPdf)?;
+        if x0 < mx0 || y0 < my0 || x1 > mx1 || y1 > my1 {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    Ok(doc)
+}
+
+pub(super) fn dictionary_value(
+    doc: &Document,
+    dict: &Dictionary,
+    key: &[u8],
+) -> Result<Dictionary, PadesError> {
+    if !dict.has(key) {
+        return Ok(Dictionary::new());
+    }
+    Ok(doc.dereference(dict.get(key)?)?.1.as_dict()?.clone())
+}
+
+pub(super) fn inspect_objects(doc: &Document, new_field: Option<&str>) -> Result<(), PadesError> {
+    let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
+    let mut count = 0;
+    while let Some((object, depth)) = stack.pop() {
+        count += 1;
+        if count > 1_000_000 || depth > 128 {
+            return Err(PadesError::InputTooLarge);
+        }
+        let dictionary = match object {
+            Object::Dictionary(dictionary) => Some(dictionary),
+            Object::Stream(stream) => Some(&stream.dict),
+            Object::Array(values) => {
+                stack.extend(values.iter().map(|v| (v, depth + 1)));
+                None
+            }
+            _ => None,
+        };
+        if let Some(dictionary) = dictionary {
+            if dictionary.has(b"Lock")
+                || dictionary.has(b"XFA")
+                || dictionary.has(b"TransformMethod")
+            {
+                return Err(PadesError::UnsupportedPdf);
+            }
+            if let (Some(name), Ok(value)) = (new_field, dictionary.get(b"T")) {
+                if lopdf::decode_text_string(doc.dereference(value)?.1)
+                    .ok()
+                    .as_deref()
+                    == Some(name)
+                {
+                    return Err(PadesError::UnsupportedPdf);
+                }
+            }
+            stack.extend(dictionary.iter().map(|(_, value)| (value, depth + 1)));
+        }
+    }
+    Ok(())
+}

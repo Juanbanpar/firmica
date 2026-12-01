@@ -1,0 +1,33 @@
+use firmica_validation::{AssessmentError, Restriction};
+
+/// Static failures or local restrictions; never includes names, document bytes or secrets.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ApprovalError {
+    /// A display name is empty, all whitespace or longer than 4096 UTF-8 bytes.
+    #[error("invalid document display name")]
+    InvalidDocumentName,
+    /// Document size or certificate count/size exceeds the shared encoder limits.
+    #[error("signing review exceeds an input limit")]
+    InputTooLarge,
+    /// The selected leaf cannot be assessed.
+    #[error(transparent)]
+    Assessment(#[from] AssessmentError),
+    /// Local leaf restrictions block signing; these are not trust findings.
+    #[error("certificate constraints block document signing")]
+    CertificateRestricted(Vec<Restriction>),
+    /// The key no longer advertises a usable operation for the chosen algorithm.
+    #[error("selected key does not support the chosen algorithm")]
+    UnsupportedAlgorithm,
+    /// Leaf or additional certificates differ from the identity reviewed by the user.
+    #[error("selected certificate identity changed after review")]
+    IdentityChanged,
+    /// CAdES validation, encoding or the signing provider failed.
+    #[error(transparent)]
+    Cades(#[from] firmica_cades::CadesError),
+    /// PDF structure, restrictions, encoding or provider failure.
+    #[error(transparent)]
+    Pades(#[from] firmica_pades::PadesError),
+    /// XML structure, canonicalization, encoding or provider failure.
+    #[error(transparent)]
+    Xades(#[from] firmica_xades::XadesError),
+}
