@@ -69,3 +69,27 @@ test = false
 doc = false
 bench = false
 required-features = ["libfuzzer"]
+
+[[bin]]
+name = "java_keystore"
+path = "fuzz_targets/java_keystore.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "pkcs12_safes"
+path = "fuzz_targets/pkcs12_safes.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "encrypted_pkcs8"
+path = "fuzz_targets/encrypted_pkcs8.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]

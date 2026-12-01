@@ -95,6 +95,42 @@ struct Entry<'a> {
     algorithm: Option<SignatureAlgorithm>,
 }
 
+fn integrity(
+    body: &[u8],
+    password: &SecretString,
+) -> Result<openssl::hash::DigestBytes, CertificateError> {
+    let secret = protection::utf16_password(password);
+    let mut digest =
+        Hasher::new(MessageDigest::sha1()).map_err(|_| CertificateError::BackendFailure)?;
+    digest
+        .update(secret.expose_secret())
+        .map_err(|_| CertificateError::BackendFailure)?;
+    digest
+        .update(b"Mighty Aphrodite")
+        .map_err(|_| CertificateError::BackendFailure)?;
+    digest
+        .update(body)
+        .map_err(|_| CertificateError::BackendFailure)?;
+    digest
+        .finish()
+        .map_err(|_| CertificateError::BackendFailure)
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn accepts_body(body: &[u8]) -> bool {
+    if body.len() > 64 * 1024 {
+        return false;
+    }
+    let password = SecretString::from("synthetic");
+    let Ok(digest) = integrity(body, &password) else {
+        return false;
+    };
+    let mut store = Vec::with_capacity(body.len() + INTEGRITY_BYTES);
+    store.extend_from_slice(body);
+    store.extend_from_slice(&digest);
+    Store::parse(&store, &password).is_ok()
+}
+
 impl<'a> Store<'a> {
     pub fn parse(bytes: &'a [u8], password: &SecretString) -> Result<Self, CertificateError> {
         let split = bytes
@@ -113,22 +149,7 @@ impl<'a> Store<'a> {
             return Err(CertificateError::InvalidContainer);
         }
         let count = reader.count(MAX_ENTRIES)?;
-        let secret = protection::utf16_password(password);
-        let mut digest =
-            Hasher::new(MessageDigest::sha1()).map_err(|_| CertificateError::BackendFailure)?;
-        digest
-            .update(secret.expose_secret())
-            .map_err(|_| CertificateError::BackendFailure)?;
-        digest
-            .update(b"Mighty Aphrodite")
-            .map_err(|_| CertificateError::BackendFailure)?;
-        digest
-            .update(body)
-            .map_err(|_| CertificateError::BackendFailure)?;
-        let digest = digest
-            .finish()
-            .map_err(|_| CertificateError::BackendFailure)?;
-        if !memcmp::eq(&digest, trailer) {
+        if !memcmp::eq(&integrity(body, password)?, trailer) {
             return Err(CertificateError::UnlockFailed);
         }
 

@@ -1,6 +1,8 @@
 //! Shared parser entry points for the checked-in corpus and the LibFuzzer targets.
 use base64::{engine::general_purpose::URL_SAFE, Engine};
-use firmica_protocol::{parse_query, signing::SignRequest, ProtocolRequest};
+use firmica_protocol::{
+    mobile::MobileInvocation, parse_query, signing::SignRequest, Operation, ProtocolRequest,
+};
 
 const MAX_INPUT: usize = 64 * 1024;
 
@@ -11,10 +13,28 @@ fn text(input: &[u8]) -> Option<&str> {
     std::str::from_utf8(input).ok()
 }
 
-/// Parses a native invocation or an encoded query.
+/// Parses native signing invocations, encoded queries and mobile retrieval responses.
 pub fn uri_query(input: &[u8]) -> bool {
-    text(input)
-        .is_some_and(|input| ProtocolRequest::parse(input).is_ok() || parse_query(input).is_ok())
+    if input.len() > MAX_INPUT {
+        return false;
+    }
+    if let Some(body) = input.strip_prefix(b"\0") {
+        return MobileInvocation::parse(include_str!("../corpus/uri_query/mobile"))
+            .is_ok_and(|invocation| invocation.decode_retrieved(body).is_ok());
+    }
+    let Some(input) = text(input) else {
+        return false;
+    };
+    match ProtocolRequest::parse(input) {
+        Ok(request) if request.parameter("jvc").is_some() => {
+            MobileInvocation::decode(request).is_ok()
+        }
+        Ok(request) if request.operation == Operation::Sign => {
+            SignRequest::decode(&request).is_ok()
+        }
+        Ok(_) => true,
+        Err(_) => parse_query(input).is_ok(),
+    }
 }
 
 /// Runs the Java properties decoder and each signing format's property validation.

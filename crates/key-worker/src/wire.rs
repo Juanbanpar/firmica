@@ -504,14 +504,11 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
         Ok(keystore::UNLOCK) => keystore::decode_unlock(payload).is_ok(),
         Ok(keystore::LOADED) => keystore::decode_certificates(payload).is_ok(),
         Ok(pkcs11::DISCOVER) => pkcs11::decode_request(payload).is_ok(),
-        Ok(pkcs11::OPEN) => pkcs11::decode_open(payload).is_ok(),
+        Ok(pkcs11::OPEN) => pkcs11::accepts_open(payload),
         Ok(pkcs11::DISCOVERED) => pkcs11::decode_reply(payload).is_ok(),
         Ok(pkcs11::DISCOVERY_ERROR) => pkcs11::decode_error(payload).is_some(),
-        #[cfg(target_os = "linux")]
         Ok(nss::DISCOVER) => nss::decode_discovery(payload).is_ok(),
-        #[cfg(target_os = "linux")]
         Ok(nss::OPEN) => nss::decode_open(payload).is_ok(),
-        #[cfg(target_os = "linux")]
         Ok(nss::DISCOVERED) => nss::decode_reply(payload).is_ok(),
         _ => payload == HELLO,
     }

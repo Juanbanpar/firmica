@@ -11,13 +11,19 @@ mod module_file;
 pub use module_file::fingerprint_pkcs11_module;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) fn verify_module(path: &Path, expected: Option<[u8; 32]>) -> Result<(), WorkerError> {
-    if let Some(expected) = expected {
-        if fingerprint_pkcs11_module(path)? != expected {
-            return Err(WorkerError::TokenModuleChanged);
-        }
-    }
-    Ok(())
+pub(crate) fn verify_module(
+    path: &Path,
+    expected: Option<[u8; 32]>,
+) -> Result<Option<std::fs::File>, WorkerError> {
+    expected
+        .map(|expected| {
+            let (fingerprint, file) = module_file::fingerprint_and_file(path)?;
+            if fingerprint != expected {
+                return Err(WorkerError::TokenModuleChanged);
+            }
+            Ok(file)
+        })
+        .transpose()
 }
 
 /// Explicit PKCS#11 authentication input. Never used for passive discovery.

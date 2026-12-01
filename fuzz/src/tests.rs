@@ -4,6 +4,13 @@ use super::*;
 fn invocation_and_query_corpus() {
     assert!(uri_query(include_bytes!("../corpus/uri_query/invocation")));
     assert!(uri_query(include_bytes!("../corpus/uri_query/query")));
+    for input in [
+        &include_bytes!("../corpus/uri_query/store")[..],
+        include_bytes!("../corpus/uri_query/mobile"),
+        include_bytes!("../corpus/uri_query/mobile-retrieval"),
+    ] {
+        assert!(uri_query(input));
+    }
     assert!(!uri_query(include_bytes!("../corpus/uri_query/duplicate")));
 }
 
@@ -33,6 +40,21 @@ fn worker_ipc_corpus() {
     assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/import")));
     assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/sign")));
     assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/identity")));
+    for input in [
+        &include_bytes!("../corpus/worker_ipc/java-load")[..],
+        include_bytes!("../corpus/worker_ipc/pfx-load"),
+        include_bytes!("../corpus/worker_ipc/pkcs8-import"),
+    ] {
+        assert!(worker_ipc(input));
+    }
+    #[cfg(unix)]
+    for input in [
+        &include_bytes!("../corpus/worker_ipc/nss-discover")[..],
+        include_bytes!("../corpus/worker_ipc/nss-open"),
+        include_bytes!("../corpus/worker_ipc/pkcs11-open"),
+    ] {
+        assert!(worker_ipc(input));
+    }
     assert!(!worker_ipc(include_bytes!(
         "../corpus/worker_ipc/truncated"
     )));
@@ -59,5 +81,35 @@ fn enveloped_xml_corpus() {
     )));
     assert!(!xml_preflight(include_bytes!(
         "../corpus/xml_preflight/incomplete"
+    )));
+}
+
+#[test]
+fn keystore_corpus() {
+    use firmica_key_worker::fuzzing::{encrypted_pkcs8, java_keystore, pkcs12_safes};
+
+    for input in [
+        &include_bytes!("../corpus/java_keystore/jks-v1")[..],
+        include_bytes!("../corpus/java_keystore/case-exact-v2"),
+        include_bytes!("../corpus/java_keystore/jceks-v2"),
+    ] {
+        assert!(java_keystore(input));
+    }
+    assert!(!java_keystore(include_bytes!(
+        "../corpus/java_keystore/invalid-length"
+    )));
+
+    for input in [
+        &include_bytes!("../corpus/pkcs12_safes/plaintext")[..],
+        include_bytes!("../corpus/pkcs12_safes/shrouded"),
+    ] {
+        assert!(pkcs12_safes(input));
+    }
+
+    assert!(encrypted_pkcs8(include_bytes!(
+        "../corpus/encrypted_pkcs8/aes256-der"
+    )));
+    assert!(encrypted_pkcs8(include_bytes!(
+        "../corpus/encrypted_pkcs8/aes128-der"
     )));
 }

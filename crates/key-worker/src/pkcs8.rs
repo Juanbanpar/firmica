@@ -1,8 +1,9 @@
 use crate::{
+    pbe::{Algorithm, Pbes2, Pbkdf2, PBES2, PBKDF2},
     wire, WorkerError, WorkerKey, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, OPERATION_TIMEOUT,
 };
 use der::{
-    asn1::{AnyRef, ObjectIdentifier, OctetStringRef},
+    asn1::{ObjectIdentifier, OctetStringRef},
     Decode, Sequence, Tag, Tagged,
 };
 use firmica_certificates::{CertificateError, SoftwareKey};
@@ -62,8 +63,6 @@ impl WorkerKey {
     }
 }
 
-const PBES2: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.13");
-const PBKDF2: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.12");
 const AES128: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2");
 const AES192: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.22");
 const AES256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.42");
@@ -77,29 +76,9 @@ const HMAC_SHA: [ObjectIdentifier; 5] = [
 const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 
 #[derive(Sequence)]
-struct Algorithm<'a> {
-    oid: ObjectIdentifier,
-    parameters: Option<AnyRef<'a>>,
-}
-
-#[derive(Sequence)]
 struct Encrypted<'a> {
     algorithm: Algorithm<'a>,
     ciphertext: OctetStringRef<'a>,
-}
-
-#[derive(Sequence)]
-struct Pbes2<'a> {
-    derivation: Algorithm<'a>,
-    cipher: Algorithm<'a>,
-}
-
-#[derive(Sequence)]
-struct Pbkdf2<'a> {
-    salt: OctetStringRef<'a>,
-    iterations: u32,
-    key_length: Option<u16>,
-    prf: Option<Algorithm<'a>>,
 }
 
 fn validate_protection(der: &[u8]) -> Result<(), der::Error> {
@@ -211,14 +190,27 @@ fn additional_certificates(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, Certificate
     Ok(certificates)
 }
 
+fn encrypted_der(encrypted: &[u8]) -> Result<Cow<'_, [u8]>, CertificateError> {
+    if encrypted.len() > MAX_PKCS8_KEY_BYTES {
+        return Err(CertificateError::InvalidContainer);
+    }
+    let der = pem_or_der(encrypted, "ENCRYPTED PRIVATE KEY")?;
+    validate_protection(&der).map_err(|_| CertificateError::InvalidContainer)?;
+    Ok(der)
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn accepts_encrypted(bytes: &[u8]) -> bool {
+    bytes.len() <= 64 * 1024 && encrypted_der(bytes).is_ok()
+}
+
 pub(crate) fn import(
     encrypted: &[u8],
     leaf: &[u8],
     additional: &[u8],
     password: &str,
 ) -> Result<SoftwareKey, CertificateError> {
-    let der = pem_or_der(encrypted, "ENCRYPTED PRIVATE KEY")?;
-    validate_protection(&der).map_err(|_| CertificateError::InvalidContainer)?;
+    let der = encrypted_der(encrypted)?;
     let identity = CertificateIdentity {
         certificate_der: certificate(leaf)?,
         additional_certificates: additional_certificates(additional)?,
@@ -231,7 +223,7 @@ pub(crate) fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use der::Encode;
+    use der::{asn1::AnyRef, Encode};
 
     fn protected(iterations: u32) -> Vec<u8> {
         let derive = Pbkdf2 {
