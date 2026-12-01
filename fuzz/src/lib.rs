@@ -75,6 +75,3 @@ pub fn xml_preflight(input: &[u8]) -> bool {
     input.len() <= MAX_INPUT
         && firmica_xades::preflight(input, firmica_xades::XmlMode::Enveloped).is_ok()
 }
-
-#[cfg(test)]
-mod tests;

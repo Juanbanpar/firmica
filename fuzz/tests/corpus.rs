@@ -1,4 +1,4 @@
-use super::*;
+use firmica_fuzz::*;
 
 #[test]
 fn invocation_and_query_corpus() {
@@ -37,7 +37,7 @@ fn websocket_text_corpus() {
 
 #[test]
 fn worker_ipc_corpus() {
-    assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/import")));
+    assert!(!worker_ipc(include_bytes!("../corpus/worker_ipc/import")));
     assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/sign")));
     assert!(worker_ipc(include_bytes!("../corpus/worker_ipc/identity")));
     for input in [

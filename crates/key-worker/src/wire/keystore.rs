@@ -5,7 +5,7 @@ use super::{
     MAX_REQUEST_BYTES,
 };
 use crate::{
-    java::store::Store as JavaStore,
+    java::store::Store as JavaSnapshot,
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
     pkcs12_bags::Snapshot,
     JavaFormat, KeyStoreEntry, KeyStoreFormat, WorkerError, MAX_JAVA_STORE_BYTES,
@@ -200,7 +200,7 @@ pub(crate) fn decode_certificates(
 
 enum Loaded<'a> {
     Pkcs12(Snapshot),
-    Java(JavaStore<'a>),
+    Java(JavaSnapshot<'a>),
 }
 
 impl Loaded<'_> {
@@ -240,7 +240,7 @@ pub(super) fn serve(
     let loaded = if pkcs12 {
         Snapshot::parse(container.expose_secret(), password.expose_secret()).map(Loaded::Pkcs12)
     } else {
-        JavaStore::parse(container.expose_secret(), &password).map(Loaded::Java)
+        JavaSnapshot::parse(container.expose_secret(), &password).map(Loaded::Java)
     };
     drop(password);
     let key = match loaded {

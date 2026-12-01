@@ -1,9 +1,11 @@
 use super::{packaged_worker, read_bounded, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
-    keystore::{JavaFormat, KeyStoreProvider, MAX_JAVA_STORE_BYTES},
-    pkcs12::{WorkerError, MAX_PKCS12_BYTES},
+    keystore::{
+        JavaFormat, KeyStoreFormat, KeyStoreProvider, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,
+    },
     Authentication, Availability, CertificateCandidate, Credentials, Provider, Registry, Selection,
+    WorkerError,
 };
 use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
 use firmica_validation::{assess_document_signing, CertificateAssessment};
@@ -57,27 +59,25 @@ impl KeyStoreSelection {
         algorithm: Option<SignatureAlgorithm>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
-        let provider = match file_type {
-            FileType::Java(expected) => {
-                let provider = KeyStoreProvider::load(
-                    worker,
-                    read_bounded(path, MAX_JAVA_STORE_BYTES)?,
-                    password,
-                    cancelled,
-                )?;
-                if expected.is_some() && expected != provider.format() {
-                    provider.close()?;
-                    return Err(firmica_providers::Error::from(WorkerError::InvalidInput).into());
-                }
-                provider
-            }
-            FileType::Pkcs12 => KeyStoreProvider::load_pkcs12(
-                worker,
-                read_bounded(path, MAX_PKCS12_BYTES)?,
-                password,
-                cancelled,
-            )?,
+        let (format, expected, limit) = match file_type {
+            FileType::Java(expected) => (
+                KeyStoreFormat::Java(expected.unwrap_or(JavaFormat::Jks)),
+                expected.map(KeyStoreFormat::Java),
+                MAX_JAVA_STORE_BYTES,
+            ),
+            FileType::Pkcs12 => (KeyStoreFormat::Pkcs12, None, MAX_PKCS12_BYTES),
         };
+        let provider = KeyStoreProvider::load(
+            format,
+            worker,
+            read_bounded(path, limit)?,
+            password,
+            cancelled,
+        )?;
+        if expected.is_some() && expected != provider.format() {
+            provider.close()?;
+            return Err(firmica_providers::Error::from(WorkerError::InvalidInput).into());
+        }
         let now = SystemTime::now();
         let entries = provider
             .discover()?

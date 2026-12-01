@@ -1,7 +1,7 @@
 use super::protection;
 use crate::{
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
-    JavaCertificate, JavaFormat,
+    JavaFormat, KeyStoreEntry,
 };
 use firmica_certificates::{signature_algorithm, CertificateError, SoftwareKey};
 use firmica_signing::{
@@ -203,12 +203,12 @@ impl<'a> Store<'a> {
         Ok(Self { format, entries })
     }
 
-    pub fn certificates(&self) -> impl Iterator<Item = JavaCertificate> + '_ {
+    pub fn certificates(&self) -> impl Iterator<Item = KeyStoreEntry> + '_ {
         self.entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                Some(JavaCertificate {
+                Some(KeyStoreEntry {
                     index: index as u8,
                     alias: entry.alias.clone(),
                     identity: CertificateIdentity {

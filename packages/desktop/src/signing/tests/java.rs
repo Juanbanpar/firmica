@@ -1,6 +1,6 @@
 use super::*;
 use crate::signing::keystore::{FileType, KeyStoreSelection};
-use firmica_providers::java::JavaFormat;
+use firmica_providers::keystore::JavaFormat;
 use openssl::cms::{CMSOptions, CmsContentInfo};
 
 #[test]

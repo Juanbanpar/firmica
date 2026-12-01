@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use firmica_certificates::CertificateError;
-use firmica_key_worker::{JavaFormat, JavaStore, WorkerError};
+use firmica_key_worker::{JavaFormat, KeyStore, KeyStoreFormat, WorkerError};
 use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
 use openssl::{hash::MessageDigest, sign::Verifier, x509::X509};
 use secrecy::{SecretBox, SecretString};
@@ -11,8 +11,9 @@ const STORE_PASSWORD: &str = "synthetic-store";
 const RSA_PASSWORD: &str = "synthetic-rsa";
 const EC_PASSWORD: &str = "synthetic-ec";
 
-fn load(bytes: Vec<u8>, password: &str) -> Result<JavaStore, WorkerError> {
-    JavaStore::load(
+fn load(bytes: Vec<u8>, password: &str) -> Result<KeyStore, WorkerError> {
+    KeyStore::load(
+        KeyStoreFormat::Java(JavaFormat::Jks),
         Path::new(env!("CARGO_BIN_EXE_firmica-key-worker")),
         SecretBox::new(Box::new(bytes)),
         SecretString::from(password),
@@ -113,7 +114,7 @@ fn jdk_stores_discover_and_unlock_only_the_selected_signing_key() {
         );
         let bytes = fs::read(&store).unwrap();
         let opened = load(bytes.clone(), STORE_PASSWORD).unwrap();
-        assert_eq!(opened.format(), expected_format);
+        assert_eq!(opened.format(), KeyStoreFormat::Java(expected_format));
         assert_eq!(opened.certificates().len(), 3);
         let public = opened
             .certificates()

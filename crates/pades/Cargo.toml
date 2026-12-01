@@ -18,5 +18,4 @@ lopdf = { version = "0.45.0", default-features = false, features = ["wasm_js"] }
 [dev-dependencies]
 firmica-certificates.workspace = true
 openssl.workspace = true
-secrecy.workspace = true
 tempfile = "3"

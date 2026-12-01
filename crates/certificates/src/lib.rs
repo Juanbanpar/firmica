@@ -1,24 +1,15 @@
-//! Native signing-key providers. Independent of Dioxus and document formats.
+//! Public certificate-file inspection and OpenSSL-backed software signing.
 //!
-//! PKCS#12 import accepts caller-selected local bytes and borrows a secret password.
-//! It does not persist passwords or expose private-key bytes. OpenSSL owns decrypted
-//! keys; zeroization of all temporary native buffers, including the binding's password
-//! conversion, is not guaranteed. The caller owns and must clear any plaintext input
-//! buffers. Input size is bounded, but OpenSSL's KDF work is not bounded by this API:
-//! do not accept remote/browser-supplied containers. A
-//! resource-controlled import worker is required before exposing untrusted imports.
-//!
-//! Certificate trust, validity, key usage, revocation and user authorization are not
-//! evaluated here. Additional certificates are retained without building a trusted chain.
+//! Callers provide unlocked software keys and bound and validate their inputs.
+//! Certificate trust, validity, key usage, revocation and user authorization
+//! are evaluated separately.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod pkcs12;
 pub mod public_file;
 mod software;
 
-pub use pkcs12::Pkcs12Key;
 pub use software::SoftwareKey;
 
 use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput};
@@ -31,9 +22,6 @@ use openssl::{
     sha::sha256,
     x509::X509,
 };
-
-/// Maximum encoded PKCS#12 size accepted before invoking native parsing (8 MiB).
-pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
 
 /// Import/selection failures with no passwords, PINs or certificate data in diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

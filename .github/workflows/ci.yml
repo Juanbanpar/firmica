@@ -29,7 +29,7 @@ jobs:
       - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml --all --check
       - run: cargo +stable test --locked -p firmica-core -p firmica-providers -p xtask
       - name: Check the parser regression corpus
-        run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --lib
+        run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
       - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --all-targets -- -D warnings
       - run: cargo +stable doc --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --no-deps
 

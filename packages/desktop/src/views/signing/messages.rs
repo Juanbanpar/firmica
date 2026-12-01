@@ -1,6 +1,6 @@
 use crate::signing::Error;
 use firmica_core::signing::ApprovalError;
-use firmica_providers::{pkcs12::WorkerError, Error as ProviderError};
+use firmica_providers::{Error as ProviderError, WorkerError};
 use firmica_validation::Restriction;
 
 pub(in crate::views) fn tr(es: bool, spanish: &'static str, english: &'static str) -> &'static str {

@@ -314,7 +314,7 @@ pub(super) fn CertificatePicker(
                 p { role: "alert",
                     if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
                         {tr(spanish, "Desbloquea el almacén de certificados y actualiza la lista.", "Unlock the certificate store and refresh the list.")}
-                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::pkcs12::WorkerError::NssRuntime))) {
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::WorkerError::NssRuntime))) {
                         {super::messages::nss_runtime_unavailable(spanish)}
                     } else {
                         {tr(spanish, "No se pudo leer el almacén de certificados.", "The certificate store could not be read.")}
@@ -420,7 +420,7 @@ pub(super) fn load(
             Err(
                 error @ Error::Provider(
                     ProviderError::Cleanup
-                    | ProviderError::Worker(firmica_providers::pkcs12::WorkerError::CleanupFailed),
+                    | ProviderError::Worker(firmica_providers::WorkerError::CleanupFailed),
                 ),
             ) => {
                 status.set(Status::Failed(error));

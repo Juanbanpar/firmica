@@ -52,14 +52,6 @@ impl SoftwareKey {
         {
             return Err(CertificateError::InvalidContainer);
         }
-        Self::from_parts(key, certificate, identity.additional_certificates)
-    }
-
-    pub(crate) fn from_parts(
-        key: PKey<Private>,
-        certificate: X509,
-        additional_certificates: Vec<Vec<u8>>,
-    ) -> Result<Self, CertificateError> {
         let public = certificate
             .public_key()
             .map_err(|_| CertificateError::BackendFailure)?;
@@ -67,12 +59,6 @@ impl SoftwareKey {
             return Err(CertificateError::KeyMismatch);
         }
         let algorithm = signature_algorithm(&public)?;
-        let identity = CertificateIdentity {
-            certificate_der: certificate
-                .to_der()
-                .map_err(|_| CertificateError::BackendFailure)?,
-            additional_certificates,
-        };
         Ok(Self {
             key,
             certificate,

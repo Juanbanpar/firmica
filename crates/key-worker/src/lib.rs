@@ -29,20 +29,18 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use firmica_certificates::{CertificateError, MAX_PKCS12_BYTES};
+use firmica_certificates::CertificateError;
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-use secrecy::{ExposeSecret, SecretBox, SecretString};
-use std::{path::Path, time::Duration};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use secrecy::{ExposeSecret, SecretBox};
+use std::time::Duration;
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
-
-#[cfg(all(test, target_os = "linux"))]
-mod lifecycle_tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod deadline;
@@ -74,8 +72,7 @@ mod wire;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use keystore::{
-    JavaCertificate, JavaFormat, JavaStore, KeyStore, KeyStoreEntry, KeyStoreFormat,
-    MAX_JAVA_STORE_BYTES,
+    JavaFormat, KeyStore, KeyStoreEntry, KeyStoreFormat, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use nss::{discover_nss, NssCertificate};
@@ -145,7 +142,7 @@ pub enum WorkerError {
     /// The executable path is not absolute or input exceeds the documented limits.
     #[error("invalid key-worker input")]
     InvalidInput,
-    /// Native PKCS#12 import rejected the selected container.
+    /// File inspection or key import rejected the selected input.
     #[error(transparent)]
     Import(#[from] CertificateError),
     /// A deadline expired. The worker is terminated and must not be reused.
@@ -201,80 +198,6 @@ pub struct WorkerKey {
 }
 
 impl WorkerKey {
-    /// Import a caller-selected local container in a trusted worker executable.
-    ///
-    /// `executable` must be an absolute path to the packaged `firmica-key-worker`
-    /// binary from this build; its ownership/integrity is the caller's responsibility.
-    /// Input ownership is transferred so the container/password are cleared on drop.
-    /// This does not clear copies retained by callers or validate certificate policy.
-    ///
-    /// # Errors
-    /// Rejects unsupported platforms, invalid size/password/path, import failures,
-    /// missing worker, oversized public identity, malformed IPC and deadlines.
-    ///
-    /// ```no_run
-    /// use firmica_key_worker::WorkerKey;
-    /// use firmica_signing::{CertificateIdentity, SigningKey};
-    /// use secrecy::{SecretBox, SecretString};
-    /// use std::path::Path;
-    ///
-    /// fn inspect_selected_container(
-    ///     executable: &Path, container: SecretBox<Vec<u8>>, password: SecretString,
-    /// ) -> Result<CertificateIdentity, Box<dyn std::error::Error>> {
-    ///     let key = WorkerKey::import(executable, container, password)?;
-    ///     let identity = key.identity().clone();
-    ///     key.close()?;
-    ///     Ok(identity)
-    /// }
-    /// ```
-    pub fn import(
-        executable: &Path,
-        container: SecretBox<Vec<u8>>,
-        password: SecretString,
-    ) -> Result<Self, WorkerError> {
-        Self::import_if_active(executable, container, password, &|| false)
-    }
-
-    /// Import while observing a caller-supplied cancellation check.
-    ///
-    /// # Errors
-    /// Also reports cancellation or failure to reap the cancelled worker.
-    pub fn import_if_active(
-        executable: &Path,
-        container: SecretBox<Vec<u8>>,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, WorkerError> {
-        if cancelled() {
-            return Err(WorkerError::Cancelled);
-        }
-        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
-            return Err(WorkerError::UnsupportedPlatform);
-        }
-        if !executable.is_absolute()
-            || container.expose_secret().is_empty()
-            || container.expose_secret().len() > MAX_PKCS12_BYTES
-            || password.expose_secret().len() > MAX_PASSWORD_BYTES
-            || password.expose_secret().contains('\0')
-        {
-            return Err(WorkerError::InvalidInput);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            let frame = wire::import_request(container.expose_secret(), password.expose_secret())?;
-            drop(container);
-            drop(password);
-            Self::connect(
-                || process::Process::spawn(executable),
-                frame,
-                OPERATION_TIMEOUT,
-                cancelled,
-            )
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        unreachable!()
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn connect(
         spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
@@ -438,5 +361,103 @@ pub fn serve() -> Result<(), WorkerError> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(WorkerError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod lifecycle_tests {
+    use super::*;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::Instant,
+    };
+
+    const MODULE: &str = "/test-module";
+    const CERTIFICATE: &str = "pkcs11:serial=123;id=%01;type=cert";
+    const ALGORITHM: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+
+    fn pins() -> Pkcs11Pins {
+        Pkcs11Pins {
+            user: "synthetic-only".into(),
+            context: None,
+        }
+    }
+
+    fn fixture(mode: &str) -> (tempfile::TempDir, PathBuf) {
+        let executable = super::test_support::worker_fixture();
+        let directory = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+        let worker = directory.path().join(mode);
+        fs::hard_link(executable, &worker).unwrap();
+        (directory, worker)
+    }
+
+    fn assert_reaped(worker: &Path) {
+        let pid = fs::read_to_string(worker.with_extension("pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid).exists());
+    }
+
+    #[test]
+    fn token_authentication_may_finish_after_the_software_deadline() {
+        let (_directory, worker) = fixture("token-slow");
+        let start = Instant::now();
+        WorkerKey::open_pkcs11(&worker, Path::new(MODULE), CERTIFICATE, pins())
+            .unwrap()
+            .close()
+            .unwrap();
+        assert!(start.elapsed() > OPERATION_TIMEOUT);
+        assert_reaped(&worker);
+    }
+
+    #[test]
+    fn stalled_token_authentication_times_out_and_reaps_the_worker() {
+        let (_directory, worker) = fixture("token-open");
+        let request =
+            wire::pkcs11::open_request(Path::new(MODULE), None, CERTIFICATE, &pins()).unwrap();
+        assert_eq!(
+            WorkerKey::connect(
+                || crate::process::Process::spawn(&worker),
+                request,
+                Duration::from_millis(250),
+                &|| false,
+            )
+            .err(),
+            Some(WorkerError::TimedOut)
+        );
+        assert!(worker.with_extension("waiting").exists());
+        assert_reaped(&worker);
+    }
+
+    #[test]
+    fn cancellation_reaps_worker_during_discovery_authentication_signing_and_close() {
+        for mode in ["token-discovery", "token-open", "token-sign", "token-close"] {
+            let (_directory, worker) = fixture(mode);
+            let waiting = worker.with_extension("waiting");
+            let cancelled = || waiting.exists();
+            let start = Instant::now();
+            let module = Path::new(MODULE);
+            let error = match mode {
+                "token-discovery" => discover_pkcs11_if_active(&worker, module, &cancelled).err(),
+                "token-open" => WorkerKey::open_pkcs11_if_active(
+                    &worker,
+                    module,
+                    CERTIFICATE,
+                    pins(),
+                    &cancelled,
+                )
+                .err(),
+                _ => {
+                    let mut key =
+                        WorkerKey::open_pkcs11(&worker, module, CERTIFICATE, pins()).unwrap();
+                    let result =
+                        key.sign_if_active(ALGORITHM, SigningInput::Message(b"test"), &cancelled);
+                    assert_eq!(result.is_err(), mode == "token-sign");
+                    key.close_if_active(&cancelled).err()
+                }
+            };
+            assert_eq!(error, Some(WorkerError::Cancelled));
+            assert!(start.elapsed() < OPERATION_TIMEOUT);
+            assert_reaped(&worker);
+        }
     }
 }

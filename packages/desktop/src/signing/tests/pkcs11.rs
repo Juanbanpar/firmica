@@ -2,8 +2,7 @@ use super::*;
 use crate::signing::native::{register, NativeSource};
 use firmica_providers::{
     pkcs11::{Pkcs11Pins, Pkcs11Provider},
-    pkcs12::WorkerError,
-    CertificateCandidate, Error as ProviderError, Selection,
+    CertificateCandidate, Error as ProviderError, Selection, WorkerError,
 };
 use firmica_signing::SigningInput;
 use openssl::{

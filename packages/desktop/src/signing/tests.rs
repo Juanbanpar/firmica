@@ -1,4 +1,7 @@
+use super::keystore::{FileType, KeyStoreSelection};
 use super::*;
+use firmica_providers::{Credentials, Registry, Selection};
+use secrecy::SecretString;
 #[cfg(target_os = "linux")]
 mod java;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -24,10 +27,8 @@ fn pdf_and_xml_use_the_controlled_worker_and_cleanup_before_publication() {
             (Format::Xades(XmlMode::Detached), DOCUMENT),
         ] {
             let before = children();
-            let pending = Prepared::open_document(
-                &worker(),
-                "test".into(),
-                document.to_vec(),
+            let pending = prepare_pkcs12(
+                ("test".into(), document.to_vec()),
                 &temp.path().join("identity.p12"),
                 SecretString::from(PASSWORD),
                 algorithm,
@@ -316,15 +317,38 @@ fn open(
     algorithm: SignatureAlgorithm,
     mode: ContentMode,
 ) -> Result<Prepared, Error> {
-    Prepared::open(
-        &worker(),
-        &directory.join("document.bin"),
+    prepare_pkcs12(
+        read_document(&directory.join("document.bin"))?,
         &directory.join("identity.p12"),
         SecretString::from(PASSWORD),
         algorithm,
         mode,
     )
 }
+fn prepare_pkcs12(
+    document: (String, Vec<u8>),
+    container: &Path,
+    password: SecretString,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+) -> Result<Prepared, Error> {
+    let store = KeyStoreSelection::load_from(
+        &worker(),
+        container,
+        password,
+        FileType::Pkcs12,
+        Some(algorithm),
+        &|| false,
+    )?;
+    store.prepare(
+        document,
+        SecretString::default(),
+        format.into(),
+        Some(algorithm),
+        &|| false,
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn children() -> BTreeSet<u32> {
     fs::read_dir("/proc/self/task")
@@ -510,9 +534,8 @@ fn cancellation_policy_import_and_destination_failures_leave_no_output_or_worker
     );
     assert_eq!(children(), before);
     assert!(matches!(
-        Prepared::open(
-            &worker(),
-            &temp.path().join("document.bin"),
+        prepare_pkcs12(
+            read_document(&temp.path().join("document.bin")).unwrap(),
             &temp.path().join("identity.p12"),
             SecretString::from("wrong"),
             EC,
@@ -524,7 +547,9 @@ fn cancellation_policy_import_and_destination_failures_leave_no_output_or_worker
     fixture(temp.path(), EC, true);
     assert!(matches!(
         open(temp.path(), EC, ContentMode::Attached),
-        Err(Error::Approval(ApprovalError::CertificateRestricted(_)))
+        Err(Error::Provider(
+            firmica_providers::Error::NotSigningIdentity
+        ))
     ));
     assert_eq!(children(), before);
 }
@@ -561,6 +586,7 @@ fn worker_failure_blocks_publication_and_is_reaped() {
 #[ignore = "requires FIRMICA_TEST_WORKER; run serially against the built companion"]
 fn cleanup_failure_and_expiry_discard_late_signatures() {
     use firmica_providers::{
+        keystore::{KeyStoreFormat, KeyStoreProvider, MAX_PKCS12_BYTES},
         CertificateCandidate, Error as ProviderError, IdentityReference, Provider, ProviderId,
         ProviderKey,
     };
@@ -574,7 +600,7 @@ fn cleanup_failure_and_expiry_discard_late_signatures() {
         fail_cleanup: bool,
         expire: Option<async_channel::Receiver<firmica_core::ReviewOutcome>>,
     }
-    struct TestProvider(Pkcs12Provider, Option<Behavior>);
+    struct TestProvider(KeyStoreProvider, Option<Behavior>);
     struct TestKey(Box<dyn ProviderKey>, Behavior);
 
     impl Provider for TestProvider {
@@ -645,8 +671,19 @@ fn cleanup_failure_and_expiry_discard_late_signatures() {
     for (browser, fail_cleanup) in [(false, true), (true, true), (false, false), (true, false)] {
         let signed = Arc::new(AtomicBool::new(false));
         let container = read_bounded(&temp.path().join("identity.p12"), MAX_PKCS12_BYTES).unwrap();
-        let provider = Pkcs12Provider::new(worker(), container).unwrap();
-        let reference = provider.reference().clone();
+        let provider = KeyStoreProvider::load(
+            KeyStoreFormat::Pkcs12,
+            &worker(),
+            container,
+            PASSWORD.into(),
+            &|| false,
+        )
+        .unwrap();
+        let candidates = provider.discover().unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|candidate| !candidate.capabilities().is_empty())
+            .unwrap();
         let mut registry = Registry::default();
         let (reply, receiver) = async_channel::bounded(1);
         let expire = (browser && !fail_cleanup).then_some(receiver);
@@ -661,10 +698,7 @@ fn cleanup_failure_and_expiry_discard_late_signatures() {
             ))
             .unwrap();
         let session = registry
-            .open(
-                Selection::Import(&reference),
-                Credentials::Password(PASSWORD.into()),
-            )
+            .open(Selection::Candidate(candidate), Credentials::None)
             .unwrap();
         let prepared = Prepared::prepare(
             "document".into(),

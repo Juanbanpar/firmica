@@ -256,7 +256,7 @@ Use native acceptance checks for UI and operating-system delivery. The [iOS sign
 Ordinary CI checks synthetic accepted and rejected inputs for invocation URIs, signing properties, WebSocket messages, worker IPC, and PDF and XML preflight.
 
 ```sh
-cargo test --locked --manifest-path fuzz/Cargo.toml --lib
+cargo test --locked --manifest-path fuzz/Cargo.toml --test corpus
 ```
 
 On Linux, install a C++ compiler and OpenSSL development headers. Use the pinned nightly and `cargo-fuzz` to run a bounded AddressSanitizer session. List the available target names with `cargo +nightly-2026-11-14 fuzz list`.

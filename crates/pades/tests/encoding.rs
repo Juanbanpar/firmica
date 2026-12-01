@@ -1,6 +1,6 @@
-use firmica_certificates::Pkcs12Key;
+use firmica_certificates::SoftwareKey;
 use firmica_pades::{preflight, sign, Appearance, PadesError, PdfOptions};
-use firmica_signing::SignatureAlgorithm;
+use firmica_signing::{CertificateIdentity, SignatureAlgorithm};
 use lopdf::{dictionary, Document, Object, Stream};
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
@@ -8,15 +8,13 @@ use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkcs12::Pkcs12,
     pkey::PKey,
     rsa::Rsa,
     x509::{X509Name, X509},
 };
-use secrecy::SecretString;
 use std::{fs, process::Command, time::SystemTime};
 
-fn key(algorithm: SignatureAlgorithm) -> Pkcs12Key {
+fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
@@ -42,14 +40,14 @@ fn key(algorithm: SignatureAlgorithm) -> Pkcs12Key {
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
     cert.sign(&private, MessageDigest::sha256()).unwrap();
-    let pfx = Pkcs12::builder()
-        .pkey(&private)
-        .cert(&cert.build())
-        .build2("test")
-        .unwrap()
-        .to_der()
-        .unwrap();
-    Pkcs12Key::from_der(&pfx, &SecretString::from("test")).unwrap()
+    SoftwareKey::with_certificate(
+        private,
+        CertificateIdentity {
+            certificate_der: cert.build().to_der().unwrap(),
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap()
 }
 
 fn pdf() -> Vec<u8> {

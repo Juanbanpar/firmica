@@ -4,14 +4,13 @@ use crate::{
     session::WorkerProviderKey, Authentication, Availability, CertificateCandidate, Credentials,
     Error, IdentityReference, Provider, ProviderId, ProviderKey, Selection,
 };
-use firmica_certificates::MAX_PKCS12_BYTES;
 use firmica_key_worker::{KeyStore, WorkerError};
 use firmica_signing::{InputKind, SigningCapability};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub use firmica_key_worker::{JavaFormat, KeyStoreFormat, MAX_JAVA_STORE_BYTES};
+pub use firmica_key_worker::{JavaFormat, KeyStoreFormat, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES};
 
 /// An immutable keystore snapshot with explicit entry selection.
 pub struct KeyStoreProvider {
@@ -20,46 +19,14 @@ pub struct KeyStoreProvider {
 }
 
 impl KeyStoreProvider {
-    /// Authenticate the store password and retain its encrypted contents in the worker.
-    /// Entry passwords are supplied separately to [Provider::open].
+    /// Load a keystore snapshot in the worker and return public entry metadata.
+    /// The Java variants use the detected file type. Compare [Self::format] if
+    /// the caller requires a specific Java format. Entry passwords are supplied
+    /// separately to [Provider::open].
     ///
     /// # Errors
-    /// Reports unsupported stores, invalid passwords and worker failures.
+    /// Reports invalid inputs, authentication failures and worker failures.
     pub fn load(
-        executable: &Path,
-        container: SecretBox<Vec<u8>>,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        Self::load_format(
-            KeyStoreFormat::Java(JavaFormat::Jks),
-            executable,
-            container,
-            password,
-            cancelled,
-        )
-    }
-
-    /// Load and enumerate a PKCS#12 snapshot without signing or exposing private keys.
-    ///
-    /// # Errors
-    /// Rejects unrecognized protection, malformed stores, ambiguous associations and worker failures.
-    pub fn load_pkcs12(
-        executable: &Path,
-        container: SecretBox<Vec<u8>>,
-        password: SecretString,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        Self::load_format(
-            KeyStoreFormat::Pkcs12,
-            executable,
-            container,
-            password,
-            cancelled,
-        )
-    }
-
-    fn load_format(
         format: KeyStoreFormat,
         executable: &Path,
         container: SecretBox<Vec<u8>>,
@@ -86,11 +53,8 @@ impl KeyStoreProvider {
     }
 
     /// Recognized format of the current snapshot, if it has not been consumed.
-    pub fn format(&self) -> Option<JavaFormat> {
-        match self.store.as_ref()?.format() {
-            KeyStoreFormat::Java(format) => Some(format),
-            KeyStoreFormat::Pkcs12 => None,
-        }
+    pub fn format(&self) -> Option<KeyStoreFormat> {
+        self.store.as_ref().map(KeyStore::format)
     }
 
     /// Display alias of a candidate in this snapshot.

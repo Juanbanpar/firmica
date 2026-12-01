@@ -1,13 +1,13 @@
 use crate::{
-    WorkerError, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES,
+    WorkerError, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES,
     MAX_SIGNING_INPUT_BYTES,
 };
-use firmica_certificates::{CertificateError, Pkcs12Key, MAX_PKCS12_BYTES};
+use firmica_certificates::CertificateError;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningInput,
     SigningKey,
 };
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use std::io::{Read, Write};
 
 pub(crate) mod keystore;
@@ -19,7 +19,6 @@ pub(crate) mod pkcs8;
 pub(crate) const HELLO: &[u8] = b"FRMKEY\x01";
 pub(crate) const CLOSE: u8 = 3;
 pub(crate) const CLOSED: u8 = 4;
-const IMPORT: u8 = 1;
 const SIGN: u8 = 2;
 const IDENTITY: u8 = 5;
 const SIGNATURE: u8 = 6;
@@ -33,15 +32,6 @@ type Frame = SecretBox<Vec<u8>>;
 
 fn frame(bytes: Vec<u8>) -> Frame {
     SecretBox::new(Box::new(bytes))
-}
-
-pub(crate) fn import_request(container: &[u8], password: &str) -> Result<Frame, WorkerError> {
-    let mut payload = Vec::with_capacity(9 + container.len() + password.len());
-    payload.push(IMPORT);
-    let mut bytes = frame(payload);
-    put(bytes.expose_secret_mut(), container)?;
-    put(bytes.expose_secret_mut(), password.as_bytes())?;
-    Ok(bytes)
 }
 
 pub(crate) fn sign_request(
@@ -291,18 +281,6 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> Result<(), WorkerError>
         .map_err(|_| WorkerError::Unavailable)
 }
 
-fn decode_import_request(bytes: &[u8]) -> Result<(&[u8], &str), WorkerError> {
-    let mut decoder = Decoder(bytes);
-    if decoder.byte()? != IMPORT {
-        return Err(WorkerError::Protocol);
-    }
-    let container = decoder.blob(MAX_PKCS12_BYTES)?;
-    let password = decoder.blob(MAX_PASSWORD_BYTES)?;
-    decoder.end()?;
-    let password = std::str::from_utf8(password).map_err(|_| WorkerError::Protocol)?;
-    Ok((container, password))
-}
-
 fn decode_sign_input<'a>(
     decoder: &mut Decoder<'a>,
 ) -> Result<(SignatureAlgorithm, SigningInput<'a>), WorkerError> {
@@ -317,12 +295,6 @@ fn decode_sign_input<'a>(
         }
     };
     Ok((algorithm, input))
-}
-
-fn import_key(bytes: &[u8]) -> Result<Pkcs12Key, WorkerError> {
-    let (container, password) = decode_import_request(bytes)?;
-    let password = SecretString::from(password.to_owned());
-    Ok(Pkcs12Key::from_der(container, &password)?)
 }
 
 pub(crate) fn serve() -> Result<(), WorkerError> {
@@ -392,9 +364,8 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
         drop(opening);
         return serve_import(imported, &mut input, &mut output);
     }
-    let imported = import_key(bytes);
-    drop(opening);
-    serve_import(imported, &mut input, &mut output)
+    // The retired single-identity PKCS#12 opcode (1) remains unassigned.
+    Err(WorkerError::Protocol)
 }
 
 fn serve_import(
@@ -488,7 +459,6 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
     let payload = frame.expose_secret();
     let mut decoder = Decoder(payload);
     match decoder.byte() {
-        Ok(IMPORT) => decode_import_request(payload).is_ok(),
         Ok(SIGN) => decode_sign_input(&mut decoder).is_ok(),
         Ok(CLOSE | CLOSED | SIGNING_ERROR) => decoder.end().is_ok(),
         Ok(IDENTITY | IMPORT_ERROR) => matches!(

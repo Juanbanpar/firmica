@@ -429,33 +429,3 @@ fn parallel_sessions_keep_separate_keys_and_cleanup_results() {
     assert_eq!(state.signs.load(SeqCst), 2);
     assert_eq!(state.closes.load(SeqCst), 2);
 }
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[test]
-fn pkcs12_discovery_and_selection_do_not_unlock_the_container() {
-    // These synthetic bytes are never parsed and the worker path cannot start.
-    let provider = pkcs12::Pkcs12Provider::new(
-        "nonexistent-test-worker".into(),
-        secrecy::SecretBox::new(Box::new(vec![1, 2, 3])),
-    )
-    .unwrap();
-    let reference = provider.reference().clone();
-    let id = reference.provider();
-    let mut registry = Registry::default();
-    registry.register(provider).unwrap();
-    assert!(registry.discover(id).unwrap().is_empty());
-
-    let other_file = IdentityReference::new(id.clone(), vec![0]);
-    assert!(matches!(
-        registry.open(
-            Selection::Import(&other_file),
-            Credentials::Password("test".into())
-        ),
-        Err(Error::StaleIdentity)
-    ));
-    assert!(matches!(
-        registry.open(Selection::Import(&reference), Credentials::None),
-        Err(Error::AuthenticationRequired)
-    ));
-    assert_eq!(registry.providers().collect::<Vec<_>>(), [(id, true)]);
-}

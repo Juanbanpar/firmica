@@ -4,16 +4,9 @@
 use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_protocol::signing::SignResponse;
 use firmica_providers::SigningSession;
-#[cfg(test)]
-use firmica_providers::{
-    pkcs12::{Pkcs12Provider, MAX_PKCS12_BYTES},
-    Credentials, Registry, Selection,
-};
 use firmica_signing::format::Format;
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 use firmica_signing::{SignatureAlgorithm, SigningKey};
-#[cfg(test)]
-use secrecy::SecretString;
 use secrecy::{ExposeSecretMut, SecretBox};
 use std::{
     io::{Read, Write},
@@ -46,7 +39,7 @@ pub enum Error {
 
 impl From<firmica_providers::Error> for Error {
     fn from(error: firmica_providers::Error) -> Self {
-        use firmica_providers::{pkcs12::WorkerError, Error as ProviderError};
+        use firmica_providers::{Error as ProviderError, WorkerError};
         match error {
             ProviderError::Cancelled | ProviderError::Worker(WorkerError::Cancelled) => {
                 Self::Cancelled
@@ -118,100 +111,6 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    #[cfg(test)]
-    pub fn open(
-        executable: &Path,
-        document: &Path,
-        container: &Path,
-        password: SecretString,
-        algorithm: SignatureAlgorithm,
-        format: impl Into<Format>,
-    ) -> Result<Self, Error> {
-        Self::open_if_active(
-            executable,
-            document,
-            container,
-            password,
-            algorithm,
-            format,
-            &|| false,
-        )
-    }
-
-    #[cfg(test)]
-    pub fn open_if_active(
-        executable: &Path,
-        document: &Path,
-        container: &Path,
-        password: SecretString,
-        algorithm: SignatureAlgorithm,
-        format: impl Into<Format>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        Self::open_document_if_active(
-            executable,
-            read_document(document)?,
-            container,
-            password,
-            algorithm,
-            format,
-            cancelled,
-        )
-    }
-
-    /// Imports only a user-selected container. Document bytes and choices have
-    /// already been decoded from the bounded request, never from a URL or path.
-    #[cfg(test)]
-    pub fn open_document(
-        executable: &Path,
-        name: String,
-        document: Vec<u8>,
-        container: &Path,
-        password: SecretString,
-        algorithm: SignatureAlgorithm,
-        format: impl Into<Format>,
-    ) -> Result<Self, Error> {
-        Self::open_document_if_active(
-            executable,
-            (name, document),
-            container,
-            password,
-            algorithm,
-            format,
-            &|| false,
-        )
-    }
-
-    #[cfg(test)]
-    pub fn open_document_if_active(
-        executable: &Path,
-        (name, document): (String, Vec<u8>),
-        container: &Path,
-        password: SecretString,
-        algorithm: SignatureAlgorithm,
-        format: impl Into<Format>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if document.len() > MAX_CONTENT_BYTES {
-            return Err(Error::InputTooLarge);
-        }
-        let container = read_bounded(container, MAX_PKCS12_BYTES)?;
-        let provider =
-            Pkcs12Provider::new(executable.to_owned(), container).map_err(Error::Provider)?;
-        let reference = provider.reference().clone();
-        let mut registry = Registry::default();
-        registry.register(provider).map_err(Error::Provider)?;
-        let session = registry.open_if_active(
-            Selection::Import(&reference),
-            Credentials::Password(password),
-            cancelled,
-        )?;
-        Self::prepare(name, document, session, algorithm, format)
-    }
-
     fn prepare(
         name: String,
         document: Vec<u8>,

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use firmica_signing::{Signature, SignatureAlgorithm};
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
@@ -13,9 +11,9 @@ use openssl::{
 };
 use std::{fs, process::Command};
 
-pub const MESSAGE: &[u8] = b"Firmica synthetic signing fixture\x00\xff";
+pub(super) const MESSAGE: &[u8] = b"Firmica synthetic signing fixture\x00\xff";
 
-pub fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
+pub(super) fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
@@ -27,7 +25,7 @@ pub fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
     }
 }
 
-pub fn certificate<T: HasPublic>(public: &PKeyRef<T>, issuer: &PKeyRef<Private>) -> X509 {
+pub(super) fn certificate<T: HasPublic>(public: &PKeyRef<T>, issuer: &PKeyRef<Private>) -> X509 {
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, "Firmica synthetic test")
         .unwrap();
@@ -54,7 +52,7 @@ pub fn certificate<T: HasPublic>(public: &PKeyRef<T>, issuer: &PKeyRef<Private>)
 }
 
 // A separate CLI/EVP_DigestVerify path detects encoding errors and accidental double hashing.
-pub fn verify_with_cli(certificate: &X509, signature: &Signature, message: &[u8]) -> bool {
+pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message: &[u8]) -> bool {
     let directory = tempfile::tempdir().unwrap();
     let public = directory.path().join("public.pem");
     let value = directory.path().join("signature.bin");
@@ -79,42 +77,4 @@ pub fn verify_with_cli(certificate: &X509, signature: &Signature, message: &[u8]
         .output()
         .expect("OpenSSL CLI is required for provider integration tests");
     output.status.success()
-}
-
-pub fn verify_cades_with_cli(certificate: &X509, encoded: &[u8], detached: Option<&[u8]>) -> bool {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(directory.path().join("signature.der"), encoded).unwrap();
-    fs::write(
-        directory.path().join("trust.pem"),
-        certificate.to_pem().unwrap(),
-    )
-    .unwrap();
-    let mut command = Command::new("openssl");
-    command.current_dir(directory.path()).args([
-        "cms",
-        "-verify",
-        "-cades",
-        "-binary",
-        "-inform",
-        "DER",
-        "-in",
-        "signature.der",
-        "-CAfile",
-        "trust.pem",
-        "-no-CApath",
-        "-no-CAstore",
-        "-partial_chain",
-        "-purpose",
-        "any",
-        "-out",
-        "verified.bin",
-    ]);
-    if let Some(message) = detached {
-        fs::write(directory.path().join("document.bin"), message).unwrap();
-        command.args(["-content", "document.bin"]);
-    }
-    let result = command
-        .output()
-        .expect("OpenSSL CLI is required for CAdES tests");
-    result.status.success() && fs::read(directory.path().join("verified.bin")).unwrap() == MESSAGE
 }

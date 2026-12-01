@@ -9,8 +9,6 @@
 
 mod candidate;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod java;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod keystore;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -18,7 +16,6 @@ pub mod macos;
 pub mod nss;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod pkcs11;
-pub mod pkcs12;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod pkcs8;
 pub mod public_file;
@@ -30,6 +27,7 @@ pub mod windows;
 pub use candidate::{
     Authentication, Availability, CertificateCandidate, IdentityReference, ProviderId,
 };
+pub use firmica_key_worker::WorkerError;
 pub use registry::{Credentials, Provider, Registry, Selection};
 pub use session::{ProviderKey, SigningSession};
 
@@ -65,7 +63,7 @@ pub enum Error {
     Cleanup,
     /// The isolated file-import worker failed.
     #[error(transparent)]
-    Worker(#[from] pkcs12::WorkerError),
+    Worker(#[from] WorkerError),
 }
 
 #[cfg(test)]
