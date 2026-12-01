@@ -1,17 +1,52 @@
 use firmica_certificates::CertificateError;
 
+/// Rejection of an encrypted container or its selected signing identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ImportError {
+    /// The container encoding, structure or protection parameters are invalid.
+    #[error("invalid key container")]
+    InvalidContainer,
+    /// The password contains a character the native importer cannot accept.
+    #[error("the password contains an unsupported NUL character")]
+    InvalidPassword,
+    /// The password or protection could not unlock the selected key material.
+    #[error("the key container could not be unlocked")]
+    UnlockFailed,
+    /// The selected entry does not contain a complete signing identity.
+    #[error("the container has no complete signing identity")]
+    MissingIdentity,
+    /// The selected leaf certificate and private key do not match.
+    #[error("the certificate and signing key do not match")]
+    KeyMismatch,
+    /// The key does not support a permitted signing profile.
+    #[error("the signing key is unsupported")]
+    UnsupportedKey,
+    /// The native import backend failed.
+    #[error("the key import backend failed")]
+    BackendFailure,
+}
+
+impl From<CertificateError> for ImportError {
+    fn from(error: CertificateError) -> Self {
+        match error {
+            CertificateError::InvalidEncoding => Self::InvalidContainer,
+            CertificateError::EmptyCertificateSet => Self::MissingIdentity,
+            CertificateError::KeyMismatch => Self::KeyMismatch,
+            CertificateError::UnsupportedKey => Self::UnsupportedKey,
+            CertificateError::BackendFailure => Self::BackendFailure,
+        }
+    }
+}
+
 /// Static failures without credentials, file paths, certificate data or native stacks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    /// No tested native resource-control implementation exists for this platform.
-    #[error("controlled key import is unavailable on this platform")]
-    UnsupportedPlatform,
     /// The executable path is not absolute or input exceeds the documented limits.
     #[error("invalid key-worker input")]
     InvalidInput,
     /// File inspection or key import rejected the selected input.
     #[error(transparent)]
-    Import(#[from] CertificateError),
+    Import(#[from] ImportError),
     /// A deadline expired. The worker is terminated and must not be reused.
     #[error("the key worker exceeded its operation deadline")]
     TimedOut,

@@ -35,7 +35,7 @@ firmica-validation.workspace = true
 secrecy.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
 tempfile = "3"
 der = { version = "0.7", features = ["std"] }
 openssl.workspace = true
@@ -64,4 +64,4 @@ base64 = "0.22"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:dioxus", "dioxus/desktop", "dep:ui"]
+desktop = ["dep:dioxus", "dioxus/desktop", "dep:rfd", "dep:ui"]

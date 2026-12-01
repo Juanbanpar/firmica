@@ -22,21 +22,15 @@ use openssl::{
     x509::X509,
 };
 
-/// Import/selection failures with no passwords, PINs or certificate data in diagnostics.
+/// Certificate parsing and software-key association failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CertificateError {
     /// Input is empty, oversized, malformed or not a canonical complete DER object.
-    #[error("invalid certificate container")]
-    InvalidContainer,
-    /// Embedded NUL would cause the OpenSSL binding to panic.
-    #[error("the password contains an unsupported NUL character")]
-    InvalidPassword,
-    /// Password, integrity protection or encryption is invalid/unsupported.
-    #[error("the certificate container could not be unlocked")]
-    UnlockFailed,
-    /// A leaf certificate and a private key were not both present.
-    #[error("the container has no complete signing identity")]
-    MissingIdentity,
+    #[error("invalid certificate or private-key encoding")]
+    InvalidEncoding,
+    /// The container contains no public certificates.
+    #[error("the container contains no certificates")]
+    EmptyCertificateSet,
     /// The certificate public key does not match the private key.
     #[error("the certificate and signing key do not match")]
     KeyMismatch,

@@ -1,9 +1,10 @@
 use super::protection;
+use crate::ImportError;
 use crate::{
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
     JavaFormat, KeyStoreEntry,
 };
-use firmica_certificates::{signature_algorithm, CertificateError, SoftwareKey};
+use firmica_certificates::{signature_algorithm, SoftwareKey};
 use firmica_signing::{
     limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES},
     CertificateIdentity, SignatureAlgorithm,
@@ -22,62 +23,60 @@ const INTEGRITY_BYTES: usize = 20;
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], CertificateError> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], ImportError> {
         let (value, rest) = self
             .0
             .split_at_checked(count)
-            .ok_or(CertificateError::InvalidContainer)?;
+            .ok_or(ImportError::InvalidContainer)?;
         self.0 = rest;
         Ok(value)
     }
 
-    fn u32(&mut self) -> Result<u32, CertificateError> {
+    fn u32(&mut self) -> Result<u32, ImportError> {
         Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
     }
 
-    fn count(&mut self, maximum: usize) -> Result<usize, CertificateError> {
+    fn count(&mut self, maximum: usize) -> Result<usize, ImportError> {
         let count = self.u32()? as usize;
         if count > maximum {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         Ok(count)
     }
 
-    fn block(&mut self, maximum: usize) -> Result<&'a [u8], CertificateError> {
+    fn block(&mut self, maximum: usize) -> Result<&'a [u8], ImportError> {
         let count = self.count(maximum)?;
         if count == 0 {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         self.take(count)
     }
 
-    fn utf(&mut self, maximum: usize) -> Result<String, CertificateError> {
+    fn utf(&mut self, maximum: usize) -> Result<String, ImportError> {
         let length = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
         if length > maximum {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         let encoded = self.take(length)?;
-        let value =
-            cesu8::from_java_cesu8(encoded).map_err(|_| CertificateError::InvalidContainer)?;
+        let value = cesu8::from_java_cesu8(encoded).map_err(|_| ImportError::InvalidContainer)?;
         if cesu8::to_java_cesu8(&value) != encoded {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         Ok(value.into_owned())
     }
 
-    fn certificate(&mut self, version: u32) -> Result<(&'a [u8], X509), CertificateError> {
+    fn certificate(&mut self, version: u32) -> Result<(&'a [u8], X509), ImportError> {
         if version == 2 && !matches!(self.utf(16)?.as_str(), "X.509" | "X509") {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         let encoding = self.block(MAX_CERTIFICATE_BYTES)?;
-        let certificate =
-            X509::from_der(encoding).map_err(|_| CertificateError::InvalidContainer)?;
+        let certificate = X509::from_der(encoding).map_err(|_| ImportError::InvalidContainer)?;
         if certificate
             .to_der()
-            .map_err(|_| CertificateError::InvalidContainer)?
+            .map_err(|_| ImportError::InvalidContainer)?
             != encoding
         {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         Ok((encoding, certificate))
     }
@@ -98,22 +97,19 @@ struct Entry<'a> {
 fn integrity(
     body: &[u8],
     password: &SecretString,
-) -> Result<openssl::hash::DigestBytes, CertificateError> {
+) -> Result<openssl::hash::DigestBytes, ImportError> {
     let secret = protection::utf16_password(password);
-    let mut digest =
-        Hasher::new(MessageDigest::sha1()).map_err(|_| CertificateError::BackendFailure)?;
+    let mut digest = Hasher::new(MessageDigest::sha1()).map_err(|_| ImportError::BackendFailure)?;
     digest
         .update(secret.expose_secret())
-        .map_err(|_| CertificateError::BackendFailure)?;
+        .map_err(|_| ImportError::BackendFailure)?;
     digest
         .update(b"Mighty Aphrodite")
-        .map_err(|_| CertificateError::BackendFailure)?;
+        .map_err(|_| ImportError::BackendFailure)?;
     digest
         .update(body)
-        .map_err(|_| CertificateError::BackendFailure)?;
-    digest
-        .finish()
-        .map_err(|_| CertificateError::BackendFailure)
+        .map_err(|_| ImportError::BackendFailure)?;
+    digest.finish().map_err(|_| ImportError::BackendFailure)
 }
 
 #[cfg(feature = "fuzzing")]
@@ -132,25 +128,25 @@ pub(crate) fn accepts_body(body: &[u8]) -> bool {
 }
 
 impl<'a> Store<'a> {
-    pub fn parse(bytes: &'a [u8], password: &SecretString) -> Result<Self, CertificateError> {
+    pub fn parse(bytes: &'a [u8], password: &SecretString) -> Result<Self, ImportError> {
         let split = bytes
             .len()
             .checked_sub(INTEGRITY_BYTES)
-            .ok_or(CertificateError::InvalidContainer)?;
+            .ok_or(ImportError::InvalidContainer)?;
         let (body, trailer) = bytes.split_at(split);
         let mut reader = Reader(body);
         let format = match reader.u32()? {
             0xfeed_feed => JavaFormat::Jks,
             0xcece_cece => JavaFormat::Jceks,
-            _ => return Err(CertificateError::InvalidContainer),
+            _ => return Err(ImportError::InvalidContainer),
         };
         let version = reader.u32()?;
         if !matches!(version, 1 | 2) {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         let count = reader.count(MAX_ENTRIES)?;
         if !memcmp::eq(&integrity(body, password)?, trailer) {
-            return Err(CertificateError::UnlockFailed);
+            return Err(ImportError::UnlockFailed);
         }
 
         let mut entries = Vec::with_capacity(count);
@@ -160,14 +156,14 @@ impl<'a> Store<'a> {
             // JCEKS secret-key entries contain a Java serialization stream with
             // no generic record length. Reject it without decoding any objects.
             if !matches!(tag, 1 | 2) {
-                return Err(CertificateError::InvalidContainer);
+                return Err(ImportError::InvalidContainer);
             }
             let alias = reader.utf(MAX_ALIAS_BYTES)?;
             if alias.is_empty()
                 || alias.chars().any(char::is_control)
                 || !aliases.insert(alias.clone())
             {
-                return Err(CertificateError::InvalidContainer);
+                return Err(ImportError::InvalidContainer);
             }
             reader.take(8)?; // creation timestamp
             let (protected, chain_count) = if tag == 1 {
@@ -198,7 +194,7 @@ impl<'a> Store<'a> {
             });
         }
         if !reader.0.is_empty() {
-            return Err(CertificateError::InvalidContainer);
+            return Err(ImportError::InvalidContainer);
         }
         Ok(Self { format, entries })
     }
@@ -224,21 +220,17 @@ impl<'a> Store<'a> {
             })
     }
 
-    pub fn open(
-        &self,
-        index: u8,
-        password: &SecretString,
-    ) -> Result<SoftwareKey, CertificateError> {
+    pub fn open(&self, index: u8, password: &SecretString) -> Result<SoftwareKey, ImportError> {
         let entry = self
             .entries
             .get(usize::from(index))
-            .ok_or(CertificateError::MissingIdentity)?;
+            .ok_or(ImportError::MissingIdentity)?;
         let (protected, first) = entry
             .protected
             .zip(entry.chain.first())
-            .ok_or(CertificateError::MissingIdentity)?;
+            .ok_or(ImportError::MissingIdentity)?;
         if entry.algorithm.is_none() {
-            return Err(CertificateError::UnsupportedKey);
+            return Err(ImportError::UnsupportedKey);
         }
         let plaintext = protection::unlock(self.format, protected, password)?;
         SoftwareKey::from_pkcs8(
@@ -251,5 +243,6 @@ impl<'a> Store<'a> {
                     .collect(),
             },
         )
+        .map_err(ImportError::from)
     }
 }

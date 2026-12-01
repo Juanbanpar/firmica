@@ -132,9 +132,7 @@ impl KeyStore {
                 .certificates
                 .iter()
                 .find(|certificate| certificate.index == index && certificate.algorithm.is_some())
-                .ok_or(WorkerError::Import(
-                    firmica_certificates::CertificateError::MissingIdentity,
-                ))?;
+                .ok_or(WorkerError::Import(crate::ImportError::MissingIdentity))?;
             let request = wire::keystore::unlock(index, password.expose_secret())?;
             drop(password);
             let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);

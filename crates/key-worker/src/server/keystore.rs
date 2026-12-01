@@ -1,10 +1,11 @@
 use super::serve_import;
+use crate::ImportError;
 use crate::{
     backends::{java::store::Store as JavaSnapshot, pkcs12_bags::Snapshot},
     wire::{self, read_frame, write_frame, Frame, CLOSE, CLOSED, MAX_REQUEST_BYTES},
     KeyStoreFormat, WorkerError,
 };
-use firmica_certificates::{CertificateError, SoftwareKey};
+use firmica_certificates::SoftwareKey;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use std::io::{Read, Write};
 
@@ -27,11 +28,11 @@ impl Loaded<'_> {
         }
     }
 
-    fn open(self, index: u8, password: &str) -> Result<SoftwareKey, CertificateError> {
+    fn open(self, index: u8, password: &str) -> Result<SoftwareKey, ImportError> {
         match self {
             Self::Pkcs12(store) => {
                 if password.contains('\0') {
-                    return Err(CertificateError::InvalidPassword);
+                    return Err(ImportError::InvalidPassword);
                 }
                 store.open(index, password)
             }

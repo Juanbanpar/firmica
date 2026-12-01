@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
 use firmica_providers::{
     public_file::PublicCertificateSource, Availability, Credentials, Error, Provider, Registry,
     Selection,
@@ -21,5 +23,8 @@ fn a_valid_public_certificate_never_opens_a_signing_session() {
         Err(Error::NotSigningIdentity)
     ));
     let invalid = [DER, &[0]].concat();
-    assert!(PublicCertificateSource::parse(&invalid).is_err());
+    assert!(matches!(
+        PublicCertificateSource::parse(&invalid),
+        Err(Error::Certificate(_))
+    ));
 }

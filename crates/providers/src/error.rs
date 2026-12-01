@@ -1,3 +1,4 @@
+use firmica_certificates::CertificateError;
 use firmica_key_worker::WorkerError;
 
 /// Provider failures without credentials, paths, native handles or certificate data.
@@ -30,6 +31,9 @@ pub enum Error {
     /// Required cleanup could not be confirmed. Discard any signing output.
     #[error("certificate provider cleanup failed")]
     Cleanup,
+    /// A public certificate file could not be decoded.
+    #[error(transparent)]
+    Certificate(#[from] CertificateError),
     /// The isolated file-import worker failed.
     #[error(transparent)]
     Worker(#[from] WorkerError),

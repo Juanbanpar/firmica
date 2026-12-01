@@ -22,8 +22,7 @@ impl PublicCertificateSource {
     /// # Errors
     /// Rejects invalid or oversized public files.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let entries =
-            inspect_public_certificates(bytes).map_err(firmica_key_worker::WorkerError::Import)?;
+        let entries = inspect_public_certificates(bytes)?;
         let hash = Sha256::digest(bytes);
         let id = ProviderId::new(format!("public-file-{hash:x}"));
         let certificates = entries
