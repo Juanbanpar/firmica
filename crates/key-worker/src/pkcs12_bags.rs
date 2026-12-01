@@ -1,5 +1,7 @@
 //! OpenSSL's SafeBag API. Owned stacks outlive borrowed bags, including locked keys.
 
+mod protection;
+
 use crate::{
     keystore::{MAX_ALIAS_BYTES, MAX_ENTRIES},
     KeyStoreEntry, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES,
@@ -14,6 +16,7 @@ use openssl::{
     x509::{X509VerifyResult, X509},
 };
 use openssl_sys as ffi;
+use protection::Budget;
 use secrecy::{ExposeSecret, SecretBox};
 use std::{
     ffi::{c_char, c_int, c_void},
@@ -293,7 +296,8 @@ impl Contents {
     fn visit(
         &mut self,
         stack: *const ffi::OPENSSL_STACK,
-        password: Password<'_>,
+        password: Option<Password<'_>>,
+        budget: &mut Budget,
         depth: usize,
     ) -> Result<(), Error> {
         let count = stack_len(stack)?;
@@ -315,10 +319,11 @@ impl Contents {
                     });
                 }
                 ffi::NID_pkcs8ShroudedKeyBag => {
-                    let private = match decrypt(bag, password) {
-                        Ok(key) => Private::Open(key),
-                        Err(Error::UnlockFailed) => Private::Locked(bag),
-                        Err(error) => return Err(error),
+                    budget.shrouded_key(bag)?;
+                    let private = match password.map(|password| decrypt(bag, password)) {
+                        Some(Ok(key)) => Private::Open(key),
+                        Some(Err(Error::UnlockFailed)) | None => Private::Locked(bag),
+                        Some(Err(error)) => return Err(error),
                     };
                     self.keys.push(Key {
                         attrs: attributes(bag)?,
@@ -333,7 +338,7 @@ impl Contents {
                 }
                 ffi::NID_safeContentsBag => {
                     let children = unsafe { PKCS12_SAFEBAG_get0_safes(bag.as_ptr()) };
-                    self.visit(children, password, depth + 1)?;
+                    self.visit(children, password, budget, depth + 1)?;
                 }
                 _ => {} // Other bag types cannot establish an X.509 signing identity.
             }
@@ -360,12 +365,19 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub fn parse(bytes: &[u8], secret: &str) -> Result<Self, Error> {
-        let pfx = Pkcs12::from_der(bytes).map_err(|_| Error::InvalidContainer)?;
-        if pfx.to_der().map_err(|_| Error::InvalidContainer)? != bytes {
-            return Err(Error::InvalidContainer);
-        }
+        let pfx = decode(bytes)?;
+        let mut budget = Budget::default();
+        budget.mac(&pfx, if secret.is_empty() { 2 } else { 1 })?;
         let secret = nul_terminated(secret);
         let password = verify_mac(&pfx, secret.expose_secret())?;
+        Self::from_safes(&pfx, Some(password), &mut budget)
+    }
+
+    fn from_safes(
+        pfx: &Pkcs12,
+        password: Option<Password<'_>>,
+        budget: &mut Budget,
+    ) -> Result<Self, Error> {
         let safes = OwnedStack::new(unsafe { PKCS12_unpack_authsafes(pfx.as_ptr()) }, free_safe)
             .ok_or(Error::InvalidContainer)?;
         let count = stack_len(safes.ptr.as_ptr())?;
@@ -380,13 +392,17 @@ impl Snapshot {
             let stack = match typ {
                 ffi::NID_pkcs7_data => unsafe { PKCS12_unpack_p7data(safe.as_ptr()) },
                 ffi::NID_pkcs7_encrypted => {
+                    budget.encrypted_safe(safe)?;
+                    let Some(password) = password else {
+                        continue;
+                    };
                     let (ptr, len) = password.parts();
                     unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) }
                 }
                 _ => return Err(Error::InvalidContainer),
             };
             let stack = OwnedStack::new(stack, free_bag).ok_or(Error::UnlockFailed)?;
-            contents.visit(stack.ptr.as_ptr(), password, 0)?;
+            contents.visit(stack.ptr.as_ptr(), password, budget, 0)?;
             bags.push(stack);
         }
         let entries = pair(contents)?;
@@ -423,6 +439,28 @@ impl Snapshot {
             EntryKey::Public => Err(Error::MissingIdentity),
         }
     }
+}
+
+fn decode(bytes: &[u8]) -> Result<Pkcs12, Error> {
+    let pfx = Pkcs12::from_der(bytes).map_err(|_| Error::InvalidContainer)?;
+    if pfx.to_der().map_err(|_| Error::InvalidContainer)? != bytes {
+        return Err(Error::InvalidContainer);
+    }
+    Ok(pfx)
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn accepts_safes(bytes: &[u8]) -> bool {
+    // Visit plaintext bags and associate identities without authenticating or
+    // decrypting attacker-selected parameters.
+    bytes.len() <= 64 * 1024
+        && decode(bytes)
+            .and_then(|pfx| {
+                let mut budget = Budget::default();
+                budget.mac(&pfx, 1)?;
+                Snapshot::from_safes(&pfx, None, &mut budget)
+            })
+            .is_ok()
 }
 
 fn pair(contents: Contents) -> Result<Vec<Entry>, Error> {
@@ -667,6 +705,33 @@ mod tests {
         assert!(!entry.needs_password);
         assert_eq!(entry.identity.certificate_der, leaf.der);
         assert!(snapshot.open(0, "").is_ok());
+    }
+
+    #[test]
+    fn rejects_excessive_mac_iterations_before_password_verification() {
+        let private = key();
+        let leaf = cert(&private, "Synthetic", None);
+        let mut der = Pkcs12::builder()
+            .pkey(&private)
+            .cert(&leaf.cert)
+            .mac_iter(65_536)
+            .build2("synthetic")
+            .unwrap()
+            .to_der()
+            .unwrap();
+        assert!(matches!(
+            Snapshot::parse(&der, "wrong"),
+            Err(Error::UnlockFailed)
+        ));
+
+        // The trailing MacData integer has the same DER width after replacement.
+        assert!(der.ends_with(&[0x02, 0x03, 0x01, 0x00, 0x00]));
+        let offset = der.len() - 3;
+        der[offset..].copy_from_slice(&[0x0f, 0x42, 0x41]);
+        assert!(matches!(
+            Snapshot::parse(&der, "wrong"),
+            Err(Error::InvalidContainer)
+        ));
     }
 
     #[test]

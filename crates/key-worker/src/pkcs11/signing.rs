@@ -19,29 +19,7 @@ pub(crate) fn with_key<T>(
     context: Option<SecretText>,
     operation: impl FnOnce(TokenKey<'_, '_>) -> Result<T, WorkerError>,
 ) -> Result<T, WorkerError> {
-    let uri: Pkcs11Uri = locator.parse().map_err(|_| WorkerError::TokenIdentity)?;
-    let id = uri
-        .path_attribute("id")
-        .filter(|id| !id.is_empty())
-        .ok_or(WorkerError::TokenIdentity)?
-        .to_vec();
-    if uri.path_attribute("type") != Some(b"cert") || uri.query_names().next().is_some() {
-        return Err(WorkerError::TokenIdentity);
-    }
-    let token = token_uri(uri).map_err(|_| WorkerError::TokenIdentity)?;
-    let mut key_uri = Pkcs11Uri::builder();
-    for (name, value) in token
-        .path_attributes()
-        .chain([("id", id.as_slice()), ("type", b"private")])
-    {
-        key_uri = key_uri
-            .path_attribute(name, value)
-            .map_err(|_| WorkerError::TokenIdentity)?;
-    }
-    let key = PrivateKeyRef::new(key_uri.build().map_err(|_| WorkerError::TokenIdentity)?)
-        .map_err(|_| WorkerError::TokenIdentity)?;
-    let reference = object_reference(locator.parse().map_err(|_| WorkerError::TokenIdentity)?)
-        .map_err(|_| WorkerError::TokenIdentity)?;
+    let (token, key, reference) = certificate_references(locator)?;
 
     let provider = Provider::load(module).map_err(|_| WorkerError::Unavailable)?;
     let outcome = (|| {
@@ -73,6 +51,35 @@ pub(crate) fn with_key<T>(
         .finalize()
         .map_err(|_| WorkerError::CleanupFailed)?;
     outcome
+}
+
+pub(crate) fn certificate_references(
+    locator: &str,
+) -> Result<(Pkcs11Uri, PrivateKeyRef, ObjectRef), WorkerError> {
+    let uri: Pkcs11Uri = locator.parse().map_err(|_| WorkerError::TokenIdentity)?;
+    let id = uri
+        .path_attribute("id")
+        .filter(|id| !id.is_empty())
+        .ok_or(WorkerError::TokenIdentity)?
+        .to_vec();
+    if uri.path_attribute("type") != Some(b"cert") || uri.query_names().next().is_some() {
+        return Err(WorkerError::TokenIdentity);
+    }
+    let token = token_uri(uri).map_err(|_| WorkerError::TokenIdentity)?;
+    let mut key_uri = Pkcs11Uri::builder();
+    for (name, value) in token
+        .path_attributes()
+        .chain([("id", id.as_slice()), ("type", b"private")])
+    {
+        key_uri = key_uri
+            .path_attribute(name, value)
+            .map_err(|_| WorkerError::TokenIdentity)?;
+    }
+    let key = PrivateKeyRef::new(key_uri.build().map_err(|_| WorkerError::TokenIdentity)?)
+        .map_err(|_| WorkerError::TokenIdentity)?;
+    let reference = object_reference(locator.parse().map_err(|_| WorkerError::TokenIdentity)?)
+        .map_err(|_| WorkerError::TokenIdentity)?;
+    Ok((token, key, reference))
 }
 
 fn metadata_error(error: pkcs11_client::Error) -> WorkerError {

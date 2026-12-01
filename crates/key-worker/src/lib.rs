@@ -55,6 +55,8 @@ mod keystore;
 mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod nss;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod pbe;
 mod pkcs11;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[allow(unsafe_code)]
@@ -88,7 +90,7 @@ pub use pkcs8::{
     Pkcs8Certificates, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES, MAX_PKCS8_LEAF_BYTES,
 };
 
-/// In-memory IPC decoding for the repository fuzz targets.
+/// In-memory parser entry points for the repository fuzz targets.
 #[cfg(all(
     feature = "fuzzing",
     any(target_os = "linux", target_os = "macos", windows)
@@ -96,6 +98,21 @@ pub use pkcs8::{
 #[doc(hidden)]
 pub mod fuzzing {
     pub use super::wire::accepts_frame;
+
+    /// Parses a Java keystore body using a synthetic integrity trailer.
+    pub fn java_keystore(bytes: &[u8]) -> bool {
+        super::java::store::accepts_body(bytes)
+    }
+
+    /// Parses PKCS#12 SafeBags and associates identities without performing KDFs.
+    pub fn pkcs12_safes(bytes: &[u8]) -> bool {
+        super::pkcs12_bags::accepts_safes(bytes)
+    }
+
+    /// Checks the encrypted PKCS#8 envelope and protection parameters without decrypting.
+    pub fn encrypted_pkcs8(bytes: &[u8]) -> bool {
+        super::pkcs8::accepts_encrypted(bytes)
+    }
 }
 
 /// Maximum UTF-8 password length accepted before launching a worker.

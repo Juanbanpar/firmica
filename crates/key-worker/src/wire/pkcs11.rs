@@ -138,6 +138,12 @@ pub(super) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     })
 }
 
+#[cfg(feature = "fuzzing")]
+pub(super) fn accepts_open(bytes: &[u8]) -> bool {
+    decode_open(bytes)
+        .is_ok_and(|open| crate::pkcs11::signing::certificate_references(&open.locator).is_ok())
+}
+
 fn valid_pin(pin: &str) -> bool {
     pin.len() <= MAX_PASSWORD_BYTES && !pin.contains('\0')
 }
@@ -147,8 +153,8 @@ pub(super) fn serve_open(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(), WorkerError> {
-    let outcome =
-        crate::pkcs11::verify_module(&request.module, request.fingerprint).and_then(|()| {
+    let outcome = crate::pkcs11::verify_module(&request.module, request.fingerprint).and_then(
+        |_verified_file| {
             with_key(
                 &request.module,
                 &request.locator,
@@ -159,7 +165,8 @@ pub(super) fn serve_open(
                     signing_requests(&mut key, input, output)
                 },
             )
-        });
+        },
+    );
     match outcome {
         Ok(end) => end.reply(output),
         Err(error) => write_frame(output, &error_reply(error)),
@@ -198,7 +205,7 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
 
 pub(super) fn discover_reply(module: &Path, fingerprint: Option<[u8; 32]>) -> Frame {
     match crate::pkcs11::verify_module(module, fingerprint)
-        .and_then(|()| crate::pkcs11::discover(module, MAX_TOKENS, MAX_OBJECTS))
+        .and_then(|_verified_file| crate::pkcs11::discover(module, MAX_TOKENS, MAX_OBJECTS))
         .and_then(|tokens| encode_reply(&tokens))
     {
         Ok(response) => response,
