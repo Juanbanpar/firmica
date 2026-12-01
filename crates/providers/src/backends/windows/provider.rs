@@ -170,13 +170,8 @@ pub(super) fn reference(id: &ProviderId, der: &[u8], key: Option<&KeyInfo>) -> I
 mod tests {
     use super::*;
     use crate::Registry;
-    use firmica_core::signing::SigningReview;
-    use firmica_signing::{
-        format::{ContentMode, Format, PdfOptions, XmlMode},
-        SignatureAlgorithm, SigningError, SigningInput, SigningKey,
-    };
+    use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput, SigningKey};
     use openssl::{
-        cms::{CMSOptions, CmsContentInfo},
         hash::MessageDigest,
         rand::rand_bytes,
         sign::Verifier,
@@ -190,39 +185,7 @@ mod tests {
     const DOCUMENT: &[u8] = b"Firmica synthetic Windows provider document";
 
     #[test]
-    fn public_system_stores_are_read_only_sources() {
-        for (store, name) in [
-            (SystemStore::AddressBook, "AddressBook"),
-            (SystemStore::IntermediateAuthorities, "CA"),
-            (SystemStore::Roots, "Root"),
-        ] {
-            let mut provider = WindowsProvider::new(store);
-            assert!(provider.source.public_only);
-            assert_eq!(provider.source.location, CERT_SYSTEM_STORE_CURRENT_USER);
-            assert_eq!(
-                provider.source.name,
-                name.encode_utf16().chain([0]).collect::<Vec<_>>()
-            );
-
-            // Some user profiles do not have an address book or intermediate store.
-            let candidates = match provider.discover() {
-                Ok(candidates) => candidates,
-                Err(Error::Unavailable) if store != SystemStore::Roots => continue,
-                Err(error) => panic!("read-only Windows store enumeration failed: {error}"),
-            };
-            for candidate in candidates {
-                assert_eq!(candidate.availability(), Availability::PublicOnly);
-                assert!(candidate.capabilities().is_empty());
-                assert!(matches!(
-                    provider.open(Selection::Candidate(&candidate), Credentials::None),
-                    Err(Error::NotSigningIdentity)
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn native_cng_rsa_and_p256_sign_and_verify_all_formats() {
+    fn native_cng_rsa_and_p256_sign_messages_and_digests() {
         for algorithm in [
             SignatureAlgorithm::RsaPkcs1v15Sha256,
             SignatureAlgorithm::EcdsaP256Sha256,
@@ -299,46 +262,6 @@ mod tests {
             let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key).unwrap();
             verifier.update(DOCUMENT).unwrap();
             assert!(verifier.verify(&signature.value).unwrap());
-        }
-
-        let pdf = include_bytes!("../../../../../tests/fixtures/documents/document.pdf");
-        for (format, document) in [
-            (Format::Cades(ContentMode::Attached), DOCUMENT),
-            (Format::Pades(PdfOptions::default()), pdf.as_slice()),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
-        ] {
-            let mut session = registry.open(selection, Credentials::None).unwrap();
-            let review = SigningReview::prepare(
-                "synthetic".into(),
-                document.to_vec(),
-                session.identity(),
-                session.capabilities(),
-                algorithm,
-                format.clone(),
-            )
-            .unwrap();
-            let encoded = review.approve().sign(&mut session).unwrap();
-            session.close().unwrap();
-            match format {
-                Format::Cades(_) => {
-                    let mut signature = CmsContentInfo::from_der(&encoded).unwrap();
-                    let mut content = Vec::new();
-                    signature
-                        .verify(
-                            None,
-                            None,
-                            None,
-                            Some(&mut content),
-                            CMSOptions::NO_SIGNER_CERT_VERIFY,
-                        )
-                        .unwrap();
-                    assert_eq!(content, DOCUMENT);
-                }
-                Format::Pades(_) => assert!(encoded.starts_with(pdf) && encoded.len() > pdf.len()),
-                Format::Xades(_) => assert!(String::from_utf8(encoded)
-                    .unwrap()
-                    .contains("<ds:SignatureValue>")),
-            }
         }
 
         let mut session = registry.open(selection, Credentials::None).unwrap();

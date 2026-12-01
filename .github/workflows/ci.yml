@@ -78,7 +78,7 @@ jobs:
       - run: cargo +stable build --locked -p firmica-protocol --features mobile --example mobile_probe
       - run: npm run test:autoscript-mobile
       - name: Verify protocol 4.1 with Chromium and Firefox
-        run: cargo +stable test --locked -p firmica-transport --features desktop protocol_41_in_chromium_and_firefox -- --ignored --nocapture
+        run: cargo +stable test --locked -p firmica-transport --features desktop --test websocket protocol_41_in_chromium_and_firefox -- --ignored --nocapture
       - name: Save protocol 4.1 browser evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -220,7 +220,7 @@ jobs:
             FIRMICA_PKCS11_MODULE="$module" cargo +stable test --locked -p firmica-key-worker --test pkcs11 -- --include-ignored --test-threads=1
             export FIRMICA_TEST_PKCS11_MODULE="$module"
           fi
-          FIRMICA_TEST_WORKER="$GITHUB_WORKSPACE/target/debug/firmica-key-worker$WORKER_SUFFIX" cargo +stable test --locked -p desktop -- --ignored --test-threads=1
+          FIRMICA_TEST_WORKER="$GITHUB_WORKSPACE/target/debug/firmica-key-worker$WORKER_SUFFIX" cargo +stable test --locked -p desktop --test desktop_signing -- --ignored --test-threads=1
       - name: Save native store signature fixtures for independent verification
         if: runner.os != 'Linux' && !matrix.package_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

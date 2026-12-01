@@ -1,4 +1,4 @@
-use super::{packaged_worker, read_bounded, read_document, Error, Prepared};
+use super::{read_bounded, read_document, Error, Prepared};
 use firmica_providers::{
     pkcs8::{
         Pkcs8Certificates, Pkcs8Provider, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES,
@@ -10,31 +10,14 @@ use firmica_signing::{format::Format, SigningKey};
 use secrecy::{ExposeSecretMut, SecretString};
 use std::path::{Path, PathBuf};
 
-pub(crate) struct Pkcs8Paths {
+pub struct Pkcs8Paths {
     pub key: PathBuf,
     pub leaf: PathBuf,
     pub additional: Option<PathBuf>,
 }
 
 impl Prepared {
-    pub(crate) fn open_pkcs8(
-        document: &Path,
-        paths: Pkcs8Paths,
-        password: SecretString,
-        format: Format,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        Self::open_pkcs8_from(
-            &packaged_worker()?,
-            document,
-            paths,
-            password,
-            format,
-            cancelled,
-        )
-    }
-
-    pub(super) fn open_pkcs8_from(
+    pub fn open_pkcs8(
         executable: &Path,
         document: &Path,
         paths: Pkcs8Paths,

@@ -59,7 +59,8 @@ impl BrowserTls {
             Self::Explicit(tls, origin) => Ok((tls.clone(), BTreeSet::from([origin.clone()]))),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Managed => tokio::task::spawn_blocking(|| {
-                let profile = crate::local_tls::load_default()
+                let profile = crate::local_tls::Profiles::system()
+                    .and_then(|profiles| profiles.load())
                     .map_err(|_| "invalid local TLS profile")?
                     .ok_or("WSS requires TLS configuration")?;
                 let tls = firmica_transport::load_tls(&profile.certificate, &profile.key)

@@ -1,4 +1,4 @@
-use super::{packaged_worker, read_bounded, Error, Prepared};
+use super::{read_bounded, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
     keystore::{
@@ -12,7 +12,7 @@ use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::SecretString;
 use std::{path::Path, time::SystemTime};
 
-pub(crate) fn requested_format(store: CertificateStore) -> Option<JavaFormat> {
+pub fn requested_format(store: CertificateStore) -> Option<JavaFormat> {
     match store {
         CertificateStore::Java | CertificateStore::JavaCaseExact => Some(JavaFormat::Jks),
         CertificateStore::Jceks => Some(JavaFormat::Jceks),
@@ -21,37 +21,26 @@ pub(crate) fn requested_format(store: CertificateStore) -> Option<JavaFormat> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum FileType {
+pub enum FileType {
     Java(Option<JavaFormat>),
     Pkcs12,
 }
 
-pub(crate) struct KeyStoreEntry {
+pub struct KeyStoreEntry {
     pub alias: String,
     pub candidate: CertificateCandidate,
     pub eligible: bool,
     pub assessment: Option<CertificateAssessment>,
 }
 
-pub(crate) struct KeyStoreSelection {
+pub struct KeyStoreSelection {
     provider: KeyStoreProvider,
     pub entries: Vec<KeyStoreEntry>,
     pub selected: Option<usize>,
 }
 
 impl KeyStoreSelection {
-    pub(crate) fn load(
-        path: &Path,
-        password: SecretString,
-        file_type: FileType,
-        algorithm: Option<SignatureAlgorithm>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        let worker = packaged_worker()?;
-        Self::load_from(&worker, path, password, file_type, algorithm, cancelled)
-    }
-
-    pub(super) fn load_from(
+    pub fn load(
         worker: &Path,
         path: &Path,
         password: SecretString,
@@ -123,13 +112,13 @@ impl KeyStoreSelection {
         })
     }
 
-    pub(crate) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.selected
             .and_then(|index| self.entries.get(index))
             .is_some_and(|entry| entry.eligible)
     }
 
-    pub(crate) fn algorithm(&self) -> Option<SignatureAlgorithm> {
+    pub fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
             .get(self.selected?)
             .filter(|entry| entry.eligible)?
@@ -139,7 +128,7 @@ impl KeyStoreSelection {
             .map(|capability| capability.algorithm)
     }
 
-    pub(crate) fn needs_password(&self) -> bool {
+    pub fn needs_password(&self) -> bool {
         self.selected
             .and_then(|index| self.entries.get(index))
             .is_some_and(|entry| {
@@ -147,11 +136,11 @@ impl KeyStoreSelection {
             })
     }
 
-    pub(crate) fn close(self) -> Result<(), Error> {
+    pub fn close(self) -> Result<(), Error> {
         Ok(self.provider.close()?)
     }
 
-    pub(crate) fn prepare(
+    pub fn prepare(
         self,
         (name, document): (String, Vec<u8>),
         password: SecretString,

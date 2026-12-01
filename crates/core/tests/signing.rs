@@ -1,0 +1,292 @@
+#![cfg(feature = "signing")]
+
+mod support;
+
+use firmica_core::signing::{ApprovalError, SigningReview};
+use firmica_signing::{
+    format::{ContentMode, Format},
+    limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES},
+    CertificateIdentity, InputKind, SignatureAlgorithm, SigningCapability, SigningError,
+    SigningKey,
+};
+use firmica_validation::AssessmentError;
+use sha2::{Digest, Sha256};
+use support::review::{CountingKey, CERTIFICATE, EC};
+
+const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+const DOCUMENT: &[u8] = b"document\x00\xff\r\n";
+
+#[test]
+fn formats_remain_bound_to_review_and_share_one_use_certificate_checks() {
+    use firmica_signing::format::{PdfOptions, XmlMode};
+    let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf");
+    for (format, document) in [
+        (Format::Pades(PdfOptions::default()), pdf.as_slice()),
+        (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+        (Format::Xades(XmlMode::Enveloping), DOCUMENT),
+        (Format::Xades(XmlMode::Detached), DOCUMENT),
+    ] {
+        let mut key = CountingKey::new();
+        let pending = SigningReview::prepare(
+            "test".into(),
+            document.to_vec(),
+            key.identity(),
+            key.capabilities(),
+            EC,
+            format.clone(),
+        )
+        .unwrap();
+        assert_eq!(pending.format(), &format);
+        assert_eq!(key.calls, 0);
+        assert!(pending.approve().sign(&mut key).is_err());
+        assert_eq!(
+            key.calls, 1,
+            "a format must reach the existing provider exactly once"
+        );
+        let approved = SigningReview::prepare(
+            "test".into(),
+            document.to_vec(),
+            key.identity(),
+            key.capabilities(),
+            EC,
+            format,
+        )
+        .unwrap()
+        .approve();
+        key.identity
+            .additional_certificates
+            .push(CERTIFICATE.to_vec());
+        assert_eq!(approved.sign(&mut key), Err(ApprovalError::IdentityChanged));
+        assert_eq!(key.calls, 1);
+    }
+    let key = CountingKey::new();
+    assert!(matches!(
+        SigningReview::prepare(
+            "test".into(),
+            DOCUMENT.to_vec(),
+            key.identity(),
+            key.capabilities(),
+            EC,
+            Format::Pades(PdfOptions::default())
+        ),
+        Err(ApprovalError::Pades(_))
+    ));
+    assert!(matches!(
+        SigningReview::prepare(
+            "test".into(),
+            b"<!DOCTYPE r><r/>".to_vec(),
+            key.identity(),
+            key.capabilities(),
+            EC,
+            Format::Xades(XmlMode::Enveloped)
+        ),
+        Err(ApprovalError::Xades(_))
+    ));
+    assert_eq!(key.calls, 0);
+}
+
+fn review(key: &CountingKey) -> SigningReview {
+    SigningReview::prepare(
+        "synthetic.bin".into(),
+        DOCUMENT.to_vec(),
+        key.identity(),
+        key.capabilities(),
+        EC,
+        ContentMode::Detached,
+    )
+    .unwrap()
+}
+
+#[test]
+fn prepares_review_from_public_metadata() {
+    let identity = CertificateIdentity {
+        certificate_der: CERTIFICATE.to_vec(),
+        additional_certificates: Vec::new(),
+    };
+    let capabilities = [SigningCapability {
+        algorithm: EC,
+        input: InputKind::Message,
+    }];
+    let pending = SigningReview::prepare(
+        "synthetic.bin".into(),
+        DOCUMENT.to_vec(),
+        &identity,
+        &capabilities,
+        EC,
+        ContentMode::Detached,
+    )
+    .unwrap();
+    assert_eq!(pending.document_name(), "synthetic.bin");
+    assert_eq!(pending.document_size(), DOCUMENT.len());
+    assert_eq!(
+        pending.document_hash(),
+        &<[u8; 32]>::from(Sha256::digest(DOCUMENT))
+    );
+    assert_eq!(pending.algorithm(), EC);
+    assert_eq!(pending.format(), &Format::Cades(ContentMode::Detached));
+    assert_eq!(
+        pending.certificate().fingerprint(),
+        &<[u8; 32]>::from(Sha256::digest(CERTIFICATE))
+    );
+    assert_eq!(pending.certificate().unchecked_checks().len(), 4);
+}
+
+#[test]
+fn approval_consumes_one_attempt_and_propagates_provider_failure() {
+    let mut key = CountingKey::new();
+    let approved = review(&key).approve();
+    assert_eq!(key.calls, 0);
+    assert_eq!(
+        approved.sign(&mut key),
+        Err(ApprovalError::Cades(firmica_cades::CadesError::Signing(
+            SigningError::BackendFailure
+        )))
+    );
+    assert_eq!(key.calls, 1);
+}
+
+#[test]
+fn changed_leaf_or_additional_certificates_block_execution() {
+    for change_leaf in [false, true] {
+        let mut key = CountingKey::new();
+        let approved = review(&key).approve();
+        if change_leaf {
+            key.identity.certificate_der.push(0);
+        } else {
+            key.identity
+                .additional_certificates
+                .push(CERTIFICATE.to_vec());
+        }
+        assert_eq!(approved.sign(&mut key), Err(ApprovalError::IdentityChanged));
+        assert_eq!(key.calls, 0);
+    }
+}
+
+#[test]
+fn lost_capability_blocks_execution_without_using_the_key() {
+    let mut key = CountingKey::new();
+    let approved = review(&key).approve();
+    key.capabilities.clear();
+    assert_eq!(
+        approved.sign(&mut key),
+        Err(ApprovalError::UnsupportedAlgorithm)
+    );
+    assert_eq!(key.calls, 0);
+}
+
+#[test]
+fn preflight_rejects_invalid_names_limits_certificates_and_algorithms() {
+    let mut key = CountingKey::new();
+    for name in [String::new(), " \n\t".into(), "x".repeat(4097)] {
+        assert_eq!(
+            SigningReview::prepare(
+                name,
+                vec![],
+                key.identity(),
+                key.capabilities(),
+                EC,
+                ContentMode::Attached
+            )
+            .err(),
+            Some(ApprovalError::InvalidDocumentName)
+        );
+    }
+    assert_eq!(
+        SigningReview::prepare(
+            "test".into(),
+            vec![],
+            key.identity(),
+            key.capabilities(),
+            RSA,
+            ContentMode::Attached
+        )
+        .err(),
+        Some(ApprovalError::UnsupportedAlgorithm)
+    );
+    assert_eq!(
+        SigningReview::prepare(
+            "test".into(),
+            vec![0; MAX_CONTENT_BYTES + 1],
+            key.identity(),
+            key.capabilities(),
+            EC,
+            ContentMode::Attached
+        )
+        .err(),
+        Some(ApprovalError::InputTooLarge)
+    );
+    key.identity.additional_certificates = vec![CERTIFICATE.to_vec(); MAX_CERTIFICATES];
+    assert_eq!(
+        SigningReview::prepare(
+            "test".into(),
+            vec![],
+            key.identity(),
+            key.capabilities(),
+            EC,
+            ContentMode::Attached
+        )
+        .err(),
+        Some(ApprovalError::InputTooLarge)
+    );
+    key.identity.additional_certificates.clear();
+    key.identity.certificate_der = vec![0; MAX_CERTIFICATE_BYTES + 1];
+    assert_eq!(
+        SigningReview::prepare(
+            "test".into(),
+            vec![],
+            key.identity(),
+            key.capabilities(),
+            EC,
+            ContentMode::Attached
+        )
+        .err(),
+        Some(ApprovalError::InputTooLarge)
+    );
+    key.identity.certificate_der = vec![0];
+    assert_eq!(
+        SigningReview::prepare(
+            "test".into(),
+            vec![],
+            key.identity(),
+            key.capabilities(),
+            EC,
+            ContentMode::Attached
+        )
+        .err(),
+        Some(ApprovalError::Assessment(
+            AssessmentError::InvalidCertificate
+        ))
+    );
+    assert_eq!(key.calls, 0);
+}
+
+#[test]
+fn empty_documents_are_supported() {
+    let mut key = CountingKey::new();
+    let pending = SigningReview::prepare(
+        "empty.bin".into(),
+        vec![],
+        key.identity(),
+        key.capabilities(),
+        EC,
+        ContentMode::Attached,
+    )
+    .unwrap();
+    assert_eq!(pending.document_size(), 0);
+    assert!(pending.approve().sign(&mut key).is_err());
+    assert_eq!(key.calls, 1);
+}
+
+#[test]
+fn malformed_additional_certificate_is_rejected_before_the_private_key() {
+    let mut key = CountingKey::new();
+    key.identity.additional_certificates.push(vec![0]);
+    let approved = review(&key).approve();
+    assert_eq!(
+        approved.sign(&mut key),
+        Err(ApprovalError::Cades(
+            firmica_cades::CadesError::InvalidCertificate
+        ))
+    );
+    assert_eq!(key.calls, 0);
+}

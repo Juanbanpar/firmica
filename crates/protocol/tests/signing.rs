@@ -6,13 +6,40 @@ use firmica_protocol::{
     },
     ProtocolRequest, MAX_INLINE_BASE64_BYTES,
 };
-use firmica_signing::limits::MAX_CONTENT_BYTES;
+use firmica_signing::{
+    format::{Appearance, ContentMode, Format, PdfOptions, XmlMode},
+    limits::MAX_CONTENT_BYTES,
+    SignatureAlgorithm,
+};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use std::collections::BTreeMap;
 
 fn request(extra: &str) -> ProtocolRequest {
     ProtocolRequest::parse(&format!(
         "afirma://sign?ver=4&format=CAdES&algorithm=SHA256withRSA&dat=AP8%3D{extra}"
     ))
     .unwrap()
+}
+
+fn request_with(overrides: &[(&str, Option<&str>)]) -> ProtocolRequest {
+    let mut parameters = BTreeMap::from([
+        ("ver", Some("4")),
+        ("format", Some("CAdES")),
+        ("algorithm", Some("SHA256withRSA")),
+        ("dat", Some("AP8=")),
+    ]);
+    parameters.extend(overrides.iter().copied());
+    let query = parameters
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(format!(
+                "{name}={}",
+                utf8_percent_encode(value?, NON_ALPHANUMERIC)
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    ProtocolRequest::parse(&format!("afirma://sign?{query}")).unwrap()
 }
 
 #[test]
@@ -88,4 +115,153 @@ fn decodes_only_safe_autoscript_store_families() {
         );
     }
     assert!(SignRequest::decode(&request("&ks=WINDOWS")).is_err());
+}
+
+#[test]
+fn decodes_format_specific_placement_and_pdf_appearance_without_ignoring_options() {
+    for (name, property, expected) in [
+        ("PAdES", "", Format::Pades(PdfOptions::default())),
+        ("XAdES", "", Format::Xades(XmlMode::Enveloping)),
+        (
+            "XAdES",
+            "format=XAdES Enveloped",
+            Format::Xades(XmlMode::Enveloped),
+        ),
+        (
+            "XAdES Detached",
+            "mode=implicit",
+            Format::Xades(XmlMode::Detached),
+        ),
+    ] {
+        let encoded = URL_SAFE.encode(property);
+        let request = request_with(&[("format", Some(name)), ("properties", Some(&encoded))]);
+        assert_eq!(SignRequest::decode(&request).unwrap().format(), &expected);
+    }
+    let properties = concat!(
+        "! Visible signature\r\nsignaturePage : 1\r\n",
+        "signaturePositionOnPageLowerLeftX=40\r",
+        "signaturePositionOnPageLowerLeftY\t30\n",
+        "signaturePositionOnPageUpperRightX=400\n",
+        "signaturePositionOnPageUpperRightY=70\n",
+        "layer2Text= Reviewed label  "
+    );
+    let encoded = URL_SAFE.encode(properties);
+    let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&encoded))]);
+    assert_eq!(
+        SignRequest::decode(&req).unwrap().format(),
+        &Format::Pades(PdfOptions {
+            appearance: Some(Appearance {
+                page: 1,
+                rectangle: [40., 30., 400., 70.],
+                text: "Reviewed label  ".into()
+            })
+        })
+    );
+    for (name, properties) in [
+        ("PAdES", "signaturePage=1"),
+        ("PAdES", "signaturePage=-1"),
+        ("PAdES", "mode=explicit"),
+        ("PAdES", "policyIdentifier=urn:test"),
+        ("XAdES", "format=XAdES Externally Detached"),
+        ("XAdES", "mode=explicit"),
+        ("XAdES Enveloped", "format=XAdES Detached"),
+        ("XAdES", "xmlTransforms=any"),
+        ("XAdES", "format=XAdES Enveloping\nformat=XAdES Enveloped"),
+    ] {
+        let encoded = URL_SAFE.encode(properties);
+        let req = request_with(&[("format", Some(name)), ("properties", Some(&encoded))]);
+        assert!(SignRequest::decode(&req).is_err(), "{name}: {properties}");
+    }
+}
+#[test]
+fn decodes_binary_data_and_fixed_choices() {
+    for (properties, expected) in [
+        ("", ContentMode::Detached),
+        ("mode=explicit", ContentMode::Detached),
+        (
+            " # integration defaults\r\n  mode : explicit",
+            ContentMode::Detached,
+        ),
+        ("mode=implicit", ContentMode::Attached),
+    ] {
+        let parsed = SignRequest::decode(&request(&format!(
+            "&op=sign&sticky=false&ksb64=UEtDUzEy&properties={}",
+            URL_SAFE.encode(properties)
+        )))
+        .unwrap();
+        assert_eq!(parsed.store(), CertificateStore::Pkcs12);
+        assert_eq!(parsed.algorithm(), SignatureAlgorithm::RsaPkcs1v15Sha256);
+        assert_eq!(parsed.format(), &Format::Cades(expected));
+        assert_eq!(parsed.into_document(), [0, 255]);
+    }
+    let ec = request_with(&[("algorithm", Some("SHA256withECDSA"))]);
+    assert_eq!(
+        SignRequest::decode(&ec).unwrap().algorithm(),
+        SignatureAlgorithm::EcdsaP256Sha256
+    );
+}
+#[test]
+fn refuses_unimplemented_semantics_and_malformed_data() {
+    for extra in [
+        "&fileid=123",
+        "&key=secret",
+        "&op=cosign",
+        "&unknown=x",
+        "&servicetimeout=1",
+    ] {
+        assert!(SignRequest::decode(&request(extra)).is_err());
+    }
+    for value in [
+        "mode=implicit\nmode=explicit",
+        "mode=explicit\npolicyIdentifier=1.2.3",
+        "precalculatedHashAlgorithm=SHA-256",
+        "mode=other",
+        "mode=explicit\nmode : implicit",
+        "=explicit",
+        "mode=explicit\\",
+        "mode=explicit\0",
+    ] {
+        assert!(
+            SignRequest::decode(&request(&format!("&properties={}", URL_SAFE.encode(value))))
+                .is_err()
+        );
+    }
+    for (field, value) in [
+        ("dat", "https://example.invalid/document"),
+        ("dat", "AP9="),
+        ("dat", "AP8"),
+        ("format", "PAdEStri"),
+        ("algorithm", "SHA1withRSA"),
+        ("properties", "_w=="),
+    ] {
+        let parsed = request_with(&[(field, Some(value))]);
+        assert!(SignRequest::decode(&parsed).is_err());
+    }
+    assert!(SignRequest::decode(&request_with(&[("ver", Some("3"))])).is_err());
+}
+
+#[test]
+fn distinguishes_malformed_sign_requests_from_unsupported_options() {
+    for extra in [
+        "&op=cosign",
+        "&sticky=maybe",
+        "&resetsticky=",
+        "&properties=%25",
+    ] {
+        assert_eq!(
+            SignRequest::decode(&request(extra)).err(),
+            Some(RequestError::Invalid)
+        );
+    }
+    for field in ["format", "algorithm", "dat"] {
+        let request = request_with(&[(field, None)]);
+        assert_eq!(
+            SignRequest::decode(&request).err(),
+            Some(RequestError::Invalid)
+        );
+    }
+    assert_eq!(
+        SignRequest::decode(&request("&sticky=true")).err(),
+        Some(RequestError::Unsupported)
+    );
 }

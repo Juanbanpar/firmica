@@ -1,10 +1,7 @@
-use super::{packaged_worker, read_document, Error, Prepared};
+use super::{Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{CertificateCandidate, Credentials, Registry, Selection};
-#[cfg(test)]
-use firmica_providers::{Provider, ProviderId};
 use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
-use std::path::Path;
 
 mod discovery;
 use discovery::registry;
@@ -61,8 +58,17 @@ impl NativeSource {
         self.sources().len() > 1 || *self == Self::Pkcs11
     }
 
+    /// Resolve the selected identity to one of the configured desktop providers.
+    pub fn resolve(
+        self,
+        candidate: &CertificateCandidate,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Self, Registry), Error> {
+        registry(self, cancelled)?.select(candidate)
+    }
+
     /// Options refer only to application-owned local sources. No selectors come from the wire.
-    pub(crate) fn for_browser(store: CertificateStore) -> &'static [Self] {
+    pub fn for_browser(store: CertificateStore) -> &'static [Self] {
         match store {
             CertificateStore::Default => Self::ALL,
             CertificateStore::Pkcs12
@@ -88,7 +94,7 @@ impl NativeSource {
     }
 }
 
-pub(crate) fn browser_allows_file(store: CertificateStore) -> bool {
+pub fn browser_allows_file(store: CertificateStore) -> bool {
     matches!(
         store,
         CertificateStore::Default
@@ -99,92 +105,9 @@ pub(crate) fn browser_allows_file(store: CertificateStore) -> bool {
     )
 }
 
-#[cfg(test)]
-pub(super) fn register(provider: impl Provider + 'static) -> Result<(Registry, ProviderId), Error> {
-    let id = provider.id().clone();
-    let mut registry = Registry::default();
-    registry.register(provider)?;
-    Ok((registry, id))
-}
-
 impl Prepared {
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    /// Open an explicitly selected identity from the resolved desktop provider.
     pub fn open_native(
-        document: &Path,
-        source: NativeSource,
-        candidate: &CertificateCandidate,
-        credentials: Credentials,
-        format: Format,
-    ) -> Result<Self, Error> {
-        Self::open_native_if_active(document, source, candidate, credentials, format, &|| false)
-    }
-
-    pub fn open_native_if_active(
-        document: &Path,
-        source: NativeSource,
-        candidate: &CertificateCandidate,
-        credentials: Credentials,
-        format: Format,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        let document = read_document(document)?;
-        let (source, registry) = registry(source, cancelled)?.select(candidate)?;
-        Self::open_native_from_registry_if_active(
-            document,
-            source,
-            candidate,
-            credentials,
-            (None, format),
-            registry,
-            cancelled,
-        )
-    }
-
-    pub(crate) fn open_browser_native(
-        document: Vec<u8>,
-        source: NativeSource,
-        candidate: &CertificateCandidate,
-        credentials: Credentials,
-        algorithm: SignatureAlgorithm,
-        format: Format,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, Error> {
-        let (source, registry) = registry(source, cancelled)?.select(candidate)?;
-        Self::open_native_from_registry_if_active(
-            (
-                "Browser document / Documento del navegador".into(),
-                document,
-            ),
-            source,
-            candidate,
-            credentials,
-            (Some(algorithm), format),
-            registry,
-            cancelled,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_native_from_registry(
-        document: &Path,
-        source: NativeSource,
-        candidate: &CertificateCandidate,
-        credentials: Credentials,
-        format: Format,
-        registry: (Registry, ProviderId),
-    ) -> Result<Self, Error> {
-        Self::open_native_from_registry_if_active(
-            read_document(document)?,
-            source,
-            candidate,
-            credentials,
-            (None, format),
-            registry.0,
-            &|| false,
-        )
-    }
-
-    pub(super) fn open_native_from_registry_if_active(
         document: (String, Vec<u8>),
         source: NativeSource,
         candidate: &CertificateCandidate,

@@ -12,7 +12,7 @@ const FILE: &str = "firefox-profile";
 const LOCK: &str = "firefox-profile.lock";
 const MAX_INI_BYTES: u64 = 256 * 1024;
 
-pub(crate) fn selected_profile() -> Result<Option<PathBuf>, local_tls::Error> {
+pub fn selected_profile() -> Result<Option<PathBuf>, local_tls::Error> {
     let Some(value) = app_config::read(FILE)? else {
         return Ok(None);
     };
@@ -27,7 +27,7 @@ pub(crate) fn selected_profile() -> Result<Option<PathBuf>, local_tls::Error> {
     Ok(Some(path))
 }
 
-pub(crate) fn select_profile(path: Option<&Path>) -> Result<(), local_tls::Error> {
+pub fn select_profile(path: Option<&Path>) -> Result<(), local_tls::Error> {
     let data = match path {
         None => Vec::new(),
         Some(path) => {
@@ -73,7 +73,7 @@ pub(crate) fn shared_database() -> Option<PathBuf> {
 }
 
 #[derive(Clone, PartialEq)]
-pub(crate) struct Profile {
+pub struct Profile {
     pub name: String,
     pub path: PathBuf,
     pub available: bool,
@@ -113,7 +113,7 @@ fn profile_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn profiles() -> Vec<Profile> {
+pub fn profiles() -> Vec<Profile> {
     let mut profiles = Vec::new();
     for directory in profile_roots() {
         let ini = directory.join("profiles.ini");

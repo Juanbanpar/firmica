@@ -1,4 +1,4 @@
-use crate::local_tls::{self, ProfileStatus};
+use crate::local_tls::{self, ProfileStatus, Profiles};
 use dioxus::prelude::*;
 
 enum Change {
@@ -10,11 +10,12 @@ enum Change {
 
 impl Change {
     fn apply(self) -> Result<Option<ProfileStatus>, local_tls::Error> {
+        let profiles = Profiles::system()?;
         match self {
-            Self::Refresh => local_tls::default_status(),
-            Self::Initialize(origin) => local_tls::initialize_default(&origin).map(Some),
-            Self::Add(origin) => local_tls::update_default_origin(origin, true).map(Some),
-            Self::Remove(origin) => local_tls::update_default_origin(origin, false).map(Some),
+            Self::Refresh => profiles.status(),
+            Self::Initialize(origin) => profiles.initialize(&origin)?.status().map(Some),
+            Self::Add(origin) => profiles.update_origin(origin, true).map(Some),
+            Self::Remove(origin) => profiles.update_origin(origin, false).map(Some),
         }
     }
 }
