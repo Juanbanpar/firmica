@@ -111,6 +111,8 @@ The worker allows up to two minutes for a PKCS#11 opening or signing call that c
 
 Choose a new destination: existing files and symlinks are never replaced. Output is published only after signing and provider cleanup succeed. Linux and macOS outputs use mode 0600; Windows outputs inherit the destination directory ACL, so choose a private directory. For a detached signature, retain the exact original document alongside the `.csig` file. Changing the source file after review does not change the bytes signed. Browser requests use the separate browser review flow.
 
+On Windows, **Inspect certificates** can also read the Current User address book, intermediate authorities and roots. These views expose public certificate data only.
+
 ## Android local signing
 
 Open **Sign a document**, select a document up to 16 MiB and choose an identity through Android KeyChain. Android must already have the identity installed and grant Firmica access. Select CAdES (attached or detached), PAdES or enveloped XAdES, then authorize the reviewed document and certificate. Choose the export location through Android's document picker. Keep the original document for detached CAdES.

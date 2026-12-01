@@ -16,6 +16,38 @@ use windows_sys::Win32::Security::Cryptography::*;
 const DOCUMENT: &[u8] = b"Firmica synthetic Windows provider document";
 
 #[test]
+fn public_system_stores_are_read_only_sources() {
+    for (store, name) in [
+        (SystemStore::AddressBook, "AddressBook"),
+        (SystemStore::IntermediateAuthorities, "CA"),
+        (SystemStore::Roots, "Root"),
+    ] {
+        let mut provider = WindowsProvider::new(store);
+        assert!(provider.source.public_only);
+        assert_eq!(provider.source.location, CERT_SYSTEM_STORE_CURRENT_USER);
+        assert_eq!(
+            provider.source.name,
+            name.encode_utf16().chain([0]).collect::<Vec<_>>()
+        );
+
+        // Some user profiles do not have an address book or intermediate store.
+        let candidates = match provider.discover() {
+            Ok(candidates) => candidates,
+            Err(Error::Unavailable) if store != SystemStore::Roots => continue,
+            Err(error) => panic!("read-only Windows store enumeration failed: {error}"),
+        };
+        for candidate in candidates {
+            assert_eq!(candidate.availability(), Availability::PublicOnly);
+            assert!(candidate.capabilities().is_empty());
+            assert!(matches!(
+                provider.open(Selection::Candidate(&candidate), Credentials::None),
+                Err(Error::NotSigningIdentity)
+            ));
+        }
+    }
+}
+
+#[test]
 fn native_cng_rsa_and_p256_sign_and_verify_all_formats() {
     for algorithm in [
         SignatureAlgorithm::RsaPkcs1v15Sha256,
