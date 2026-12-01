@@ -210,7 +210,7 @@ fn decodes_only_safe_autoscript_store_families() {
         ("APPLE", Apple),
         ("SHARED_NSS", SharedNss),
         ("MOZ_UNI", Mozilla),
-        ("MOZ_UNI_WITH_OS", Mozilla),
+        ("MOZ_UNI_WITH_OS", MozillaWithOs),
         ("JAVA", Java),
         ("JAVACE", JavaCaseExact),
         ("JCEKS", Jceks),

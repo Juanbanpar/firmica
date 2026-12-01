@@ -5,6 +5,8 @@ use super::signing::{
 };
 use crate::{signing::read_bounded, Route};
 use dioxus::prelude::*;
+#[cfg(windows)]
+use firmica_providers::windows::{SystemStore, WindowsProvider};
 use firmica_providers::{
     public_file::{PublicCertificateSource, MAX_PUBLIC_CERTIFICATE_FILE_BYTES},
     Provider,
@@ -15,13 +17,19 @@ use std::{path::Path, time::SystemTime};
 
 enum Inspection {
     Empty,
-    Failed,
+    FileFailed,
+    #[cfg(windows)]
+    StoreFailed,
     Loaded(Vec<CertificateAssessment>),
 }
 
 fn inspect(path: &Path) -> Result<Vec<CertificateAssessment>, ()> {
     let bytes = read_bounded(path, MAX_PUBLIC_CERTIFICATE_FILE_BYTES).map_err(|_| ())?;
     let source = PublicCertificateSource::parse(bytes.expose_secret()).map_err(|_| ())?;
+    assess(&source)
+}
+
+fn assess(source: &impl Provider) -> Result<Vec<CertificateAssessment>, ()> {
     let now = SystemTime::now();
     source
         .discover()
@@ -56,7 +64,7 @@ pub fn PublicCertificates() -> Element {
                             let result = tokio::task::spawn_blocking(move || inspect(&path)).await;
                             status.set(match result {
                                 Ok(Ok(certificates)) => Inspection::Loaded(certificates),
-                                _ => Inspection::Failed,
+                                _ => Inspection::FileFailed,
                             });
                         }
                         busy.set(false);
@@ -64,10 +72,18 @@ pub fn PublicCertificates() -> Element {
                 },
                 {tr(es, "Abrir certificado X.509 o PKCS#7", "Open X.509 or PKCS#7")}
             }
+            {windows_stores(status, busy, es)}
             match &*status.read() {
                 Inspection::Empty => rsx! {},
-                Inspection::Failed => rsx! {
+                Inspection::FileFailed => rsx! {
                     p { role: "alert", {tr(es, "No se pudo leer el archivo de certificados.", "Could not read the certificate file.")} }
+                },
+                #[cfg(windows)]
+                Inspection::StoreFailed => rsx! {
+                    p { role: "alert", {tr(es, "No se pudo leer el almacén de Windows.", "Could not read the Windows certificate store.")} }
+                },
+                Inspection::Loaded(entries) if entries.is_empty() => rsx! {
+                    p { role: "status", {tr(es, "No hay certificados en el almacén.", "This store contains no certificates.")} }
                 },
                 Inspection::Loaded(entries) => rsx! {
                     for (index, entry) in entries.iter().enumerate() {
@@ -89,4 +105,53 @@ pub fn PublicCertificates() -> Element {
             Link { class: "underline", to: Route::LocalSigning {}, {tr(es, "Volver a firmar", "Back to signing")} }
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_stores(
+    mut status: Signal<Inspection>,
+    mut busy: Signal<bool>,
+    spanish: bool,
+) -> Element {
+    let stores = [
+        (
+            SystemStore::AddressBook,
+            tr(spanish, "Libreta de direcciones", "Address book"),
+        ),
+        (
+            SystemStore::IntermediateAuthorities,
+            tr(spanish, "Entidades intermedias", "Intermediate authorities"),
+        ),
+        (
+            SystemStore::Roots,
+            tr(spanish, "Entidades raíz", "Root authorities"),
+        ),
+    ];
+    rsx! {
+        fieldset { class: "flex flex-wrap gap-2",
+            legend { class: "mb-2", {tr(spanish, "Almacenes públicos de Windows", "Windows public certificate stores")} }
+            for (store, label) in stores {
+                button { key: "{label}", class: "rounded border px-3 py-2", disabled: busy(),
+                    onclick: move |_| {
+                        if busy() { return; }
+                        busy.set(true);
+                        spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || assess(&WindowsProvider::new(store))).await;
+                            status.set(match result {
+                                Ok(Ok(certificates)) => Inspection::Loaded(certificates),
+                                _ => Inspection::StoreFailed,
+                            });
+                            busy.set(false);
+                        });
+                    },
+                    "{label}"
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_stores(_: Signal<Inspection>, _: Signal<bool>, _: bool) -> Element {
+    VNode::empty()
 }

@@ -4,7 +4,7 @@ use super::{
     tr, BUTTON, FIELD,
 };
 use crate::signing::{
-    native::{browser_allows_file, discover_if_active, NativeSource},
+    native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
     Error,
 };
 use dioxus::prelude::*;
@@ -25,7 +25,7 @@ pub(super) struct Picker {
     entries: Vec<Entry>,
     selected: Option<usize>,
     load_error: Option<Error>,
-    unavailable: bool,
+    unavailable: Vec<NativeSource>,
     loaded: bool,
 }
 
@@ -33,7 +33,7 @@ struct Entry {
     candidate: CertificateCandidate,
     assessment: Option<CertificateAssessment>,
     duplicate: bool,
-    module_label: Option<String>,
+    location: Option<ProviderLocation>,
 }
 
 impl Entry {
@@ -56,6 +56,18 @@ impl Entry {
             .capabilities()
             .first()
             .map(|capability| capability.algorithm)
+    }
+
+    fn source(&self, fallback: NativeSource) -> NativeSource {
+        self.location
+            .as_ref()
+            .map_or(fallback, |location| location.source)
+    }
+
+    fn location_label(&self) -> Option<&str> {
+        self.location
+            .as_ref()
+            .and_then(|location| location.label.as_deref())
     }
 
     fn label(&self, source: NativeSource, spanish: bool) -> String {
@@ -91,12 +103,12 @@ impl Entry {
             "{subject} · {status} · {}",
             hex(self.candidate.fingerprint())
         );
-        let identity_source = source.identity_source(&self.candidate);
+        let identity_source = self.source(source);
         if identity_source != source {
             label.push_str(" · ");
             label.push_str(source_label(identity_source, spanish));
         }
-        if let Some(module) = &self.module_label {
+        if let Some(module) = self.location_label() {
             label.push_str(" · ");
             label.push_str(module);
         }
@@ -189,6 +201,11 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
         #[cfg(target_os = "linux")]
         NativeSource::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
         NativeSource::Firefox => tr(spanish, "Perfil de Firefox", "Firefox profile"),
+        NativeSource::MozillaWithOs => tr(
+            spanish,
+            "Almacenes combinados de Mozilla",
+            "Combined Mozilla stores",
+        ),
         NativeSource::Pkcs11 => tr(spanish, "Token PKCS#11", "PKCS#11 token"),
     }
 }
@@ -206,6 +223,7 @@ pub(super) fn source_value(source: NativeSource) -> &'static str {
         #[cfg(target_os = "linux")]
         NativeSource::SharedNss => "shared-nss",
         NativeSource::Firefox => "firefox",
+        NativeSource::MozillaWithOs => "mozilla-with-os",
         NativeSource::Pkcs11 => "pkcs11",
     }
 }
@@ -229,8 +247,8 @@ pub(super) fn CertificatePicker(
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
-    let store_unavailable =
-        state.load_error.is_some() || (state.unavailable && state.entries.is_empty());
+    let store_unavailable = state.load_error.is_some()
+        || (!state.unavailable.is_empty() && state.entries.iter().all(|entry| !entry.selectable()));
     let no_certificates = state.loaded && state.entries.iter().all(|entry| !entry.selectable());
     let selected = state
         .selected
@@ -253,8 +271,11 @@ pub(super) fn CertificatePicker(
                 }
             }
             {firefox_setup}
-            if state.unavailable {
-                p { role: "alert", {tr(spanish, "Hay almacenes no disponibles. Comprueba la configuración y actualiza la lista.", "Some certificate stores are unavailable. Check configuration and refresh the list.")} }
+            if !state.unavailable.is_empty() {
+                p { role: "alert",
+                    {tr(spanish, "Almacenes no disponibles", "Unavailable certificate stores")} " · "
+                    {state.unavailable.iter().map(|source| source_label(*source, spanish)).collect::<Vec<_>>().join(", ")}
+                }
             }
             label { class: "block", {tr(spanish, "Certificado", "Certificate")}
                 select { id: "sign-native-certificate", class: FIELD, value: selected,
@@ -276,9 +297,9 @@ pub(super) fn CertificatePicker(
             if let Some(entry) = state.selected.and_then(|index| state.entries.get(index)) {
                 {
                     let token = Pkcs11Provider::selection_label(&entry.candidate);
-                    let location = [entry.module_label.as_deref(), token.as_deref()]
+                    let location = [entry.location_label(), token.as_deref()]
                         .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                    certificate_details(&entry.candidate, entry.assessment.as_ref(), source_label(source.identity_source(&entry.candidate), spanish), Some(&location), spanish)
+                    certificate_details(&entry.candidate, entry.assessment.as_ref(), source_label(entry.source(source), spanish), Some(&location), spanish)
                 }
                 if entry.candidate.authentication() == Authentication::ProviderManaged {
                     p { class: "text-sm", {tr(spanish,
@@ -367,7 +388,7 @@ pub(super) fn load(
             })
             .map(|result| {
                 (
-                    entries(result.certificates, &result.labels, SystemTime::now())
+                    entries(result.certificates, &result.locations, SystemTime::now())
                         .into_iter()
                         .filter(|entry| {
                             algorithm.is_none_or(|algorithm| {
@@ -397,9 +418,10 @@ pub(super) fn load(
         let mut outcome = None;
         match entries {
             Err(
-                error @ Error::Provider(ProviderError::Worker(
-                    firmica_providers::pkcs12::WorkerError::CleanupFailed,
-                )),
+                error @ Error::Provider(
+                    ProviderError::Cleanup
+                    | ProviderError::Worker(firmica_providers::pkcs12::WorkerError::CleanupFailed),
+                ),
             ) => {
                 status.set(Status::Failed(error));
                 outcome = Some(ReviewOutcome::Failed);
@@ -410,7 +432,7 @@ pub(super) fn load(
             }
             Ok((entries, unavailable)) => {
                 if entries.iter().all(|entry| !entry.selectable()) {
-                    outcome = Some(if unavailable {
+                    outcome = Some(if !unavailable.is_empty() {
                         ReviewOutcome::StoreUnavailable
                     } else {
                         ReviewOutcome::NoCertificates
@@ -441,7 +463,7 @@ pub(super) fn load(
 
 fn entries(
     candidates: Vec<CertificateCandidate>,
-    labels: &HashMap<firmica_providers::ProviderId, String>,
+    locations: &HashMap<firmica_providers::ProviderId, ProviderLocation>,
     now: SystemTime,
 ) -> Vec<Entry> {
     let mut key_counts = HashMap::new();
@@ -459,7 +481,7 @@ fn entries(
             let assessment =
                 assess_document_signing(&candidate.identity().certificate_der, now).ok();
             Entry {
-                module_label: labels.get(candidate.reference().provider()).cloned(),
+                location: locations.get(candidate.reference().provider()).cloned(),
                 candidate,
                 assessment,
                 duplicate,

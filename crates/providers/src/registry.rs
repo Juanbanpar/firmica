@@ -121,6 +121,11 @@ impl Registry {
         Ok(())
     }
 
+    /// Registered identifiers in registration order, without probing availability.
+    pub fn provider_ids(&self) -> impl Iterator<Item = &ProviderId> {
+        self.providers.iter().map(|provider| provider.id())
+    }
+
     /// Registered identifiers and availability, in registration order.
     pub fn providers(&self) -> impl Iterator<Item = (&ProviderId, bool)> {
         self.providers

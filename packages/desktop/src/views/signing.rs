@@ -519,7 +519,7 @@ pub fn LocalSigning(
                     })
                 })
                 .map(|(source, candidate)| {
-                    let credentials = if source == crate::signing::native::NativeSource::Pkcs11 {
+                    let credentials = if candidate.authentication() == Authentication::Pin {
                         let user = std::mem::take(&mut *password.write());
                         let context = context_pin.write().take();
                         *password_generation.write() += 1;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::signing::native::{discover, NativeSource};
+use crate::signing::native::{discover_if_active, NativeSource};
 use openssl::cms::{CMSOptions, CmsContentInfo};
 
 pub(super) fn exercise(
@@ -10,8 +10,9 @@ pub(super) fn exercise(
     remove: impl FnOnce(),
 ) {
     let pdf = include_bytes!("../../../../../crates/pades/tests/fixtures/document.pdf");
-    let candidate = discover(source)
-        .unwrap()
+    let discovery = discover_if_active(source, &|| false).unwrap();
+    let candidate = discovery
+        .certificates
         .into_iter()
         .find(|candidate| candidate.identity().certificate_der == der)
         .expect("synthetic certificate must be listed by its exact DER");
@@ -46,7 +47,7 @@ pub(super) fn exercise(
         .unwrap();
         assert_eq!(
             pending.native_source(),
-            Some(source.identity_source(&candidate))
+            Some(discovery.locations[candidate.reference().provider()].source)
         );
         assert_eq!(
             pending.review().certificate().fingerprint(),

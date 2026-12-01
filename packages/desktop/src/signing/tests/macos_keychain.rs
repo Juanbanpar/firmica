@@ -31,9 +31,12 @@ fn keychain_selection_reviews_and_saves_with_native_keys() {
         .then(|| SecKeychain::disable_user_interaction().unwrap());
     for (algorithm, profile) in [(RSA, "rsa"), (EC, "p256")] {
         let (mut fixture, der) = KeychainFixture::new(algorithm);
-        super::native_store::exercise(NativeSource::Keychain, algorithm, profile, &der, || {
-            fixture.remove();
-        });
+        let source = if algorithm == RSA {
+            NativeSource::MozillaWithOs
+        } else {
+            NativeSource::Keychain
+        };
+        super::native_store::exercise(source, algorithm, profile, &der, || fixture.remove());
     }
 }
 
