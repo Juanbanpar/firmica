@@ -296,8 +296,7 @@ pub(super) mod tests {
                 (
                     "pdf",
                     "document.pdf",
-                    include_bytes!("../../../../crates/pades/tests/fixtures/document.pdf")
-                        .as_slice(),
+                    include_bytes!("../../../../tests/fixtures/documents/document.pdf").as_slice(),
                     Format::Pades(PdfOptions::default()),
                 ),
                 (

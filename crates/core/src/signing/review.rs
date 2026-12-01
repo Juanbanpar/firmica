@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn formats_remain_bound_to_review_and_share_one_use_certificate_checks() {
         use firmica_signing::format::{PdfOptions, XmlMode};
-        let pdf = include_bytes!("../../../pades/tests/fixtures/document.pdf");
+        let pdf = include_bytes!("../../../../tests/fixtures/documents/document.pdf");
         for (format, document) in [
             (Format::Pades(PdfOptions::default()), pdf.as_slice()),
             (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),

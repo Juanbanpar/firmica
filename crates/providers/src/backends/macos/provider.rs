@@ -226,7 +226,7 @@ mod tests {
             assert!(verifier.verify(&signature.value).unwrap());
         }
 
-        let pdf = include_bytes!("../../../../pades/tests/fixtures/document.pdf");
+        let pdf = include_bytes!("../../../../../tests/fixtures/documents/document.pdf");
         for (format, document) in [
             (Format::Cades(ContentMode::Attached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), pdf.as_slice()),

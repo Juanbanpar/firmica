@@ -15,6 +15,3 @@ pub use envelope::{
     MAX_WEBSOCKET_REQUEST_BYTES,
 };
 pub use operation::{Operation, ProtocolVersion};
-
-#[cfg(test)]
-mod tests;
