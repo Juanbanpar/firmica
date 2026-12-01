@@ -6,7 +6,7 @@ mod desktop;
 #[cfg(feature = "mobile")]
 pub mod mobile;
 
-#[cfg(all(test, any(feature = "desktop", feature = "mobile")))]
+#[cfg(all(test, feature = "mobile"))]
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 

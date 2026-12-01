@@ -2431,7 +2431,6 @@ version = "0.1.0"
 dependencies = [
  "core-foundation",
  "firmica-certificates",
- "firmica-core",
  "firmica-key-worker",
  "firmica-signing",
  "openssl",

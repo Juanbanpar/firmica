@@ -13,7 +13,7 @@ const LOCK: &str = "pkcs11-modules.lock";
 const MAX_MODULES: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("the module configuration could not be accessed securely")]
     Storage(#[from] local_tls::Error),
     #[error("the module configuration is invalid")]
@@ -32,7 +32,7 @@ pub(crate) enum Error {
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Module {
+pub struct Module {
     pub name: String,
     pub path: PathBuf,
     pub enabled: bool,
@@ -40,11 +40,11 @@ pub(crate) struct Module {
 }
 
 impl Module {
-    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+    pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
 
-    pub(crate) fn authorized_path(&self) -> Result<&Path, Error> {
+    pub fn authorized_path(&self) -> Result<&Path, Error> {
         let resolved = canonical_module(&self.path)?;
         if resolved != self.path || fingerprint(&resolved)? != self.fingerprint {
             return Err(Error::Changed);
@@ -53,12 +53,12 @@ impl Module {
     }
 }
 
-pub(crate) fn list() -> Result<Vec<Module>, Error> {
+pub fn list() -> Result<Vec<Module>, Error> {
     decode(app_config::read(FILE)?)
 }
 
 /// Record authorization without opening or executing the selected library.
-pub(crate) fn add(name: String, path: PathBuf) -> Result<(), Error> {
+pub fn add(name: String, path: PathBuf) -> Result<(), Error> {
     let name = name.trim().to_owned();
     if !valid_name(&name) {
         return Err(Error::Invalid);
@@ -85,7 +85,7 @@ pub(crate) fn add(name: String, path: PathBuf) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn set_enabled(entry: &Module, enabled: bool) -> Result<(), Error> {
+pub fn set_enabled(entry: &Module, enabled: bool) -> Result<(), Error> {
     update(|modules| {
         let module = modules
             .iter_mut()
@@ -99,7 +99,7 @@ pub(crate) fn set_enabled(entry: &Module, enabled: bool) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn remove(entry: &Module) -> Result<(), Error> {
+pub fn remove(entry: &Module) -> Result<(), Error> {
     update(|modules| {
         let index = modules
             .iter()

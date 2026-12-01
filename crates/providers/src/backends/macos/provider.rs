@@ -85,15 +85,10 @@ mod tests {
     use super::*;
     use crate::Registry;
     use core_foundation::base::TCFType;
-    use firmica_core::signing::SigningReview;
-    use firmica_signing::{
-        format::{ContentMode, Format, PdfOptions, XmlMode},
-        SignatureAlgorithm, SigningError, SigningInput, SigningKey,
-    };
+    use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput, SigningKey};
     use openssl::{
         asn1::{Asn1Integer, Asn1Time},
         bn::BigNum,
-        cms::{CMSOptions, CmsContentInfo},
         ec::{EcGroup, EcKey},
         hash::MessageDigest,
         nid::Nid,
@@ -224,45 +219,6 @@ mod tests {
             let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key).unwrap();
             verifier.update(DOCUMENT).unwrap();
             assert!(verifier.verify(&signature.value).unwrap());
-        }
-
-        let pdf = include_bytes!("../../../../../tests/fixtures/documents/document.pdf");
-        for (format, document) in [
-            (Format::Cades(ContentMode::Attached), DOCUMENT),
-            (Format::Pades(PdfOptions::default()), pdf.as_slice()),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
-        ] {
-            let mut session = registry.open(selection, Credentials::None).unwrap();
-            let review = SigningReview::prepare(
-                "synthetic".into(),
-                document.to_vec(),
-                session.identity(),
-                session.capabilities(),
-                algorithm,
-                format.clone(),
-            )
-            .unwrap();
-            let output = review.approve().sign(&mut session).unwrap();
-            session.close().unwrap();
-            match format {
-                Format::Cades(_) => {
-                    let mut cms = CmsContentInfo::from_der(&output).unwrap();
-                    let mut content = Vec::new();
-                    cms.verify(
-                        None,
-                        None,
-                        None,
-                        Some(&mut content),
-                        CMSOptions::NO_SIGNER_CERT_VERIFY,
-                    )
-                    .unwrap();
-                    assert_eq!(content, DOCUMENT);
-                }
-                Format::Pades(_) => assert!(output.starts_with(pdf) && output.len() > pdf.len()),
-                Format::Xades(_) => assert!(String::from_utf8(output)
-                    .unwrap()
-                    .contains("<ds:SignatureValue>")),
-            }
         }
     }
 

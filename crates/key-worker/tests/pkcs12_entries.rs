@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-#[path = "support/pkcs12_entries.rs"]
+#[path = "../../../tests/support/pkcs12_entries.rs"]
 mod fixtures;
 
 use firmica_certificates::CertificateError;

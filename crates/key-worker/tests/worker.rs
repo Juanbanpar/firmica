@@ -336,22 +336,24 @@ mod native {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn worker_rejects_retired_pkcs12_import_opcode() {
-        let mut child = Command::new(executable())
-            .arg("--stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(include_bytes!("../../../fuzz/corpus/worker_ipc/import"))
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(output.stdout, b"\0\0\0\x07FRMKEY\x01");
+    fn worker_rejects_unrecognized_startup_commands() {
+        for opcode in [1, u8::MAX] {
+            let mut child = Command::new(executable())
+                .arg("--stdio")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&[0, 0, 0, 1, opcode])
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"\0\0\0\x07FRMKEY\x01");
+        }
     }
 
     #[cfg(target_os = "linux")]

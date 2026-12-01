@@ -10,10 +10,11 @@ license = "GPL-3.0-or-later"
 [[bin]]
 name = "firmica"
 path = "src/main.rs"
+required-features = ["desktop"]
 
 [dependencies]
-dioxus = { workspace = true, features = ["router"] }
-ui = { workspace = true }
+dioxus = { workspace = true, features = ["router"], optional = true }
+ui = { workspace = true, optional = true }
 
 firmica-core.workspace = true
 firmica-protocol.workspace = true
@@ -63,4 +64,4 @@ base64 = "0.22"
 
 [features]
 default = ["desktop"]
-desktop = ["dioxus/desktop"]
+desktop = ["dep:dioxus", "dioxus/desktop", "dep:ui"]

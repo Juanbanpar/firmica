@@ -6,6 +6,7 @@ use crate::{
     signing::{
         keystore::{FileType, KeyStoreSelection},
         native::NativeSource,
+        packaged_worker,
         pkcs8::Pkcs8Paths,
         read_document, Error, Prepared,
     },
@@ -87,6 +88,7 @@ impl Operations {
                     return Ok(None);
                 }
                 KeyStoreSelection::load(
+                    &packaged_worker()?,
                     &path,
                     secret,
                     file_type,
@@ -254,6 +256,7 @@ impl Operations {
                 };
                 match input {
                     CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8(
+                        &packaged_worker()?,
                         &document_path.ok_or(Error::ReadInput)?,
                         paths,
                         secret,
@@ -278,26 +281,31 @@ impl Operations {
                         }
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
-                        if let Some((document, algorithm, format)) = inline {
-                            Prepared::open_browser_native(
-                                document,
-                                source,
-                                &candidate,
-                                credentials,
-                                algorithm,
-                                format,
-                                &invalidated,
-                            )
-                        } else {
-                            Prepared::open_native_if_active(
-                                &document_path.ok_or(Error::ReadInput)?,
-                                source,
-                                &candidate,
-                                credentials,
-                                format,
-                                &invalidated,
-                            )
-                        }
+                        let (document, algorithm, format) =
+                            if let Some((document, algorithm, format)) = inline {
+                                (
+                                    (
+                                        "Browser document / Documento del navegador".into(),
+                                        document,
+                                    ),
+                                    Some(algorithm),
+                                    format,
+                                )
+                            } else {
+                                let document =
+                                    read_document(&document_path.ok_or(Error::ReadInput)?)?;
+                                (document, None, format)
+                            };
+                        let (source, registry) = source.resolve(&candidate, &invalidated)?;
+                        Prepared::open_native(
+                            document,
+                            source,
+                            &candidate,
+                            credentials,
+                            (algorithm, format),
+                            registry,
+                            &invalidated,
+                        )
                     }
                 }
             })

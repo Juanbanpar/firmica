@@ -5,15 +5,7 @@ use views::Home;
 
 mod invocation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod local_tls;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod module_config;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod nss_config;
-#[cfg(target_os = "macos")]
-mod private_fs;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod signing;
+use desktop::{local_tls, module_config, nss_config, signing};
 mod views;
 
 #[derive(Debug, Clone, Routable, PartialEq)]

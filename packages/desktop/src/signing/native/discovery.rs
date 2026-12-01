@@ -1,5 +1,6 @@
-use super::{packaged_worker, Error, NativeSource};
+use super::{Error, NativeSource};
 use crate::module_config;
+use crate::signing::packaged_worker;
 #[cfg(target_os = "macos")]
 use firmica_providers::macos::KeychainProvider;
 use firmica_providers::nss::NssProvider;
