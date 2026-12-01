@@ -260,6 +260,7 @@ pub(super) mod tests {
     use crate::ios::import_pkcs12;
     use firmica_core::signing::SigningReview;
     use firmica_signing::format::{ContentMode, Format, PdfOptions, XmlMode};
+    use firmica_signing::SigningKey;
     use secrecy::SecretString;
 
     pub(in crate::ios) fn sign_and_stage(output: &std::path::Path) {
@@ -276,7 +277,7 @@ pub(super) mod tests {
             ),
         ] {
             let mut key = import_pkcs12(pkcs12, &password).unwrap().remove(0);
-            let algorithm = firmica_signing::SigningKey::capabilities(&key)[0].algorithm;
+            let algorithm = key.capabilities()[0].algorithm;
             let folder = output.join(label);
             std::fs::create_dir_all(&folder).unwrap();
             for (case, name, input, format) in [
@@ -307,9 +308,15 @@ pub(super) mod tests {
                 ),
             ] {
                 let extension = format.extension();
-                let review =
-                    SigningReview::prepare(name.into(), input.to_vec(), &key, algorithm, format)
-                        .unwrap();
+                let review = SigningReview::prepare(
+                    name.into(),
+                    input.to_vec(),
+                    key.identity(),
+                    key.capabilities(),
+                    algorithm,
+                    format,
+                )
+                .unwrap();
                 let signed = review.approve().sign(&mut key).unwrap();
                 let staged =
                     StagedExport::write(export_filename(extension).unwrap(), &signed).unwrap();

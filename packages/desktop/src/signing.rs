@@ -118,7 +118,14 @@ impl Prepared {
         algorithm: SignatureAlgorithm,
         format: impl Into<Format>,
     ) -> Result<Self, Error> {
-        match SigningReview::prepare(name, document, &session, algorithm, format) {
+        match SigningReview::prepare(
+            name,
+            document,
+            session.identity(),
+            session.capabilities(),
+            algorithm,
+            format,
+        ) {
             Ok(review) => Ok(Self {
                 session: Some(session),
                 review: Some(review),

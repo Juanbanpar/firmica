@@ -1,5 +1,4 @@
-use firmica_signing::{CertificateIdentity, SigningCapability};
-use sha2::{Digest, Sha256};
+use firmica_signing::{certificate_fingerprint, CertificateIdentity, SigningCapability};
 
 /// Stable application-assigned name for a configured provider source.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -92,7 +91,7 @@ impl CertificateCandidate {
         authentication: Authentication,
         availability: Availability,
     ) -> Self {
-        let fingerprint = Sha256::digest(&identity.certificate_der).into();
+        let fingerprint = certificate_fingerprint(&identity.certificate_der);
         Self {
             reference,
             identity,

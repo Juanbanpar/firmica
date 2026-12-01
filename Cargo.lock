@@ -2449,6 +2449,7 @@ dependencies = [
 name = "firmica-signing"
 version = "0.1.0"
 dependencies = [
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -2476,8 +2477,8 @@ name = "firmica-validation"
 version = "0.1.0"
 dependencies = [
  "der 0.7.10",
+ "firmica-signing",
  "openssl",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",
 ]
@@ -4110,7 +4111,6 @@ dependencies = [
  "secrecy",
  "security-framework",
  "security-framework-sys",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "ui",

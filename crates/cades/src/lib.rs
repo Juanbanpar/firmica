@@ -47,7 +47,7 @@ use der::{
     Any, Decode, Encode, Sequence,
 };
 use firmica_signing::{
-    InputKind, SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
+    certificate_fingerprint, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
@@ -172,21 +172,10 @@ fn encode(
     signing_time: Option<SystemTime>,
 ) -> Result<Vec<u8>, CadesError> {
     let identity = key.identity();
-    if identity.additional_certificates.len() >= MAX_CERTIFICATES
-        || std::iter::once(&identity.certificate_der)
-            .chain(&identity.additional_certificates)
-            .any(|der| der.len() > MAX_CERTIFICATE_BYTES)
-    {
+    if !identity.within_limits() {
         return Err(CadesError::InputTooLarge);
     }
-    let input_kind = [InputKind::Message, InputKind::Sha256Digest]
-        .into_iter()
-        .find(|input| {
-            key.capabilities().contains(&SigningCapability {
-                algorithm,
-                input: *input,
-            })
-        })
+    let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
         .ok_or(SigningError::UnsupportedOperation)?;
     let leaf = decode_certificate(&identity.certificate_der)?;
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
@@ -217,7 +206,9 @@ fn encode(
         .transpose()?;
     let binding = SigningCertificateV2 {
         certs: vec![EssCertIdV2 {
-            cert_hash: OctetString::new(Sha256::digest(&identity.certificate_der).to_vec())?,
+            cert_hash: OctetString::new(
+                certificate_fingerprint(&identity.certificate_der).to_vec(),
+            )?,
         }],
     };
     let mut attributes = vec![
@@ -233,17 +224,12 @@ fn encode(
     }
     let attrs = SignedAttributes::try_from(attributes)?;
     let signed_bytes = attrs.to_der()?;
-    let digest = Sha256::digest(&signed_bytes).into();
-    let input = match input_kind {
-        InputKind::Message => SigningInput::Message(&signed_bytes),
-        InputKind::Sha256Digest => SigningInput::Sha256Digest(&digest),
-    };
     // Prepare the potentially large content encoding before touching the private key.
     let econtent = match mode {
         ContentMode::Attached => Some(Any::encode_from(&OctetString::new(content)?)?),
         ContentMode::Detached => None,
     };
-    let signature = key.sign(algorithm, input)?;
+    let signature = input_kind.sign_message(key, algorithm, &signed_bytes)?;
     if signature.algorithm != algorithm
         || signature.value.is_empty()
         || signature.value.len() > MAX_SIGNATURE_BYTES

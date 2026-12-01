@@ -12,14 +12,13 @@ mod software;
 
 pub use software::SoftwareKey;
 
-use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput};
+use firmica_signing::{SignatureAlgorithm, SigningError};
 use openssl::{
     md::Md,
     nid::Nid,
     pkey::{Id, PKeyRef, Public},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
-    sha::sha256,
     x509::X509,
 };
 
@@ -67,13 +66,6 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
             Ok(SignatureAlgorithm::EcdsaP256Sha256)
         }
         _ => Err(CertificateError::UnsupportedKey),
-    }
-}
-
-fn digest(input: SigningInput<'_>) -> [u8; 32] {
-    match input {
-        SigningInput::Message(message) => sha256(message),
-        SigningInput::Sha256Digest(digest) => *digest,
     }
 }
 

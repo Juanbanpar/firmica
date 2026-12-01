@@ -25,7 +25,6 @@ use security_framework::{
     key::{Algorithm, SecKey},
     os::macos::keychain::SecKeychain,
 };
-use sha2::{Digest, Sha256};
 
 /// Keychain identities from the current macOS Keychain search list.
 pub struct KeychainProvider {
@@ -218,10 +217,7 @@ impl ProviderKey for KeychainKey {
         if cancelled() {
             return Err(SigningError::BackendFailure);
         }
-        let digest = match input {
-            SigningInput::Message(bytes) => Sha256::digest(bytes).into(),
-            SigningInput::Sha256Digest(digest) => *digest,
-        };
+        let digest = input.sha256_digest();
         let identity = self.resolve().map_err(|_| SigningError::BackendFailure)?;
         if cancelled() {
             return Err(SigningError::BackendFailure);

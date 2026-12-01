@@ -3,10 +3,10 @@
 use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
-    SigningInput, SigningKey,
+    certificate_fingerprint, CertificateIdentity, InputKind, Signature, SignatureAlgorithm,
+    SigningCapability, SigningError, SigningInput, SigningKey,
 };
-use openssl::{bn::BigNum, ecdsa::EcdsaSig, sha::sha256};
+use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use pkcs11_client::{
     Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism,
@@ -221,7 +221,7 @@ impl Database<'_> {
                 if let Some((algorithm, _)) = profile(&parsed) {
                     let mut locator = [0; 48];
                     locator[..16].copy_from_slice(&self.profile.id());
-                    locator[16..].copy_from_slice(&sha256(der));
+                    locator[16..].copy_from_slice(&certificate_fingerprint(der));
                     certificates.push(NssCertificate {
                         locator,
                         der: der.to_vec(),
@@ -246,7 +246,7 @@ impl Database<'_> {
         }
         let list = self.certificates()?;
         let key = list.visit(|cert, der| {
-            if locator[16..] != sha256(der) {
+            if locator[16..] != certificate_fingerprint(der) {
                 return Ok(None);
             }
             if unsafe { (self.api.need_login)(self.slot.as_ptr()) != 0 } {
@@ -358,10 +358,7 @@ impl SigningKey for NssKey<'_> {
             .check()
             .map_err(|_| SigningError::BackendFailure)?;
         self.used = true;
-        let digest = match input {
-            SigningInput::Message(bytes) => sha256(bytes),
-            SigningInput::Sha256Digest(bytes) => *bytes,
-        };
+        let digest = input.sha256_digest();
         let mut signing_input = [0; 51];
         let signing_input = if self.native_mechanism == CKM_RSA_PKCS {
             // CKM_RSA_PKCS adds the PKCS#1 v1.5 padding to this SHA-256 DigestInfo.

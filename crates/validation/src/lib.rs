@@ -30,7 +30,7 @@ use der::{
     asn1::{ObjectIdentifier, UintRef},
     Decode, Encode,
 };
-use sha2::{Digest, Sha256};
+use firmica_signing::{certificate_fingerprint, limits::MAX_CERTIFICATE_BYTES};
 use std::{collections::BTreeSet, time::SystemTime};
 use x509_cert::{
     ext::pkix::{
@@ -38,9 +38,6 @@ use x509_cert::{
     },
     Certificate,
 };
-
-/// Maximum encoded leaf size accepted before ASN.1 parsing (64 KiB).
-pub const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
 
 const DOCUMENT_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.36");
 const MICROSOFT_DOCUMENT_SIGNING: ObjectIdentifier =
@@ -212,7 +209,7 @@ pub fn assess_document_signing(
         subject: tbs.subject.to_string(),
         issuer: tbs.issuer.to_string(),
         serial: serial.as_bytes().to_vec(),
-        fingerprint: Sha256::digest(encoded).into(),
+        fingerprint: certificate_fingerprint(encoded),
         not_before,
         not_after,
         assessed_at: now,

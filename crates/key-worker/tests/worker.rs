@@ -191,7 +191,8 @@ mod native {
                 let review = SigningReview::prepare(
                     "synthetic.bin".into(),
                     MESSAGE.to_vec(),
-                    &worker,
+                    worker.identity(),
+                    worker.capabilities(),
                     algorithm,
                     mode,
                 )

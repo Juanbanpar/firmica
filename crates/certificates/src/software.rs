@@ -1,4 +1,4 @@
-use crate::{digest, signature_algorithm, verify_sha256_signature, CertificateError};
+use crate::{signature_algorithm, verify_sha256_signature, CertificateError};
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -89,7 +89,7 @@ impl SigningKey for SoftwareKey {
         }) {
             return Err(SigningError::UnsupportedOperation);
         }
-        let digest = digest(input);
+        let digest = input.sha256_digest();
         let produce = || {
             let mut context = PkeyCtx::new(&self.key)?;
             context.sign_init()?;

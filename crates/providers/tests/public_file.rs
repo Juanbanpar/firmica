@@ -3,7 +3,7 @@ use firmica_providers::{
     Selection,
 };
 
-const DER: &[u8] = include_bytes!("../../core/src/signing/fixtures/document-signer.der");
+const DER: &[u8] = include_bytes!("../../../tests/fixtures/certificates/document-signer.der");
 
 #[test]
 fn a_valid_public_certificate_never_opens_a_signing_session() {

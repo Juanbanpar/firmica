@@ -498,7 +498,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     const CERTIFICATE: &[u8] =
-        include_bytes!("../../../../../crates/core/src/signing/fixtures/document-signer.der");
+        include_bytes!("../../../../../tests/fixtures/certificates/document-signer.der");
     const ALGORITHM: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
 
     fn candidate(key: u8, signable: bool) -> CertificateCandidate {

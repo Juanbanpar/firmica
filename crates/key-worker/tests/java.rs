@@ -97,7 +97,7 @@ fn jdk_stores_discover_and_unlock_only_the_selected_signing_key() {
         let pem = temp.path().join("public.cert");
         fs::write(
             &pem,
-            include_bytes!("../../core/src/signing/fixtures/document-signer.der"),
+            include_bytes!("../../../tests/fixtures/certificates/document-signer.der"),
         )
         .unwrap();
         keytool(

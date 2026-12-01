@@ -11,7 +11,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
 use firmica_signing::{SignatureAlgorithm, SigningKey};
 use lopdf::{
     dictionary, Dictionary, Document, IncrementalDocument, LoadOptions, Object, Stream,
@@ -226,11 +225,7 @@ pub fn sign(
 ) -> Result<Vec<u8>, PadesError> {
     let doc = parse(pdf, options)?;
     let identity = key.identity();
-    if identity.additional_certificates.len() >= MAX_CERTIFICATES
-        || std::iter::once(&identity.certificate_der)
-            .chain(&identity.additional_certificates)
-            .any(|cert| cert.len() > MAX_CERTIFICATE_BYTES)
-    {
+    if !identity.within_limits() {
         return Err(PadesError::InputTooLarge);
     }
     // Leave room for ASN.1, signed attributes and the provider's 64-KiB signature cap.

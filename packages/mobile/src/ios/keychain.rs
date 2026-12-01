@@ -1,12 +1,14 @@
 use std::{ptr, sync::Mutex};
 
+#[cfg(any(feature = "mobile", test))]
+use super::SigningKey;
 use super::{
     certificate_key, signing_algorithm, CertificateIdentity, ImportedSigningIdentity, InputKind,
-    SecCertificate, Signature, SignatureAlgorithm, SigningCapability, SigningError, SigningInput,
-    SigningKey, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_IDENTITIES,
+    SecCertificate, SignatureAlgorithm, SigningCapability, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES,
+    MAX_IDENTITIES,
 };
 #[cfg(feature = "mobile")]
-use super::{sign_and_verify, SecKey, MAX_CONTENT_BYTES};
+use super::{sign_and_verify, SecKey, Signature, SigningError, SigningInput, MAX_CONTENT_BYTES};
 use core_foundation::{
     array::CFArray,
     base::{CFType, TCFType},
@@ -15,6 +17,7 @@ use core_foundation::{
     dictionary::{CFDictionary, CFDictionaryCreateMutableCopy, CFMutableDictionary},
     string::{CFString, CFStringRef},
 };
+use firmica_signing::certificate_fingerprint;
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework_sys::{
     access_control::{kSecAccessControlUserPresence, kSecAttrAccessibleWhenUnlockedThisDeviceOnly},
@@ -24,7 +27,6 @@ use security_framework_sys::{
     item::*,
     keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete},
 };
-use sha2::{Digest, Sha256};
 
 const SERVICE: &str = "org.firmica.client.signing-certificates.v1";
 static MUTATIONS: Mutex<()> = Mutex::new(());
@@ -94,7 +96,7 @@ impl Keychain {
     ) -> Result<StoredSigningIdentity, KeychainError> {
         let _guard = MUTATIONS.lock().map_err(|_| KeychainError::Unavailable)?;
         let certificate = imported.certificate;
-        let fingerprint: [u8; 32] = Sha256::digest(&certificate.certificate_der).into();
+        let fingerprint = certificate_fingerprint(&certificate.certificate_der);
         let stored = Self::identities()?;
         let count = stored.len();
         let existing = stored
@@ -175,6 +177,16 @@ pub struct StoredSigningIdentity {
 }
 
 impl StoredSigningIdentity {
+    /// The public certificate identity selected for review.
+    pub fn identity(&self) -> &CertificateIdentity {
+        &self.certificate
+    }
+
+    /// The operation available after native authorization.
+    pub fn capabilities(&self) -> &[SigningCapability] {
+        &self.capability
+    }
+
     /// SHA-256 fingerprint of the DER leaf certificate.
     pub fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
@@ -195,25 +207,6 @@ impl StoredSigningIdentity {
             identity: self,
             authorization,
         }
-    }
-}
-
-impl SigningKey for StoredSigningIdentity {
-    fn identity(&self) -> &CertificateIdentity {
-        &self.certificate
-    }
-
-    fn capabilities(&self) -> &[SigningCapability] {
-        &self.capability
-    }
-
-    fn sign(
-        &mut self,
-        _algorithm: SignatureAlgorithm,
-        _input: SigningInput<'_>,
-    ) -> Result<Signature, SigningError> {
-        // Only this public view of the identity participates in review preparation.
-        Err(SigningError::UnsupportedOperation)
     }
 }
 
@@ -388,7 +381,7 @@ fn decode(mut data: &[u8]) -> Result<StoredSigningIdentity, KeychainError> {
     let algorithm =
         signing_algorithm(&public, &certificate_der).ok_or(KeychainError::InvalidIdentity)?;
     Ok(StoredSigningIdentity {
-        fingerprint: Sha256::digest(&certificate_der).into(),
+        fingerprint: certificate_fingerprint(&certificate_der),
         certificate: CertificateIdentity {
             certificate_der,
             additional_certificates: chain.collect(),

@@ -18,6 +18,7 @@ use openssl::{
 };
 use security_framework::{import_export::Pkcs12ImportOptions, os::macos::keychain::CreateOptions};
 use security_framework_sys::base::SecKeychainRef;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
 
 extern "C" {
@@ -146,7 +147,8 @@ fn exercise(
         let review = SigningReview::prepare(
             "synthetic".into(),
             document.to_vec(),
-            &session,
+            session.identity(),
+            session.capabilities(),
             algorithm,
             format.clone(),
         )

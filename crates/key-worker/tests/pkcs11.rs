@@ -71,7 +71,7 @@ fn discovery_returns_visible_certificates_from_a_disposable_token_store(
     }
 
     let certificate = CertificateDocument::from_der(
-        include_bytes!("../../core/src/signing/fixtures/document-signer.der").to_vec(),
+        include_bytes!("../../../tests/fixtures/certificates/document-signer.der").to_vec(),
     )?;
     let provider = Provider::load(module)?;
     assert!(provider.info().manufacturer_id().contains("SoftHSM"));

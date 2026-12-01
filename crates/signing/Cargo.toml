@@ -5,4 +5,5 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+sha2 = "0.10"
 thiserror.workspace = true

@@ -15,10 +15,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::{canonicalize, canonicalize_doc, C14nMode};
 use bergshamra_xml::{NodeSet, XmlDocument};
 use der::{asn1::UintRef, Decode, Encode, Sequence};
-use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
-use firmica_signing::{
-    InputKind, SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
-};
+use firmica_signing::{SignatureAlgorithm, SigningCapability, SigningError, SigningKey};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, time::SystemTime};
 
@@ -209,11 +206,7 @@ pub fn sign(
 ) -> Result<Vec<u8>, XadesError> {
     preflight(content, mode)?;
     let identity = key.identity();
-    if identity.additional_certificates.len() >= MAX_CERTIFICATES
-        || std::iter::once(&identity.certificate_der)
-            .chain(&identity.additional_certificates)
-            .any(|c| c.len() > MAX_CERTIFICATE_BYTES)
-    {
+    if !identity.within_limits() {
         return Err(XadesError::InputTooLarge);
     }
     let mut certificates = String::new();
@@ -283,21 +276,9 @@ pub fn sign(
         return Err(XadesError::InputTooLarge);
     }
     let signed_info = subtree(&template, DS, "SignedInfo")?;
-    let hash: [u8; 32] = Sha256::digest(&signed_info).into();
-    let input = if key.capabilities().contains(&SigningCapability {
-        algorithm,
-        input: InputKind::Message,
-    }) {
-        SigningInput::Message(&signed_info)
-    } else if key.capabilities().contains(&SigningCapability {
-        algorithm,
-        input: InputKind::Sha256Digest,
-    }) {
-        SigningInput::Sha256Digest(&hash)
-    } else {
-        return Err(SigningError::UnsupportedOperation.into());
-    };
-    let signature = key.sign(algorithm, input)?;
+    let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
+        .ok_or(SigningError::UnsupportedOperation)?;
+    let signature = input_kind.sign_message(key, algorithm, &signed_info)?;
     if signature.algorithm != algorithm
         || signature.value.is_empty()
         || signature.value.len() > 64 * 1024

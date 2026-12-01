@@ -2,14 +2,13 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
-use firmica_signing::{limits::MAX_CONTENT_BYTES, SigningKey};
+use firmica_signing::{certificate_fingerprint, limits::MAX_CONTENT_BYTES, SigningKey};
 use mobile::ios::{
     documents::{self, DeviceAuthorization, Document, PickerError},
     import_pkcs12, ImportedSigningIdentity, Keychain, StoredSigningIdentity, MAX_PKCS12_BYTES,
 };
 use secrecy::SecretString;
 use security_framework::certificate::SecCertificate;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::signing_review::{hex, signing_format, tr, ReviewDetails, ReviewSummary, BUTTON};
@@ -98,7 +97,10 @@ pub(crate) fn SignDocument() -> Element {
         let task = spawn(async move {
             match tokio::task::spawn_blocking(move || {
                 let keys = import_pkcs12(&input.bytes, &password)?;
-                let labels = keys.iter().map(|key| identity_label(key)).collect();
+                let labels = keys
+                    .iter()
+                    .map(|key| identity_label(&key.identity().certificate_der))
+                    .collect();
                 Ok::<_, mobile::ios::ImportError>((keys, labels))
             })
             .await
@@ -124,7 +126,8 @@ pub(crate) fn SignDocument() -> Element {
         candidates.write().clear();
         let task = spawn(async move {
             match tokio::task::spawn_blocking(move || {
-                Keychain::store(identity).map(|item| (identity_label(&item), item))
+                Keychain::store(identity)
+                    .map(|item| (identity_label(&item.identity().certificate_der), item))
             })
             .await
             {
@@ -188,7 +191,8 @@ pub(crate) fn SignDocument() -> Element {
                 SigningReview::prepare(
                     input.name,
                     std::mem::take(&mut *input.bytes),
-                    &identity,
+                    identity.identity(),
+                    identity.capabilities(),
                     identity.algorithm(),
                     format,
                 )
@@ -400,19 +404,18 @@ impl Operation {
     }
 }
 
-fn identity_label(key: &dyn SigningKey) -> String {
-    let der = &key.identity().certificate_der;
+fn identity_label(der: &[u8]) -> String {
     let subject = SecCertificate::from_der(der)
         .map(|cert| cert.subject_summary())
         .unwrap_or_default();
-    format!("{subject} · {}", hex(&Sha256::digest(der)))
+    format!("{subject} · {}", hex(&certificate_fingerprint(der)))
 }
 
 pub(super) fn load_identities() -> Result<Identities, mobile::ios::KeychainError> {
     Keychain::identities().map(|items| {
         items
             .into_iter()
-            .map(|item| (identity_label(&item), item))
+            .map(|item| (identity_label(&item.identity().certificate_der), item))
             .collect()
     })
 }

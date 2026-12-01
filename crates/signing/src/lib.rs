@@ -11,6 +11,8 @@
 pub mod format;
 pub mod limits;
 
+use sha2::{Digest, Sha256};
+
 /// Precisely specified initial algorithms; no implicit hash or RSA padding selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureAlgorithm {
@@ -48,6 +50,28 @@ pub enum InputKind {
     Sha256Digest,
 }
 
+impl InputKind {
+    /// Sign a message using the chosen input kind. Digest mode hashes the
+    /// message here. Message mode leaves hashing to the provider.
+    ///
+    /// # Errors
+    /// Propagates the provider's error, including an unsupported operation.
+    pub fn sign_message(
+        self,
+        key: &mut dyn SigningKey,
+        algorithm: SignatureAlgorithm,
+        message: &[u8],
+    ) -> Result<Signature, SigningError> {
+        match self {
+            Self::Message => key.sign(algorithm, SigningInput::Message(message)),
+            Self::Sha256Digest => {
+                let digest = SigningInput::Message(message).sha256_digest();
+                key.sign(algorithm, SigningInput::Sha256Digest(&digest))
+            }
+        }
+    }
+}
+
 /// Borrowed signing input. Deliberately has no `Debug` implementation.
 #[derive(Clone, Copy)]
 pub enum SigningInput<'a> {
@@ -65,6 +89,14 @@ impl SigningInput<'_> {
             Self::Sha256Digest(_) => InputKind::Sha256Digest,
         }
     }
+
+    /// Hash a message with SHA-256 or return the supplied digest as-is.
+    pub fn sha256_digest(self) -> [u8; 32] {
+        match self {
+            Self::Message(message) => Sha256::digest(message).into(),
+            Self::Sha256Digest(digest) => *digest,
+        }
+    }
 }
 
 /// One operation advertised by a key. Token policy can still deny it at execution time.
@@ -74,6 +106,18 @@ pub struct SigningCapability {
     pub algorithm: SignatureAlgorithm,
     /// Message or precomputed digest operation.
     pub input: InputKind,
+}
+
+impl SigningCapability {
+    /// Select an advertised input for a message, preferring provider-side hashing.
+    pub fn preferred_input(
+        capabilities: &[Self],
+        algorithm: SignatureAlgorithm,
+    ) -> Option<InputKind> {
+        [InputKind::Message, InputKind::Sha256Digest]
+            .into_iter()
+            .find(|&input| capabilities.contains(&Self { algorithm, input }))
+    }
 }
 
 /// Leaf certificate and additional certificates supplied by a provider.
@@ -86,6 +130,22 @@ pub struct CertificateIdentity {
     pub certificate_der: Vec<u8>,
     /// Other DER-encoded X.509 certificates, without trust or ordering guarantees.
     pub additional_certificates: Vec<Vec<u8>>,
+}
+
+impl CertificateIdentity {
+    /// Check the shared certificate count and size limits. Each supplied
+    /// certificate still needs validation at its point of use.
+    pub fn within_limits(&self) -> bool {
+        self.additional_certificates.len() < limits::MAX_CERTIFICATES
+            && std::iter::once(&self.certificate_der)
+                .chain(&self.additional_certificates)
+                .all(|der| der.len() <= limits::MAX_CERTIFICATE_BYTES)
+    }
+}
+
+/// Compute the SHA-256 fingerprint of the supplied DER certificate bytes.
+pub fn certificate_fingerprint(der: &[u8]) -> [u8; 32] {
+    Sha256::digest(der).into()
 }
 
 /// Signature bytes with their algorithm and therefore their required encoding.

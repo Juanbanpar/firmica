@@ -14,6 +14,8 @@ use firmica_protocol::{
     mobile::{Delivery, SigningPayload},
     signing::{CertificateStore, SignRequest},
 };
+#[cfg(target_os = "android")]
+use firmica_signing::SigningKey;
 use firmica_transport::mobile::{Error as TransportError, MobileSession, SESSION_LIFETIME};
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -164,34 +166,36 @@ pub(super) fn BrowserSigning() -> Element {
         operation.set(Some(task));
     };
 
-    let prepare =
-        move |identity, active: Arc<MobileSession>, indirect: Option<Arc<SignRequest>>| {
-            let active_session = Arc::clone(&active);
-            async move {
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let request = signing_request(&active, indirect.as_deref()).ok_or(())?;
-                    SigningReview::prepare(
-                        "AutoScript".into(),
-                        request.document().to_vec(),
-                        &identity,
-                        request.algorithm(),
-                        request.format().clone(),
-                    )
-                    .map(|prepared| (prepared, identity))
-                    .map_err(|_| ())
-                })
-                .await;
-                if active_session.check_active().is_err() {
-                    finish(Status::Expired);
-                } else if let Ok(Ok(prepared)) = prepared {
-                    consent.set(false);
-                    review.set(Some(prepared));
-                    status.set(Status::Idle);
-                } else {
-                    status.set(Status::ReviewFailed);
-                }
+    let prepare = move |identity: native::Identity,
+                        active: Arc<MobileSession>,
+                        indirect: Option<Arc<SignRequest>>| {
+        let active_session = Arc::clone(&active);
+        async move {
+            let prepared = tokio::task::spawn_blocking(move || {
+                let request = signing_request(&active, indirect.as_deref()).ok_or(())?;
+                SigningReview::prepare(
+                    "AutoScript".into(),
+                    request.document().to_vec(),
+                    identity.identity(),
+                    identity.capabilities(),
+                    request.algorithm(),
+                    request.format().clone(),
+                )
+                .map(|prepared| (prepared, identity))
+                .map_err(|_| ())
+            })
+            .await;
+            if active_session.check_active().is_err() {
+                finish(Status::Expired);
+            } else if let Ok(Ok(prepared)) = prepared {
+                consent.set(false);
+                review.set(Some(prepared));
+                status.set(Status::Idle);
+            } else {
+                status.set(Status::ReviewFailed);
             }
-        };
+        }
+    };
 
     #[cfg(target_os = "android")]
     let mut select = move |managed: bool| {

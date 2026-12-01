@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 der = { version = "0.7", features = ["std"] }
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
-sha2 = "0.10"
+firmica-signing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

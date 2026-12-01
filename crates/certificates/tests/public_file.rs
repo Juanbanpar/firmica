@@ -4,7 +4,7 @@ use firmica_certificates::public_file::inspect_public_certificates;
 use openssl::x509::X509;
 use std::{fs, process::Command};
 
-const DER: &[u8] = include_bytes!("../../core/src/signing/fixtures/document-signer.der");
+const DER: &[u8] = include_bytes!("../../../tests/fixtures/certificates/document-signer.der");
 
 #[test]
 fn openssl_pkcs7_collection_yields_public_certificates_in_pem_and_der() {

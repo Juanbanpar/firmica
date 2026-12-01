@@ -18,11 +18,10 @@ use crate::{
 };
 use firmica_certificates::{signature_algorithm, verify_sha256_signature};
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
-    SigningInput, SigningKey,
+    certificate_fingerprint, CertificateIdentity, InputKind, Signature, SignatureAlgorithm,
+    SigningCapability, SigningError, SigningInput, SigningKey,
 };
 use openssl::x509::X509;
-use sha2::{Digest, Sha256};
 use store::{Context, KeyInfo, Source};
 use windows_sys::Win32::Security::Cryptography::{
     CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
@@ -215,7 +214,7 @@ impl Profile {
 }
 
 fn reference(id: &ProviderId, der: &[u8], key: Option<&KeyInfo>) -> IdentityReference {
-    let mut reference = Sha256::digest(der).to_vec();
+    let mut reference = certificate_fingerprint(der).to_vec();
     if let Some(key) = key {
         reference.extend_from_slice(&key.fingerprint);
     }
@@ -305,10 +304,7 @@ impl ProviderKey for WindowsKey {
         if self.cleanup_failed || cancelled() {
             return Err(SigningError::BackendFailure);
         }
-        let digest = match input {
-            SigningInput::Message(bytes) => Sha256::digest(bytes).into(),
-            SigningInput::Sha256Digest(digest) => *digest,
-        };
+        let digest = input.sha256_digest();
         let signature = with_selected(&self.source, &self.selection, |context, info| {
             key::sign(
                 context,

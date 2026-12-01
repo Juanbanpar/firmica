@@ -4,7 +4,7 @@ use super::signing_review::{
 use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
-use firmica_signing::format::Format;
+use firmica_signing::{format::Format, SigningKey};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -100,7 +100,8 @@ pub(crate) fn SignDocument() -> Element {
                 SigningReview::prepare(
                     input.name,
                     input.bytes,
-                    &selected,
+                    selected.identity(),
+                    selected.capabilities(),
                     selected.algorithm(),
                     mode,
                 )

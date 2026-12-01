@@ -9,6 +9,7 @@ use openssl::{
     sign::Verifier,
     x509::X509Name,
 };
+use sha2::{Digest, Sha256};
 use std::ptr;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Security::Cryptography::*;
@@ -137,7 +138,8 @@ fn exercise(key: &TestKey, algorithm: SignatureAlgorithm) {
         let review = SigningReview::prepare(
             "synthetic".into(),
             document.to_vec(),
-            &session,
+            session.identity(),
+            session.capabilities(),
             algorithm,
             format.clone(),
         )
