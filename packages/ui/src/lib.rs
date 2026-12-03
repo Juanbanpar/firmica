@@ -2,9 +2,11 @@
 use dioxus::prelude::*;
 use firmica_core::{Inbox, Review, ReviewOutcome, ReviewState};
 
+mod components;
 mod diagnostics;
 mod presentation;
 
+pub use components::{Button, ButtonVariant, Card, Input, Stylesheet};
 pub use diagnostics::{Capabilities, Diagnostics};
 pub use presentation::{algorithm_name, hex_lower, hex_upper, tr};
 
@@ -89,51 +91,50 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
         }
     };
     rsx! {
-        main { class: "mx-auto max-w-3xl p-6 sm:p-12", lang: if es { "es" } else { "en" },
-            header { class: "mb-10 flex items-center justify-between gap-4",
-                h1 { class: "text-3xl font-semibold tracking-tight", "Firmica" }
-                button {
-                    class: "rounded border px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-4",
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { "Firmica" }
+                Button { variant: ButtonVariant::Ghost,
                     onclick: move |_| spanish.toggle(),
                     if es { "English" } else { "Español" }
                 }
             }
-            p { class: "mb-6 text-sm text-slate-600 dark:text-slate-300",
+            p { class: "supporting-text",
                 if es { "Las solicitudes externas solo permiten revisión y cancelación" }
                 else { "External requests support review and cancellation only" }
             }
-            section { class: "rounded-xl border border-slate-300 p-6 dark:border-slate-700", aria_label: if es { "Solicitud externa" } else { "External request" },
-                h2 { class: "mb-4 text-xl font-semibold",
+            Card { aria_label: if es { "Solicitud externa" } else { "External request" },
+                h2 {
                     if es { "Solicitud externa" } else { "External request" }
                 }
                 if let Some(request) = request {
-                    p { class: "mb-4", role: "alert",
+                    p { role: "alert",
                         if origin.is_none() {
                             if es { "El origen de esta solicitud no está autenticado. No se ha autorizado ninguna firma." }
                             else { "The request origin is unauthenticated. No signature has been authorized." }
                         } else if es { "Esta operación solo admite revisión y cancelación." }
                         else { "This operation supports review and cancellation only." }
                     }
-                    dl { class: "mb-6 grid grid-cols-2 gap-3",
+                    dl { class: "details",
                         dt { if es { "Operación" } else { "Operation" } }
-                        dd { id: "request-operation", class: "font-mono", "{request.operation.as_str()}" }
+                        dd { id: "request-operation", class: "technical-value", "{request.operation.as_str()}" }
                         dt { if es { "Versión del protocolo" } else { "Protocol version" } }
                         dd { id: "request-version", "{request.version}" }
                         if let Some(origin) = origin {
                             dt { if es { "Origen autorizado" } else { "Authorized origin" } }
-                            dd { id: "request-origin", class: "break-all", "{origin}" }
+                            dd { id: "request-origin", class: "wrap-value", "{origin}" }
                         }
                     }
-                    p { class: "mb-6 text-sm",
+                    p { class: "supporting-text",
                         if es { "Solo se ha analizado la estructura de la invocación. No se han leído documentos ni accedido a certificados." }
                         else { "Only the invocation envelope has been parsed. No documents or certificates have been accessed." }
                     }
-                    div { class: "flex flex-wrap gap-3",
-                        button { id: "reject-request", class: "rounded bg-slate-900 px-4 py-3 text-white focus-visible:outline-2 focus-visible:outline-offset-4 dark:bg-slate-100 dark:text-slate-900",
+                    div { class: "actions",
+                        Button { variant: ButtonVariant::Destructive, id: "reject-request",
                             onclick: move |_| decide(ReviewOutcome::Rejected),
                             if es { "Rechazar" } else { "Reject" }
                         }
-                        button { id: "acknowledge-request", class: "rounded border px-4 py-3 focus-visible:outline-2 focus-visible:outline-offset-4",
+                        Button { variant: ButtonVariant::Primary, id: "acknowledge-request",
                             onclick: move |_| decide(ReviewOutcome::Unsupported),
                             if es { "Confirmar lectura" } else { "Acknowledge review" }
                         }
@@ -160,5 +161,5 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
 /// Generated platform routers supply their own links through this shared component.
 #[component]
 pub fn Navbar(children: Element) -> Element {
-    rsx! { nav { class: "mx-auto flex max-w-3xl gap-4 px-6 pt-6 sm:px-12", aria_label: "Navigation", {children} } }
+    rsx! { nav { class: "navigation", aria_label: "Navigation", {children} } }
 }

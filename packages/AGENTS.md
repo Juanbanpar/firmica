@@ -26,7 +26,7 @@ Adapted from the [official Dioxus 0.7 Workspace template instructions](https://g
 ## Assets and interaction
 
 - Reference assets through `asset!` and the existing document stylesheet components. Paths are relative to the owning package's asset configuration.
-- Use Tailwind CSS 4 through the existing Dioxus asset pipeline. Preserve shared theme imports and scanning of `packages/ui`; do not edit generated `assets/tailwind.css` or introduce a CDN dependency.
+- Use the shared Dioxus Components and plain CSS in `packages/ui`. Bundle the shared stylesheet locally through Dioxus assets.
 - Share reusable Rust components and styles in `packages/ui`. Keep platform-specific file, key and lifecycle integration in the native entry points.
 - Keep shared diagnostics scoped to the capabilities supplied by the running application.
 - Keep Spanish and English behavior consistent. Preserve semantic controls, labels, keyboard operation, visible focus, responsive layouts and light/dark styles.
@@ -34,6 +34,6 @@ Adapted from the [official Dioxus 0.7 Workspace template instructions](https://g
 
 ## Verification
 
-- Run the affected Rust tests and Clippy checks. Build with the matching Dioxus CLI when changing RSX, assets, styles or platform entry points; `cargo check` does not generate Tailwind CSS or package assets.
+- Run the affected Rust tests and Clippy checks. Build with the matching Dioxus CLI when changing RSX, assets, styles or platform entry points to verify packaged assets.
 - Use Rust tests for consent and lifecycle behavior, and headless browser tests for protocol interoperability. Verify native dialog, focus and URI delivery behavior manually when needed.
 - For shared UI changes, check the affected desktop, web and mobile targets rather than assuming one host build proves every platform.

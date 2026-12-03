@@ -1,3 +1,4 @@
+use crate::Card;
 use dioxus::prelude::*;
 
 /// Capabilities of the application hosting the diagnostics view.
@@ -36,13 +37,15 @@ pub fn Diagnostics(capabilities: Capabilities) -> Element {
         ),
     };
     rsx! {
-        main { class: "mx-auto max-w-3xl p-6 sm:p-12",
-            h1 { class: "mb-4 text-2xl font-semibold", "Diagnostics / Diagnóstico" }
-            p { lang: "en", "{english}" }
-            p { class: "mt-4", lang: "es", "{spanish}" }
-            if matches!(capabilities, Capabilities::Desktop | Capabilities::Android | Capabilities::Ios) {
-                p { class: "mt-4", lang: "en", "Signing checks local certificate restrictions. Chain trust, revocation and legal qualification require separate verification." }
-                p { class: "mt-4", lang: "es", "La firma comprueba las restricciones locales del certificado. La confianza de la cadena, la revocación y la cualificación legal requieren una verificación independiente." }
+        main { class: "page",
+            h1 { "Diagnostics / Diagnóstico" }
+            Card {
+                p { lang: "en", "{english}" }
+                p { lang: "es", "{spanish}" }
+                if matches!(capabilities, Capabilities::Desktop | Capabilities::Android | Capabilities::Ios) {
+                    p { class: "supporting-text", lang: "en", "Signing checks local certificate restrictions. Chain trust, revocation and legal qualification require separate verification." }
+                    p { class: "supporting-text", lang: "es", "La firma comprueba las restricciones locales del certificado. La confianza de la cadena, la revocación y la cualificación legal requieren una verificación independiente." }
+                }
             }
         }
     }

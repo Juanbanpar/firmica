@@ -1,6 +1,6 @@
 # Firmica
 
-Rust electronic-signature client using Dioxus 0.7.10 and Tailwind CSS 4, targeting existing AutoFirma browser integrations.
+Rust electronic-signature client built with Dioxus 0.7.10 and [Dioxus Components](https://dioxuslabs.com/components/), targeting existing AutoFirma browser integrations.
 
 The Linux, macOS and Windows desktop applications sign local documents and supported AutoScript requests in CAdES, PAdES and XAdES formats with a locally selected certificate. Browser signing requires local TLS setup, browser trust and certificate review. Bare `afirma://sign` invocations support review and cancellation only. Certificate trust, revocation and legal qualification are not validated.
 
@@ -29,7 +29,9 @@ dx serve --platform android
 dx serve --platform ios
 ```
 
-`dx` detects each package's `tailwind.css`, runs Tailwind 4.1.5, and writes `assets/tailwind.css` before collecting assets. All three entry files load that local asset. The shared source directory and theme are included explicitly. Plain `cargo check` does not compile CSS; run `dx build` first. Build tools may download dependencies; the local application UI requires no internet connection.
+Desktop, mobile and web bundle the shared UI stylesheet from `packages/ui/assets/firmica.css` through Dioxus. The application UI works offline.
+
+If an incremental build retains obsolete assets, clear that application's generated output under `target/dx` before packaging.
 
 For Linux document signing, build the application and its companion key worker together from the workspace root:
 
@@ -217,7 +219,7 @@ Supported format properties are deliberately limited:
 
 ## Verify
 
-Generate the required assets before Cargo checks. The mobile build checks its host entry point.
+Use `dx build` to verify asset bundling. The mobile host build checks its host entry point.
 
 ```sh
 dx build --locked --package desktop --platform desktop

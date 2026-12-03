@@ -1,11 +1,11 @@
-use super::{tr, BUTTON};
+use super::tr;
 use dioxus::prelude::*;
 use firmica_core::signing::SigningReview;
 use firmica_signing::{
     format::{Format, XmlMode},
     SignatureAlgorithm,
 };
-use ui::{algorithm_name, hex_lower as hex};
+use ui::{algorithm_name, hex_lower as hex, Button, ButtonVariant, Card};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Details {
@@ -68,16 +68,16 @@ pub(super) fn Review(
         format,
     } = details;
     rsx! {
-        section { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
-            dl { class: "grid grid-cols-1 gap-2 break-all sm:grid-cols-[10rem_1fr]",
+        Card { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
+            dl { class: "details",
                 dt { {tr(spanish, "Documento", "Document")} } dd { id: "sign-document-name", "{name}" }
                 dt { {tr(spanish, "Tamaño", "Size")} } dd { "{size} bytes" }
-                dt { "SHA-256" } dd { id: "sign-document-hash", class: "font-mono text-xs", "{hash}" }
+                dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{hash}" }
                 dt { {tr(spanish, "Origen del certificado", "Certificate source")} } dd { id: "sign-review-source", "{source}" }
                 dt { {tr(spanish, "Titular declarado", "Claimed subject")} } dd { id: "sign-subject", "{subject}" }
                 dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} } dd { "{issuer}" }
-                dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "font-mono text-sm", "{serial}" }
-                dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "font-mono text-xs", "{fingerprint}" }
+                dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
+                dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
                 dt { {tr(spanish, "Válido desde", "Valid from")} } dd { "{start}" }
                 dt { {tr(spanish, "Válido hasta", "Valid until")} } dd { "{end}" }
                 dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
@@ -92,28 +92,28 @@ pub(super) fn Review(
                 }
             }
             if format == Format::Xades(XmlMode::Enveloped) {
-                p { class: "mt-4 text-sm", {tr(spanish, "Se firma el XML canónico; los comentarios no quedan firmados.", "The signature covers canonical XML; comments are not signed.")} }
+                p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no quedan firmados.", "The signature covers canonical XML; comments are not signed.")} }
             }
-            p { class: "my-6", id: "sign-unchecked", role: "alert",
+            p { id: "sign-unchecked", role: "alert",
                 {tr(spanish,
                     "Las restricciones locales permiten firmar. No se han comprobado la firma del certificado, la cadena de confianza, la revocación ni la cualificación legal. Los nombres anteriores son declaraciones del certificado sin autenticar.",
                     "Local constraints permit signing. The certificate signature, trust chain, revocation and legal qualification have not been checked. The names above are unauthenticated certificate claims.")}
             }
-            label { class: "mb-6 flex items-start gap-3",
+            label { class: "check-label",
                 input { id: "sign-acknowledge", r#type: "checkbox", checked: acknowledged(), disabled: busy,
                     onchange: move |event| acknowledged.set(event.checked()),
                 }
                 {tr(spanish, "Autorizo la firma de este documento con este certificado y acepto las comprobaciones pendientes indicadas.", "I authorize signing this document with this certificate and accept the unchecked items shown above.")}
             }
-            div { class: "flex flex-wrap gap-3",
-                button { id: "sign-save", class: BUTTON, disabled: busy || !acknowledged(),
+            div { class: "actions",
+                Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !acknowledged(),
                     onclick: move |event| on_sign.call(event), if external { {tr(spanish, "Firmar y enviar al navegador", "Sign and send to browser")} }
                     else { {tr(spanish, "Firmar y guardar…", "Sign and save…")} }
                 }
-                button { id: "sign-cancel", class: BUTTON, disabled: busy, onclick: move |event| on_cancel.call(event), {tr(spanish, "Cancelar", "Cancel")} }
+                Button { id: "sign-cancel", disabled: busy, onclick: move |event| on_cancel.call(event), {tr(spanish, "Cancelar", "Cancel")} }
             }
             if !external {
-                p { class: "mt-4 text-sm", {tr(spanish, "Elige un nombre nuevo: no se reemplazan archivos existentes.", "Choose a new filename: existing files are not replaced.")} }
+                p { class: "supporting-text", {tr(spanish, "Elige un nombre nuevo: no se reemplazan archivos existentes.", "Choose a new filename: existing files are not replaced.")} }
             }
         }
     }

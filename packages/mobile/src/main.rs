@@ -26,8 +26,6 @@ enum Route {
     Diagnostics {},
 }
 
-const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
-
 static INBOX: std::sync::OnceLock<firmica_core::Inbox> = std::sync::OnceLock::new();
 
 fn main() {
@@ -91,7 +89,7 @@ fn App() -> Element {
         }
     });
     rsx! {
-        document::Link { rel: "stylesheet", href: MAIN_CSS }
+        ui::Stylesheet {}
 
         Router::<Route> {}
     }

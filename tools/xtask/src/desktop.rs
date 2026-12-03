@@ -159,18 +159,18 @@ fn stylesheet(assets: &Path) -> Result<PathBuf> {
     let filename = entry.file_name();
     let hash = filename
         .to_str()
-        .and_then(|name| name.strip_prefix("tailwind-"))
+        .and_then(|name| name.strip_prefix("firmica-dxh"))
         .and_then(|name| name.strip_suffix(".css"));
     let metadata = entry.metadata()?;
     if entries.next().is_some()
         || !metadata.is_file()
         || metadata.len() == 0
         || !hash.is_some_and(|hash| {
-            !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
     {
         bail!(
-            "expected just the generated Tailwind stylesheet in {}",
+            "expected just the bundled Firmica stylesheet in {}",
             assets.display()
         );
     }

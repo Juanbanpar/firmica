@@ -38,8 +38,6 @@ enum Route {
     NssSetup {},
 }
 
-const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
-
 fn main() {
     if let Err(error) = invocation::launch(App) {
         eprintln!("Firmica: {error}");
@@ -51,7 +49,7 @@ fn main() {
 fn App() -> Element {
     use_context_provider(invocation::inbox);
     rsx! {
-        document::Link { rel: "stylesheet", href: MAIN_CSS }
+        ui::Stylesheet {}
 
         Router::<Route> {}
     }

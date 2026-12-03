@@ -1,5 +1,6 @@
 use crate::local_tls::{self, ProfileStatus, Profiles};
 use dioxus::prelude::*;
+use ui::{Button, ButtonVariant, Card, Input};
 
 enum Change {
     Refresh,
@@ -19,9 +20,6 @@ impl Change {
         }
     }
 }
-
-const BUTTON: &str =
-    "rounded border px-3 py-2 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
 
 #[component]
 pub fn BrowserSetup() -> Element {
@@ -69,49 +67,49 @@ pub fn BrowserSetup() -> Element {
     let profile = profile.read();
     let has_profile = profile.is_some();
     rsx! {
-        main { class: "mx-auto max-w-3xl space-y-6 p-6 sm:p-12", lang: if es { "es" } else { "en" },
-            header { class: "flex flex-wrap items-center justify-between gap-4",
-                h1 { class: "text-3xl font-semibold tracking-tight", {t("Configurar el navegador", "Browser setup")} }
-                button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {t("Configurar el navegador", "Browser setup")} }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
-            div { class: "flex flex-wrap items-center gap-3",
+            div { class: "status-row",
                 p { id: "browser-tls-status", role: "status",
                     if busy() { {t("Comprobando el perfil TLS…", "Checking the TLS profile…")} }
                     else if has_profile { {t("Perfil TLS local listo", "Local TLS profile ready")} }
                     else if loaded() { {t("Aún no hay un perfil TLS local", "No local TLS profile yet")} }
                     else { {t("Perfil TLS local no disponible", "Local TLS profile unavailable")} }
                 }
-                button { id: "browser-tls-refresh", class: BUTTON, disabled: busy(),
+                Button { id: "browser-tls-refresh", disabled: busy(),
                     onclick: move |_| apply(Change::Refresh),
                     {t("Actualizar", "Refresh")}
                 }
             }
             if let Some(error) = error.read().as_ref() {
-                p { id: "browser-tls-error", class: "rounded border border-red-600 p-3", role: "alert", {error_text(error, es)} }
+                p { id: "browser-tls-error", role: "alert", {error_text(error, es)} }
             }
             if let Some(status) = profile.as_ref() {
-                section { class: "space-y-3",
-                    h2 { class: "text-xl font-semibold", {t("Confianza del navegador", "Browser trust")} }
+                Card {
+                    h2 { {t("Confianza del navegador", "Browser trust")} }
                     p { {t("Comprueba la huella e importa el certificado de confianza en el perfil del navegador que vas a usar.", "Verify the fingerprint and import the trust certificate into the browser profile you will use.")} }
-                    dl { class: "grid gap-2 break-all sm:grid-cols-[10rem_1fr]",
+                    dl { class: "details",
                         dt { {t("Certificado de confianza", "Trust certificate")} }
-                        dd { id: "browser-tls-ca", class: "font-mono", "{status.trust_certificate.display()}" }
+                        dd { id: "browser-tls-ca", class: "technical-value", "{status.trust_certificate.display()}" }
                         dt { {t("Huella SHA-256", "SHA-256 fingerprint")} }
-                        dd { id: "browser-tls-fingerprint", class: "font-mono", "{status.fingerprint}" }
+                        dd { id: "browser-tls-fingerprint", class: "technical-value", "{status.fingerprint}" }
                         dt { {t("Caduca", "Expires")} }
                         dd { id: "browser-tls-expires", "{status.expires}" }
                     }
                 }
-                section { class: "space-y-3",
-                    h2 { class: "text-xl font-semibold", {t("Orígenes autorizados", "Authorized origins")} }
+                Card {
+                    h2 { {t("Orígenes autorizados", "Authorized origins")} }
                     if status.origins.is_empty() {
                         p { {t("Autoriza un origen para habilitar nuevas sesiones.", "Authorize an origin to enable new sessions.")} }
                     }
-                    ul { id: "browser-tls-origins", class: "divide-y",
+                    ul { id: "browser-tls-origins", class: "divided-list",
                         for website in status.origins.iter().cloned() {
-                            li { key: "{website}", class: "flex flex-wrap items-center justify-between gap-2 py-2",
-                                span { class: "break-all font-mono", "{website}" }
-                                button { class: BUTTON, disabled: busy(),
+                            li { key: "{website}", class: "list-row",
+                                span { class: "technical-value", "{website}" }
+                                Button { variant: ButtonVariant::Destructive, disabled: busy(),
                                     aria_label: format!("{} {website}", t("Revocar", "Revoke")),
                                     onclick: move |_| apply(Change::Remove(website.clone())),
                                     {t("Revocar", "Revoke")}
@@ -119,27 +117,26 @@ pub fn BrowserSetup() -> Element {
                             }
                         }
                     }
-                    p { class: "text-sm", {t("Los cambios se aplican al iniciar el siguiente servicio del navegador.", "Changes apply when the next browser listener starts.")} }
+                    p { class: "supporting-text", {t("Los cambios se aplican al iniciar el siguiente servicio del navegador.", "Changes apply when the next browser listener starts.")} }
                 }
             }
             if loaded() {
-                form { class: "space-y-3",
+                form { class: "stack",
                     onsubmit: move |event| {
                         event.prevent_default();
                         if origin.read().is_empty() { return; }
                         let value = origin.read().clone();
                         apply(if has_profile { Change::Add(value) } else { Change::Initialize(value) });
                     },
-                    label { class: "block", r#for: "browser-tls-origin", {t("Origen del sitio web", "Website origin")} }
-                    input { id: "browser-tls-origin", class: "block w-full rounded border bg-transparent px-3 py-2",
-                        value: "{origin}", placeholder: "https://example.org", maxlength: "2048", disabled: busy(), required: true,
+                    label { class: "field-label", r#for: "browser-tls-origin", {t("Origen del sitio web", "Website origin")} }
+                    Input { id: "browser-tls-origin", value: "{origin}", placeholder: "https://example.org", maxlength: "2048", disabled: busy(), required: true,
                         aria_describedby: "browser-tls-origin-help", autocomplete: "off", spellcheck: "false",
-                        oninput: move |event| origin.set(event.value()),
+                        oninput: move |event: FormEvent| origin.set(event.value()),
                     }
-                    p { id: "browser-tls-origin-help", class: "text-sm",
+                    p { id: "browser-tls-origin-help", class: "supporting-text",
                         {t("Introduce el origen HTTP(S) exacto, con el puerto si corresponde.", "Enter the exact HTTP(S) origin, including the port if needed.") }
                     }
-                    button { id: "browser-tls-apply", r#type: "submit", class: BUTTON, disabled: busy() || origin.read().is_empty(),
+                    Button { variant: ButtonVariant::Primary, id: "browser-tls-apply", r#type: "submit", disabled: busy() || origin.read().is_empty(),
                         if has_profile { {t("Autorizar origen", "Authorize origin")} }
                         else { {t("Crear perfil y autorizar origen", "Create profile and authorize origin")} }
                     }

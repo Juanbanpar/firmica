@@ -96,7 +96,11 @@ fn debian_payload_and_desktop_entry() {
         .unwrap()
         .path();
     let name = style.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("tailwind-") && name.ends_with(".css"));
+    let hash = name
+        .strip_prefix("firmica-dxh")
+        .and_then(|name| name.strip_suffix(".css"))
+        .expect("bundled Firmica stylesheet filename");
+    assert!(!hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let mut expected = [
         "DEBIAN/control",
         "DEBIAN/md5sums",

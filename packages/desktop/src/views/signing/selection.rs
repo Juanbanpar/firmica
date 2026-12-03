@@ -2,7 +2,7 @@ use super::{
     messages::restriction_text,
     native::{source_label, source_value},
     review::date,
-    tr, FIELD,
+    tr,
 };
 use crate::signing::{keystore::requested_format, native::NativeSource};
 use dioxus::prelude::*;
@@ -85,8 +85,8 @@ pub(super) fn SourcePicker(
     on_select: EventHandler<CertificateSource>,
 ) -> Element {
     rsx! {
-        label { class: "block", {tr(spanish, "Origen del certificado", "Certificate source")}
-            select { id: "sign-certificate-source", class: FIELD, value: source.value(), disabled: busy || source_locked,
+        label { class: "field-label", {tr(spanish, "Origen del certificado", "Certificate source")}
+            select { id: "sign-certificate-source", class: "dx-input", value: source.value(), disabled: busy || source_locked,
                 onchange: move |event| {
                     if busy || source_locked {
                         return;
@@ -160,19 +160,19 @@ pub(super) fn certificate_details(
             .join(" · "),
     };
     rsx! {
-        dl { class: "grid grid-cols-1 gap-2 break-words sm:grid-cols-[11rem_1fr]",
+        dl { class: "details",
             if let Some(assessment) = assessment {
                 dt { {tr(spanish, "Titular", "Subject")} }
                 dd { "{assessment.subject()}" }
                 dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} }
                 dd { "{assessment.issuer()}" }
                 dt { {tr(spanish, "Número de serie", "Serial number")} }
-                dd { class: "break-all font-mono text-xs", {hex(assessment.serial())} }
+                dd { class: "technical-value", {hex(assessment.serial())} }
                 dt { {tr(spanish, "Validez", "Validity")} }
                 dd { "{date(assessment.not_before())} – {date(assessment.not_after())}" }
             }
             dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} }
-            dd { class: "break-all font-mono text-xs", {hex(candidate.fingerprint())} }
+            dd { class: "technical-value", {hex(candidate.fingerprint())} }
             dt { {tr(spanish, "Origen", "Source")} }
             dd { "{source}" if let Some(location) = location.filter(|location| !location.is_empty()) { " · {location}" } }
             dt { {tr(spanish, "Algoritmos de firma", "Signing algorithms")} }

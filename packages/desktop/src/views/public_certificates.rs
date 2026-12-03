@@ -10,7 +10,7 @@ use firmica_providers::{
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::ExposeSecret;
 use std::{path::Path, time::SystemTime};
-use ui::{hex_lower as hex, tr};
+use ui::{hex_lower as hex, tr, Button, ButtonVariant};
 
 enum Inspection {
     Empty,
@@ -45,13 +45,13 @@ pub fn PublicCertificates() -> Element {
     let mut status = use_signal(|| Inspection::Empty);
     let mut busy = use_signal(|| false);
     rsx! {
-        main { class: "mx-auto max-w-3xl space-y-5 p-6 sm:p-12", lang: if es { "es" } else { "en" },
-            header { class: "flex flex-wrap items-center justify-between gap-3",
-                h1 { class: "text-2xl font-semibold", {tr(es, "Inspeccionar certificados", "Inspect certificates")} }
-                button { class: "rounded border px-3 py-2", onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {tr(es, "Inspeccionar certificados", "Inspect certificates")} }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
             p { {tr(es, "Certificados públicos. La identidad del emisor y la confianza no se verifican.", "Public certificates. Issuer identity and trust are unchecked.")} }
-            button { class: "rounded border px-3 py-2", disabled: busy(),
+            Button { disabled: busy(),
                 onclick: move |_| {
                     if busy() { return; }
                     busy.set(true);
@@ -84,22 +84,22 @@ pub fn PublicCertificates() -> Element {
                 },
                 Inspection::Loaded(entries) => rsx! {
                     for (index, entry) in entries.iter().enumerate() {
-                        dl { key: "{index}", class: "grid gap-2 break-all rounded border p-4 sm:grid-cols-[10rem_1fr]",
+                        dl { key: "{index}", class: "details list-card",
                             dt { {tr(es, "Titular declarado", "Claimed subject")} }
                             dd { "{entry.subject()}" }
                             dt { {tr(es, "Emisor declarado", "Claimed issuer")} }
                             dd { "{entry.issuer()}" }
                             dt { {tr(es, "Número de serie", "Serial number")} }
-                            dd { class: "font-mono text-sm", "{hex(entry.serial())}" }
+                            dd { class: "technical-value", "{hex(entry.serial())}" }
                             dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }
-                            dd { class: "font-mono text-sm", "{hex(entry.fingerprint())}" }
+                            dd { class: "technical-value", "{hex(entry.fingerprint())}" }
                             dt { {tr(es, "Validez", "Validity")} }
                             dd { "{date(entry.not_before())} – {date(entry.not_after())}" }
                         }
                     }
                 }
             }
-            Link { class: "underline", to: Route::LocalSigning {}, {tr(es, "Volver a firmar", "Back to signing")} }
+            Link { to: Route::LocalSigning {}, {tr(es, "Volver a firmar", "Back to signing")} }
         }
     }
 }
@@ -125,10 +125,10 @@ fn windows_stores(
         ),
     ];
     rsx! {
-        fieldset { class: "flex flex-wrap gap-2",
-            legend { class: "mb-2", {tr(spanish, "Almacenes públicos de Windows", "Windows public certificate stores")} }
+        fieldset { class: "actions",
+            legend { {tr(spanish, "Almacenes públicos de Windows", "Windows public certificate stores")} }
             for (store, label) in stores {
-                button { key: "{label}", class: "rounded border px-3 py-2", disabled: busy(),
+                Button { key: "{label}", disabled: busy(),
                     onclick: move |_| {
                         if busy() { return; }
                         busy.set(true);

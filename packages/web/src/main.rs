@@ -16,7 +16,6 @@ enum Route {
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
-const MAIN_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
     dioxus::launch(App);
@@ -32,7 +31,7 @@ fn App() -> Element {
     use_context_provider(firmica_core::Inbox::default);
     rsx! {
         document::Link { rel: "icon", href: FAVICON }
-        document::Link { rel: "stylesheet", href: MAIN_CSS }
+        ui::Stylesheet {}
 
         Router::<Route> {}
     }
