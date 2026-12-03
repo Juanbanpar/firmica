@@ -1,4 +1,4 @@
-use super::signing_review::{signing_format, ReviewDetails, ReviewSummary, BUTTON};
+use super::signing_review::{signing_format, ReviewDetails, ReviewSummary};
 use crate::android::signing::{Action, Activity, AndroidKey, Document, Failure, Reply};
 use dioxus::{dioxus_core::Task, prelude::*};
 use firmica_core::signing::SigningReview;
@@ -11,7 +11,7 @@ use std::{
         Arc,
     },
 };
-use ui::{algorithm_name, tr};
+use ui::{algorithm_name, tr, Button, ButtonVariant, Card};
 
 #[component]
 pub(crate) fn SignDocument() -> Element {
@@ -206,64 +206,66 @@ pub(crate) fn SignDocument() -> Element {
 
     let review = review.read();
     rsx! {
-        main { class: "mx-auto max-w-2xl space-y-5 p-5",
-            header { class: "flex items-start justify-between gap-3",
-                h1 { class: "text-2xl font-semibold", {tr(es, "Firmar un documento", "Sign a document")} }
-                button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {tr(es, "Firmar un documento", "Sign a document")} }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
-            if let Some((pending, key)) = review.as_ref() {
-                ReviewSummary {
-                    review: ReviewDetails::from(pending),
-                    source: source_name(key, es),
-                    es,
-                }
-                label { class: "flex gap-3",
-                    input { r#type: "checkbox", checked: acknowledged(), onchange: move |event| acknowledged.set(event.checked()) }
-                    {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
-                }
-                button { class: BUTTON, disabled: !acknowledged() || busy, onclick: sign, {tr(es, "Firmar y exportar", "Sign and export")} }
-                button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar revisión", "Cancel review")} }
-            } else {
-                if !busy {
-                    button { class: BUTTON, onclick: move |_| pick_document(Action::Open),
-                        {tr(es, "Seleccionar documento…", "Choose document…")}
+            Card {
+                if let Some((pending, key)) = review.as_ref() {
+                    ReviewSummary {
+                        review: ReviewDetails::from(pending),
+                        source: source_name(key, es),
+                        es,
                     }
-                    if let Some(input) = document.read().as_ref() {
-                        p { class: "break-all", "{input.name}" }
+                    label { class: "check-label",
+                        input { r#type: "checkbox", checked: acknowledged(), onchange: move |event| acknowledged.set(event.checked()) }
+                        {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
                     }
-                    button { class: BUTTON, onclick: move |_| pick_key(Action::ChooseIdentity),
-                        {tr(es, "Elegir certificado de Android…", "Choose Android certificate…")}
-                    }
-                    div { class: "flex flex-wrap gap-3",
-                        button { class: BUTTON, onclick: move |_| select_imported(Action::ManagedIdentities { delete: false, spanish: es }),
-                            {tr(es, "Elegir identidad importada…", "Choose imported identity…")}
-                        }
-                        button { class: BUTTON, onclick: move |_| import_key(Action::Import { spanish: es }),
-                            {tr(es, "Importar PKCS#12…", "Import PKCS#12…")}
-                        }
-                        button { class: BUTTON, onclick: move |_| delete_imported(Action::ManagedIdentities { delete: true, spanish: es }),
-                            {tr(es, "Eliminar identidad importada…", "Delete imported identity…")}
-                        }
-                    }
-                    if let Some(key) = key.read().as_ref() {
-                        p { "{source_name(key, es)} · {algorithm_name(key.algorithm())}" }
-                    }
-                    label { class: "block", {tr(es, "Formato", "Format")}
-                        select { class: "mt-2 block w-full rounded border bg-transparent px-3 py-2",
-                            value: format(), onchange: move |event| format.set(match event.value().as_str() {
-                                "pades" => "pades", "xades" => "xades", "detached" => "detached", _ => "cades",
-                            }),
-                            option { value: "cades", "CAdES" }
-                            option { value: "detached", {tr(es, "CAdES separado", "Detached CAdES")} }
-                            option { value: "pades", "PAdES" }
-                            option { value: "xades", "XAdES" }
-                        }
-                    }
-                    button { class: BUTTON, disabled: document.read().is_none() || key.read().is_none(),
-                        onclick: prepare, {tr(es, "Revisar", "Review")}
-                    }
+                    Button { variant: ButtonVariant::Primary, disabled: !acknowledged() || busy, onclick: sign, {tr(es, "Firmar y exportar", "Sign and export")} }
+                    Button { onclick: cancel, {tr(es, "Cancelar revisión", "Cancel review")} }
                 } else {
-                    button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
+                    if !busy {
+                        Button { onclick: move |_| pick_document(Action::Open),
+                            {tr(es, "Seleccionar documento…", "Choose document…")}
+                        }
+                        if let Some(input) = document.read().as_ref() {
+                            p { class: "wrap-value", "{input.name}" }
+                        }
+                        Button { onclick: move |_| pick_key(Action::ChooseIdentity),
+                            {tr(es, "Elegir certificado de Android…", "Choose Android certificate…")}
+                        }
+                        div { class: "actions",
+                            Button { onclick: move |_| select_imported(Action::ManagedIdentities { delete: false, spanish: es }),
+                                {tr(es, "Elegir identidad importada…", "Choose imported identity…")}
+                            }
+                            Button { onclick: move |_| import_key(Action::Import { spanish: es }),
+                                {tr(es, "Importar PKCS#12…", "Import PKCS#12…")}
+                            }
+                            Button { variant: ButtonVariant::Destructive, onclick: move |_| delete_imported(Action::ManagedIdentities { delete: true, spanish: es }),
+                                {tr(es, "Eliminar identidad importada…", "Delete imported identity…")}
+                            }
+                        }
+                        if let Some(key) = key.read().as_ref() {
+                            p { "{source_name(key, es)} · {algorithm_name(key.algorithm())}" }
+                        }
+                        label { class: "field-label", {tr(es, "Formato", "Format")}
+                            select { class: "dx-input",
+                                value: format(), onchange: move |event| format.set(match event.value().as_str() {
+                                    "pades" => "pades", "xades" => "xades", "detached" => "detached", _ => "cades",
+                                }),
+                                option { value: "cades", "CAdES" }
+                                option { value: "detached", {tr(es, "CAdES separado", "Detached CAdES")} }
+                                option { value: "pades", "PAdES" }
+                                option { value: "xades", "XAdES" }
+                            }
+                        }
+                        Button { variant: ButtonVariant::Primary, disabled: document.read().is_none() || key.read().is_none(),
+                            onclick: prepare, {tr(es, "Revisar", "Review")}
+                        }
+                    } else {
+                        Button { onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
+                    }
                 }
             }
             if matches!(status(), Status::Signing) {

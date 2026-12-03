@@ -143,7 +143,7 @@ mod tests {
         let application = temp.path().join("App space & 'apostrophe'");
         fs::create_dir_all(application.join("assets")).unwrap();
         for name in BINARIES.into_iter().chain(NOTICES).chain([
-            "assets/tailwind-test.css",
+            "assets/firmica-dxh123def.css",
             "firmica.pdb",
             "fixture.p12",
         ]) {
@@ -159,7 +159,7 @@ mod tests {
             BINARIES
                 .into_iter()
                 .chain(NOTICES)
-                .chain(["assets/tailwind-test.css"])
+                .chain(["assets/firmica-dxh123def.css"])
                 .map(str::to_owned)
                 .collect()
         );

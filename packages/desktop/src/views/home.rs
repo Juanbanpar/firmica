@@ -115,7 +115,7 @@ pub fn Home() -> Element {
             }
         } else {
             if let Some(result) = completion() {
-                p { id: "browser-status", role: "status", class: "mx-auto max-w-3xl px-6 pt-6",
+                p { id: "browser-status", role: "status", class: "page-banner",
                     match result {
                         BrowserCompletion::Sent => "Firma preparada. Comprueba el resultado en el navegador. / Signature prepared. Check the result in the browser.",
                         BrowserCompletion::Rejected => "Solicitud rechazada. / Request rejected.",

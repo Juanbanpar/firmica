@@ -29,10 +29,7 @@ use messages::Status;
 use operations::Operations;
 use review::{Details, Review};
 use selection::CertificateSource;
-use ui::{algorithm_name, tr};
-
-const BUTTON: &str = "rounded border px-4 py-3 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-4";
-const FIELD: &str = "mt-2 block w-full rounded border bg-transparent px-3 py-2";
+use ui::{algorithm_name, tr, Button, ButtonVariant};
 
 #[component]
 pub fn LocalSigning(
@@ -229,20 +226,20 @@ pub fn LocalSigning(
     let open_cancellation = cancelled;
 
     rsx! {
-        main { class: "mx-auto max-w-3xl p-6 sm:p-12", lang: if spanish { "es" } else { "en" },
-            header { class: "mb-6 flex items-center justify-between gap-4",
-                h1 { class: "text-3xl font-semibold tracking-tight", {tr(spanish, "Firmar un documento", "Sign a document")} }
-                button { id: "sign-language", class: BUTTON, onclick: move |_| es.toggle(), if spanish { "English" } else { "Español" } }
+        main { class: "page", lang: if spanish { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {tr(spanish, "Firmar un documento", "Sign a document")} }
+                Button { variant: ButtonVariant::Ghost, id: "sign-language", onclick: move |_| es.toggle(), if spanish { "English" } else { "Español" } }
             }
             if let Some((version, origin, summary, request)) = browser_request {
                 BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
             } else if !external {
-                p { class: "mb-6", {tr(spanish, "Firma local. Revisa el documento y el certificado antes de autorizar la operación.", "Local signing. Review the document and certificate before authorizing the operation.")} }
+                p { {tr(spanish, "Firma local. Revisa el documento y el certificado antes de autorizar la operación.", "Local signing. Review the document and certificate before authorizing the operation.")} }
             }
-            div { class: "mb-6 flex flex-wrap items-center gap-3",
+            div { class: "status-row",
                 p { id: "sign-status", role: if failed { "alert" } else { "status" }, "{text}" }
                 if can_stop {
-                    button { id: "sign-stop", class: BUTTON, onclick: move |_| actions.stop(&stop_cancellation),
+                    Button { variant: ButtonVariant::Destructive, id: "sign-stop", onclick: move |_| actions.stop(&stop_cancellation),
                         {tr(spanish, "Detener operación", "Stop operation")}
                     }
                 }

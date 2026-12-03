@@ -1,9 +1,10 @@
-use super::{tr, BUTTON};
+use super::tr;
 use crate::views::home::{BrowserCompletion, BrowserOperation};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_protocol::signing::CertificateStore;
 use firmica_protocol::ProtocolVersion;
+use ui::{Button, ButtonVariant, Card};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct RequestSummary {
@@ -43,11 +44,11 @@ pub(super) fn BrowserConsent(
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
     rsx! {
-        section { class: "mb-6 rounded border p-4",
+        Card {
             p { {tr(spanish, "Si autorizas la firma, esta sesión recibirá la firma y el certificado elegido. Comprueba que coincide con el sitio que estás usando.", "If you approve, this session will receive the signature and the selected certificate. Check that the origin matches the site you are using.")} }
-            dl { class: "my-3 grid grid-cols-2 gap-2",
+            dl { class: "details",
                 dt { {tr(spanish, "Origen autorizado", "Authorized origin")} }
-                dd { id: "request-origin", class: "break-all font-mono", "{origin}" }
+                dd { id: "request-origin", class: "technical-value", "{origin}" }
                 dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "sign" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
                 dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} } dd { id: "request-store", {store_label(store, spanish)} }
@@ -58,7 +59,7 @@ pub(super) fn BrowserConsent(
                     dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { "{summary.algorithm}" }
                 }
             }
-            button { id: "reject-request", class: BUTTON, disabled: busy, onclick: move |event| on_reject.call(event), {tr(spanish, "Rechazar", "Reject")} }
+            Button { variant: ButtonVariant::Destructive, id: "reject-request", disabled: busy, onclick: move |event| on_reject.call(event), {tr(spanish, "Rechazar", "Reject")} }
         }
     }
 }

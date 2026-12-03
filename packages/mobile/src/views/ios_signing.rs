@@ -9,10 +9,10 @@ use mobile::ios::{
 };
 use secrecy::SecretString;
 use security_framework::certificate::SecCertificate;
-use ui::{hex_upper as hex, tr};
+use ui::{hex_upper as hex, tr, Button, ButtonVariant, Card, Input};
 use zeroize::Zeroizing;
 
-use super::signing_review::{signing_format, ReviewDetails, ReviewSummary, BUTTON};
+use super::signing_review::{signing_format, ReviewDetails, ReviewSummary};
 
 type Identities = Vec<(String, StoredSigningIdentity)>;
 
@@ -294,90 +294,97 @@ pub(crate) fn SignDocument() -> Element {
         .as_ref()
         .is_some_and(|active| active.can_cancel);
     let review = review.read();
+    let show_cancel = cancellable
+        || review.is_some()
+        || container.read().is_some()
+        || !candidates.read().is_empty()
+        || delete_confirmation();
     rsx! {
-        main { class: "mx-auto max-w-2xl space-y-5 p-5",
-            header { class: "flex items-start justify-between gap-3",
-                h1 { class: "text-2xl font-semibold", {tr(es, "Firmar un documento", "Sign a document")} }
-                button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {tr(es, "Firmar un documento", "Sign a document")} }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
-            if let Some(review) = review.as_ref() {
-                ReviewSummary {
-                    review: review.clone(),
-                    source: tr(es, "Llavero de iOS", "iOS Keychain"),
-                    es,
-                }
-                if !busy {
-                    label { class: "flex gap-3",
-                        input { r#type: "checkbox", checked: consent(), onchange: move |event| consent.set(event.checked()) }
-                        {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
-                    }
-                    button { class: BUTTON, disabled: !consent(), onclick: sign, {tr(es, "Firmar y exportar", "Sign and export")} }
-                }
-            } else if !busy {
-                if delete_confirmation() {
-                    p { {tr(es, "¿Eliminar la identidad seleccionada del llavero de Firmica?", "Delete the selected identity from Firmica’s Keychain?")} }
-                    button { class: BUTTON, onclick: delete, {tr(es, "Eliminar", "Delete")} }
-                } else if let Some(input) = container.read().as_ref() {
-                    p { class: "break-all", "{input.name}" }
-                    form { class: "space-y-3", onsubmit: unlock,
-                        label { class: "block", {tr(es, "Contraseña del archivo PKCS#12", "PKCS#12 file password")}
-                            input {
-                                class: "mt-2 block w-full rounded border bg-transparent px-3 py-2",
-                                r#type: "password", autocomplete: "off", maxlength: "4096",
-                                oninput: move |event| password.set(Zeroizing::new(event.value())),
+            if !busy || show_cancel {
+                Card {
+                    if let Some(review) = review.as_ref() {
+                        ReviewSummary {
+                            review: review.clone(),
+                            source: tr(es, "Llavero de iOS", "iOS Keychain"),
+                            es,
+                        }
+                        if !busy {
+                            label { class: "check-label",
+                                input { r#type: "checkbox", checked: consent(), onchange: move |event| consent.set(event.checked()) }
+                                {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
+                            }
+                            Button { variant: ButtonVariant::Primary, disabled: !consent(), onclick: sign, {tr(es, "Firmar y exportar", "Sign and export")} }
+                        }
+                    } else if !busy {
+                        if delete_confirmation() {
+                            p { {tr(es, "¿Eliminar la identidad seleccionada del llavero de Firmica?", "Delete the selected identity from Firmica’s Keychain?")} }
+                            Button { variant: ButtonVariant::Destructive, onclick: delete, {tr(es, "Eliminar", "Delete")} }
+                        } else if let Some(input) = container.read().as_ref() {
+                            p { class: "wrap-value", "{input.name}" }
+                            form { class: "stack", onsubmit: unlock,
+                                label { class: "field-label", {tr(es, "Contraseña del archivo PKCS#12", "PKCS#12 file password")}
+                                    Input { r#type: "password", autocomplete: "off", maxlength: "4096",
+                                        oninput: move |event: FormEvent| password.set(Zeroizing::new(event.value())),
+                                    }
+                                }
+                                Button { variant: ButtonVariant::Primary, r#type: "submit", {tr(es, "Abrir archivo", "Open file")} }
+                            }
+                        } else if !candidates.read().is_empty() {
+                            p { {tr(es, "Elige la identidad que quieres guardar en el llavero de iOS.", "Choose the identity to save in the iOS Keychain.")} }
+                            ul { class: "stack",
+                                for (index, identity) in candidates.read().iter().enumerate() {
+                                    li { key: "{index}",
+                                        Button { class: "identity-option", onclick: move |_| store.call(index), "{identity}" }
+                                    }
+                                }
+                            }
+                        } else {
+                            Button { onclick: move |_| choose_document(false), {tr(es, "Seleccionar documento…", "Choose document…")} }
+                            if let Some(input) = document.read().as_ref() {
+                                p { class: "wrap-value", "{input.name}" }
+                            }
+                            Button { onclick: move |_| choose_container(true), {tr(es, "Importar PKCS#12…", "Import PKCS#12…")} }
+                            label { class: "field-label", {tr(es, "Identidad del llavero", "Keychain identity")}
+                                select {
+                                    class: "dx-input",
+                                    value: selected.read().as_ref().map(|item| hex(item.fingerprint())).unwrap_or_default(),
+                                    onchange: move |event| selected.set(identities.peek().iter()
+                                        .find(|(_, item)| hex(item.fingerprint()) == event.value()).map(|(_, item)| item.clone())),
+                                    option { value: "", {tr(es, "Seleccionar identidad", "Choose an identity")} }
+                                    for (label, item) in identities.read().iter() {
+                                        option { key: "{hex(item.fingerprint())}", value: hex(item.fingerprint()), "{label}" }
+                                    }
+                                }
+                            }
+                            if selected.read().is_some() {
+                                Button { onclick: move |_| delete_confirmation.set(true), {tr(es, "Eliminar identidad…", "Delete identity…")} }
+                            }
+                            label { class: "field-label", {tr(es, "Formato", "Format")}
+                                select {
+                                    class: "dx-input", value: format(),
+                                    onchange: move |event| format.set(match event.value().as_str() {
+                                        "pades" => "pades", "xades" => "xades", "detached" => "detached", _ => "cades",
+                                    }),
+                                    option { value: "cades", "CAdES" }
+                                    option { value: "detached", {tr(es, "CAdES separado", "Detached CAdES")} }
+                                    option { value: "pades", "PAdES" }
+                                    option { value: "xades", "XAdES" }
+                                }
+                            }
+                            Button { variant: ButtonVariant::Primary, disabled: document.read().is_none() || selected.read().is_none(), onclick: prepare,
+                                {tr(es, "Revisar", "Review")}
                             }
                         }
-                        button { class: BUTTON, r#type: "submit", {tr(es, "Abrir archivo", "Open file")} }
                     }
-                } else if !candidates.read().is_empty() {
-                    p { {tr(es, "Elige la identidad que quieres guardar en el llavero de iOS.", "Choose the identity to save in the iOS Keychain.")} }
-                    ul { class: "space-y-2",
-                        for (index, identity) in candidates.read().iter().enumerate() {
-                            li { key: "{index}",
-                                button { class: "{BUTTON} w-full break-all text-start", onclick: move |_| store.call(index), "{identity}" }
-                            }
-                        }
-                    }
-                } else {
-                    button { class: BUTTON, onclick: move |_| choose_document(false), {tr(es, "Seleccionar documento…", "Choose document…")} }
-                    if let Some(input) = document.read().as_ref() {
-                        p { class: "break-all", "{input.name}" }
-                    }
-                    button { class: BUTTON, onclick: move |_| choose_container(true), {tr(es, "Importar PKCS#12…", "Import PKCS#12…")} }
-                    label { class: "block", {tr(es, "Identidad del llavero", "Keychain identity")}
-                        select {
-                            class: "mt-2 block w-full rounded border bg-transparent px-3 py-2",
-                            value: selected.read().as_ref().map(|item| hex(item.fingerprint())).unwrap_or_default(),
-                            onchange: move |event| selected.set(identities.peek().iter()
-                                .find(|(_, item)| hex(item.fingerprint()) == event.value()).map(|(_, item)| item.clone())),
-                            option { value: "", {tr(es, "Seleccionar identidad", "Choose an identity")} }
-                            for (label, item) in identities.read().iter() {
-                                option { key: "{hex(item.fingerprint())}", value: hex(item.fingerprint()), "{label}" }
-                            }
-                        }
-                    }
-                    if selected.read().is_some() {
-                        button { class: BUTTON, onclick: move |_| delete_confirmation.set(true), {tr(es, "Eliminar identidad…", "Delete identity…")} }
-                    }
-                    label { class: "block", {tr(es, "Formato", "Format")}
-                        select {
-                            class: "mt-2 block w-full rounded border bg-transparent px-3 py-2", value: format(),
-                            onchange: move |event| format.set(match event.value().as_str() {
-                                "pades" => "pades", "xades" => "xades", "detached" => "detached", _ => "cades",
-                            }),
-                            option { value: "cades", "CAdES" }
-                            option { value: "detached", {tr(es, "CAdES separado", "Detached CAdES")} }
-                            option { value: "pades", "PAdES" }
-                            option { value: "xades", "XAdES" }
-                        }
-                    }
-                    button { class: BUTTON, disabled: document.read().is_none() || selected.read().is_none(), onclick: prepare,
-                        {tr(es, "Revisar", "Review")}
+                    if show_cancel {
+                        Button { onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
                     }
                 }
-            }
-            if cancellable || review.is_some() || container.read().is_some() || !candidates.read().is_empty() || delete_confirmation() {
-                button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
             }
             p { role: "status", {status().text(es, busy)} }
         }

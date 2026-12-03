@@ -18,9 +18,9 @@ use firmica_protocol::{
 use firmica_signing::SigningKey;
 use firmica_transport::mobile::{Error as TransportError, MobileSession, SESSION_LIFETIME};
 use std::{future::Future, sync::Arc, time::Duration};
-use ui::tr;
+use ui::{tr, Button, ButtonVariant, Card};
 
-use super::signing_review::{ReviewDetails, ReviewSummary, BUTTON};
+use super::signing_review::{ReviewDetails, ReviewSummary};
 
 enum NativeError {
     Cancelled,
@@ -389,14 +389,14 @@ pub(super) fn BrowserSigning() -> Element {
 
     #[cfg(target_os = "android")]
     let picker = rsx! {
-        button { class: BUTTON, onclick: move |_| select(false), {tr(es, "Elegir certificado de Android", "Choose Android certificate")} }
-        button { class: BUTTON, onclick: move |_| select(true), {tr(es, "Elegir identidad importada", "Choose imported identity")} }
+        Button { onclick: move |_| select(false), {tr(es, "Elegir certificado de Android", "Choose Android certificate")} }
+        Button { onclick: move |_| select(true), {tr(es, "Elegir identidad importada", "Choose imported identity")} }
     };
     #[cfg(target_os = "ios")]
     let picker = rsx! {
-        button { class: BUTTON, onclick: load_certificates, {tr(es, "Cargar certificados", "Load certificates")} }
+        Button { onclick: load_certificates, {tr(es, "Cargar certificados", "Load certificates")} }
         for (index, (label, _)) in identities.read().iter().enumerate() {
-            button { class: BUTTON, onclick: move |_| select(index), "{label}" }
+            Button { onclick: move |_| select(index), "{label}" }
         }
     };
 
@@ -409,42 +409,46 @@ pub(super) fn BrowserSigning() -> Element {
         return rsx! {};
     }
     rsx! {
-        section { key: "{visible_generation}", class: "mx-auto max-w-2xl space-y-4 p-5",
-            h1 { class: "text-2xl font-semibold", {tr(es, "Firma solicitada por el navegador", "Browser signing request")} }
-            button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
-            if let Some(incoming) = pending.as_ref() {
-                p { {tr(es, "Destino del resultado", "Result destination")} " · " "{incoming.invocation.storage().url()}" }
-                if let SigningPayload::Indirect(source) = incoming.invocation.payload() {
-                    p { {tr(es, "Destino de descarga", "Request download destination")} " · " "{source.servlet().url()}" }
-                }
-                p { {tr(es, "El sitio web que inició la solicitud no está autenticado.", "The requesting website is unauthenticated.")} }
-                button { class: BUTTON, onclick: authorize_endpoints, {tr(es, "Autorizar destinos y cargar", "Authorize destinations and load")} }
-            }
-            if let Some(active) = active.as_ref() {
-                p { {tr(es, "Destino del resultado", "Result destination")} " · " "{active.invocation().storage().url()}" }
-                if let Some((prepared, _)) = prepared.as_ref() {
-                    ReviewSummary { review: ReviewDetails::from(prepared), es }
-                    label { class: "flex gap-3",
-                        input { r#type: "checkbox", checked: consent(), onchange: move |event| {
-                            if *generation.peek() == visible_generation {
-                                consent.set(event.checked());
+        section { key: "{visible_generation}", class: "page", lang: if es { "es" } else { "en" },
+            h1 { {tr(es, "Firma solicitada por el navegador", "Browser signing request")} }
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+            if pending.is_some() || active.is_some() || status() == Status::Retry {
+                Card {
+                    if let Some(incoming) = pending.as_ref() {
+                        p { {tr(es, "Destino del resultado", "Result destination")} " · " "{incoming.invocation.storage().url()}" }
+                        if let SigningPayload::Indirect(source) = incoming.invocation.payload() {
+                            p { {tr(es, "Destino de descarga", "Request download destination")} " · " "{source.servlet().url()}" }
+                        }
+                        p { {tr(es, "El sitio web que inició la solicitud no está autenticado.", "The requesting website is unauthenticated.")} }
+                        Button { variant: ButtonVariant::Primary, onclick: authorize_endpoints, {tr(es, "Autorizar destinos y cargar", "Authorize destinations and load")} }
+                    }
+                    if let Some(active) = active.as_ref() {
+                        p { {tr(es, "Destino del resultado", "Result destination")} " · " "{active.invocation().storage().url()}" }
+                        if let Some((prepared, _)) = prepared.as_ref() {
+                            ReviewSummary { review: ReviewDetails::from(prepared), es }
+                            label { class: "check-label",
+                                input { r#type: "checkbox", checked: consent(), onchange: move |event| {
+                                    if *generation.peek() == visible_generation {
+                                        consent.set(event.checked());
+                                    }
+                                } }
+                                {tr(es, "Autorizo la firma de estos datos con el certificado mostrado y su envío al destino indicado.",
+                                        "I approve signing these bytes with the displayed certificate and sending the result to the displayed destination.")}
                             }
-                        } }
-                        {tr(es, "Autorizo la firma de estos datos con el certificado mostrado y su envío al destino indicado.",
-                                "I approve signing these bytes with the displayed certificate and sending the result to the displayed destination.")}
+                            Button { variant: ButtonVariant::Primary, onclick: approve, disabled: !consent() || busy,
+                                {tr(es, "Firmar y enviar", "Sign and deliver")}
+                            }
+                        } else if !busy && !result_staged {
+                            {picker}
+                        }
                     }
-                    button { class: BUTTON, onclick: approve, disabled: !consent() || busy,
-                        {tr(es, "Firmar y enviar", "Sign and deliver")}
+                    if status() == Status::Retry {
+                        Button { onclick: retry, {tr(es, "Reintentar envío", "Retry delivery")} }
                     }
-                } else if !busy && !result_staged {
-                    {picker}
+                    if pending.is_some() || active.is_some() {
+                        Button { onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
+                    }
                 }
-            }
-            if status() == Status::Retry {
-                button { class: BUTTON, onclick: retry, {tr(es, "Reintentar envío", "Retry delivery")} }
-            }
-            if pending.is_some() || active.is_some() {
-                button { class: BUTTON, onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
             }
             p { role: "status", {status_text(status(), es)} }
         }

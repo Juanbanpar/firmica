@@ -1,4 +1,4 @@
-use super::{selection::certificate_details, tr, BUTTON, FIELD};
+use super::{selection::certificate_details, tr};
 use crate::signing::{
     native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
     Error,
@@ -13,7 +13,7 @@ use firmica_providers::{
 use firmica_signing::SignatureAlgorithm;
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use std::{collections::HashMap, time::SystemTime};
-use ui::{algorithm_name, hex_lower as hex};
+use ui::{algorithm_name, hex_lower as hex, Button};
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -254,7 +254,7 @@ pub(super) fn CertificatePicker(
     let firefox_setup =
         (browser_store.is_none() && source == Some(NativeSource::Firefox)).then(|| {
             rsx! {
-                Link { class: "underline", to: crate::Route::NssSetup {},
+                Link { to: crate::Route::NssSetup {},
                     {tr(spanish, "Elegir perfil de Firefox", "Choose Firefox profile")}
                 }
             }
@@ -263,7 +263,7 @@ pub(super) fn CertificatePicker(
     rsx! {
         if let Some(source) = source {
             if browser_store.is_none() && source == NativeSource::Pkcs11 {
-                Link { class: "underline", to: crate::Route::Pkcs11Setup {},
+                Link { to: crate::Route::Pkcs11Setup {},
                     {tr(spanish, "Configurar módulos PKCS#11", "Manage PKCS#11 modules")}
                 }
             }
@@ -274,8 +274,8 @@ pub(super) fn CertificatePicker(
                     {state.unavailable.iter().map(|source| source_label(*source, spanish)).collect::<Vec<_>>().join(", ")}
                 }
             }
-            label { class: "block", {tr(spanish, "Certificado", "Certificate")}
-                select { id: "sign-native-certificate", class: FIELD, value: selected,
+            label { class: "field-label", {tr(spanish, "Certificado", "Certificate")}
+                select { id: "sign-native-certificate", class: "dx-input", value: selected,
                     disabled: busy() || state.entries.is_empty(),
                     onchange: move |event| {
                         if !busy() {
@@ -299,7 +299,7 @@ pub(super) fn CertificatePicker(
                     certificate_details(&entry.candidate, entry.assessment.as_ref(), source_label(entry.source(source), spanish), Some(&location), spanish)
                 }
                 if entry.candidate.authentication() == Authentication::ProviderManaged {
-                    p { class: "text-sm", {tr(spanish,
+                    p { class: "supporting-text", {tr(spanish,
                     "El sistema puede solicitar autorización al firmar.",
                     "The system may ask for authorization when you sign.")}
                     }
@@ -323,7 +323,7 @@ pub(super) fn CertificatePicker(
                     "This store has no certificates available for signing.")}
                 }
             }
-            button { id: "sign-native-refresh", class: BUTTON, r#type: "button", disabled: busy(),
+            Button { id: "sign-native-refresh", disabled: busy(),
                 onclick: move |event| { if !busy() { on_refresh.call(event); } },
                 if state.loaded {
                     {tr(spanish, "Actualizar certificados", "Refresh certificates")}
@@ -332,7 +332,7 @@ pub(super) fn CertificatePicker(
                 }
             }
             if browser_store.is_some() && !busy() && (store_unavailable || no_certificates) {
-                button { class: BUTTON, r#type: "button",
+                Button {
                     onclick: move |_| {
                         let outcome = if store_unavailable { ReviewOutcome::StoreUnavailable } else { ReviewOutcome::NoCertificates };
                         on_report_store_error.call(outcome);

@@ -11,10 +11,7 @@ use std::{
         Arc,
     },
 };
-use ui::tr;
-
-const BUTTON: &str = "rounded border px-4 py-2 disabled:opacity-50";
-const FIELD: &str = "mt-2 block w-full rounded border bg-transparent px-3 py-2";
+use ui::{tr, Button, ButtonVariant, Input};
 
 #[derive(Clone, PartialEq)]
 enum Availability {
@@ -58,15 +55,15 @@ pub fn Pkcs11Setup() -> Element {
         update(rows, error, busy, None, || Ok(()));
     });
     rsx! {
-        main { class: "mx-auto max-w-3xl space-y-6 p-6 sm:p-12", lang: if es { "es" } else { "en" },
-            header { class: "flex items-center justify-between gap-4",
-                h1 { class: "text-3xl font-semibold", {tr(es, "Módulos PKCS#11", "PKCS#11 modules")} }
-                button { class: BUTTON, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+        main { class: "page", lang: if es { "es" } else { "en" },
+            header { class: "page-heading",
+                h1 { {tr(es, "Módulos PKCS#11", "PKCS#11 modules")} }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
             if let Some(error) = &*error.read() {
                 p { role: "alert", {error_text(error, es)} }
             }
-            button { class: BUTTON, disabled: busy(),
+            Button { disabled: busy(),
                 onclick: move |_| update(rows, error, busy, Some((refreshing, cancellation.clone())), || Ok(())),
                 {tr(es, "Actualizar disponibilidad", "Refresh availability")}
             }
@@ -74,11 +71,11 @@ pub fn Pkcs11Setup() -> Element {
                 p { role: "status", {tr(es, "Comprobando módulos…", "Checking modules…")} }
             }
             if refreshing() {
-                button { class: BUTTON, onclick: move |_| stop.store(true, Ordering::Release),
+                Button { onclick: move |_| stop.store(true, Ordering::Release),
                     {tr(es, "Detener actualización", "Stop refresh")}
                 }
             }
-            ul { class: "space-y-3",
+            ul { class: "stack",
                 for (module, availability) in rows.read().iter() {
                     ModuleRow { key: "{module.name}", module: module.clone(), availability: availability.clone(), es, busy: busy(),
                         on_toggle: move |module: Module| update(rows, error, busy, None, move || {
@@ -90,14 +87,14 @@ pub fn Pkcs11Setup() -> Element {
                     }
                 }
             }
-            fieldset { class: "space-y-4 rounded border p-4", disabled: busy(),
-                legend { class: "px-2", {tr(es, "Añadir módulo", "Add module")} }
-                label { class: "block", {tr(es, "Nombre", "Name")}
-                    input { class: FIELD, value: name(), maxlength: "128",
-                        oninput: move |event| name.set(event.value()),
+            fieldset { class: "field-group", disabled: busy(),
+                legend { {tr(es, "Añadir módulo", "Add module")} }
+                label { class: "field-label", {tr(es, "Nombre", "Name")}
+                    Input { value: name(), maxlength: "128",
+                        oninput: move |event: FormEvent| name.set(event.value()),
                     }
                 }
-                button { class: BUTTON,
+                Button {
                     onclick: move |_| {
                         busy.set(true);
                         spawn(async move {
@@ -114,13 +111,13 @@ pub fn Pkcs11Setup() -> Element {
                     {tr(es, "Elegir biblioteca", "Choose library")}
                 }
                 if let Some(library) = path.read().as_ref() {
-                    p { class: "break-all font-mono text-sm", "{library.display()}" }
-                    label { class: "flex items-start gap-2",
+                    p { class: "technical-value", "{library.display()}" }
+                    label { class: "check-label",
                         input { r#type: "checkbox", checked: authorized(), onchange: move |event| authorized.set(event.checked()) }
                         {tr(es, "Confío en esta biblioteca para ejecutar código en mi equipo.", "I trust this library to run code on my computer.")}
                     }
                 }
-                button { class: BUTTON, disabled: !authorized() || path.read().is_none() || name.read().trim().is_empty(),
+                Button { variant: ButtonVariant::Primary, disabled: !authorized() || path.read().is_none() || name.read().trim().is_empty(),
                     onclick: move |_| {
                         if busy() || !authorized() { return; }
                         let Some(library) = path.peek().clone() else { return; };
@@ -147,15 +144,15 @@ fn ModuleRow(
     let toggle = module.clone();
     let remove = module.clone();
     rsx! {
-        li { class: "space-y-2 rounded border p-4",
-            h2 { class: "font-semibold", "{module.name}" }
-            p { class: "break-all font-mono text-sm", "{module.path.display()}" }
+        li { class: "list-card",
+            h2 { "{module.name}" }
+            p { class: "technical-value", "{module.path.display()}" }
             p { {availability.label(es)} }
-            div { class: "flex flex-wrap gap-2",
-                button { class: BUTTON, disabled: busy, onclick: move |_| on_toggle.call(toggle.clone()),
+            div { class: "actions",
+                Button { disabled: busy, onclick: move |_| on_toggle.call(toggle.clone()),
                     if module.enabled { {tr(es, "Desactivar", "Disable")} } else { {tr(es, "Activar", "Enable")} }
                 }
-                button { class: BUTTON, disabled: busy, onclick: move |_| on_remove.call(remove.clone()),
+                Button { variant: ButtonVariant::Destructive, disabled: busy, onclick: move |_| on_remove.call(remove.clone()),
                     {tr(es, "Eliminar", "Remove")}
                 }
             }
