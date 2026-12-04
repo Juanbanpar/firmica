@@ -4,6 +4,8 @@
 
 #[cfg(feature = "signing")]
 pub mod signing;
+#[cfg(feature = "signing")]
+pub mod verification;
 
 mod invocation;
 

@@ -25,7 +25,25 @@ impl Prepared {
         format: Format,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
-        let (name, document) = read_document(document)?;
+        Self::open_pkcs8_document(
+            executable,
+            read_document(document)?,
+            paths,
+            password,
+            format,
+            cancelled,
+        )
+    }
+
+    /// Open an encrypted key for a document snapshot already read from the selected file.
+    pub fn open_pkcs8_document(
+        executable: &Path,
+        (name, document): (String, Vec<u8>),
+        paths: Pkcs8Paths,
+        password: SecretString,
+        format: Format,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         let key = read_bounded(&paths.key, MAX_PKCS8_KEY_BYTES)?;
         let mut leaf = read_bounded(&paths.leaf, MAX_PKCS8_LEAF_BYTES)?;
         let additional = paths

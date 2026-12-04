@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use ui::Navbar;
+use ui::{tr, AppIcon, Icon, Item, Navbar, PageHeading, PreferencesPanel, PreferencesRoot};
 use views::Home;
 
 mod views;
@@ -13,6 +13,8 @@ enum Route {
     Home {},
     #[route("/diagnostics")]
     Diagnostics {},
+    #[route("/settings")]
+    Settings {},
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -33,26 +35,45 @@ fn App() -> Element {
         document::Link { rel: "icon", href: FAVICON }
         ui::Stylesheet {}
 
-        Router::<Route> {}
+        PreferencesRoot { Router::<Route> {} }
     }
 }
 
-/// A web-specific Router around the shared `Navbar` component
-/// which allows us to use the web-specific `Route` enum.
 #[component]
 fn WebNavbar() -> Element {
+    let es = ui::use_spanish();
+    let settings = !matches!(use_route::<Route>(), Route::Home {});
     rsx! {
-        Navbar {
-            Link {
-                to: Route::Home {},
-                "Home"
+        div { class: "app-shell desktop-shell",
+            aside { class: "app-sidebar",
+                div { class: "app-brand", span { class: "brand-mark", AppIcon { icon: Icon::Sign } } span { "Firmica" } }
+                Navbar {
+                    Link { to: Route::Home {}, aria_current: (!settings).then_some("page"),
+                        Item { label: tr(es, "Solicitudes", "Requests").to_owned(), icon: Icon::Sign }
+                    }
+                    Link { to: Route::Settings {}, aria_current: settings.then_some("page"),
+                        Item { label: tr(es, "Ajustes", "Settings").to_owned(), icon: Icon::Settings }
+                    }
+                }
             }
-            Link {
-                to: Route::Diagnostics {},
-                "Diagnostics"
+            div { class: "app-content", Outlet::<Route> {} }
+        }
+    }
+}
+
+#[component]
+fn Settings() -> Element {
+    let es = ui::use_spanish();
+    rsx! {
+        main { class: "page settings-page",
+            PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
+            PreferencesPanel {}
+            ui::Card { class: "settings-group",
+                Link { class: "settings-row", to: Route::Diagnostics {},
+                    Item { label: tr(es, "Diagnóstico", "Diagnostics").to_owned() }
+                    AppIcon { icon: Icon::Next }
+                }
             }
         }
-
-        Outlet::<Route> {}
     }
 }

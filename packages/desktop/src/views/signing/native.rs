@@ -247,10 +247,6 @@ pub(super) fn CertificatePicker(
     let store_unavailable = state.load_error.is_some()
         || (!state.unavailable.is_empty() && state.entries.iter().all(|entry| !entry.selectable()));
     let no_certificates = state.loaded && state.entries.iter().all(|entry| !entry.selectable());
-    let selected = state
-        .selected
-        .map(|index| format!("{generation}:{index}"))
-        .unwrap_or_default();
     let firefox_setup =
         (browser_store.is_none() && source == Some(NativeSource::Firefox)).then(|| {
             rsx! {
@@ -275,7 +271,7 @@ pub(super) fn CertificatePicker(
                 }
             }
             label { class: "field-label", {tr(spanish, "Certificado", "Certificate")}
-                select { id: "sign-native-certificate", class: "dx-input", value: selected,
+                select { id: "sign-native-certificate", class: "dx-input",
                     disabled: busy() || state.entries.is_empty(),
                     onchange: move |event| {
                         if !busy() {
@@ -283,9 +279,9 @@ pub(super) fn CertificatePicker(
                             picker.write().select(&event.value());
                         }
                     },
-                    option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
+                    option { value: "", selected: state.selected.is_none(), {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
                     for (index, entry) in state.entries.iter().enumerate() {
-                        option { key: "{generation}:{index}", value: "{generation}:{index}",
+                        option { key: "{generation}:{index}", value: "{generation}:{index}", selected: state.selected == Some(index),
                             {entry.label(source, spanish)}
                         }
                     }

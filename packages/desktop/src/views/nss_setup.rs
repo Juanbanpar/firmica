@@ -1,12 +1,11 @@
 use crate::{nss_config, Route};
 use dioxus::prelude::*;
 use std::path::PathBuf;
-use ui::{tr, Button, ButtonVariant};
+use ui::{tr, Button};
 
 #[component]
 pub fn NssSetup() -> Element {
-    let mut language = use_signal(|| true);
-    let spanish = language();
+    let spanish = ui::use_spanish();
     let mut profiles = use_signal(nss_config::profiles);
     let mut active = use_signal(nss_config::selected_profile);
     let mut candidate = use_signal(|| None::<PathBuf>);
@@ -16,7 +15,6 @@ pub fn NssSetup() -> Element {
         main { class: "page", lang: if spanish { "es" } else { "en" },
             header { class: "page-heading",
                 h1 { {tr(spanish, "Perfil de Firefox", "Firefox profile")} }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| language.set(!spanish), if spanish { "English" } else { "Español" } }
             }
             if let Ok(Some(path)) = active.read().as_ref().map(|path| path.as_ref()) {
                 p { class: "wrap-value", {tr(spanish, "Perfil activo", "Active profile")} " · " "{path.display()}" }

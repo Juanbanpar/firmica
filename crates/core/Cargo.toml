@@ -12,6 +12,7 @@ signing = [
     "dep:firmica-xades",
     "dep:firmica-validation",
     "dep:sha2",
+    "dep:der",
     "dep:thiserror",
 ]
 
@@ -24,4 +25,5 @@ firmica-pades = { workspace = true, optional = true }
 firmica-xades = { workspace = true, optional = true }
 firmica-validation = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+der = { version = "0.7", features = ["std"], optional = true }
 thiserror = { workspace = true, optional = true }

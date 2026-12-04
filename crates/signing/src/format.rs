@@ -17,8 +17,21 @@ pub struct Appearance {
     pub page: u32,
     /// Lower-left x/y and upper-right x/y, within the page MediaBox.
     pub rectangle: [f32; 4],
-    /// One line of printable ASCII, up to 120 characters; no trust claim.
+    /// Fixed multiline label as rendered on the page.
     pub text: String,
+    /// Optional certificate caption to resolve during review preparation.
+    pub caption: Option<CertificateCaption>,
+    /// Freehand strokes using normalized 0–1000 coordinates from the top left.
+    pub drawing: Vec<Vec<[u16; 2]>>,
+}
+
+/// Options for generating a caption from the selected certificate during review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertificateCaption {
+    /// Whether to use Spanish labels.
+    pub spanish: bool,
+    /// Include the date reported by the device at review preparation, in UTC.
+    pub device_date: bool,
 }
 
 /// PDF signature placement.

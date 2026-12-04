@@ -10,6 +10,9 @@ Use stable Rust, Dioxus CLI **0.7.10**, and the [native platform prerequisites](
 
 ```sh
 cargo install dioxus-cli --version 0.7.10 --locked
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.129 --locked
+cargo xtask preview
 cd packages/desktop
 dx serve --platform desktop
 ```
@@ -29,7 +32,7 @@ dx serve --platform android
 dx serve --platform ios
 ```
 
-Desktop, mobile and web bundle the shared UI stylesheet from `packages/ui/assets/firmica.css` through Dioxus. The application UI works offline.
+Desktop, mobile and web bundle the shared UI stylesheet from `packages/ui/assets/firmica.css` through Dioxus. The application UI works offline. The native apps bundle the PDF renderer and render the selected document in a local worker. Run `cargo xtask preview` from the workspace root before a native `dx build` or `dx serve`. The desktop build and bundle tasks generate the renderer automatically.
 
 If an incremental build retains obsolete assets, clear that application's generated output under `target/dx` before packaging.
 
@@ -83,11 +86,17 @@ The application declares the `afirma` URL scheme for LaunchServices. Launch the 
 
 ## Local signing
 
-Open **Sign a document** and select a document up to 16 MiB. **Certificate source** starts at Windows Current User, macOS Keychain or shared NSS, depending on the platform. Choose **Load certificates** to browse that store, or choose another source. For a `.p12` or `.pfx` file up to 8 MiB, select **PKCS#12 / PFX**, enter its password and choose **Load entries**. If the file contains multiple signing identities, choose one by alias and certificate fingerprint. Enter a separate entry password if requested, then open the review. Empty binary documents and PKCS#12 passwords are supported. The desktop entry loader caps each password derivation at one million iterations and applies a cumulative limit during discovery.
+Choose English, Spanish or the system language in **Settings**. **Appearance** offers Auto, Light and Dark. Firmica keeps these preferences on this device.
+
+Open **Sign a document** and choose a file up to 16 MiB. PDFs default to an invisible PAdES signature. Turn on **Visible signature** to place a certificate caption, custom text, or a freehand drawing on a PDF page. The certificate caption can include the device date. The review shows the finished mark before you approve the signature. You can save a drawing locally and remove it under **Settings**. Other files default to attached CAdES. Choose another format under **Advanced format options**.
+
+Open **Verify** to select a signed file, or choose **Verify this file** after saving. Firmica checks the integrity of supported PDF, CMS and XAdES signatures offline. For detached CMS, select the exact original file when prompted. PDF results identify signatures over earlier revisions. Certificate trust, revocation and trusted timestamps are reported as unchecked.
+
+The desktop certificate step starts with Windows Current User, macOS Keychain or shared NSS, depending on the platform. Open **Other certificate sources** to switch providers. For a `.p12` or `.pfx` file up to 8 MiB, select **PKCS#12 / PFX**, enter its password and choose **Load entries**. If the file contains multiple signing identities, choose one by alias and certificate fingerprint. Enter a separate entry password if requested, then open the review. Empty binary documents and PKCS#12 passwords are supported. The desktop entry loader caps each password derivation at one million iterations and applies a cumulative limit during discovery.
 
 Choose **Java keystore** under **Certificate source** to use JKS, CaseExactJKS or JCEKS. Select a file up to 8 MiB, enter the store password and load its entries. Choose a certificate by alias and fingerprint, then enter the entry password and open the review. The worker keeps the authenticated snapshot and unlocks only the selected entry. If opening the entry fails, reload the store to try again. New stores should use a current format such as PKCS#12. JCEKS stores that contain serialized secret-key entries are rejected.
 
-Choose **Encrypted PKCS#8** to pair an encrypted PEM or DER private key with its matching PEM or DER X.509 certificate. An additional certificate file may contain one DER certificate or a PEM bundle. Firmica accepts PBES2 with PBKDF2, up to 1,000,000 iterations, and AES-CBC. The worker rejects a mismatched key before review. Choose **Public certificates** and open the inspector to view public PEM/DER X.509 and PKCS#7 certificate files without opening a signing session.
+Choose **Encrypted PKCS#8** to pair an encrypted PEM or DER private key with its matching PEM or DER X.509 certificate. An additional certificate file may contain one DER certificate or a PEM bundle. Firmica accepts PBES2 with PBKDF2, up to 1,000,000 iterations, and AES-CBC. The worker rejects a mismatched key before review. Open **Certificates** to view public PEM/DER X.509 and PKCS#7 certificate files without opening a signing session.
 
 On Windows, **Certificate source** also offers **Windows · Current User** and **Windows · Local Machine**. Select a store, then a certificate. Firmica displays its signing algorithm and can refresh the list without opening a private key. Windows may request authorization when you sign after review. Machine-store keys must already be accessible to your account.
 
@@ -97,7 +106,7 @@ For Firefox, choose **Firefox profile**, then select a detected profile or pick 
 
 The worker requires NSS 3.98 or later for its own architecture. On Windows it checks the Firefox installation in Program Files, then `NSS\bin` in Program Files. On macOS it checks `/Applications/Firefox.app` and the architecture’s standard Homebrew NSS installation. Linux uses the distribution NSS libraries. **Shared NSS** on Linux selects the first available SQL database in the user NSS, Chromium Snap or system NSS locations.
 
-For a PKCS#11 token, install the compatible module and device driver, then open **PKCS#11** in the desktop navigation. Choose the library, name the module and explicitly authorize it. Firmica records its resolved path and SHA-256 fingerprint in private application configuration. Configure more modules, enable or disable them, and refresh availability without restarting. After a middleware upgrade changes the library, remove its old entry and authorize the updated module.
+For a PKCS#11 token, install the compatible module and device driver, then open **PKCS#11 modules** in **Settings**. Choose the library, name the module and explicitly authorize it. Firmica records its resolved path and SHA-256 fingerprint in private application configuration. Configure more modules, enable or disable them, and refresh availability without restarting. After a middleware upgrade changes the library, remove its old entry and authorize the updated module.
 
 Authorize modules from an installation you trust. The fingerprint covers the module file. The operating system resolves its dependent libraries. Keep the module, its parent directories and its dependencies writable only by trusted accounts. The Windows worker holds the verified file open against writes and deletion. On Linux and macOS, the loader opens the path again after verification, so replacing an installation between those operations remains possible. NSS uses the fixed installation paths described above and trusts their dependencies and loader configuration. The worker limits process resources and lifetime.
 
@@ -106,7 +115,7 @@ Under **Certificate source**, choose **PKCS#11 token** and select a certificate.
 Firmica supports RSA PKCS#1 v1.5/SHA-256 with keys of at least 2048 bits and ECDSA P-256/SHA-256. Choose a signature format:
 
 - **CAdES:** attached or detached CMS signatures. Retain the original bytes when choosing detached.
-- **PAdES:** incremental PDF approval signatures; earlier revisions remain intact. Choose an invisible signature or configure a page, rectangle and one-line ASCII label. Encrypted, certified, locked and XFA PDFs are rejected. Earlier PDF signatures are preserved but not validated.
+- **PAdES:** incremental PDF approval signatures; earlier revisions remain intact. Choose an invisible signature or place a visible mark on the PDF preview. Encrypted, certified, locked and XFA PDFs are rejected for signing. Signing preserves earlier PDF revisions. Use **Verify** to check signatures in them.
 - **XAdES:** enveloped UTF-8 XML, or exact binary content embedded inside the signature (enveloping) or alongside it (internally detached). Enveloped signatures cover canonical XML without comments; this mode rejects DTDs, duplicate/reserved IDs, `xml:base` and existing XML signatures. References and transforms are fixed; no external resources are resolved.
 
 The encoders use baseline B-B building blocks; no conformance assessment, trusted timestamps, long-term validation evidence or signature policies are provided. Output extensions are `.csig`, `.pdf` and `.xsig` respectively.
@@ -115,24 +124,24 @@ The encoders use baseline B-B building blocks; no conformance assessment, truste
 
 The worker allows up to two minutes for a PKCS#11 opening or signing call that can include middleware authorization. Startup, request transfer, discovery, PKCS#12 work and checked cleanup retain ten-second deadlines. If cancellation requires terminating a worker, Firmica gives termination and reaping a separate ten seconds. Windows and macOS native signing results expire after two minutes. An OS authorization dialog can outlive the operation and may need to be dismissed. Stopping Firmica or its worker prevents publication of a late result. A token may still finish an operation already submitted to the device.
 
-Choose a new destination: existing files and symlinks are never replaced. Output is published only after signing and provider cleanup succeed. Linux and macOS outputs use mode 0600; Windows outputs inherit the destination directory ACL, so choose a private directory. For a detached signature, retain the exact original document alongside the `.csig` file. Changing the source file after review does not change the bytes signed. Browser requests use the separate browser review flow.
+Choose a new destination: existing files and symlinks are never replaced. Output is published only after signing and provider cleanup succeed. Linux and macOS outputs use mode 0600; Windows outputs inherit the destination directory ACL, so choose a private directory. For a detached signature, retain the exact original document alongside the `.csig` file. Firmica previews and signs the snapshot captured when you select the document. Browser requests use the separate browser review flow.
 
 On Windows, **Inspect certificates** can also read the Current User address book, intermediate authorities and roots. These views expose public certificate data only.
 
 ## Android local signing
 
-Open **Sign a document**, select a document up to 16 MiB and choose an identity through Android KeyChain. Android must already have the identity installed and grant Firmica access. Select CAdES (attached or detached), PAdES or enveloped XAdES, then authorize the reviewed document and certificate. Choose the export location through Android's document picker. Keep the original document for detached CAdES.
+Open **Sign a document**, choose your document and signature, then select an identity through Android KeyChain. Android must already have the identity installed and grant Firmica access. The mobile format options include PAdES, attached and detached CAdES, and enveloped XAdES. Review the document and certificate before you approve. Choose the export location through Android's document picker. Keep the original document for detached CAdES.
 
-To keep an identity in Firmica, choose **Import PKCS#12**, select a `.p12` or `.pfx` file up to 8 MiB, enter its password, and select the identity to import. The same password must open the file and the selected key entry. Imported keys are stored in the app's Android Keystore namespace. Firmica does not save the password or original container. Set an Android screen lock to import an identity. Firmica prompts for the device credential after you approve each signature. Use **Choose imported identity** to reuse a saved identity or **Delete imported identity** to remove its key and certificate from Firmica.
+Under **Manage certificates**, choose **Import a PKCS#12 file** to keep an identity in Firmica, select a `.p12` or `.pfx` file up to 8 MiB, enter its password, and select the identity to import. The same password must open the file and the selected key entry. Imported keys are stored in the app's Android Keystore namespace. Firmica does not save the password or original container. Set an Android screen lock to import an identity. Firmica prompts for the device credential after you approve each signature. Use **Imported certificate** to reuse a saved identity or **Delete imported identity** to remove its key and certificate from Firmica.
 
 Firmica supports RSA keys of at least 2048 bits and ECDSA P-256. It requests no persistent document grants and exports no private key. Android may deny access if the identity is removed, its grant is revoked or the key needs additional authentication. Activity destruction discards pending approval. Export failures may leave an incomplete file if the chosen document provider denies deletion.
 
 
 ## iOS local signing
 
-Open **Sign a document** and choose **Import PKCS#12** to add an RSA (2048 bits or greater) or ECDSA P-256 identity from a password-protected file up to 8 MiB. Select the identity to keep in Firmica’s Keychain. Import requires a device passcode. Firmica keeps the key and certificate on the device and discards the container and password. You can select or delete imported identities from the same screen.
+After choosing a document and signature, open **Manage certificates** and choose **Import a PKCS#12 file** to add an RSA (2048 bits or greater) or ECDSA P-256 identity from a password-protected file up to 8 MiB. Select the identity to keep in Firmica’s Keychain. Import requires a device passcode. Firmica keeps the key and certificate on the device and discards the container and password. You can select or delete imported identities from the same screen.
 
-Choose a document up to 16 MiB in the iOS document picker and select attached or detached CAdES, PAdES, or enveloped XAdES. Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS Files picker after the authorization prompt closes. Keep the original document for detached CAdES.
+Review and approve the document and certificate, then authorize signing with the iOS device-owner prompt. Save the result through the iOS Files picker after the authorization prompt closes. Keep the original document for detached CAdES.
 
 ## Mobile browser signing
 
@@ -219,7 +228,7 @@ Supported format properties are deliberately limited:
 
 ## Verify
 
-Use `dx build` to verify asset bundling. The mobile host build checks its host entry point.
+Generate the PDF preview assets with `cargo xtask preview`, then use `dx build` to verify asset bundling. The mobile host build checks its host entry point.
 
 ```sh
 dx build --locked --package desktop --platform desktop

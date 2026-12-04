@@ -103,6 +103,8 @@ pub(super) fn decode_format(
                     page,
                     rectangle,
                     text,
+                    caption: None,
+                    drawing: Vec::new(),
                 })
             } else {
                 None

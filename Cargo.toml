@@ -14,6 +14,7 @@ members = [
     "crates/providers",
     "crates/cades",
     "crates/pades",
+    "crates/pdf-preview",
     "crates/xades",
     "crates/key-worker",
     "crates/validation",

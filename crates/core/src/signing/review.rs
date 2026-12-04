@@ -5,7 +5,7 @@ use firmica_signing::{
 };
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use sha2::{Digest, Sha256};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 /// Immutable review of one owned document, algorithm, format choices and identity.
 ///
@@ -19,6 +19,7 @@ pub struct SigningReview {
     pub(super) algorithm: SignatureAlgorithm,
     pub(super) format: Format,
     assessment: CertificateAssessment,
+    pdf_preview: Option<Arc<[u8]>>,
 }
 
 impl SigningReview {
@@ -68,12 +69,22 @@ impl SigningReview {
         }
         require_capability(capabilities, algorithm)?;
         let assessment = permitted_assessment(&identity.certificate_der, now)?;
-        let format = format.into();
-        match &format {
-            Format::Cades(_) => {}
-            Format::Pades(options) => firmica_pades::preflight(&document, options)?,
-            Format::Xades(mode) => firmica_xades::preflight(&document, *mode)?,
-        }
+        let mut format = format.into();
+        let pdf_preview = match &mut format {
+            Format::Pades(options) => {
+                if let Some(appearance) = &mut options.appearance {
+                    if let Some(caption) = appearance.caption.take() {
+                        appearance.text = certificate_caption(&assessment, now, caption)?;
+                    }
+                }
+                firmica_pades::preview(&document, options)?.map(Arc::from)
+            }
+            Format::Xades(mode) => {
+                firmica_xades::preflight(&document, *mode)?;
+                None
+            }
+            Format::Cades(_) => None,
+        };
         Ok(Self {
             name,
             document_hash: Sha256::digest(&document).into(),
@@ -82,6 +93,7 @@ impl SigningReview {
             algorithm,
             format,
             assessment,
+            pdf_preview,
         })
     }
 
@@ -98,6 +110,11 @@ impl SigningReview {
     /// SHA-256 of the exact document bytes retained by this review.
     pub fn document_hash(&self) -> &[u8; 32] {
         &self.document_hash
+    }
+
+    /// Unsigned visualization of the frozen visible PDF mark on its document page.
+    pub fn pdf_preview(&self) -> Option<Arc<[u8]>> {
+        self.pdf_preview.clone()
     }
 
     /// Explicitly chosen hash/key algorithm; no implicit algorithm selection.
@@ -125,6 +142,49 @@ impl SigningReview {
     pub fn approve(self) -> ApprovedSignature {
         ApprovedSignature(self)
     }
+}
+
+fn certificate_caption(
+    certificate: &CertificateAssessment,
+    now: SystemTime,
+    caption: firmica_signing::format::CertificateCaption,
+) -> Result<String, firmica_pades::PadesError> {
+    let (holder_label, issuer_label, date_label, unavailable) = if caption.spanish {
+        (
+            "Titular",
+            "Emisor",
+            "Fecha del dispositivo (UTC)",
+            "Sin nombre",
+        )
+    } else {
+        ("Holder", "Issuer", "Device date (UTC)", "Unnamed")
+    };
+    let name = |value: Option<&str>| -> String {
+        let value = value.unwrap_or(unavailable);
+        let mut chars = value.chars();
+        let mut text: String = chars.by_ref().take(80).collect();
+        if chars.next().is_some() {
+            text.push('…');
+        }
+        text
+    };
+    let mut text = format!(
+        "{holder_label}: {}\n{issuer_label}: {}",
+        name(certificate.subject_name()),
+        name(certificate.issuer_name()),
+    );
+    if caption.device_date {
+        let at = der::DateTime::from_system_time(now)
+            .map_err(|_| firmica_pades::PadesError::InvalidTime)?;
+        let date = if caption.spanish {
+            format!("{:02}/{:02}/{:04}", at.day(), at.month(), at.year())
+        } else {
+            format!("{:04}-{:02}-{:02}", at.year(), at.month(), at.day())
+        };
+        use std::fmt::Write as _;
+        let _ = write!(text, "\n{date_label}: {date}");
+    }
+    Ok(text)
 }
 
 pub(super) fn require_capability(

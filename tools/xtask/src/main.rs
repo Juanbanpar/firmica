@@ -5,6 +5,7 @@ use std::{env, path::PathBuf, process::Command};
 
 mod desktop;
 mod install_dx;
+mod preview;
 
 #[derive(Parser)]
 struct Cli {
@@ -20,6 +21,8 @@ enum Task {
     Bundle(desktop::Options),
     /// Install the checksum-pinned Dioxus CLI used by CI.
     InstallDx,
+    /// Build the PDF preview worker for native Dioxus apps.
+    Preview,
 }
 
 fn main() -> Result<()> {
@@ -33,6 +36,7 @@ fn main() -> Result<()> {
         Task::Build(options) => desktop::run(&root, false, options),
         Task::Bundle(options) => desktop::run(&root, true, options),
         Task::InstallDx => install_dx::run(),
+        Task::Preview => preview::build(&root, &preview::target_directory(&root)?),
     }
 }
 

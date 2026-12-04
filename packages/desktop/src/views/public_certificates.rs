@@ -10,7 +10,7 @@ use firmica_providers::{
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::ExposeSecret;
 use std::{path::Path, time::SystemTime};
-use ui::{hex_lower as hex, tr, Button, ButtonVariant};
+use ui::{hex_lower as hex, tr, Button};
 
 enum Inspection {
     Empty,
@@ -40,15 +40,13 @@ fn assess(source: &impl Provider) -> Result<Vec<CertificateAssessment>, ()> {
 
 #[component]
 pub fn PublicCertificates() -> Element {
-    let mut spanish = use_signal(|| true);
-    let es = spanish();
+    let es = ui::use_spanish();
     let mut status = use_signal(|| Inspection::Empty);
     let mut busy = use_signal(|| false);
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
             header { class: "page-heading",
                 h1 { {tr(es, "Inspeccionar certificados", "Inspect certificates")} }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
             p { {tr(es, "Certificados públicos. La identidad del emisor y la confianza no se verifican.", "Public certificates. Issuer identity and trust are unchecked.")} }
             Button { disabled: busy(),

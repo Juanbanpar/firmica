@@ -63,6 +63,8 @@ pub enum AssessmentError {
 pub struct CertificateAssessment {
     subject: String,
     issuer: String,
+    subject_name: Option<String>,
+    issuer_name: Option<String>,
     serial: Vec<u8>,
     fingerprint: [u8; 32],
     not_before: SystemTime,
@@ -80,6 +82,16 @@ impl CertificateAssessment {
     /// Claimed issuer in RFC 4514 form; does not establish a certification path.
     pub fn issuer(&self) -> &str {
         &self.issuer
+    }
+
+    /// Common name or organization claimed by the subject, without other DN fields.
+    pub fn subject_name(&self) -> Option<&str> {
+        self.subject_name.as_deref()
+    }
+
+    /// Common name or organization claimed by the issuer, without other DN fields.
+    pub fn issuer_name(&self) -> Option<&str> {
+        self.issuer_name.as_deref()
     }
 
     /// Unsigned, big-endian serial bytes as represented by the X.509 parser.
@@ -166,6 +178,8 @@ pub fn assess_document_signing(
     Ok(CertificateAssessment {
         subject: tbs.subject.to_string(),
         issuer: tbs.issuer.to_string(),
+        subject_name: display_name(&tbs.subject),
+        issuer_name: display_name(&tbs.issuer),
         serial: serial.as_bytes().to_vec(),
         fingerprint: certificate_fingerprint(encoded),
         not_before,
@@ -173,4 +187,33 @@ pub fn assess_document_signing(
         assessed_at: now,
         restrictions: restrictions(tbs, not_before, not_after, now)?,
     })
+}
+
+fn display_name(name: &x509_cert::name::Name) -> Option<String> {
+    use der::asn1::{ObjectIdentifier, PrintableStringRef, Utf8StringRef};
+    let fields = name.0.iter().flat_map(|rdn| rdn.0.iter());
+    for oid in [
+        ObjectIdentifier::new_unwrap("2.5.4.3"),
+        ObjectIdentifier::new_unwrap("2.5.4.10"),
+    ] {
+        for field in fields.clone().filter(|field| field.oid == oid) {
+            let value = field
+                .value
+                .decode_as::<Utf8StringRef<'_>>()
+                .map(|text| text.as_str())
+                .or_else(|_| {
+                    field
+                        .value
+                        .decode_as::<PrintableStringRef<'_>>()
+                        .map(|text| text.as_str())
+                });
+            if let Ok(value) = value {
+                let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
 }

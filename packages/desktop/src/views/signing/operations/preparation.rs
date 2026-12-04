@@ -8,7 +8,7 @@ use crate::{
         native::NativeSource,
         packaged_worker,
         pkcs8::Pkcs8Paths,
-        read_document, Error, Prepared,
+        Error, Prepared,
     },
     views::signing::{
         browser::{browser_reply, finish_browser},
@@ -166,7 +166,7 @@ impl Operations {
         if busy() {
             return;
         }
-        let document_path = document.peek().clone();
+        let snapshot = document.peek().clone();
         let inline = browser.and_then(|browser| {
             browser
                 .peek()
@@ -255,9 +255,9 @@ impl Operations {
                         || original.as_ref().is_some_and(|reply| reply.is_closed())
                 };
                 match input {
-                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8(
+                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8_document(
                         &packaged_worker()?,
-                        &document_path.ok_or(Error::ReadInput)?,
+                        snapshot.ok_or(Error::ReadInput)?.into_signing_input(),
                         paths,
                         secret,
                         format,
@@ -276,7 +276,7 @@ impl Operations {
                                 &invalidated,
                             )
                         } else {
-                            let document = read_document(&document_path.ok_or(Error::ReadInput)?)?;
+                            let document = snapshot.ok_or(Error::ReadInput)?.into_signing_input();
                             keystore.prepare(document, secret, format, None, &invalidated)
                         }
                     }
@@ -293,7 +293,7 @@ impl Operations {
                                 )
                             } else {
                                 let document =
-                                    read_document(&document_path.ok_or(Error::ReadInput)?)?;
+                                    snapshot.ok_or(Error::ReadInput)?.into_signing_input();
                                 (document, None, format)
                             };
                         let (source, registry) = source.resolve(&candidate, &invalidated)?;

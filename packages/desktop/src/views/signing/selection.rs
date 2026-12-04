@@ -16,7 +16,6 @@ pub(super) enum CertificateSource {
     Pkcs12,
     Java,
     Pkcs8,
-    Public,
     ChooseNative,
     Native(NativeSource),
 }
@@ -31,7 +30,7 @@ impl CertificateSource {
 
     fn options(store: Option<CertificateStore>) -> impl Iterator<Item = Self> {
         let native = store.map_or(NativeSource::ALL, NativeSource::for_browser);
-        [Self::Pkcs12, Self::Java, Self::Pkcs8, Self::Public]
+        [Self::Pkcs12, Self::Java, Self::Pkcs8]
             .into_iter()
             .filter(move |source| source.allowed(store))
             .chain(native.iter().copied().map(Self::Native))
@@ -54,7 +53,6 @@ impl CertificateSource {
             Self::Pkcs12 | Self::ChooseNative => "file",
             Self::Java => "java",
             Self::Pkcs8 => "pkcs8",
-            Self::Public => "public",
             Self::Native(source) => source_value(source),
         }
     }
@@ -64,7 +62,6 @@ impl CertificateSource {
             Self::Pkcs12 => "PKCS#12 / PFX",
             Self::Java => tr(spanish, "Almacén Java", "Java keystore"),
             Self::Pkcs8 => tr(spanish, "PKCS#8 cifrado", "Encrypted PKCS#8"),
-            Self::Public => tr(spanish, "Certificados públicos", "Public certificates"),
             Self::ChooseNative => tr(
                 spanish,
                 "Selecciona un origen local",
@@ -86,7 +83,7 @@ pub(super) fn SourcePicker(
 ) -> Element {
     rsx! {
         label { class: "field-label", {tr(spanish, "Origen del certificado", "Certificate source")}
-            select { id: "sign-certificate-source", class: "dx-input", value: source.value(), disabled: busy || source_locked,
+            select { id: "sign-certificate-source", class: "dx-input", disabled: busy || source_locked,
                 onchange: move |event| {
                     if busy || source_locked {
                         return;
@@ -97,10 +94,10 @@ pub(super) fn SourcePicker(
                     }
                 },
                 if source == CertificateSource::ChooseNative {
-                    option { value: source.value(), disabled: true, {source.label(spanish)} }
+                    option { value: source.value(), selected: true, disabled: true, {source.label(spanish)} }
                 }
                 for option in CertificateSource::options(store) {
-                    option { value: option.value(), {option.label(spanish)} }
+                    option { value: option.value(), selected: source == option, {option.label(spanish)} }
                 }
             }
         }
@@ -201,13 +198,11 @@ mod tests {
 
     #[test]
     fn browser_source_options_respect_the_requested_store() {
-        use CertificateSource::{Java, Pkcs12, Pkcs8, Public};
+        use CertificateSource::{Java, Pkcs12, Pkcs8};
         use CertificateStore::{Default, Jceks, Pkcs11, Pkcs12 as Pkcs12Store};
         for store in [Default, Jceks, Pkcs12Store, Pkcs11] {
             assert!(!Pkcs8.allowed(Some(store)));
-            assert!(!Public.allowed(Some(store)));
         }
-        assert!(Public.allowed(None));
         assert!(Pkcs8.allowed(None));
         assert_eq!(CertificateSource::options(Some(Jceks)).count(), 1);
         assert!(CertificateSource::options(Some(Jceks)).eq([Java]));

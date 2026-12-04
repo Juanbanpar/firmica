@@ -1,19 +1,7 @@
 use dioxus::prelude::*;
 use firmica_core::signing::SigningReview;
-use firmica_signing::{
-    format::{ContentMode, Format, PdfOptions, XmlMode},
-    SignatureAlgorithm,
-};
+use firmica_signing::{format::Format, SignatureAlgorithm};
 use ui::{algorithm_name, hex_upper as hex, tr};
-
-pub(super) fn signing_format(value: &str) -> Format {
-    match value {
-        "pades" => Format::Pades(PdfOptions::default()),
-        "xades" => Format::Xades(XmlMode::Enveloped),
-        "detached" => Format::Cades(ContentMode::Detached),
-        _ => Format::Cades(ContentMode::Attached),
-    }
-}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ReviewDetails {
@@ -23,8 +11,9 @@ pub(super) struct ReviewDetails {
     subject: String,
     issuer: String,
     fingerprint: String,
-    format: &'static str,
+    format: Format,
     algorithm: SignatureAlgorithm,
+    pdf_preview: Option<std::sync::Arc<[u8]>>,
 }
 
 impl From<&SigningReview> for ReviewDetails {
@@ -36,8 +25,9 @@ impl From<&SigningReview> for ReviewDetails {
             subject: review.certificate().subject().to_string(),
             issuer: review.certificate().issuer().to_string(),
             fingerprint: hex(review.certificate().fingerprint()),
-            format: review.format().label(),
+            format: review.format().clone(),
             algorithm: review.algorithm(),
+            pdf_preview: review.pdf_preview(),
         }
     }
 }
@@ -47,29 +37,57 @@ pub(super) fn ReviewSummary(
     review: ReviewDetails,
     source: Option<&'static str>,
     es: bool,
+    on_preview: Option<EventHandler<bool>>,
 ) -> Element {
     rsx! {
+        h2 { {tr(es, "Revisa tu firma", "Review your signature")} }
         dl { class: "details",
             dt { {tr(es, "Documento", "Document")} }
-            dd { class: "wrap-value", "{review.document} · {review.size} bytes" }
-            dt { "SHA-256" }
-            dd { class: "technical-value", "{review.hash}" }
+            dd { class: "wrap-value", "{review.document}" }
+            dt { {tr(es, "Titular del certificado", "Certificate holder")} }
+            dd { class: "wrap-value", "{review.subject}" }
+            dt { {tr(es, "Emisor", "Issuer")} }
+            dd { class: "wrap-value", "{review.issuer}" }
             if let Some(source) = source {
                 dt { {tr(es, "Origen", "Source")} }
                 dd { "{source}" }
             }
-            dt { {tr(es, "Titular declarado", "Claimed subject")} }
-            dd { class: "wrap-value", "{review.subject}" }
-            dt { {tr(es, "Emisor declarado", "Claimed issuer")} }
-            dd { class: "wrap-value", "{review.issuer}" }
-            dt { {tr(es, "Huella del certificado", "Certificate fingerprint")} }
-            dd { class: "technical-value", "{review.fingerprint}" }
-            dt { {tr(es, "Formato", "Format")} }
-            dd { "{review.format}" }
-            dt { {tr(es, "Algoritmo", "Algorithm")} }
-            dd { {algorithm_name(review.algorithm)} }
+            dt { {tr(es, "Firma", "Signature")} }
+            dd {
+                if let Format::Pades(options) = &review.format {
+                    if let Some(appearance) = &options.appearance {
+                        {tr(es, "Visible en la página", "Visible on page")} " {appearance.page}"
+                    } else {
+                        {tr(es, "Invisible en el PDF", "Invisible on the PDF")}
+                    }
+                } else {
+                    {review.format.label()}
+                }
+            }
         }
-        p {
+        if let Format::Pades(options) = &review.format {
+            if let (Some(bytes), Some(appearance)) = (review.pdf_preview, &options.appearance) {
+                ui::ReviewAppearance { bytes, page: appearance.page, es,
+                    on_ready: move |ready| { if let Some(handler) = on_preview { handler.call(ready); } }
+                }
+            }
+        }
+        details { class: "signing-options review-technical",
+            summary { {tr(es, "Detalles técnicos", "Technical details")} }
+            dl { class: "details",
+                dt { {tr(es, "Tamaño", "Size")} }
+                dd { "{review.size} bytes" }
+                dt { "SHA-256" }
+                dd { class: "technical-value", "{review.hash}" }
+                dt { {tr(es, "Huella del certificado", "Certificate fingerprint")} }
+                dd { class: "technical-value", "{review.fingerprint}" }
+                dt { {tr(es, "Formato", "Format")} }
+                dd { {review.format.label()} }
+                dt { {tr(es, "Algoritmo", "Algorithm")} }
+                dd { {algorithm_name(review.algorithm)} }
+            }
+        }
+        p { class: "review-scope",
             {tr(es, "La revisión comprueba las restricciones locales. La aplicación no comprueba la cadena de confianza, la revocación ni la cualificación legal.",
                 "Review checks local certificate restrictions. The app does not check chain trust, revocation, or legal qualification.")}
         }

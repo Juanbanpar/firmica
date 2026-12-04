@@ -21,6 +21,7 @@ pub(super) struct Details {
     end: String,
     chosen_algorithm: SignatureAlgorithm,
     format: Format,
+    pdf_preview: Option<std::sync::Arc<[u8]>>,
 }
 
 impl Details {
@@ -39,6 +40,7 @@ impl Details {
             end: date(certificate.not_after()),
             chosen_algorithm: review.algorithm(),
             format: review.format().clone(),
+            pdf_preview: review.pdf_preview(),
         }
     }
 }
@@ -66,29 +68,44 @@ pub(super) fn Review(
         end,
         chosen_algorithm,
         format,
+        pdf_preview,
     } = details;
+    let mut preview_ready = use_signal(|| pdf_preview.is_none());
     rsx! {
         Card { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
+            h2 { {tr(spanish, "Revisa tu firma", "Review your signature")} }
             dl { class: "details",
                 dt { {tr(spanish, "Documento", "Document")} } dd { id: "sign-document-name", "{name}" }
-                dt { {tr(spanish, "Tamaño", "Size")} } dd { "{size} bytes" }
-                dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{hash}" }
+                dt { {tr(spanish, "Titular del certificado", "Certificate holder")} } dd { id: "sign-subject", "{subject}" }
+                dt { {tr(spanish, "Emisor", "Issuer")} } dd { "{issuer}" }
                 dt { {tr(spanish, "Origen del certificado", "Certificate source")} } dd { id: "sign-review-source", "{source}" }
-                dt { {tr(spanish, "Titular declarado", "Claimed subject")} } dd { id: "sign-subject", "{subject}" }
-                dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} } dd { "{issuer}" }
-                dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
-                dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
-                dt { {tr(spanish, "Válido desde", "Valid from")} } dd { "{start}" }
-                dt { {tr(spanish, "Válido hasta", "Valid until")} } dd { "{end}" }
-                dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
                 dt { {tr(spanish, "Formato", "Format")} } dd { id: "sign-review-format", "{format.label()}" }
                 if let Format::Pades(options) = &format {
                     dt { {tr(spanish, "Apariencia", "Appearance")} }
                     dd { id: "sign-review-appearance",
                         if let Some(appearance) = &options.appearance {
-                            "{appearance.text} — {appearance.page}: {appearance.rectangle:?}"
+                            {tr(spanish, "Página", "Page")} " {appearance.page}"
                         } else { {tr(spanish, "Invisible", "Invisible")} }
                     }
+                }
+            }
+            if let Format::Pades(options) = &format {
+                if let (Some(bytes), Some(appearance)) = (pdf_preview, &options.appearance) {
+                    ui::ReviewAppearance { bytes, page: appearance.page, es: spanish,
+                        on_ready: move |ready| preview_ready.set(ready)
+                    }
+                }
+            }
+            details { class: "signing-options review-technical",
+                summary { {tr(spanish, "Detalles técnicos", "Technical details")} }
+                dl { class: "details",
+                    dt { {tr(spanish, "Tamaño", "Size")} } dd { "{size} bytes" }
+                    dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{hash}" }
+                    dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
+                    dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
+                    dt { {tr(spanish, "Válido desde", "Valid from")} } dd { "{start}" }
+                    dt { {tr(spanish, "Válido hasta", "Valid until")} } dd { "{end}" }
+                    dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
                 }
             }
             if format == Format::Xades(XmlMode::Enveloped) {
@@ -99,14 +116,12 @@ pub(super) fn Review(
                     "Las restricciones locales permiten firmar. No se han comprobado la firma del certificado, la cadena de confianza, la revocación ni la cualificación legal. Los nombres anteriores son declaraciones del certificado sin autenticar.",
                     "Local constraints permit signing. The certificate signature, trust chain, revocation and legal qualification have not been checked. The names above are unauthenticated certificate claims.")}
             }
-            label { class: "check-label",
-                input { id: "sign-acknowledge", r#type: "checkbox", checked: acknowledged(), disabled: busy,
-                    onchange: move |event| acknowledged.set(event.checked()),
-                }
+            ui::CheckField { id: "sign-acknowledge".to_owned(), checked: acknowledged(), disabled: busy || !preview_ready(),
+                on_change: move |checked| acknowledged.set(checked),
                 {tr(spanish, "Autorizo la firma de este documento con este certificado y acepto las comprobaciones pendientes indicadas.", "I authorize signing this document with this certificate and accept the unchecked items shown above.")}
             }
             div { class: "actions",
-                Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !acknowledged(),
+                Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !preview_ready() || !acknowledged(),
                     onclick: move |event| on_sign.call(event), if external { {tr(spanish, "Firmar y enviar al navegador", "Sign and send to browser")} }
                     else { {tr(spanish, "Firmar y guardar…", "Sign and save…")} }
                 }

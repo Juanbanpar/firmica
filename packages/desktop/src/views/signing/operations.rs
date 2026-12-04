@@ -160,7 +160,7 @@ impl Operations {
                 let review = pending.review();
                 let extension = review.format().extension();
                 (
-                    format!("{}.signed.{extension}", review.document_name()),
+                    ui::signed_filename(review.document_name(), extension),
                     extension,
                 )
             });
@@ -172,7 +172,7 @@ impl Operations {
             let destination = file_dialog()
                 .set_title(tr(spanish, "Guardar firma", "Save signature"))
                 .set_file_name(filename)
-                .add_filter("Signature", &[extension])
+                .add_filter(tr(spanish, "Firma", "Signature"), &[extension])
                 .save_file()
                 .await;
             if let Some(destination) = destination {
@@ -180,6 +180,7 @@ impl Operations {
                 if let Some(pending) = pending {
                     status.set(Status::Signing);
                     let destination = destination.path().to_owned();
+                    let output = destination.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         pending.sign_and_save(&destination, &cancellation)
                     })
@@ -190,7 +191,7 @@ impl Operations {
                             document.set(None);
                             certificate.set(None);
                             native_certificates.write().clear_selection();
-                            Status::Saved
+                            Status::Saved(output)
                         }
                         Err(Error::Cancelled) => Status::Cancelled,
                         Err(error) => Status::Failed(error),

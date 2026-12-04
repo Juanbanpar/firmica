@@ -6,14 +6,14 @@ use crate::signing::keystore::KeyStoreSelection;
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
-use firmica_signing::format::{Appearance, ContentMode, Format, PdfOptions, XmlMode};
+use firmica_signing::format::Format;
 use secrecy::SecretString;
 use std::path::PathBuf;
-use ui::{algorithm_name, hex_lower, Button, ButtonVariant, Card, Input};
+use ui::{algorithm_name, hex_lower, Button, ButtonVariant, Card, Input, SelectedDocument};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Inputs {
-    pub(super) document: Signal<Option<PathBuf>>,
+    pub(super) document: Signal<Option<SelectedDocument>>,
     pub(super) certificate: Signal<Option<PathBuf>>,
     pub(super) password: Signal<SecretString>,
     pub(super) context_pin: Signal<Option<SecretString>>,
@@ -44,11 +44,11 @@ pub(super) fn SigningForm(
         mut password,
         mut context_pin,
         mut password_generation,
-        mut format,
         native_certificates,
         keystore,
         key_file,
         mut chain_file,
+        ..
     } = inputs;
     let native_source = source.native();
     let authentication = native_certificates.read().authentication();
@@ -63,12 +63,15 @@ pub(super) fn SigningForm(
     } else {
         native_certificates.read().algorithm()
     };
+    let mut other_sources = use_signal(|| false);
     let sources = {
         let mut generation = password_generation;
         rsx! {
-            super::selection::SourcePicker {
-                source, busy: busy(), source_locked: keystore.read().is_some(),
-                store: browser_store.map(|request| request.store), spanish, on_select: on_select_source,
+            if external || other_sources() {
+                super::selection::SourcePicker {
+                    source, busy: busy(), source_locked: keystore.read().is_some(),
+                    store: browser_store.map(|request| request.store), spanish, on_select: on_select_source,
+                }
             }
             if let Some(source) = native_source {
                 super::native::CertificatePicker {
@@ -95,15 +98,13 @@ pub(super) fn SigningForm(
     };
     rsx! {
         Card {
-            if !external && source != CertificateSource::Public {
-            label { class: "field-label", {tr(spanish, "Documento (hasta 16 MiB)", "Document (up to 16 MiB)")}
-                FileSelection { id: "sign-document", selected: document, busy, certificate: false, spanish }
-            }
-            }
+            h2 { {tr(spanish, "Elige un certificado", "Choose a certificate")} }
             {sources}
-            if source == CertificateSource::Public {
-                Link { to: crate::Route::PublicCertificates {},
-                    {tr(spanish, "Abrir inspector de certificados", "Open certificate inspector")}
+            if !external {
+                Button { variant: ButtonVariant::Ghost, disabled: busy(),
+                    aria_expanded: other_sources(),
+                    onclick: move |_| other_sources.toggle(),
+                    {tr(spanish, "Otros orígenes de certificados", "Other certificate sources")}
                 }
             }
             if pkcs8_mode {
@@ -170,73 +171,11 @@ pub(super) fn SigningForm(
                     {tr(spanish, "Cancelar la selección", "Cancel selection")}
                 }
             }
-            if !external && source != CertificateSource::Public {
             if let Some(algorithm) = selected_algorithm {
                 p { {tr(spanish, "Algoritmo de firma", "Signing algorithm")} " · " {algorithm_name(algorithm)} }
             }
-            label { class: "field-label", {tr(spanish, "Formato", "Format")}
-                select { id: "sign-format", class: "dx-input", disabled: busy(), value: format_value(&format()),
-                    onchange: move |event| format.set(match event.value().as_str() {
-                        "pades" => Format::Pades(PdfOptions::default()),
-                        "enveloped" => Format::Xades(XmlMode::Enveloped),
-                        "enveloping" => Format::Xades(XmlMode::Enveloping),
-                        "detached" => Format::Xades(XmlMode::Detached),
-                        _ => Format::Cades(ContentMode::Detached),
-                    }),
-                    option { value: "cades", "CAdES" }
-                    option { value: "pades", "PAdES" }
-                    option { value: "enveloped", "XAdES (enveloped)" }
-                    option { value: "enveloping", "XAdES (enveloping)" }
-                    option { value: "detached", "XAdES (internally detached)" }
-                }
-            }
-            if let Format::Cades(mode) = format() {
-                label { class: "check-label",
-                    input { id: "sign-attached", r#type: "checkbox", checked: mode == ContentMode::Attached, disabled: busy(),
-                        onchange: move |event| format.set(Format::Cades(if event.checked() {ContentMode::Attached} else {ContentMode::Detached})) }
-                    {tr(spanish, "Incluir el documento en la firma", "Embed the document in the signature")}
-                }
-            }
-            if let Format::Pades(options) = format() {
-                label { class: "check-label",
-                    input { id: "sign-visible", r#type: "checkbox", checked: options.appearance.is_some(), disabled: busy(),
-                        onchange: move |event| format.set(Format::Pades(PdfOptions{appearance:event.checked().then(||Appearance{page:1,rectangle:[40.,30.,400.,70.],text:tr(spanish, "Firmado con Firmica", "Signed with Firmica").into()})})) }
-                    {tr(spanish, "Firma visible", "Visible signature")}
-                }
-                if let Some(appearance) = options.appearance.clone() {
-                    fieldset { class: "field-group", disabled: busy(),
-                    legend { {tr(spanish, "Posición de la firma", "Signature placement")} }
-                    label { class: "field-label", {tr(spanish, "Texto (ASCII)", "Text (ASCII)")}
-                        Input { id: "sign-visible-text", value: appearance.text, maxlength: "120",
-                            oninput: move |event: FormEvent| { if let Format::Pades(options)=&mut *format.write() {if let Some(a)=&mut options.appearance {a.text=event.value();}} } }
-                    }
-                    label { class: "field-label", {tr(spanish, "Número de página (desde 1)", "Page number (starting at 1)")}
-                        Input { id: "sign-visible-page", r#type: "number", min: "1", value: appearance.page,
-                            oninput: move |event: FormEvent| { if let Format::Pades(options)=&mut *format.write() {if let Some(a)=&mut options.appearance {a.page=event.value().parse().unwrap_or(0);}} } }
-                    }
-                    p { class: "supporting-text", {tr(spanish, "Indica las dos esquinas del rectángulo en puntos PDF (72 puntos por pulgada).", "Enter both corners of the rectangle in PDF points (72 points per inch).")} }
-                    div { class: "field-grid",
-                        for (index, label) in [
-                            tr(spanish, "Izquierda (X)", "Left (X)"),
-                            tr(spanish, "Abajo (Y)", "Bottom (Y)"),
-                            tr(spanish, "Derecha (X)", "Right (X)"),
-                            tr(spanish, "Arriba (Y)", "Top (Y)"),
-                        ].into_iter().enumerate() {
-                            label { class: "field-label", "{label}"
-                                Input { r#type: "number", step: "any",
-                                    value: if appearance.rectangle[index].is_finite() { appearance.rectangle[index].to_string() } else { String::new() },
-                                    oninput: move |event: FormEvent| { if let Format::Pades(options)=&mut *format.write() {if let Some(a)=&mut options.appearance {a.rectangle[index]=event.value().parse().unwrap_or(f32::NAN);}} } }
-                            }
-                        }
-                    }
-                    }
-                }
-            }
-            }
-            if source != CertificateSource::Public {
             Button { variant: ButtonVariant::Primary, id: "sign-prepare", disabled: busy() || (!external && document.read().is_none()) || !certificate_ready,
                 onclick: move |event| on_prepare.call(event), {tr(spanish, "Abrir y revisar", "Open and review")}
-            }
             }
         }
     }
@@ -275,7 +214,7 @@ fn KeystoreCredentials(
     rsx! {
         if let Some(loaded) = state.as_ref() {
             label { class: "field-label", {tr(spanish, "Entrada del almacén", "Keystore entry")}
-                select { class: "dx-input", id: "sign-keystore-entry", disabled: busy(), value: loaded.selected.map(|index| index.to_string()).unwrap_or_default(),
+                select { class: "dx-input", id: "sign-keystore-entry", disabled: busy(),
                     onchange: move |event| {
                         if !busy() {
                             if let Some(loaded) = keystore.write().as_mut() {
@@ -286,9 +225,9 @@ fn KeystoreCredentials(
                             *password_generation.write() += 1;
                         }
                     },
-                    option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
+                    option { value: "", selected: loaded.selected.is_none(), {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
                     for (index, entry) in loaded.entries.iter().enumerate() {
-                        option { key: "{index}", value: "{index}",
+                        option { key: "{index}", value: "{index}", selected: loaded.selected == Some(index),
                             "{entry.alias} · {hex_lower(entry.candidate.fingerprint())}"
                             if !entry.eligible { " · " {tr(spanish, "No disponible para firmar", "Unavailable for signing")} }
                         }
@@ -334,16 +273,6 @@ fn file_source(java_mode: bool, spanish: bool) -> &'static str {
     }
 }
 
-fn format_value(format: &Format) -> &'static str {
-    match format {
-        Format::Cades(_) => "cades",
-        Format::Pades(_) => "pades",
-        Format::Xades(XmlMode::Enveloped) => "enveloped",
-        Format::Xades(XmlMode::Enveloping) => "enveloping",
-        Format::Xades(XmlMode::Detached) => "detached",
-    }
-}
-
 pub(in crate::views) fn file_dialog() -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
     #[cfg(any(windows, target_os = "macos"))]
@@ -352,12 +281,13 @@ pub(in crate::views) fn file_dialog() -> rfd::AsyncFileDialog {
 }
 
 #[component]
-fn FileSelection(
+pub(super) fn FileSelection(
     id: &'static str,
     mut selected: Signal<Option<PathBuf>>,
     mut busy: Signal<bool>,
     certificate: bool,
     spanish: bool,
+    on_select: Option<EventHandler<PathBuf>>,
 ) -> Element {
     let name = selected
         .read()
@@ -372,34 +302,47 @@ fn FileSelection(
             accept: if certificate { ".p12,.pfx" } else { "" }, disabled: busy(),
             onchange: move |event| {
                 if let Some(file) = event.files().into_iter().next() {
-                    selected.set(Some(file.path()));
+                    let path = file.path();
+                    selected.set(Some(path.clone()));
+                    if let Some(handler) = on_select {
+                        handler.call(path);
+                    }
                 }
             },
         }
         span { id: "{id}-selected",
-            class: "file-picker",
+            class: if id == "sign-document" { "file-picker file-picker-primary" } else { "file-picker" },
             if let Some(name) = name { "{name}" }
+            else if id == "sign-document" { {tr(spanish, "Seleccionar documento…", "Choose document…")} }
             else { {tr(spanish, "Seleccionar archivo…", "Choose file…")} }
         } }
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
         rsx! {
-            Button { id, class: "file-picker", disabled: busy(),
+            Button { id,
+                variant: if id == "sign-document" { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                class: if id == "sign-document" { "file-picker file-picker-primary" } else { "file-picker" }, disabled: busy(),
                 onclick: move |_| {
                     if busy() { return; }
                     busy.set(true);
                     let mut dialog = file_dialog();
                     if certificate { dialog = dialog.add_filter("PKCS#12", &["p12", "pfx"]); }
                     spawn(async move {
-                        if let Some(file) = dialog.pick_file().await {
-                            selected.set(Some(file.path().to_owned()));
-                        }
+                        let chosen = dialog.pick_file().await;
                         busy.set(false);
+                        if let Some(file) = chosen {
+                            let path = file.path().to_owned();
+                            selected.set(Some(path.clone()));
+                            if let Some(handler) = on_select {
+                                handler.call(path);
+                            }
+                        }
                     });
                 },
                 if let Some(name) = name { "{name}" }
-                else { {tr(spanish, "Seleccionar archivo…", "Choose file…")} }
+                else if id == "sign-document" { {tr(spanish, "Seleccionar documento…", "Choose document…")} }
+            else { {tr(spanish, "Seleccionar archivo…", "Choose file…")} }
             }
         }
     }

@@ -14,7 +14,7 @@ required-features = ["desktop"]
 
 [dependencies]
 dioxus = { workspace = true, features = ["router"], optional = true }
-ui = { workspace = true, optional = true }
+ui = { workspace = true, optional = true, features = ["local-signing"] }
 
 firmica-core.workspace = true
 firmica-protocol.workspace = true
@@ -38,15 +38,14 @@ serde_json = "1"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
 tempfile = "3"
 der = { version = "0.7", features = ["std"] }
+dirs = "6"
 openssl.workspace = true
 thiserror.workspace = true
 x509-cert = "0.2.5"
 
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemServices"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_SystemServices"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 core-foundation = "0.10.1"

@@ -155,6 +155,8 @@ fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl(
                     page: 1,
                     rectangle: [40., 30., 400., 70.],
                     text: "Signed by synthetic test (not trusted)".into(),
+                    caption: None,
+                    drawing: Vec::new(),
                 }),
             },
             SystemTime::now(),
@@ -174,6 +176,98 @@ fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl(
 }
 
 #[test]
+fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
+    use firmica_signing::verification::Integrity;
+
+    let original = pdf();
+    assert!(firmica_pades::verify(&original).unwrap().is_empty());
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+    let options = PdfOptions {
+        appearance: Some(Appearance {
+            page: 1,
+            rectangle: [40., 30., 400., 95.],
+            text: "Titular: María Pérez\nEmisor: Certificación".into(),
+            caption: None,
+            drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
+        }),
+    };
+    let preview = firmica_pades::preview(&original, &options)
+        .unwrap()
+        .unwrap();
+    assert!(firmica_pades::verify(&preview).unwrap().is_empty());
+    let first = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
+    let preview_pdf = Document::load_mem(&preview).unwrap();
+    let signed_pdf = Document::load_mem(&first).unwrap();
+    let appearance_stream = |document: &Document| {
+        let page = *document.get_pages().get(&1).unwrap();
+        let annotation = document
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let appearance = document
+            .get_dictionary(annotation)
+            .unwrap()
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        document
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .content
+            .clone()
+    };
+    let stream = appearance_stream(&signed_pdf);
+    assert_eq!(stream, appearance_stream(&preview_pdf));
+    assert!(String::from_utf8_lossy(&stream).contains("4D6172ED612050E972657A"));
+    let single = firmica_pades::verify(&first).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].signature.status, Integrity::Valid);
+    assert!(!single[0].later_revision);
+    let second = sign(
+        &mut key,
+        &first,
+        algorithm,
+        &PdfOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let double = firmica_pades::verify(&second).unwrap();
+    assert_eq!(double.len(), 2);
+    assert!(double
+        .iter()
+        .all(|check| check.signature.status == Integrity::Valid));
+    assert_eq!(
+        double.iter().filter(|check| check.later_revision).count(),
+        1
+    );
+    let mut tampered = second;
+    let at = tampered
+        .windows(17)
+        .position(|w| w == b"Original document")
+        .unwrap();
+    tampered[at] = b'X';
+    let checks = firmica_pades::verify(&tampered).unwrap();
+    assert!(checks
+        .iter()
+        .all(|check| check.signature.status == Integrity::Invalid));
+}
+
+#[test]
 fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
     assert_eq!(
         preflight(b"not a PDF", &PdfOptions::default()),
@@ -185,21 +279,29 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
             page: 0,
             rectangle: [1., 1., 2., 2.],
             text: "test".into(),
+            caption: None,
+            drawing: Vec::new(),
         },
         Appearance {
             page: 1,
             rectangle: [1., 1., f32::NAN, 2.],
             text: "test".into(),
+            caption: None,
+            drawing: Vec::new(),
         },
         Appearance {
             page: 1,
             rectangle: [1., 1., 999., 2.],
             text: "test".into(),
+            caption: None,
+            drawing: Vec::new(),
         },
         Appearance {
             page: 1,
             rectangle: [1., 1., 2., 2.],
             text: "\n".into(),
+            caption: None,
+            drawing: Vec::new(),
         },
     ] {
         assert_eq!(
@@ -271,6 +373,8 @@ fn poppler_independently_verifies_both_revisions_and_renders_appearance() {
                     page: 1,
                     rectangle: [40., 30., 400., 70.],
                     text: "Firmica independent verification".into(),
+                    caption: None,
+                    drawing: Vec::new(),
                 }),
             },
             SystemTime::now(),

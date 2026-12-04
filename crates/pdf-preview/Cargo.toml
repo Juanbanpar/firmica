@@ -1,0 +1,14 @@
+[package]
+name = "firmica-pdf-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+firmica-signing.workspace = true
+hayro = { version = "=0.9.0", features = ["embed-fonts"] }
+js-sys = "0.3"
+wasm-bindgen = "=0.2.129"

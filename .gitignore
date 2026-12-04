@@ -18,3 +18,6 @@ __pycache__/
 # Local project notes and generated assistant documentation.
 /docs/
 /packages/*/README.md
+
+/packages/ui/assets/pdf-preview/renderer.js
+/packages/ui/assets/pdf-preview/renderer_bg.wasm

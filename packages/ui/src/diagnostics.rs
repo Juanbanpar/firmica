@@ -1,4 +1,4 @@
-use crate::Card;
+use crate::{tr, use_spanish, Card};
 use dioxus::prelude::*;
 
 /// Capabilities of the application hosting the diagnostics view.
@@ -14,6 +14,7 @@ pub enum Capabilities {
 /// Show the capabilities of the running application in Spanish and English.
 #[component]
 pub fn Diagnostics(capabilities: Capabilities) -> Element {
+    let es = use_spanish();
     let (english, spanish) = match capabilities {
         Capabilities::Desktop => (
             "Sign local documents with CAdES, PAdES or XAdES. Browser signing requires local TLS setup, browser trust and your approval. Direct afirma:// invocations allow review and cancellation.",
@@ -38,13 +39,14 @@ pub fn Diagnostics(capabilities: Capabilities) -> Element {
     };
     rsx! {
         main { class: "page",
-            h1 { "Diagnostics / Diagnóstico" }
+            h1 { {tr(es, "Diagnóstico", "Diagnostics")} }
             Card {
-                p { lang: "en", "{english}" }
-                p { lang: "es", "{spanish}" }
+                p { {tr(es, spanish, english)} }
                 if matches!(capabilities, Capabilities::Desktop | Capabilities::Android | Capabilities::Ios) {
-                    p { class: "supporting-text", lang: "en", "Signing checks local certificate restrictions. Chain trust, revocation and legal qualification require separate verification." }
-                    p { class: "supporting-text", lang: "es", "La firma comprueba las restricciones locales del certificado. La confianza de la cadena, la revocación y la cualificación legal requieren una verificación independiente." }
+                    p { class: "supporting-text", {tr(es,
+                        "La firma comprueba las restricciones locales del certificado. La confianza de la cadena, la revocación y la cualificación legal requieren una verificación independiente.",
+                        "Signing checks local certificate restrictions. Chain trust, revocation and legal qualification require separate verification.")} }
+
                 }
             }
         }

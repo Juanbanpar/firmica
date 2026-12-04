@@ -38,8 +38,7 @@ impl Availability {
 
 #[component]
 pub fn Pkcs11Setup() -> Element {
-    let mut spanish = use_signal(|| true);
-    let es = spanish();
+    let es = ui::use_spanish();
     let rows = use_signal(Vec::<(Module, Availability)>::new);
     let error = use_signal(|| None::<Error>);
     let mut busy = use_signal(|| false);
@@ -58,7 +57,6 @@ pub fn Pkcs11Setup() -> Element {
         main { class: "page", lang: if es { "es" } else { "en" },
             header { class: "page-heading",
                 h1 { {tr(es, "Módulos PKCS#11", "PKCS#11 modules")} }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             }
             if let Some(error) = &*error.read() {
                 p { role: "alert", {error_text(error, es)} }

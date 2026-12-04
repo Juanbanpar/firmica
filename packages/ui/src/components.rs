@@ -11,7 +11,10 @@ const STYLE: Asset = asset!(
 /// Load the local theme and component styles once at the application root.
 #[component]
 pub fn Stylesheet() -> Element {
-    rsx! { document::Link { rel: "stylesheet", href: STYLE } }
+    rsx! {
+        document::Meta { name: "color-scheme", content: "light dark" }
+        document::Link { rel: "stylesheet", href: STYLE }
+    }
 }
 
 /// Visual treatment for an action.
@@ -66,10 +69,11 @@ pub fn Button(
 /// Group related content in a card. Supply an accessible name for landmark sections.
 #[component]
 pub fn Card(
+    #[props(default)] class: String,
     #[props(extends = GlobalAttributes)] attributes: Vec<Attribute>,
     children: Element,
 ) -> Element {
-    rsx! { section { class: "dx-card", "data-slot": "card", ..attributes, {children} } }
+    rsx! { section { class: "dx-card {class}", "data-slot": "card", ..attributes, {children} } }
 }
 
 /// Render a native text, password or number input with the shared field style.
@@ -82,4 +86,21 @@ pub fn Input(
     attributes: Vec<Attribute>,
 ) -> Element {
     rsx! { input { class: "dx-input", spellcheck, oninput: move |event| oninput.call(event), ..attributes } }
+}
+
+/// A labeled native checkbox for signature options and explicit consent.
+#[component]
+pub fn CheckField(
+    id: Option<String>,
+    checked: bool,
+    #[props(default)] disabled: bool,
+    on_change: EventHandler<bool>,
+    children: Element,
+) -> Element {
+    rsx! {
+        label { class: "check-label", "data-slot": "checkbox",
+            input { id, r#type: "checkbox", checked, disabled, onchange: move |event| on_change.call(event.checked()) }
+            {children}
+        }
+    }
 }

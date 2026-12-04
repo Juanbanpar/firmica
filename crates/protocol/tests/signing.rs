@@ -153,7 +153,9 @@ fn decodes_format_specific_placement_and_pdf_appearance_without_ignoring_options
             appearance: Some(Appearance {
                 page: 1,
                 rectangle: [40., 30., 400., 70.],
-                text: "Reviewed label  ".into()
+                text: "Reviewed label  ".into(),
+                caption: None,
+                drawing: Vec::new(),
             })
         })
     );

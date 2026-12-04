@@ -189,7 +189,12 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
     }
     let native_events = sender.clone();
     let config = dioxus::desktop::Config::new()
-        .with_window(dioxus::desktop::WindowBuilder::new().with_title("Firmica"))
+        .with_window(
+            dioxus::desktop::WindowBuilder::new()
+                .with_title("Firmica")
+                .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1060, 760))
+                .with_min_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(520, 460)),
+        )
         .with_custom_event_handler(move |event, _| {
             if let dioxus::desktop::tao::event::Event::Opened { urls } = event {
                 for url in urls {
@@ -197,6 +202,13 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
                 }
             }
         });
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let config = match dirs::data_local_dir() {
+        Some(directory) => {
+            config.with_data_directory(directory.join("org.firmica.client").join("webview"))
+        }
+        None => config,
+    };
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
         .launch(app);

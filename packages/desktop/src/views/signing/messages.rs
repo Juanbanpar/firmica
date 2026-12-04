@@ -2,10 +2,12 @@ use crate::signing::Error;
 use firmica_core::signing::ApprovalError;
 use firmica_providers::{Error as ProviderError, WorkerError};
 use firmica_validation::Restriction;
+use std::path::PathBuf;
 use ui::tr;
 
 pub(super) enum Status {
     Idle,
+    ReadingDocument,
     Discovering,
     Opening,
     Ready,
@@ -13,7 +15,7 @@ pub(super) enum Status {
     Signing,
     Cancelling,
     Cancelled,
-    Saved,
+    Saved(PathBuf),
     Failed(Error),
 }
 
@@ -23,17 +25,14 @@ impl Status {
             Self::Idle => if external {
                 tr(
                     spanish,
-                    "Selecciona un certificado PKCS#12 para revisar la solicitud.",
-                    "Choose a PKCS#12 certificate to review the request.",
+                    "Selecciona un certificado para revisar la solicitud.",
+                    "Choose a certificate to review the request.",
                 )
             } else {
-                tr(
-                    spanish,
-                    "Selecciona un documento y un certificado.",
-                    "Choose a document and a certificate.",
-                )
+                ""
             }
             .to_owned(),
+            Self::ReadingDocument => tr(spanish, "Abriendo documento…", "Opening document…").into(),
             Self::Discovering => tr(
                 spanish,
                 "Buscando certificados…",
@@ -69,7 +68,7 @@ impl Status {
             Self::Cancelled => {
                 tr(spanish, "Operación cancelada.", "Operation cancelled.").to_owned()
             }
-            Self::Saved => tr(spanish, "Firma guardada.", "Signature saved.").to_owned(),
+            Self::Saved(_) => String::new(),
             Self::Failed(error) => error_text(error, spanish),
         }
     }

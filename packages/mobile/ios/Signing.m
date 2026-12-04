@@ -153,8 +153,7 @@ static void removeStagingDirectory(NSURL *directory) {
 }
 @end
 
-static void presentPicker(FirmicaPicker *request, NSURL *url, NSTimeInterval deadline) {
-    if (currentPicker != request) return;
+static UIViewController *activePresenter(void) {
     UIViewController *presenter = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (scene.activationState != UISceneActivationStateForegroundActive ||
@@ -173,6 +172,12 @@ static void presentPicker(FirmicaPicker *request, NSURL *url, NSTimeInterval dea
         }
 #pragma clang diagnostic pop
     }
+    return presenter;
+}
+
+static void presentPicker(FirmicaPicker *request, NSURL *url, NSTimeInterval deadline) {
+    if (currentPicker != request) return;
+    UIViewController *presenter = activePresenter();
     if (!presenter.view.window || presenter.presentedViewController) {
         // LocalAuthentication may return success while its system sheet still
         // makes the app inactive. Keep this request cancellable during dismissal.
@@ -223,5 +228,58 @@ void firmica_ios_cancel_picker(uint64_t token) {
         if (!picker || picker.token != token) return;
         [picker.controller dismissViewControllerAnimated:YES completion:nil];
         [picker finish:Cancelled name:nil data:nil];
+    });
+}
+
+@interface FirmicaDocumentPreview : NSObject <UIDocumentInteractionControllerDelegate>
+@property(nonatomic, strong) UIDocumentInteractionController *controller;
+@property(nonatomic, strong) NSURL *file;
+@property(nonatomic, weak) UIViewController *presenter;
+@end
+
+static FirmicaDocumentPreview *activePreview;
+
+@implementation FirmicaDocumentPreview
+-(UIViewController *)documentInteractionControllerViewControllerForPreview:(UIDocumentInteractionController *)controller {
+    return self.presenter;
+}
+-(void)documentInteractionControllerDidEndPreview:(UIDocumentInteractionController *)controller {
+    removeStagingDirectory(self.file.URLByDeletingLastPathComponent);
+    if (activePreview == self) activePreview = nil;
+}
+@end
+
+void firmica_ios_show_export(const char *path, bool share) {
+    NSString *file = @(path);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *url = [NSURL fileURLWithPath:file];
+        NSURL *directory = url.URLByDeletingLastPathComponent;
+        UIViewController *presenter = activePresenter();
+        if (!presenter.view.window || presenter.presentedViewController || activePreview) {
+            removeStagingDirectory(directory);
+            return;
+        }
+        if (share) {
+            UIActivityViewController *controller = [[UIActivityViewController alloc] initWithActivityItems:@[url]
+                                                                                      applicationActivities:nil];
+            controller.popoverPresentationController.sourceView = presenter.view;
+            controller.popoverPresentationController.sourceRect = CGRectMake(
+                CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
+            controller.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
+                removeStagingDirectory(directory);
+            };
+            [presenter presentViewController:controller animated:YES completion:nil];
+            return;
+        }
+        FirmicaDocumentPreview *preview = [FirmicaDocumentPreview new];
+        preview.file = url;
+        preview.presenter = presenter;
+        preview.controller = [UIDocumentInteractionController interactionControllerWithURL:url];
+        preview.controller.delegate = preview;
+        activePreview = preview;
+        if (![preview.controller presentPreviewAnimated:YES]) {
+            activePreview = nil;
+            removeStagingDirectory(directory);
+        }
     });
 }

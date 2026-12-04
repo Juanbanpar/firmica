@@ -57,9 +57,9 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
             || x1 <= x0
             || y1 <= y0
-            || appearance.text.is_empty()
-            || appearance.text.len() > 120
-            || !appearance.text.bytes().all(|b| (32..=126).contains(&b))
+            || !(x1 - x0).is_finite()
+            || !(y1 - y0).is_finite()
+            || !crate::appearance::valid(appearance)
         {
             return Err(PadesError::InvalidAppearance);
         }

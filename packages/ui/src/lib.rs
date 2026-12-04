@@ -2,22 +2,49 @@
 use dioxus::prelude::*;
 use firmica_core::{Inbox, Review, ReviewOutcome, ReviewState};
 
+mod chrome;
 mod components;
 mod diagnostics;
+#[cfg(feature = "local-signing")]
+mod pdf_placement;
+mod preferences;
 mod presentation;
+#[cfg(feature = "local-signing")]
+mod signature_drawing;
+#[cfg(feature = "local-signing")]
+mod signing_flow;
+#[cfg(feature = "local-signing")]
+mod verification;
 
-pub use components::{Button, ButtonVariant, Card, Input, Stylesheet};
+pub use chrome::{AppIcon, Icon, Item, PageHeading};
+pub use components::{Button, ButtonVariant, Card, CheckField, Input, Stylesheet};
 pub use diagnostics::{Capabilities, Diagnostics};
-pub use presentation::{algorithm_name, hex_lower, hex_upper, tr};
+#[cfg(feature = "local-signing")]
+pub use pdf_placement::ReviewAppearance;
+pub use preferences::{use_spanish, PreferencesPanel, PreferencesRoot};
+pub use presentation::{algorithm_name, hex_lower, hex_upper, signed_filename, tr};
+#[cfg(feature = "local-signing")]
+pub use signature_drawing::SavedDrawingSettings;
+#[cfg(feature = "local-signing")]
+pub use signing_flow::{
+    ContinueSigning, SelectedDocument, SignatureStep, SigningLayout, SigningResult, SigningStep,
+};
+#[cfg(feature = "local-signing")]
+pub use verification::{
+    use_verification_input, DocumentPicker, VerificationInput, VerificationPage,
+};
 
 /// Shared screen, with no cryptographic or transport logic.
 #[component]
-pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
+pub fn InvocationReview(
+    on_pending: Option<EventHandler<bool>>,
+    #[props(default)] hide_idle: bool,
+) -> Element {
     let inbox = use_context::<Inbox>();
     let mut review = use_signal(Review::default);
     let mut reply = use_signal(|| None::<async_channel::Sender<ReviewOutcome>>);
     let mut browser_origin = use_signal(|| None::<String>);
-    let mut spanish = use_signal(|| true);
+    let es = use_spanish();
     use_future(move || {
         let inbox = inbox.clone();
         async move {
@@ -72,7 +99,30 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
     let request = review.read().request().cloned();
     let state = review.read().state;
     let origin = browser_origin.read().clone();
-    let es = spanish();
+    let outcome = match (state, es) {
+        (ReviewState::Rejected, true) => Some("Solicitud rechazada."),
+        (ReviewState::Rejected, false) => Some("Request rejected."),
+        (ReviewState::Unsupported, true) => {
+            Some("Lectura confirmada. Esta operación todavía no está implementada.")
+        }
+        (ReviewState::Unsupported, false) => {
+            Some("Review acknowledged. This operation is not implemented yet.")
+        }
+        (ReviewState::Expired, true) => {
+            Some("La solicitud ha caducado. Inicia una nueva operación desde el navegador.")
+        }
+        (ReviewState::Expired, false) => {
+            Some("The request has expired. Start a new operation from the browser.")
+        }
+        _ => None,
+    };
+    if hide_idle && request.is_none() {
+        return rsx! {
+            if let Some(message) = outcome {
+                p { id: "review-status", role: "status", class: "page-banner", "{message}" }
+            }
+        };
+    }
     let mut decide = move |outcome| {
         let rejected = matches!(outcome, ReviewOutcome::Rejected);
         if let Some(handler) = on_pending {
@@ -94,10 +144,6 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
         main { class: "page", lang: if es { "es" } else { "en" },
             header { class: "page-heading",
                 h1 { "Firmica" }
-                Button { variant: ButtonVariant::Ghost,
-                    onclick: move |_| spanish.toggle(),
-                    if es { "English" } else { "Español" }
-                }
             }
             p { class: "supporting-text",
                 if es { "Las solicitudes externas solo permiten revisión y cancelación" }
@@ -130,7 +176,7 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
                         else { "Only the invocation envelope has been parsed. No documents or certificates have been accessed." }
                     }
                     div { class: "actions",
-                        Button { variant: ButtonVariant::Destructive, id: "reject-request",
+                        Button { variant: ButtonVariant::Destructive, id: "reject-request", "data-native-back": "true",
                             onclick: move |_| decide(ReviewOutcome::Rejected),
                             if es { "Rechazar" } else { "Reject" }
                         }
@@ -141,16 +187,7 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
                     }
                 } else {
                     p { id: "review-status", role: "status",
-                        match (state, es) {
-                            (ReviewState::Rejected, true) => "Solicitud rechazada.",
-                            (ReviewState::Rejected, false) => "Request rejected.",
-                            (ReviewState::Unsupported, true) => "Lectura confirmada. Esta operación todavía no está implementada.",
-                            (ReviewState::Unsupported, false) => "Review acknowledged. This operation is not implemented yet.",
-                            (ReviewState::Expired, true) => "La solicitud ha caducado. Inicia una nueva operación desde el navegador.",
-                            (ReviewState::Expired, false) => "The request has expired. Start a new operation from the browser.",
-                            (_, true) => "Esperando una invocación afirma://.",
-                            (_, false) => "Waiting for an afirma:// invocation.",
-                        }
+                        {outcome.unwrap_or_else(|| tr(es, "Esperando una invocación afirma://.", "Waiting for an afirma:// invocation."))}
                     }
                 }
             }
@@ -161,5 +198,6 @@ pub fn InvocationReview(on_pending: Option<EventHandler<bool>>) -> Element {
 /// Generated platform routers supply their own links through this shared component.
 #[component]
 pub fn Navbar(children: Element) -> Element {
-    rsx! { nav { class: "navigation", aria_label: "Navigation", {children} } }
+    let es = use_spanish();
+    rsx! { nav { class: "navigation", aria_label: tr(es, "Navegación principal", "Main navigation"), {children} } }
 }

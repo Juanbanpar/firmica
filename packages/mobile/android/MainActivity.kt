@@ -22,6 +22,8 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import android.util.Log
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -44,6 +46,9 @@ import java.util.concurrent.atomic.AtomicInteger
 typealias BuildConfig = org.firmica.client.BuildConfig
 
 class MainActivity : WryActivity() {
+    override val handleBackNavigation: Boolean = false
+    private var signingView: WebView? = null
+    @Volatile private var lastSigningExport: Uri? = null
     private val documents = SigningDocuments(this, ::signingRequestActive)
     private val signingKeys = AndroidSigningKeys(this, ::signingRequestActive)
     private var signingSession = 0L
@@ -57,12 +62,46 @@ class MainActivity : WryActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            private var pending = false
+
+            override fun handleOnBackPressed() {
+                if (pending) return
+                val view = signingView
+                if (view == null) {
+                    leave()
+                    return
+                }
+                pending = true
+                view.evaluateJavascript("""
+                    (() => {
+                        const back = document.querySelector('[data-native-back]:not(:disabled)');
+                        if (back) { back.click(); return true; }
+                        return document.querySelector('.mobile-shell[data-focused="true"]') !== null;
+                    })()
+                """.trimIndent()) { consumed ->
+                    pending = false
+                    if (consumed == "true" || isFinishing || isDestroyed) return@evaluateJavascript
+                    if (view.canGoBack()) view.goBack() else leave()
+                }
+            }
+
+            private fun leave() {
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                if (!isFinishing && !isDestroyed) isEnabled = true
+            }
+        })
         signingSession = attachSigningActivity()
         abandonedExport = savedInstanceState?.getInt(EXPORT_REQUEST, -1) ?: -1
         if (abandonedExport >= 0) nextPickerCode.accumulateAndGet(abandonedExport + 1, ::maxOf)
 
         // Do not replay a launch intent when Android recreates the activity.
         if (savedInstanceState == null) deliver(intent)
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        signingView = webView
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -97,8 +136,8 @@ class MainActivity : WryActivity() {
     }
 
     @Suppress("unused")
-    private fun openSigningDocument(request: Long) {
-        openDocumentPicker(request, Intent.ACTION_OPEN_DOCUMENT, "*/*", null, null)
+    private fun openSigningDocument(request: Long, limit: Int) {
+        openDocumentPicker(request, Intent.ACTION_OPEN_DOCUMENT, "*/*", null, null, limit = limit)
     }
 
     @Suppress("unused")
@@ -117,6 +156,7 @@ class MainActivity : WryActivity() {
         filename: String?,
         output: ByteArray?,
         importSpanish: Boolean? = null,
+        limit: Int = MAX_DOCUMENT_BYTES,
     ) = runOnUiThread {
         if (!signingRequestActive(request)) return@runOnUiThread
         if (picker != null) {
@@ -126,7 +166,7 @@ class MainActivity : WryActivity() {
         val intent = Intent(action).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
         if (filename != null) intent.putExtra(Intent.EXTRA_TITLE, filename)
         val code = nextPickerCode.getAndIncrement()
-        picker = DocumentRequest(request, code, output, importSpanish)
+        picker = DocumentRequest(request, code, output, importSpanish, limit)
         try {
             @Suppress("DEPRECATION")
             startActivityForResult(intent, code)
@@ -175,7 +215,7 @@ class MainActivity : WryActivity() {
             if (selected.output == null) {
                 try {
                     check(signingRequestActive(selected.request))
-                    val bytes = documents.read(selected.request, uri)
+                    val bytes = documents.read(selected.request, uri, selected.limit)
                     reportSigningResult(selected.request, DOCUMENT, documents.name(uri), bytes, null)
                 } catch (_: DocumentTooLarge) {
                     reportSigningResult(selected.request, TOO_LARGE, null, null, null)
@@ -199,10 +239,32 @@ class MainActivity : WryActivity() {
         }
     }
 
+    @Suppress("unused")
+    private fun showSigningExport(share: Boolean, spanish: Boolean) = runOnUiThread {
+        val uri = lastSigningExport ?: return@runOnUiThread
+        try {
+            val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+            val intent = if (share) {
+                Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri)
+            } else {
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            }
+            intent.clipData = android.content.ClipData.newRawUri("Firmica", uri)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(if (share) Intent.createChooser(intent, null) else intent)
+        } catch (_: RuntimeException) {
+            val text = if (spanish) "No se pudo abrir la copia firmada." else "Could not open the signed copy."
+            android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun completeExport(request: Long, uri: Uri, bytes: ByteArray) {
         try {
+            val displayName = runCatching { documents.displayName(uri) }.getOrNull()
             documents.write(request, uri, bytes)
-            if (reportSigningResult(request, EXPORTED, null, null, null)) return
+            lastSigningExport = uri
+            if (reportSigningResult(request, EXPORTED, displayName, null, null)) return
+            lastSigningExport = null
         } catch (_: Exception) {
             // Attempt to remove an incomplete file created by the document picker.
         }
@@ -534,7 +596,7 @@ class MainActivity : WryActivity() {
         message: ByteArray,
     ): ByteArray? = signingKeys.sign(request, managed, alias, algorithm, expectedLeaf, message)
 
-    private data class DocumentRequest(val request: Long, val code: Int, val output: ByteArray?, val importSpanish: Boolean?)
+    private data class DocumentRequest(val request: Long, val code: Int, val output: ByteArray?, val importSpanish: Boolean?, val limit: Int)
 
     private companion object {
         val nextPickerCode = AtomicInteger(33937)
@@ -616,11 +678,13 @@ private class SigningDocuments(
         }
     }
 
-    fun name(uri: Uri): String {
+    fun name(uri: Uri): String = displayName(uri) ?: "Document"
+
+    fun displayName(uri: Uri): String? {
         val column = OpenableColumns.DISPLAY_NAME
         return contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(cursor.getColumnIndexOrThrow(column)) else null
-        }?.filterNot(Char::isISOControl)?.trim()?.take(512)?.takeIf(String::isNotEmpty) ?: "Document"
+        }?.filterNot(Char::isISOControl)?.trim()?.take(512)?.takeIf(String::isNotEmpty)
     }
 
     fun write(request: Long, uri: Uri, bytes: ByteArray) {

@@ -144,7 +144,7 @@ fn verify_archive(archive: &Path, directory: &Path) -> Result<()> {
             bail!("missing regular bundle resource: {name}");
         }
     }
-    stylesheet(&resources.join("assets"))?;
+    runtime_assets(&resources.join("assets"))?;
     verify_signature(&app)
 }
 

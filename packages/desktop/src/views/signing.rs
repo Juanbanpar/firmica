@@ -2,7 +2,7 @@ use super::home::{BrowserCompletion, BrowserOperation};
 use crate::signing::{
     keystore::{requested_format, FileType, KeyStoreSelection},
     native::{browser_allows_file, NativeSource},
-    Prepared,
+    read_document, Error, Prepared,
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{ContentMode, Format};
@@ -20,26 +20,32 @@ pub(super) mod form;
 mod messages;
 mod native;
 mod operations;
+mod result;
 pub(super) mod review;
 mod selection;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
-use form::{Inputs, SigningForm};
+use form::{FileSelection, Inputs, SigningForm};
 use messages::Status;
 use operations::Operations;
 use review::{Details, Review};
 use selection::CertificateSource;
-use ui::{algorithm_name, tr, Button, ButtonVariant};
+use ui::{
+    algorithm_name, tr, Button, ButtonVariant, Card, ContinueSigning, SelectedDocument,
+    SignatureStep, SigningLayout, SigningStep,
+};
 
 #[component]
 pub fn LocalSigning(
     browser: Option<Signal<Option<BrowserOperation>>>,
     completion: Option<Signal<Option<BrowserCompletion>>>,
+    local_active: Option<Signal<bool>>,
     #[props(default)] java_file: bool,
     #[props(default)] pkcs8_file: bool,
 ) -> Element {
-    let mut es = use_signal(|| true);
-    let document = use_signal(|| None::<PathBuf>);
+    let mut selected_path = use_signal(|| None::<PathBuf>);
+    let mut document = use_signal(|| None::<SelectedDocument>);
+    let mut step = use_signal(|| SigningStep::Document);
     let initial_source = if pkcs8_file {
         CertificateSource::Pkcs8
     } else if java_file {
@@ -57,12 +63,12 @@ pub fn LocalSigning(
     let mut context_pin = use_signal(|| None::<SecretString>);
     let mut password_generation = use_signal(|| 0_u64);
     let native_certificates = use_signal(|| native::Picker::for_source(initial_source.native()));
-    let format = use_signal(|| Format::Cades(ContentMode::Detached));
+    let mut format = use_signal(|| Format::Cades(ContentMode::Attached));
     let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut prepared = use_signal(|| None::<Prepared>);
-    let busy = use_signal(|| false);
+    let mut busy = use_signal(|| false);
     let acknowledged = use_signal(|| false);
-    let status = use_signal(|| Status::Idle);
+    let mut status = use_signal(|| Status::Idle);
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let on_unmount = cancelled.clone();
     use_drop(move || on_unmount.store(true, Ordering::Release));
@@ -96,7 +102,7 @@ pub fn LocalSigning(
             }
         }
     });
-    let spanish = es();
+    let spanish = ui::use_spanish();
     let external = browser.is_some();
     let browser_request = browser.and_then(|browser| {
         browser.read().as_ref().map(|operation| {
@@ -154,6 +160,11 @@ pub fn LocalSigning(
     });
     let text = status.read().text(external, spanish);
     let failed = matches!(&*status.read(), Status::Failed(_));
+    let saved_output = match &*status.read() {
+        Status::Saved(path) => Some(path.clone()),
+        _ => None,
+    };
+    let saved = saved_output.is_some();
     let can_stop = matches!(
         &*status.read(),
         Status::Discovering | Status::Opening | Status::Signing
@@ -223,38 +234,167 @@ pub fn LocalSigning(
             browser_discovery,
         );
     };
+    let select_source = EventHandler::new(on_select_source);
+    let enter_certificates = move |_| {
+        step.set(SigningStep::Certificate);
+        if native_certificates.peek().source().is_some()
+            && !native_certificates.peek().has_selection()
+        {
+            select_source.call(source);
+        }
+    };
     let open_cancellation = cancelled;
+    let snapshot = document.read().clone();
+    let document_summary = snapshot
+        .as_ref()
+        .map(|value| (value.name().to_owned(), value.bytes().len()));
+    let current_step = if details.is_some() || saved || matches!(&*status.read(), Status::Signing) {
+        SigningStep::Review
+    } else {
+        step()
+    };
+    use_effect(move || {
+        if matches!(&*status.read(), Status::Saved(_)) {
+            if let Some(mut active) = local_active {
+                active.set(false);
+            }
+        }
+    });
+    let reset_document = move |_| {
+        document.set(None);
+        selected_path.set(None);
+        keystore.set(None);
+        password.set(SecretString::default());
+        context_pin.set(None);
+        *password_generation.write() += 1;
+        status.set(Status::Idle);
+        step.set(SigningStep::Document);
+        if let Some(mut active) = local_active {
+            active.set(false);
+        }
+    };
+    let choose_document = move |path: PathBuf| {
+        if busy() {
+            return;
+        }
+        if let Some(mut active) = local_active {
+            active.set(true);
+        }
+        document.set(None);
+        busy.set(true);
+        status.set(Status::ReadingDocument);
+        spawn(async move {
+            match tokio::task::spawn_blocking(move || read_document(&path))
+                .await
+                .unwrap_or(Err(Error::Task))
+            {
+                Ok((name, bytes)) => {
+                    let snapshot = SelectedDocument::new(name, bytes);
+                    format.set(snapshot.default_format());
+                    document.set(Some(snapshot));
+                    step.set(SigningStep::Signature);
+                    status.set(Status::Idle);
+                }
+                Err(error) => {
+                    selected_path.set(None);
+                    status.set(Status::Failed(error));
+                    if let Some(mut active) = local_active {
+                        active.set(false);
+                    }
+                }
+            }
+            busy.set(false);
+        });
+    };
 
     rsx! {
         main { class: "page", lang: if spanish { "es" } else { "en" },
             header { class: "page-heading",
-                h1 { {tr(spanish, "Firmar un documento", "Sign a document")} }
-                Button { variant: ButtonVariant::Ghost, id: "sign-language", onclick: move |_| es.toggle(), if spanish { "English" } else { "Español" } }
+                h1 {
+                    if saved { {tr(spanish, "Resultado", "Result")} }
+                    else if external { {tr(spanish, "Solicitud de firma", "Signing request")} }
+                    else { {tr(spanish, "Firmar un documento", "Sign a document")} }
+                }
             }
             if let Some((version, origin, summary, request)) = browser_request {
                 BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
-            } else if !external {
-                p { {tr(spanish, "Firma local. Revisa el documento y el certificado antes de autorizar la operación.", "Local signing. Review the document and certificate before authorizing the operation.")} }
             }
             div { class: "status-row",
-                p { id: "sign-status", role: if failed { "alert" } else { "status" }, "{text}" }
+                if !text.is_empty() {
+                    p { id: "sign-status", role: if failed { "alert" } else { "status" }, "{text}" }
+                }
                 if can_stop {
                     Button { variant: ButtonVariant::Destructive, id: "sign-stop", onclick: move |_| actions.stop(&stop_cancellation),
                         {tr(spanish, "Detener operación", "Stop operation")}
                     }
                 }
             }
-            if let Some(details) = details {
-                Review { details, spanish, external, busy: busy(), acknowledged, on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
-                    on_cancel: move |_| actions.cancel() }
+            if external {
+                if let Some(details) = details {
+                    Review { details, spanish, external, busy: busy(), acknowledged,
+                        on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
+                        on_cancel: move |_| actions.cancel(),
+                    }
+                } else {
+                    SigningForm { inputs, spanish, external, busy, browser_store, source,
+                        on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
+                        on_report_store_error: report_store_error,
+                        on_prepare: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                        on_select_source: select_source,
+                    }
+                }
             } else {
-                SigningForm {
-                    inputs,
-                    spanish, external, busy, browser_store, source,
-                    on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
-                    on_report_store_error: report_store_error,
-                    on_prepare: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
-                    on_select_source,
+                SigningLayout { step: current_step, es: spanish, finished: saved, document: document_summary, busy: busy(),
+                    on_back: move |_| {
+                        if !busy() {
+                            if let Some(previous) = current_step.previous() { step.set(previous); }
+                        }
+                    },
+                    match current_step {
+                        SigningStep::Document => rsx! {
+                            Card { class: "document-entry",
+                                span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
+                                h2 { {tr(spanish, "Elige un documento", "Choose a document")} }
+                                p { class: "supporting-text", {tr(spanish, "PDF, XML y otros archivos de hasta 16 MiB.", "PDF, XML, and other files up to 16 MiB.")} }
+                                label { class: "field-label",
+                                    FileSelection { id: "sign-document", selected: selected_path, busy,
+                                        certificate: false, spanish, on_select: choose_document,
+                                    }
+                                }
+                                div { class: "actions",
+                                    if snapshot.is_some() {
+                                        ContinueSigning { es: spanish, disabled: busy(), onclick: move |_| step.set(SigningStep::Signature) }
+                                        Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: reset_document,
+                                            {tr(spanish, "Quitar documento", "Remove document")}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        SigningStep::Signature => rsx! {
+                            if let Some(document) = snapshot {
+                                SignatureStep { document, format, es: spanish, desktop: true, on_next: enter_certificates }
+                            }
+                        },
+                        SigningStep::Certificate => rsx! {
+                            SigningForm { inputs, spanish, external, busy, browser_store, source,
+                                on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
+                                on_report_store_error: report_store_error,
+                                on_prepare: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                                on_select_source: select_source,
+                            }
+                        },
+                        SigningStep::Review => rsx! {
+                            if let Some(details) = details {
+                                Review { details, spanish, external, busy: busy(), acknowledged,
+                                    on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
+                                    on_cancel: move |_| actions.cancel(),
+                                }
+                            } else if let Some(output) = saved_output {
+                                result::SavedResult { es: spanish, path: output, on_reset: reset_document }
+                            }
+                        },
+                    }
                 }
             }
         }

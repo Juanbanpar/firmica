@@ -138,7 +138,11 @@ pub fn sign(
     embed(key, algorithm, output, pdf.len(), sig.0, reserve)
 }
 
-fn array_value(doc: &Document, dict: &Dictionary, key: &[u8]) -> Result<Vec<Object>, PadesError> {
+pub(super) fn array_value(
+    doc: &Document,
+    dict: &Dictionary,
+    key: &[u8],
+) -> Result<Vec<Object>, PadesError> {
     if !dict.has(key) {
         return Ok(Vec::new());
     }

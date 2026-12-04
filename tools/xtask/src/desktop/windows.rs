@@ -97,16 +97,14 @@ fn validate_pe(file: &mut (impl Read + Seek), dll: bool) -> Result<()> {
 }
 
 fn archive_application(application: &Path, destination: &Path) -> Result<()> {
-    let style = stylesheet(&application.join("assets"))?;
-    let name = style
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("invalid stylesheet filename")?;
-    let style = format!("assets/{name}");
+    let assets = runtime_assets(&application.join("assets"))?
+        .into_iter()
+        .map(|path| format!("assets/{}", path.to_string_lossy().replace('\\', "/")))
+        .collect::<Vec<_>>();
     let files: Vec<_> = BINARIES
         .into_iter()
         .chain(NOTICES)
-        .chain([style.as_str()])
+        .chain(assets.iter().map(String::as_str))
         .collect();
     let directory = destination
         .parent()
@@ -141,7 +139,11 @@ mod tests {
     fn portable_zip_contains_only_the_runtime_payload() {
         let temp = tempfile::tempdir().unwrap();
         let application = temp.path().join("App space & 'apostrophe'");
-        fs::create_dir_all(application.join("assets")).unwrap();
+        let preview = application.join("assets").join(crate::preview::DIRECTORY);
+        fs::create_dir_all(&preview).unwrap();
+        for name in crate::preview::FILES {
+            fs::write(preview.join(name), b"fixture").unwrap();
+        }
         for name in BINARIES.into_iter().chain(NOTICES).chain([
             "assets/firmica-dxh123def.css",
             "firmica.pdb",
@@ -161,6 +163,11 @@ mod tests {
                 .chain(NOTICES)
                 .chain(["assets/firmica-dxh123def.css"])
                 .map(str::to_owned)
+                .chain(
+                    crate::preview::FILES
+                        .iter()
+                        .map(|name| format!("assets/pdf-preview/{name}"))
+                )
                 .collect()
         );
         fs::remove_file(application.join("firmica-key-worker.exe")).unwrap();

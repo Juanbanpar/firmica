@@ -1,8 +1,6 @@
 use dioxus::prelude::*;
 
-use ui::Navbar;
-#[cfg(any(target_os = "android", target_os = "ios"))]
-use views::signing::SignDocument;
+use ui::{tr, AppIcon, Icon, Item, Navbar, PageHeading, PreferencesPanel, PreferencesRoot};
 use views::Home;
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -22,9 +20,16 @@ enum Route {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     #[route("/sign")]
     SignDocument {},
+    #[route("/verify")]
+    Verify {},
+    #[route("/settings")]
+    Settings {},
     #[route("/diagnostics")]
     Diagnostics {},
 }
+
+#[derive(Clone, Copy)]
+struct FlowNavigation(Signal<bool>);
 
 static INBOX: std::sync::OnceLock<firmica_core::Inbox> = std::sync::OnceLock::new();
 
@@ -59,6 +64,10 @@ fn receive_invocation(uri: &str) -> bool {
     {
         return browser_signing::receive(request);
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if browser_signing::LocalDraft::active() {
+        return false;
+    }
     INBOX
         .get_or_init(Default::default)
         .sender
@@ -72,7 +81,11 @@ fn receive_invocation(uri: &str) -> bool {
 
 #[component]
 fn App() -> Element {
+    let input = use_signal(|| None);
+    use_context_provider(|| ui::VerificationInput(input));
     use_context_provider(|| INBOX.get_or_init(Default::default).clone());
+    let flow = use_signal(|| false);
+    use_context_provider(|| FlowNavigation(flow));
     #[cfg(all(
         target_os = "ios",
         target_abi = "sim",
@@ -91,39 +104,58 @@ fn App() -> Element {
     rsx! {
         ui::Stylesheet {}
 
-        Router::<Route> {}
+        document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
+        PreferencesRoot { Router::<Route> {} }
     }
 }
 
-/// A mobile-specific Router around the shared `Navbar` component
-/// which allows us to use the mobile-specific `Route` enum.
 #[component]
 fn MobileNavbar() -> Element {
+    let es = ui::use_spanish();
+    let route = use_route::<Route>();
+    let verifying = matches!(route, Route::Verify {});
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let browser_redirect = if matches!(use_route::<Route>(), Route::Home {}) {
-        None
-    } else {
-        Some(rsx! { BrowserSigningRedirect {} })
-    };
+    let signing = matches!(route, Route::Home {} | Route::SignDocument {});
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let signing = matches!(route, Route::Home {});
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let browser_redirect = (!signing).then(|| rsx! { BrowserSigningRedirect {} });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let browser_redirect = None::<Element>;
+    let in_workflow = use_context::<FlowNavigation>().0;
+    let focused = signing && in_workflow();
+    let subpage = matches!(route, Route::Diagnostics {});
     rsx! {
-        Navbar {
-            Link {
-                to: Route::Home {},
-                "Home"
+        div { class: "app-shell mobile-shell", "data-focused": (focused || subpage).to_string(),
+            if subpage {
+                header { class: "mobile-toolbar",
+                    Link { to: Route::Settings {}, class: "toolbar-back", "data-native-back": "true",
+                        AppIcon { icon: Icon::Back }
+                        {tr(es, "Ajustes", "Settings")}
+                    }
+                }
+            } else if !focused {
+                header { class: "mobile-toolbar app-brand",
+                    span { class: "brand-mark", AppIcon { icon: Icon::Sign } }
+                    span { "Firmica" }
+                }
             }
-            if cfg!(any(target_os = "android", target_os = "ios")) {
-                {signing_link()}
-            }
-            Link {
-                to: Route::Diagnostics {},
-                "Diagnostics"
+            {browser_redirect}
+            div { class: "app-content", Outlet::<Route> {} }
+            if !focused && !subpage {
+                Navbar {
+                    Link { to: Route::Home {}, aria_current: signing.then_some("page"), "data-native-back": (!signing).then_some("true"),
+                        Item { label: tr(es, "Firmar", "Sign").to_owned(), icon: Icon::Sign }
+                    }
+                    Link { to: Route::Verify {}, aria_current: verifying.then_some("page"),
+                        Item { label: tr(es, "Verificar", "Verify").to_owned(), icon: Icon::Verify }
+                    }
+                    Link { to: Route::Settings {}, aria_current: (!verifying && !signing).then_some("page"),
+                        Item { label: tr(es, "Ajustes", "Settings").to_owned(), icon: Icon::Settings }
+                    }
+                }
             }
         }
-
-        {browser_redirect}
-        Outlet::<Route> {}
     }
 }
 
@@ -151,13 +183,69 @@ fn BrowserSigningRedirect() -> Element {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn signing_link() -> Element {
-    rsx! { Link { to: Route::SignDocument {}, "Sign a document" } }
+#[component]
+fn SignDocument() -> Element {
+    rsx! { Home {} }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn signing_link() -> Element {
-    VNode::empty()
+#[component]
+fn Verify() -> Element {
+    rsx! { ui::VerificationPage { on_pick: verification_pick } }
+}
+
+fn verification_pick(limit: usize) -> ui::DocumentPicker {
+    Box::pin(async move {
+        #[cfg(target_os = "android")]
+        {
+            use android::signing::{Action, Activity, Failure, Reply};
+            match Activity::current()
+                .ok_or(())?
+                .request(Action::Open { limit })
+                .await
+            {
+                Ok(Reply::Document(file)) => {
+                    Ok(Some(ui::SelectedDocument::new(file.name, file.bytes)))
+                }
+                Err(Failure::Cancelled) => Ok(None),
+                _ => Err(()),
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use mobile::ios::documents::{self, PickerError};
+            match documents::open(limit).await {
+                Ok(mut file) => Ok(Some(ui::SelectedDocument::new(
+                    file.name,
+                    std::mem::take(&mut *file.bytes),
+                ))),
+                Err(PickerError::Cancelled) => Ok(None),
+                _ => Err(()),
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let _ = limit;
+            Err(())
+        }
+    })
+}
+
+#[component]
+fn Settings() -> Element {
+    let es = ui::use_spanish();
+    rsx! {
+        main { class: "page settings-page",
+            PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
+            PreferencesPanel {}
+            ui::SavedDrawingSettings {}
+            ui::Card { class: "settings-group",
+                Link { class: "settings-row", to: Route::Diagnostics {},
+                    Item { label: tr(es, "Diagnóstico", "Diagnostics").to_owned() }
+                    AppIcon { icon: Icon::Next }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
