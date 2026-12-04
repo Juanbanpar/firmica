@@ -1191,9 +1191,25 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   pointer-events: none;
 }
 
+.pdf-signature-box[data-layout="beside"] .pdf-signature-box-inner {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.pdf-signature-box[data-border="true"] .pdf-signature-box-inner {
+  outline: 1px solid rgb(20 60 45 / 55%);
+  outline-offset: -3px;
+}
+
 .pdf-box-drawing {
   flex: 1 1 55%;
   min-height: 0;
+}
+
+.pdf-signature-box[data-layout="beside"] .pdf-box-drawing {
+  flex: 0 0 36%;
+  height: 100%;
 }
 
 .pdf-box-text {
@@ -1364,6 +1380,18 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   white-space: nowrap;
 }
 
+.drawing-card-actions {
+  display: flex;
+  justify-content: center;
+  padding: 0 0.35rem 0.4rem;
+}
+
+.drawing-card-actions .dx-button {
+  width: 100%;
+  min-height: 1.75rem;
+  font-size: 0.75rem;
+}
+
 .drawing-card-delete {
   position: absolute;
   top: 0.2rem;
@@ -1423,6 +1451,14 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
 /* -------------------------------------------------------------------------- */
 
 .document-entry.dx-card { gap: 0.85rem; padding: clamp(1.3rem, 3.2vw, 2.1rem); }
+.drop-zone {
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+.drop-zone[data-drop-active="true"] {
+  border: 2px dashed var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
 .document-entry .entry-icon, .result-card .entry-icon {
   display: grid;
   place-items: center;

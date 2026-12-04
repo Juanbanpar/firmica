@@ -1,6 +1,7 @@
 use firmica_certificates::SoftwareKey;
 use firmica_pades::{
-    page_transforms, preflight, sign, Appearance, PadesError, PdfOptions, SignaturePlacement,
+    page_transforms, preflight, sign, Appearance, AppearanceStyle, DrawingPosition, PadesError,
+    PdfOptions, SignaturePlacement,
 };
 use firmica_signing::{CertificateIdentity, SignatureAlgorithm};
 use lopdf::{dictionary, Document, Object, Stream};
@@ -192,6 +193,7 @@ fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
             text: "Titular: María Pérez\nEmisor: Certificación".into(),
             template: None,
             drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
+            style: AppearanceStyle::default(),
         }),
     };
     let preview = firmica_pades::preview(&original, &options)
@@ -282,6 +284,7 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
             text: "test".into(),
             template: None,
             drawing: Vec::new(),
+            style: AppearanceStyle::default(),
         },
         Appearance::single(0, [1., 1., 2., 2.], "test".into()),
         Appearance::single(1, [1., 1., f32::NAN, 2.], "test".into()),
@@ -469,6 +472,10 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
             text: "Firmado por María Pérez\nFecha: 04/12/2026".into(),
             template: None,
             drawing: Vec::new(),
+            style: AppearanceStyle {
+                drawing_position: DrawingPosition::BesideText,
+                border: true,
+            },
         }),
     };
     let preview = firmica_pades::preview(&original, &options)
@@ -517,4 +524,60 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
         .unwrap();
     assert_eq!(signed_p1.len(), 2);
     assert_eq!(signed_p2.len(), 1);
+}
+
+#[test]
+#[ignore = "requires Poppler pdfsig and pdftoppm"]
+fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = two_page_pdf();
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+    let options = PdfOptions {
+        appearance: Some(Appearance {
+            placements: vec![
+                SignaturePlacement {
+                    page: 1,
+                    rectangle: [40., 40., 260., 110.],
+                },
+                SignaturePlacement {
+                    page: 1,
+                    rectangle: [310., 40., 530., 110.],
+                },
+                SignaturePlacement {
+                    page: 2,
+                    rectangle: [50., 50., 290., 120.],
+                },
+            ],
+            text: "Firmado por María Pérez\nEmisor: FNMT\nFecha: 04/12/2026".into(),
+            template: None,
+            drawing: vec![vec![[50, 800], [300, 180], [650, 720], [940, 260]]],
+            style: AppearanceStyle {
+                drawing_position: DrawingPosition::BesideText,
+                border: true,
+            },
+        }),
+    };
+    let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
+    fs::write(temp.path().join("multi.pdf"), &signed).unwrap();
+    let sig_check = Command::new("pdfsig")
+        .current_dir(temp.path())
+        .args(["-nocert", "multi.pdf"])
+        .output()
+        .expect("Poppler pdfsig required");
+    let stdout = String::from_utf8_lossy(&sig_check.stdout);
+    assert!(sig_check.status.success(), "{stdout}");
+    assert_eq!(stdout.matches("Signature is Valid").count(), 1, "{stdout}");
+    let render = Command::new("pdftoppm")
+        .current_dir(temp.path())
+        .args(["-scale-to", "800", "-png", "multi.pdf", "page"])
+        .output()
+        .unwrap();
+    assert!(
+        render.status.success(),
+        "{}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    assert!(temp.path().join("page-1.png").metadata().unwrap().len() > 1000);
+    assert!(temp.path().join("page-2.png").metadata().unwrap().len() > 1000);
 }

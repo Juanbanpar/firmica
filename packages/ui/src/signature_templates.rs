@@ -11,6 +11,7 @@ use firmica_signing::format::{
 use serde::{Deserialize, Serialize};
 
 const STORAGE_KEY: &str = "org.firmica.signature-templates";
+const DEFAULT_STORAGE_KEY: &str = "org.firmica.default-signature-template";
 const MAX_TEMPLATES: usize = 20;
 const MAX_NAME_LEN: usize = 60;
 const MAX_BODY_LEN: usize = 1024;
@@ -96,6 +97,45 @@ async fn load_templates() -> Vec<SavedTemplate> {
         .collect()
 }
 
+async fn load_default_id() -> Option<String> {
+    document::eval(&format!(
+        "try {{ return localStorage.getItem('{DEFAULT_STORAGE_KEY}'); }} catch {{ return null; }}"
+    ))
+    .join::<Option<String>>()
+    .await
+    .ok()
+    .flatten()
+    .filter(|id| !id.is_empty())
+}
+
+async fn save_default_id(id: Option<&str>) -> bool {
+    let eval = match id {
+        Some(value) => {
+            let e = document::eval(&format!(
+                "try {{ localStorage.setItem('{DEFAULT_STORAGE_KEY}', await dioxus.recv()); return true; }} catch {{ return false; }}"
+            ));
+            if e.send(value).is_err() {
+                return false;
+            }
+            e
+        }
+        None => document::eval(&format!(
+            "try {{ localStorage.removeItem('{DEFAULT_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
+        )),
+    };
+    eval.join::<bool>().await.unwrap_or(false)
+}
+
+/// Load the body of the user's default saved signature template, when one is configured.
+pub(crate) async fn load_default_template() -> Option<String> {
+    let default_id = load_default_id().await?;
+    load_templates()
+        .await
+        .into_iter()
+        .find(|item| item.id == default_id)
+        .map(|item| item.body)
+}
+
 async fn save_templates(items: &[SavedTemplate]) -> bool {
     let eval = document::eval(&format!(
         "try {{ localStorage.setItem('{STORAGE_KEY}', JSON.stringify(await dioxus.recv())); return true; }} catch {{ return false; }}"
@@ -165,10 +205,12 @@ pub(crate) fn TemplateEditor(
     certificate: Option<TemplateFields>,
 ) -> Element {
     let mut saved = use_signal(Vec::<SavedTemplate>::new);
+    let mut default_id = use_signal(|| None::<String>);
     let mut new_name = use_signal(String::new);
     let mut feedback = use_signal(|| None::<(bool, &'static str)>);
     use_future(move || async move {
         saved.set(load_templates().await);
+        default_id.set(load_default_id().await);
     });
 
     let current_body = body();
@@ -197,7 +239,9 @@ pub(crate) fn TemplateEditor(
                         {
                             let item_body = item.body.clone();
                             let item_id = item.id.clone();
+                            let default_toggle_id = item.id.clone();
                             let active = current_body == item.body;
+                            let is_default = default_id.read().as_deref() == Some(item.id.as_str());
                             rsx! {
                                 div { key: "saved-{item.id}", class: "saved-chip",
                                     Button {
@@ -209,6 +253,33 @@ pub(crate) fn TemplateEditor(
                                         },
                                         AppIcon { icon: Icon::Bookmark }
                                         "{item.name}"
+                                        if is_default {
+                                            " ★"
+                                        }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::Icon,
+                                        class: "saved-chip-delete",
+                                        title: if is_default {
+                                            tr(es, "Quitar como predeterminada", "Unset as default")
+                                        } else {
+                                            tr(es, "Usar como predeterminada", "Set as default")
+                                        },
+                                        aria_label: if is_default {
+                                            tr(es, "Quitar como predeterminada", "Unset as default")
+                                        } else {
+                                            tr(es, "Usar como predeterminada", "Set as default")
+                                        },
+                                        onclick: move |_| {
+                                            let target = if is_default { None } else { Some(default_toggle_id.clone()) };
+                                            async move {
+                                                if save_default_id(target.as_deref()).await {
+                                                    default_id.set(target);
+                                                }
+                                            }
+                                        },
+                                        AppIcon { icon: Icon::Done }
                                     }
                                     Button {
                                         variant: ButtonVariant::Ghost,
@@ -221,6 +292,10 @@ pub(crate) fn TemplateEditor(
                                                 let mut next = saved();
                                                 next.retain(|entry| entry.id != id);
                                                 if save_templates(&next).await {
+                                                    if default_id.peek().as_deref() == Some(id.as_str()) {
+                                                        let _ = save_default_id(None).await;
+                                                        default_id.set(None);
+                                                    }
                                                     saved.set(next);
                                                 }
                                             }
@@ -333,6 +408,7 @@ pub(crate) fn TemplateEditor(
 pub fn SavedTemplatesSettings() -> Element {
     let es = use_spanish();
     let mut items = use_signal(Vec::<SavedTemplate>::new);
+    let mut default_id = use_signal(|| None::<String>);
     let mut name = use_signal(String::new);
     let mut body = use_signal(|| SignatureTemplate::default_body(es).to_owned());
     let mut adding = use_signal(|| false);
@@ -340,6 +416,7 @@ pub fn SavedTemplatesSettings() -> Element {
 
     use_future(move || async move {
         items.set(load_templates().await);
+        default_id.set(load_default_id().await);
     });
 
     let valid_body = firmica_pades::supports_appearance_text(&body());
@@ -448,31 +525,56 @@ pub fn SavedTemplatesSettings() -> Element {
                     for item in items.read().iter() {
                         {
                             let id = item.id.clone();
+                            let default_toggle_id = item.id.clone();
+                            let is_default = default_id.read().as_deref() == Some(item.id.as_str());
                             rsx! {
                                 li { key: "{item.id}", class: "saved-template-item",
                                     div { class: "saved-template-meta",
                                         div { class: "saved-template-title",
                                             span { class: "dx-item-title", "{item.name}" }
+                                            if is_default {
+                                                Badge { variant: BadgeVariant::Success, {tr(es, "Predeterminada", "Default")} }
+                                            }
                                             Badge { variant: BadgeVariant::Outline, "{item.body.lines().count()} " {tr(es, "lín.", "lines")} }
                                         }
                                         pre { class: "saved-template-snippet", "{item.body}" }
                                     }
-                                    Button {
-                                        variant: ButtonVariant::Ghost,
-                                        size: ButtonSize::Icon,
-                                        aria_label: tr(es, "Eliminar plantilla", "Delete template"),
-                                        onclick: move |_| {
-                                            let id = id.clone();
-                                            async move {
-                                                let mut next = items();
-                                                next.retain(|entry| entry.id != id);
-                                                if save_templates(&next).await {
-                                                    items.set(next);
-                                                    feedback.set(Some((true, tr(es, "Plantilla eliminada.", "Template deleted."))));
+                                    div { class: "actions",
+                                        Button {
+                                            variant: ButtonVariant::Outline,
+                                            size: ButtonSize::Small,
+                                            onclick: move |_| {
+                                                let target = if is_default { None } else { Some(default_toggle_id.clone()) };
+                                                async move {
+                                                    if save_default_id(target.as_deref()).await {
+                                                        default_id.set(target);
+                                                    }
                                                 }
-                                            }
-                                        },
-                                        AppIcon { icon: Icon::Trash }
+                                            },
+                                            if is_default { {tr(es, "Quitar predeterminada", "Unset default")} }
+                                            else { {tr(es, "Predeterminada", "Set default")} }
+                                        }
+                                        Button {
+                                            variant: ButtonVariant::Ghost,
+                                            size: ButtonSize::Icon,
+                                            aria_label: tr(es, "Eliminar plantilla", "Delete template"),
+                                            onclick: move |_| {
+                                                let id = id.clone();
+                                                async move {
+                                                    let mut next = items();
+                                                    next.retain(|entry| entry.id != id);
+                                                    if save_templates(&next).await {
+                                                        if default_id.peek().as_deref() == Some(id.as_str()) {
+                                                            let _ = save_default_id(None).await;
+                                                            default_id.set(None);
+                                                        }
+                                                        items.set(next);
+                                                        feedback.set(Some((true, tr(es, "Plantilla eliminada.", "Template deleted."))));
+                                                    }
+                                                }
+                                            },
+                                            AppIcon { icon: Icon::Trash }
+                                        }
                                     }
                                 }
                             }

@@ -22,7 +22,9 @@ pub use appearance::{
 };
 
 pub use error::PadesError;
-pub use firmica_signing::format::{Appearance, PdfOptions, SignaturePlacement};
+pub use firmica_signing::format::{
+    Appearance, AppearanceStyle, DrawingPosition, PdfOptions, SignaturePlacement,
+};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 pub use revision::sign;

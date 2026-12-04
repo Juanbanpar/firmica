@@ -2,7 +2,7 @@ use crate::{
     tr, use_spanish, Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonVariant, Card, Icon,
     Item, PageHeading, SelectedDocument,
 };
-use dioxus::prelude::*;
+use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{self, DocumentSignature, Verification};
 use firmica_signing::verification::Integrity;
 
@@ -19,9 +19,12 @@ pub fn use_verification_input() -> Signal<Option<SelectedDocument>> {
 pub type DocumentPicker =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<SelectedDocument>, ()>>>>;
 
-/// Read-only verification UI. The host supplies its document picker.
+/// Read-only verification UI. The host supplies its document picker and optional file-drop reader.
 #[component]
-pub fn VerificationPage(on_pick: Callback<usize, DocumentPicker>) -> Element {
+pub fn VerificationPage(
+    on_pick: Callback<usize, DocumentPicker>,
+    on_drop_file: Option<Callback<(std::path::PathBuf, usize), DocumentPicker>>,
+) -> Element {
     let es = use_spanish();
     let mut incoming = use_verification_input();
     let mut signed = use_signal(|| None::<SelectedDocument>);
@@ -29,6 +32,7 @@ pub fn VerificationPage(on_pick: Callback<usize, DocumentPicker>) -> Element {
     let mut detached = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| false);
+    let mut drop_active = use_signal(|| false);
     let mut start = move |input: SelectedDocument, original: Option<SelectedDocument>| {
         busy.set(true);
         error.set(false);
@@ -105,17 +109,59 @@ pub fn VerificationPage(on_pick: Callback<usize, DocumentPicker>) -> Element {
     };
     let current = signed.read();
     let checked = result.read();
+    let supports_drop = on_drop_file.is_some();
     rsx! {
         main { class: "page verification-page",
             PageHeading {
                 title: tr(es, "Verificar firma", "Verify signature").to_owned(),
                 subtitle: tr(es, "Comprueba la integridad de firmas PDF, CAdES y XAdES sin salir del dispositivo.", "Check PDF, CAdES and XAdES signature integrity offline.").to_owned(),
             }
-            Card { class: "verification-entry",
+            Card {
+                class: if supports_drop { "verification-entry drop-zone".to_owned() } else { "verification-entry".to_owned() },
+                "data-drop-active": if drop_active() { "true" } else { "false" },
+                ondragover: move |event: DragEvent| {
+                    if supports_drop {
+                        event.prevent_default();
+                        if !busy() && !*drop_active.peek() {
+                            drop_active.set(true);
+                        }
+                    }
+                },
+                ondragleave: move |_| drop_active.set(false),
+                ondrop: move |event: DragEvent| {
+                    let Some(drop_reader) = on_drop_file else {
+                        return;
+                    };
+                    event.prevent_default();
+                    drop_active.set(false);
+                    if *busy.peek() {
+                        return;
+                    }
+                    let Some(file) = event.files().into_iter().next() else {
+                        return;
+                    };
+                    let path = file.path();
+                    busy.set(true);
+                    error.set(false);
+                    spawn(async move {
+                        match drop_reader.call((path, verification::MAX_SIGNED_DOCUMENT_BYTES)).await {
+                            Ok(Some(input)) => {
+                                start(input, None);
+                                return;
+                            }
+                            Ok(None) => (),
+                            Err(()) => error.set(true),
+                        }
+                        busy.set(false);
+                    });
+                },
                 if let Some(file) = current.as_ref() {
                     Item { label: file.name().to_owned(), icon: Icon::Document, description: crate::format_bytes(file.bytes().len()) }
                 } else {
-                    h2 { {tr(es, "Elige un archivo firmado", "Choose a signed file")} }
+                    h2 {
+                        if supports_drop { {tr(es, "Elige o arrastra un archivo firmado", "Choose or drop a signed file")} }
+                        else { {tr(es, "Elige un archivo firmado", "Choose a signed file")} }
+                    }
                 }
                 Button { variant: ButtonVariant::Primary, disabled: busy(), onclick: move |_| choose(false),
                     if current.is_some() { {tr(es, "Elegir otro archivo…", "Choose another file…")} }

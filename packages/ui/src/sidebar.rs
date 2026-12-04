@@ -3,6 +3,15 @@
 use crate::{tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
 use dioxus::prelude::*;
 
+const SIDEBAR_STORAGE_KEY: &str = "org.firmica.sidebar-open";
+
+fn persist_sidebar(open: bool) {
+    let value = if open { "1" } else { "0" };
+    let _ = document::eval(&format!(
+        "try {{ localStorage.setItem('{SIDEBAR_STORAGE_KEY}', '{value}'); }} catch {{}}"
+    ));
+}
+
 /// How the desktop sidebar collapses when toggled.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum SidebarCollapsible {
@@ -40,7 +49,9 @@ impl SidebarContext {
 
     /// Toggle desktop expansion or narrow-viewport drawer visibility.
     pub fn toggle(mut self) {
-        self.open.toggle();
+        let next = !*self.open.peek();
+        self.open.set(next);
+        persist_sidebar(next);
     }
 
     /// Toggle the narrow-viewport drawer sheet.
@@ -72,6 +83,20 @@ pub fn SidebarProvider(
     let mut mobile_open = use_signal(|| false);
     let ctx = SidebarContext { open, mobile_open };
     use_context_provider(|| ctx);
+    use_future(move || async move {
+        let stored = document::eval(&format!(
+            "try {{ return localStorage.getItem('{SIDEBAR_STORAGE_KEY}'); }} catch {{ return null; }}"
+        ))
+        .join::<Option<String>>()
+        .await;
+        if let Ok(Some(value)) = stored {
+            match value.as_str() {
+                "0" => open.set(false),
+                "1" => open.set(true),
+                _ => {}
+            }
+        }
+    });
     let state = if open() { "expanded" } else { "collapsed" };
     rsx! {
         div {
@@ -85,7 +110,7 @@ pub fn SidebarProvider(
                     && matches!(event.key(), Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
                 {
                     event.prevent_default();
-                    open.toggle();
+                    ctx.toggle();
                 } else if event.key() == Key::Escape && *mobile_open.peek() {
                     mobile_open.set(false);
                 }

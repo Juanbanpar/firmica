@@ -95,10 +95,35 @@ pub fn Button(
 #[component]
 pub fn Card(
     #[props(default)] class: String,
+    ondragover: Option<EventHandler<DragEvent>>,
+    ondragleave: Option<EventHandler<DragEvent>>,
+    ondrop: Option<EventHandler<DragEvent>>,
     #[props(extends = GlobalAttributes)] attributes: Vec<Attribute>,
     children: Element,
 ) -> Element {
-    rsx! { section { class: "dx-card {class}", "data-slot": "card", ..attributes, {children} } }
+    rsx! {
+        section {
+            class: "dx-card {class}",
+            "data-slot": "card",
+            ondragover: move |event| {
+                if let Some(handler) = ondragover {
+                    handler.call(event);
+                }
+            },
+            ondragleave: move |event| {
+                if let Some(handler) = ondragleave {
+                    handler.call(event);
+                }
+            },
+            ondrop: move |event| {
+                if let Some(handler) = ondrop {
+                    handler.call(event);
+                }
+            },
+            ..attributes,
+            {children}
+        }
+    }
 }
 
 /// Render a native text, password or number input with the shared field style.

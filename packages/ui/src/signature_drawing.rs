@@ -1,8 +1,8 @@
 //! Multiple saved hand-drawn signatures and interactive drawing pad.
 
 use crate::{
-    tr, use_spanish, Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Card, Icon,
-    Input,
+    tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize,
+    ButtonVariant, Card, Icon, Input,
 };
 use dioxus::prelude::*;
 use firmica_pades::MAX_DRAWING_POINTS;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) type Strokes = Vec<Vec<[u16; 2]>>;
 
 const STORAGE_KEY: &str = "org.firmica.signature-drawings";
+const DEFAULT_STORAGE_KEY: &str = "org.firmica.default-signature-drawing";
 const LEGACY_STORAGE_KEY: &str = "org.firmica.signature-drawing";
 const MAX_SAVED_DRAWINGS: usize = 12;
 const MAX_NAME_LEN: usize = 48;
@@ -66,6 +67,45 @@ async fn load_drawings(es: bool) -> Vec<SavedDrawing> {
     Vec::new()
 }
 
+async fn load_default_id() -> Option<String> {
+    document::eval(&format!(
+        "try {{ return localStorage.getItem('{DEFAULT_STORAGE_KEY}'); }} catch {{ return null; }}"
+    ))
+    .join::<Option<String>>()
+    .await
+    .ok()
+    .flatten()
+    .filter(|id| !id.is_empty())
+}
+
+async fn save_default_id(id: Option<&str>) -> bool {
+    let eval = match id {
+        Some(value) => {
+            let e = document::eval(&format!(
+                "try {{ localStorage.setItem('{DEFAULT_STORAGE_KEY}', await dioxus.recv()); return true; }} catch {{ return false; }}"
+            ));
+            if e.send(value).is_err() {
+                return false;
+            }
+            e
+        }
+        None => document::eval(&format!(
+            "try {{ localStorage.removeItem('{DEFAULT_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
+        )),
+    };
+    eval.join::<bool>().await.unwrap_or(false)
+}
+
+/// Load the strokes of the user's default saved hand-drawn signature, when configured.
+pub(crate) async fn load_default_drawing(es: bool) -> Option<Strokes> {
+    let default_id = load_default_id().await?;
+    load_drawings(es)
+        .await
+        .into_iter()
+        .find(|item| item.id == default_id)
+        .map(|item| item.strokes)
+}
+
 async fn save_drawings(items: &[SavedDrawing]) -> bool {
     let eval = document::eval(&format!(
         "try {{ localStorage.setItem('{STORAGE_KEY}', JSON.stringify(await dioxus.recv())); localStorage.removeItem('{LEGACY_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
@@ -76,11 +116,13 @@ async fn save_drawings(items: &[SavedDrawing]) -> bool {
 #[component]
 pub(crate) fn DrawingPad(es: bool, mut drawing: Signal<Strokes>) -> Element {
     let mut saved = use_signal(Vec::<SavedDrawing>::new);
+    let mut default_id = use_signal(|| None::<String>);
     let mut new_name = use_signal(String::new);
     let mut feedback = use_signal(|| None::<(bool, &'static str)>);
 
     use_future(move || async move {
         saved.set(load_drawings(es).await);
+        default_id.set(load_default_id().await);
     });
 
     let current = drawing();
@@ -96,7 +138,9 @@ pub(crate) fn DrawingPad(es: bool, mut drawing: Signal<Strokes>) -> Element {
                             {
                                 let item_strokes = item.strokes.clone();
                                 let item_id = item.id.clone();
+                                let default_toggle_id = item.id.clone();
                                 let active = current == item.strokes;
+                                let is_default = default_id.read().as_deref() == Some(item.id.as_str());
                                 rsx! {
                                     div {
                                         key: "{item.id}",
@@ -112,7 +156,26 @@ pub(crate) fn DrawingPad(es: bool, mut drawing: Signal<Strokes>) -> Element {
                                             div { class: "drawing-thumb",
                                                 DrawingImage { drawing: item.strokes.clone() }
                                             }
-                                            span { class: "drawing-card-name", "{item.name}" }
+                                            span { class: "drawing-card-name",
+                                                "{item.name}"
+                                                if is_default { " ★" }
+                                            }
+                                        }
+                                        div { class: "drawing-card-actions",
+                                            Button {
+                                                variant: ButtonVariant::Ghost,
+                                                size: ButtonSize::Small,
+                                                onclick: move |_| {
+                                                    let target = if is_default { None } else { Some(default_toggle_id.clone()) };
+                                                    async move {
+                                                        if save_default_id(target.as_deref()).await {
+                                                            default_id.set(target);
+                                                        }
+                                                    }
+                                                },
+                                                if is_default { {tr(es, "Predeterminada", "Default")} }
+                                                else { {tr(es, "Usar por defecto", "Set default")} }
+                                            }
                                         }
                                         Button {
                                             variant: ButtonVariant::Ghost,
@@ -125,6 +188,10 @@ pub(crate) fn DrawingPad(es: bool, mut drawing: Signal<Strokes>) -> Element {
                                                     let mut next = saved();
                                                     next.retain(|entry| entry.id != id);
                                                     if save_drawings(&next).await {
+                                                        if default_id.peek().as_deref() == Some(id.as_str()) {
+                                                            let _ = save_default_id(None).await;
+                                                            default_id.set(None);
+                                                        }
                                                         saved.set(next);
                                                     }
                                                 }
@@ -294,6 +361,7 @@ pub(crate) fn DrawingImage(drawing: Strokes) -> Element {
 pub fn SavedDrawingSettings() -> Element {
     let es = use_spanish();
     let mut items = use_signal(Vec::<SavedDrawing>::new);
+    let mut default_id = use_signal(|| None::<String>);
     let mut adding = use_signal(|| false);
     let mut draft = use_signal(Strokes::new);
     let mut name = use_signal(String::new);
@@ -301,6 +369,7 @@ pub fn SavedDrawingSettings() -> Element {
 
     use_future(move || async move {
         items.set(load_drawings(es).await);
+        default_id.set(load_default_id().await);
     });
 
     rsx! {
@@ -386,6 +455,8 @@ pub fn SavedDrawingSettings() -> Element {
                     for item in items.read().iter() {
                         {
                             let id = item.id.clone();
+                            let default_toggle_id = item.id.clone();
+                            let is_default = default_id.read().as_deref() == Some(item.id.as_str());
                             rsx! {
                                 div { key: "{item.id}", class: "drawing-card",
                                     div { class: "drawing-card-static",
@@ -393,6 +464,25 @@ pub fn SavedDrawingSettings() -> Element {
                                             DrawingImage { drawing: item.strokes.clone() }
                                         }
                                         span { class: "drawing-card-name", "{item.name}" }
+                                        if is_default {
+                                            Badge { variant: BadgeVariant::Success, {tr(es, "Predeterminada", "Default")} }
+                                        }
+                                    }
+                                    div { class: "drawing-card-actions",
+                                        Button {
+                                            variant: ButtonVariant::Outline,
+                                            size: ButtonSize::Small,
+                                            onclick: move |_| {
+                                                let target = if is_default { None } else { Some(default_toggle_id.clone()) };
+                                                async move {
+                                                    if save_default_id(target.as_deref()).await {
+                                                        default_id.set(target);
+                                                    }
+                                                }
+                                            },
+                                            if is_default { {tr(es, "Quitar", "Unset")} }
+                                            else { {tr(es, "Predeterminada", "Set default")} }
+                                        }
                                     }
                                     Button {
                                         variant: ButtonVariant::Ghost,
@@ -405,6 +495,10 @@ pub fn SavedDrawingSettings() -> Element {
                                                 let mut next = items();
                                                 next.retain(|entry| entry.id != id);
                                                 if save_drawings(&next).await {
+                                                    if default_id.peek().as_deref() == Some(id.as_str()) {
+                                                        let _ = save_default_id(None).await;
+                                                        default_id.set(None);
+                                                    }
                                                     items.set(next);
                                                     feedback.set(Some((true, tr(es, "Firma eliminada.", "Signature deleted."))));
                                                 }

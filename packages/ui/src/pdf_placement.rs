@@ -1,5 +1,5 @@
-use crate::signature_drawing::{DrawingImage, DrawingPad, Strokes};
-use crate::signature_templates::{preview_template_text, TemplateEditor};
+use crate::signature_drawing::{load_default_drawing, DrawingImage, DrawingPad, Strokes};
+use crate::signature_templates::{load_default_template, preview_template_text, TemplateEditor};
 use crate::{
     tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant,
     Collapsible, Icon, Input, SelectedDocument, Switch, TabContent, TabList, TabTrigger, Tabs,
@@ -7,7 +7,10 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use dioxus::{document::Eval, prelude::*};
 use firmica_pades::MAX_PLACEMENTS;
-use firmica_signing::format::{Appearance, SignaturePlacement, SignatureTemplate, TemplateFields};
+use firmica_signing::format::{
+    Appearance, AppearanceStyle, DrawingPosition, SignaturePlacement, SignatureTemplate,
+    TemplateFields,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -224,7 +227,7 @@ fn PlacementEditor(
             .as_ref()
             .is_none_or(|entry| entry.template.is_some() || !entry.text.trim().is_empty())
     });
-    let template_body = use_signal(|| {
+    let mut template_body = use_signal(|| {
         initial
             .as_ref()
             .and_then(|entry| {
@@ -236,13 +239,33 @@ fn PlacementEditor(
             })
             .unwrap_or_else(|| SignatureTemplate::default_body(es).to_owned())
     });
-    let drawing = use_signal(|| {
+    let mut drawing = use_signal(|| {
         initial
             .as_ref()
             .map(|entry| entry.drawing.clone())
             .unwrap_or_default()
     });
     let mut include_drawing = use_signal(|| !drawing.peek().is_empty());
+    let mut drawing_position = use_signal(|| {
+        initial
+            .as_ref()
+            .map(|entry| entry.style.drawing_position)
+            .unwrap_or_default()
+    });
+    let mut show_border = use_signal(|| initial.as_ref().is_some_and(|entry| entry.style.border));
+    let has_initial = initial.is_some();
+    use_future(move || async move {
+        if has_initial {
+            return;
+        }
+        if let Some(default_tpl) = load_default_template().await {
+            template_body.set(default_tpl);
+        }
+        if let Some(default_strokes) = load_default_drawing(es).await {
+            drawing.set(default_strokes);
+            include_drawing.set(true);
+        }
+    });
 
     // Placements state: per-page boxes for Selected mode, shared template boxes for All mode.
     let mut scope = use_signal(|| PageScope::Selected);
@@ -410,6 +433,10 @@ fn PlacementEditor(
             on_change.call(None);
             return;
         }
+        let style = AppearanceStyle {
+            drawing_position: drawing_position(),
+            border: show_border(),
+        };
         let template = has_text.then(|| SignatureTemplate {
             body: body.clone(),
             spanish: es,
@@ -419,6 +446,7 @@ fn PlacementEditor(
             text: String::new(),
             template,
             drawing: strokes,
+            style,
         }));
     });
 
@@ -657,6 +685,8 @@ fn PlacementEditor(
                                         key: "box-{current_page_num}-{index}",
                                         class: "pdf-signature-box",
                                         "data-selected": if is_selected { "true" } else { "false" },
+                                        "data-layout": if drawing_position() == DrawingPosition::BesideText { "beside" } else { "above" },
+                                        "data-border": if show_border() { "true" } else { "false" },
                                         style: "left:{p.x * 100.0}%; top:{p.y * 100.0}%; width:{p.width * 100.0}%; height:{p.height * 100.0}%;",
                                         onpointerdown: move |event| {
                                             selected_box.set(index);
@@ -920,6 +950,12 @@ fn PlacementEditor(
                                 }
 
                                 if let Some(p) = active_box {
+                                    Switch {
+                                        id: "pdf-box-border".to_owned(),
+                                        checked: show_border(),
+                                        label: tr(es, "Mostrar borde alrededor de la firma", "Show border around signature").to_owned(),
+                                        on_change: move |checked| show_border.set(checked),
+                                    }
                                     Collapsible { title: tr(es, "Posición exacta (%)", "Exact position (%)").to_owned(),
                                         div { class: "field-grid",
                                             for (index, (label, value)) in [
@@ -966,6 +1002,25 @@ fn PlacementEditor(
                                     checked: include_drawing(),
                                     label: tr(es, "Incluir firma manuscrita", "Include hand-drawn signature").to_owned(),
                                     on_change: move |checked| include_drawing.set(checked),
+                                }
+                                if include_drawing() && include_text() {
+                                    div { class: "page-summary-block",
+                                        span { class: "field-sublabel", {tr(es, "Distribución con el texto", "Layout with text")} }
+                                        div { class: "chip-row",
+                                            Button {
+                                                variant: if drawing_position() == DrawingPosition::AboveText { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                size: ButtonSize::Small,
+                                                onclick: move |_| drawing_position.set(DrawingPosition::AboveText),
+                                                {tr(es, "Dibujo arriba", "Drawing above")}
+                                            }
+                                            Button {
+                                                variant: if drawing_position() == DrawingPosition::BesideText { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                size: ButtonSize::Small,
+                                                onclick: move |_| drawing_position.set(DrawingPosition::BesideText),
+                                                {tr(es, "Dibujo a la izquierda", "Drawing on left")}
+                                            }
+                                        }
+                                    }
                                 }
                                 if include_drawing() {
                                     DrawingPad { es, drawing }

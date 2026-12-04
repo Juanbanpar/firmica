@@ -1,6 +1,6 @@
 use crate::{
     preflight::{parse, resolve_box, resolve_rotate},
-    Appearance, PadesError, PdfOptions,
+    Appearance, AppearanceStyle, DrawingPosition, PadesError, PdfOptions,
 };
 use encoding_rs::WINDOWS_1252;
 use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
@@ -108,6 +108,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
             placement.rectangle,
             &appearance.text,
             &appearance.drawing,
+            appearance.style,
         );
         let annotation = doc.add_object(dictionary! {
             "Type" => "Annot",
@@ -138,6 +139,7 @@ pub(super) fn add(
     rectangle: [f32; 4],
     text: &str,
     drawing: &[Vec<[u16; 2]>],
+    style: AppearanceStyle,
 ) -> ObjectId {
     let [x0, y0, x1, y1] = rectangle;
     let (width, height) = (x1 - x0, y1 - y0);
@@ -146,32 +148,82 @@ pub(super) fn add(
         "Encoding" => "WinAnsiEncoding",
     });
     let mut graphics = format!("q 0 0 {width:.4} {height:.4} re W n 0 g 0 G ");
-    let mut text_height = height;
-    if !drawing.is_empty() {
-        let bottom = if text.trim().is_empty() {
-            0.0
-        } else {
-            height * 0.42
-        };
-        text_height = bottom;
-        draw(&mut graphics, drawing, width, height, bottom);
+    if style.border && width > 2.0 && height > 2.0 {
+        let bw = 0.6_f32.min(width * 0.04).min(height * 0.04);
+        let inset = bw * 0.5;
+        let _ = write!(
+            graphics,
+            "q {bw:.4} w 0.55 G {inset:.4} {inset:.4} {:.4} {:.4} re S Q ",
+            width - bw,
+            height - bw
+        );
     }
-    let text = text.trim();
-    if !text.is_empty() {
-        let lines: Vec<_> = text
+    let pad = if style.border {
+        2.5_f32.min(width * 0.05).min(height * 0.05)
+    } else {
+        0.0
+    };
+    let inner_x = pad;
+    let inner_y = pad;
+    let inner_w = (width - 2.0 * pad).max(1.0);
+    let inner_h = (height - 2.0 * pad).max(1.0);
+    let has_drawing = !drawing.is_empty();
+    let trimmed = text.trim();
+    let has_text = !trimmed.is_empty();
+
+    let (text_x, text_y, text_w, text_h) = match (has_drawing, has_text, style.drawing_position) {
+        (true, false, _) => {
+            draw(&mut graphics, drawing, inner_x, inner_y, inner_w, inner_h);
+            (inner_x, inner_y, inner_w, inner_h)
+        }
+        (true, true, DrawingPosition::AboveText) => {
+            let split = inner_h * 0.42;
+            draw(
+                &mut graphics,
+                drawing,
+                inner_x,
+                inner_y + split,
+                inner_w,
+                inner_h - split,
+            );
+            (inner_x, inner_y, inner_w, split)
+        }
+        (true, true, DrawingPosition::BesideText) => {
+            let gap = 3.0_f32.min(inner_w * 0.04);
+            let draw_w = (inner_w - gap) * 0.36;
+            draw(&mut graphics, drawing, inner_x, inner_y, draw_w, inner_h);
+            (
+                inner_x + draw_w + gap,
+                inner_y,
+                (inner_w - draw_w - gap).max(1.0),
+                inner_h,
+            )
+        }
+        (false, _, _) => (inner_x, inner_y, inner_w, inner_h),
+    };
+
+    if has_text {
+        let lines: Vec<_> = trimmed
             .lines()
             .map(|line| WINDOWS_1252.encode(line).0)
             .collect();
         let longest = lines.iter().map(|line| line.len()).max().unwrap_or(1) as f32;
         // A conservative Helvetica advance bound leaves room for wide glyphs.
-        let margin = 2.0_f32.min(width * 0.05).min(text_height * 0.05);
-        let size = ((width - 2.0 * margin) / (longest * 1.05))
-            .min((text_height - 2.0 * margin) / (lines.len() as f32 * 1.22))
+        let margin = 2.0_f32.min(text_w * 0.05).min(text_h * 0.05);
+        let size = ((text_w - 2.0 * margin) / (longest * 1.05))
+            .min((text_h - 2.0 * margin) / (lines.len() as f32 * 1.22))
             .min(12.0);
         let _ = write!(graphics, "BT /F1 {size:.4} Tf ");
+        let total_text_h = size * (1.0 + (lines.len().saturating_sub(1)) as f32 * 1.22);
+        let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_drawing {
+            text_y + (text_h + total_text_h) * 0.5 - size
+        } else {
+            text_y + text_h - margin - size
+        };
         for (index, line) in lines.iter().enumerate() {
-            let y = text_height - margin - size * (1.0 + index as f32 * 1.22);
-            let _ = write!(graphics, "1 0 0 1 {margin:.4} {y:.4} Tm <");
+            let y = top_baseline - size * (index as f32 * 1.22);
+            let x = text_x + margin;
+            let _ = write!(graphics, "1 0 0 1 {x:.4} {y:.4} Tm <");
             for byte in line.as_ref() {
                 let _ = write!(graphics, "{byte:02X}");
             }
@@ -190,7 +242,14 @@ pub(super) fn add(
     ))
 }
 
-fn draw(graphics: &mut String, drawing: &[Vec<[u16; 2]>], width: f32, top: f32, bottom: f32) {
+fn draw(
+    graphics: &mut String,
+    drawing: &[Vec<[u16; 2]>],
+    left_origin: f32,
+    bottom_origin: f32,
+    width: f32,
+    height: f32,
+) {
     let points = drawing.iter().flatten();
     let (mut left, mut right, mut low, mut high) = (1000_u16, 0_u16, 1000_u16, 0_u16);
     for &[x, y] in points {
@@ -199,14 +258,14 @@ fn draw(graphics: &mut String, drawing: &[Vec<[u16; 2]>], width: f32, top: f32, 
         low = low.min(y);
         high = high.max(y);
     }
-    let stroke_width = 1.25_f32.min((top - bottom) * 0.08).min(width * 0.08);
-    let available_width = width - 4.0 * stroke_width;
-    let available_height = top - bottom - 4.0 * stroke_width;
+    let stroke_width = 1.25_f32.min(height * 0.08).min(width * 0.08);
+    let available_width = (width - 4.0 * stroke_width).max(1.0);
+    let available_height = (height - 4.0 * stroke_width).max(1.0);
     let dx = f32::from(right - left) * 2.5;
     let dy = f32::from(high - low);
     let scale = (available_width / dx.max(1.0)).min(available_height / dy.max(1.0));
-    let offset_x = (width - dx * scale) * 0.5;
-    let offset_y = (top + bottom + dy * scale) * 0.5;
+    let offset_x = left_origin + (width - dx * scale) * 0.5;
+    let offset_y = bottom_origin + (height + dy * scale) * 0.5;
     let _ = write!(graphics, "{stroke_width:.4} w 1 J 1 j ");
     for stroke in drawing {
         for (index, &[x, y]) in stroke.iter().enumerate() {

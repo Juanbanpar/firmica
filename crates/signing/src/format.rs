@@ -22,6 +22,25 @@ pub struct SignaturePlacement {
     pub rectangle: [f32; 4],
 }
 
+/// Relative placement of a hand-drawn signature when combined with text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawingPosition {
+    /// Place the drawing above the text lines.
+    #[default]
+    AboveText,
+    /// Place the drawing on the left beside the text lines.
+    BesideText,
+}
+
+/// Visual layout styling for a PDF signature appearance box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppearanceStyle {
+    /// How the freehand drawing is positioned relative to the text.
+    pub drawing_position: DrawingPosition,
+    /// Draw a thin border around the signature box.
+    pub border: bool,
+}
+
 /// Optional PDF signature appearance in page user-space coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Appearance {
@@ -36,6 +55,8 @@ pub struct Appearance {
     pub template: Option<SignatureTemplate>,
     /// Freehand strokes using normalized 0–1000 coordinates from the top left.
     pub drawing: Vec<Vec<[u16; 2]>>,
+    /// Layout and border styling for each placement box.
+    pub style: AppearanceStyle,
 }
 
 impl Appearance {
@@ -46,6 +67,7 @@ impl Appearance {
             text,
             template: None,
             drawing: Vec::new(),
+            style: AppearanceStyle::default(),
         }
     }
 
@@ -385,6 +407,7 @@ mod tests {
             text: "ok".into(),
             template: None,
             drawing: Vec::new(),
+            style: AppearanceStyle::default(),
         };
         assert_eq!(appearance.primary_page(), Some(3));
         assert_eq!(appearance.page_numbers(), vec![1, 3]);

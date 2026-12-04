@@ -4,7 +4,7 @@ use crate::signing::{
     native::{browser_allows_file, NativeSource},
     read_document, Error, Prepared,
 };
-use dioxus::prelude::*;
+use dioxus::{html::HasFileData, prelude::*};
 use firmica_providers::{Error as ProviderError, WorkerError};
 use firmica_signing::format::{ContentMode, Format};
 use secrecy::SecretString;
@@ -46,6 +46,7 @@ pub fn LocalSigning(
 ) -> Element {
     let mut selected_path = use_signal(|| None::<PathBuf>);
     let mut document = use_signal(|| None::<SelectedDocument>);
+    let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
     let initial_source = if pkcs8_file {
         CertificateSource::Pkcs8
@@ -335,7 +336,7 @@ pub fn LocalSigning(
         }
     });
 
-    let choose_document = move |path: PathBuf| {
+    let choose_document = EventHandler::new(move |path: PathBuf| {
         if busy() {
             return;
         }
@@ -369,7 +370,7 @@ pub fn LocalSigning(
             }
             busy.set(false);
         });
-    };
+    });
 
     let on_cancel_review = move |_| {
         let needs_reload =
@@ -442,9 +443,30 @@ pub fn LocalSigning(
                     },
                     match current_step {
                         SigningStep::Document => rsx! {
-                            Card { class: "document-entry",
+                            Card {
+                                class: "document-entry drop-zone".to_owned(),
+                                "data-drop-active": if drop_active() { "true" } else { "false" },
+                                ondragover: move |event: DragEvent| {
+                                    event.prevent_default();
+                                    if !busy() && !*drop_active.peek() {
+                                        drop_active.set(true);
+                                    }
+                                },
+                                ondragleave: move |_| drop_active.set(false),
+                                ondrop: move |event: DragEvent| {
+                                    event.prevent_default();
+                                    drop_active.set(false);
+                                    if busy() {
+                                        return;
+                                    }
+                                    if let Some(file) = event.files().into_iter().next() {
+                                        let path = file.path();
+                                        selected_path.set(Some(path.clone()));
+                                        choose_document.call(path);
+                                    }
+                                },
                                 span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
-                                h2 { {tr(spanish, "Elige el archivo que quieres firmar", "Choose the file to sign")} }
+                                h2 { {tr(spanish, "Elige o arrastra el archivo", "Choose or drop a file")} }
                                 p { class: "supporting-text", {tr(spanish, "PDF, XML u otros documentos de hasta 16 MiB.", "PDF, XML or other documents up to 16 MiB.")} }
                                 label { class: "field-label",
                                     FileSelection { id: "sign-document", selected: selected_path, busy,

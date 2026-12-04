@@ -105,8 +105,13 @@ pub fn sign(
     };
     if let Some(appearance) = &options.appearance {
         if let Some(first) = appearance.placements.first() {
-            let stream =
-                appearance::add(new, first.rectangle, &appearance.text, &appearance.drawing);
+            let stream = appearance::add(
+                new,
+                first.rectangle,
+                &appearance.text,
+                &appearance.drawing,
+                appearance.style,
+            );
             widget.set("AP", dictionary! {"N" => stream});
         }
     }
@@ -125,6 +130,7 @@ pub fn sign(
                 placement.rectangle,
                 &appearance.text,
                 &appearance.drawing,
+                appearance.style,
             );
             let stamp_id = new.add_object(dictionary! {
                 "Type" => "Annot",
