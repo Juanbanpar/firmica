@@ -41,9 +41,8 @@ enum Status {
 }
 
 #[component]
-pub(super) fn BrowserSigning() -> Element {
-    let mut spanish = use_signal(|| true);
-    let es = spanish();
+pub(super) fn BrowserSigning(mut active_review: Signal<bool>) -> Element {
+    let es = ui::use_spanish();
     let mut pending = use_signal(|| None::<Pending>);
     let mut lease = use_signal(|| None::<Lease>);
     let mut session = use_signal(|| None::<Arc<MobileSession>>);
@@ -53,6 +52,7 @@ pub(super) fn BrowserSigning() -> Element {
     let mut operation = use_signal(|| None::<Task>);
     let mut delivery = use_signal(|| None::<Arc<Delivery>>);
     let mut consent = use_signal(|| false);
+    let mut preview_ready = use_signal(|| false);
     let mut generation = use_signal(|| 0u64);
     let visible_generation = generation();
     let mut status = use_signal(|| Status::Idle);
@@ -84,6 +84,7 @@ pub(super) fn BrowserSigning() -> Element {
         identities.write().clear();
         status.set(outcome);
         lease.set(None);
+        active_review.set(false);
     };
 
     use_future(move || async move {
@@ -92,6 +93,7 @@ pub(super) fn BrowserSigning() -> Element {
             generation.with_mut(|value| *value = value.wrapping_add(1));
             pending.set(Some(incoming));
             status.set(Status::Idle);
+            active_review.set(true);
         }
     });
 
@@ -190,6 +192,7 @@ pub(super) fn BrowserSigning() -> Element {
                 finish(Status::Expired);
             } else if let Ok(Ok(prepared)) = prepared {
                 consent.set(false);
+                preview_ready.set(prepared.0.pdf_preview().is_none());
                 review.set(Some(prepared));
                 status.set(Status::Idle);
             } else {
@@ -411,7 +414,6 @@ pub(super) fn BrowserSigning() -> Element {
     rsx! {
         section { key: "{visible_generation}", class: "page", lang: if es { "es" } else { "en" },
             h1 { {tr(es, "Firma solicitada por el navegador", "Browser signing request")} }
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
             if pending.is_some() || active.is_some() || status() == Status::Retry {
                 Card {
                     if let Some(incoming) = pending.as_ref() {
@@ -425,17 +427,17 @@ pub(super) fn BrowserSigning() -> Element {
                     if let Some(active) = active.as_ref() {
                         p { {tr(es, "Destino del resultado", "Result destination")} " · " "{active.invocation().storage().url()}" }
                         if let Some((prepared, _)) = prepared.as_ref() {
-                            ReviewSummary { review: ReviewDetails::from(prepared), es }
-                            label { class: "check-label",
-                                input { r#type: "checkbox", checked: consent(), onchange: move |event| {
+                            ReviewSummary { review: ReviewDetails::from(prepared), es, on_preview: move |ready| preview_ready.set(ready) }
+                            ui::CheckField { checked: consent(), disabled: busy || !preview_ready(),
+                                on_change: move |checked| {
                                     if *generation.peek() == visible_generation {
-                                        consent.set(event.checked());
+                                        consent.set(checked);
                                     }
-                                } }
+                                },
                                 {tr(es, "Autorizo la firma de estos datos con el certificado mostrado y su envío al destino indicado.",
                                         "I approve signing these bytes with the displayed certificate and sending the result to the displayed destination.")}
                             }
-                            Button { variant: ButtonVariant::Primary, onclick: approve, disabled: !consent() || busy,
+                            Button { variant: ButtonVariant::Primary, onclick: approve, disabled: !preview_ready() || !consent() || busy,
                                 {tr(es, "Firmar y enviar", "Sign and deliver")}
                             }
                         } else if !busy && !result_staged {
@@ -446,7 +448,7 @@ pub(super) fn BrowserSigning() -> Element {
                         Button { onclick: retry, {tr(es, "Reintentar envío", "Retry delivery")} }
                     }
                     if pending.is_some() || active.is_some() {
-                        Button { onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
+                        Button { onclick: cancel, "data-native-back": "true", {tr(es, "Cancelar", "Cancel")} }
                     }
                 }
             }

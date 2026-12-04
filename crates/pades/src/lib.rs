@@ -16,12 +16,19 @@ mod byte_range;
 mod error;
 mod preflight;
 mod revision;
+mod verification;
+pub use appearance::{
+    page_transforms, preview, supports_appearance_text, MAX_DRAWING_POINTS, MAX_PLACEMENTS,
+};
 
 pub use error::PadesError;
-pub use firmica_signing::format::{Appearance, PdfOptions};
+pub use firmica_signing::format::{
+    Appearance, AppearanceStyle, DrawingPosition, PdfOptions, SignaturePlacement,
+};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 pub use revision::sign;
+pub use verification::{verify, PdfSignatureCheck, VerificationError};
 
 /// Maximum output size, including certificate space and the incremental revision.
 pub const MAX_SIGNATURE_BYTES: usize = MAX_CONTENT_BYTES + 5 * 1024 * 1024;

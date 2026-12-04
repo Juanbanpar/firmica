@@ -1,9 +1,16 @@
 use dioxus::prelude::*;
 
-use ui::Navbar;
+use ui::{
+    tr, use_sidebar, AppIcon, Icon, Item, PageHeading, PreferencesPanel, PreferencesRoot, Sidebar,
+    SidebarCollapsible, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent,
+    SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel,
+    SidebarProvider, SidebarTopbar,
+};
 use views::Home;
 
 mod invocation;
+#[cfg(target_os = "linux")]
+mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use desktop::{local_tls, module_config, nss_config, signing};
 mod views;
@@ -25,6 +32,10 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/certificates")]
     PublicCertificates {},
+    #[route("/verify")]
+    Verify {},
+    #[route("/settings")]
+    Settings {},
     #[route("/diagnostics")]
     Diagnostics {},
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -47,45 +58,242 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use_context_provider(views::SigningDrafts::new);
+    #[cfg(target_os = "linux")]
+    use_context_provider(linux_drop::install);
+    let input = use_signal(|| None);
+    use_context_provider(|| ui::VerificationInput(input));
     use_context_provider(invocation::inbox);
     rsx! {
         ui::Stylesheet {}
 
-        Router::<Route> {}
+        PreferencesRoot { Router::<Route> {} }
     }
 }
 
-/// A desktop-specific Router around the shared `Navbar` component
-/// which allows us to use the desktop-specific `Route` enum.
 #[component]
 fn DesktopNavbar() -> Element {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let browser_setup = rsx! { Link { to: Route::BrowserSetup {}, "Browser setup" } };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let browser_setup = VNode::empty();
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let pkcs11_setup = rsx! { Link { to: Route::Pkcs11Setup {}, "PKCS#11" } };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let pkcs11_setup = VNode::empty();
     rsx! {
-        Navbar {
-            Link {
-                to: Route::Home {},
-                "Home"
-            }
-            Link {
-                to: Route::LocalSigning {},
-                "Sign a document"
-            }
-            Link {
-                to: Route::Diagnostics {},
-                "Diagnostics"
-            }
-            {browser_setup}
-            {pkcs11_setup}
+        SidebarProvider { class: "desktop-shell",
+            DesktopSidebarLayout {}
         }
+    }
+}
 
-        Outlet::<Route> {}
+#[component]
+fn DesktopSidebarLayout() -> Element {
+    let es = ui::use_spanish();
+    let route = use_route::<Route>();
+    let sidebar = use_sidebar();
+    use_effect(use_reactive((&route,), move |_| {
+        sidebar.close_mobile();
+    }));
+
+    let verifying = matches!(route, Route::Verify {});
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let signing = matches!(
+        route,
+        Route::Home {} | Route::LocalSigning {} | Route::JavaSigning {} | Route::Pkcs8Signing {}
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let signing = matches!(route, Route::Home {} | Route::LocalSigning {});
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let certificate_page = matches!(route, Route::PublicCertificates {});
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let certificate_page = false;
+    let in_settings = !verifying && !signing && !certificate_page;
+
+    let section_title = if signing {
+        tr(es, "Firmar", "Sign")
+    } else if verifying {
+        tr(es, "Verificar", "Verify")
+    } else if certificate_page {
+        tr(es, "Certificados", "Certificates")
+    } else {
+        tr(es, "Ajustes", "Settings")
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let certificates_item = rsx! {
+        SidebarMenuItem {
+            Link {
+                class: "dx-sidebar-menu-button",
+                to: Route::PublicCertificates {},
+                aria_current: certificate_page.then_some("page"),
+                "data-active": if certificate_page { "true" } else { "false" },
+                title: tr(es, "Certificados", "Certificates"),
+                SidebarMenuLabel { icon: Icon::Certificate, label: tr(es, "Certificados", "Certificates").to_owned() }
+            }
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let certificates_item = VNode::empty();
+
+    rsx! {
+        Sidebar { collapsible: SidebarCollapsible::Icon,
+            SidebarHeader {
+                div { class: "app-brand",
+                    span { class: "brand-mark", AppIcon { icon: Icon::Sign } }
+                    span { class: "app-brand-name", "Firmica" }
+                }
+            }
+            SidebarContent {
+                SidebarGroup {
+                    SidebarGroupLabel { {tr(es, "Documentos", "Documents")} }
+                    SidebarGroupContent {
+                        SidebarMenu {
+                            SidebarMenuItem {
+                                Link {
+                                    class: "dx-sidebar-menu-button",
+                                    to: Route::Home {},
+                                    aria_current: signing.then_some("page"),
+                                    "data-active": if signing { "true" } else { "false" },
+                                    title: tr(es, "Firmar", "Sign"),
+                                    SidebarMenuLabel { icon: Icon::Sign, label: tr(es, "Firmar", "Sign").to_owned() }
+                                }
+                            }
+                            SidebarMenuItem {
+                                Link {
+                                    class: "dx-sidebar-menu-button",
+                                    to: Route::Verify {},
+                                    aria_current: verifying.then_some("page"),
+                                    "data-active": if verifying { "true" } else { "false" },
+                                    title: tr(es, "Verificar", "Verify"),
+                                    SidebarMenuLabel { icon: Icon::Verify, label: tr(es, "Verificar", "Verify").to_owned() }
+                                }
+                            }
+                            {certificates_item}
+                        }
+                    }
+                }
+            }
+            SidebarFooter {
+                SidebarMenu {
+                    SidebarMenuItem {
+                        Link {
+                            class: "dx-sidebar-menu-button",
+                            to: Route::Settings {},
+                            aria_current: in_settings.then_some("page"),
+                            "data-active": if in_settings { "true" } else { "false" },
+                            title: tr(es, "Ajustes", "Settings"),
+                            SidebarMenuLabel { icon: Icon::Settings, label: tr(es, "Ajustes", "Settings").to_owned() }
+                        }
+                    }
+                }
+            }
+        }
+        SidebarInset {
+            SidebarTopbar { title: section_title.to_owned() }
+            div { class: "app-content", Outlet::<Route> {} }
+        }
+    }
+}
+
+#[component]
+fn Verify() -> Element {
+    #[cfg(target_os = "linux")]
+    let native_drop = {
+        let mut path = use_signal(|| None);
+        linux_drop::use_file_drop(
+            "verify-drop-zone",
+            EventHandler::new(move |paths: Vec<_>| {
+                path.set(paths.into_iter().next());
+            }),
+        );
+        Some(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let native_drop = None;
+    rsx! {
+        ui::VerificationPage {
+            on_pick: verification_pick, on_drop_file: verification_read_path, native_drop
+        }
+    }
+}
+
+fn verification_read_path((path, limit): (std::path::PathBuf, usize)) -> ui::DocumentPicker {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use secrecy::ExposeSecretMut;
+            let name = path.file_name().ok_or(())?.to_string_lossy().into_owned();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = signing::read_bounded(&path, limit).map_err(|_| ())?;
+                Ok(std::mem::take(bytes.expose_secret_mut()))
+            })
+            .await
+            .map_err(|_| ())??;
+            Ok(Some(ui::SelectedDocument::new(name, bytes)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (path, limit);
+            Err(())
+        }
+    })
+}
+
+fn verification_pick(limit: usize) -> ui::DocumentPicker {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use secrecy::ExposeSecretMut;
+            let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
+                return Ok(None);
+            };
+            let path = file.path().to_owned();
+            let name = path.file_name().ok_or(())?.to_string_lossy().into_owned();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = signing::read_bounded(&path, limit).map_err(|_| ())?;
+                Ok(std::mem::take(bytes.expose_secret_mut()))
+            })
+            .await
+            .map_err(|_| ())??;
+            Ok(Some(ui::SelectedDocument::new(name, bytes)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = limit;
+            Err(())
+        }
+    })
+}
+
+#[component]
+fn Settings() -> Element {
+    let es = ui::use_spanish();
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let providers = rsx! {
+        Link { class: "settings-row", to: Route::BrowserSetup {},
+            Item { label: tr(es, "Firma desde el navegador", "Browser signing").to_owned() }
+            AppIcon { icon: Icon::Next }
+        }
+        Link { class: "settings-row", to: Route::Pkcs11Setup {},
+            Item { label: tr(es, "Módulos PKCS#11", "PKCS#11 modules").to_owned() }
+            AppIcon { icon: Icon::Next }
+        }
+        Link { class: "settings-row", to: Route::NssSetup {},
+            Item { label: tr(es, "Perfil de Firefox", "Firefox profile").to_owned() }
+            AppIcon { icon: Icon::Next }
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let providers = VNode::empty();
+    rsx! {
+        main { class: "page settings-page",
+            PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
+            PreferencesPanel {}
+            ui::SavedDrawingSettings {}
+            ui::SavedTemplatesSettings {}
+            ui::Card { class: "settings-group",
+                {providers}
+                Link { class: "settings-row", to: Route::Diagnostics {},
+                    Item { label: tr(es, "Diagnóstico", "Diagnostics").to_owned() }
+                    AppIcon { icon: Icon::Next }
+                }
+            }
+        }
     }
 }
 
@@ -101,7 +309,7 @@ fn Diagnostics() -> Element {
 
 #[component]
 fn LocalSigning() -> Element {
-    rsx! { views::LocalSigning {} }
+    rsx! { Home {} }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

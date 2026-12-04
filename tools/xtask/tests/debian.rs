@@ -91,10 +91,9 @@ fn debian_payload_and_desktop_entry() {
     let assets = tree.join("usr/lib/Firmica/assets");
     let style = fs::read_dir(assets)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "css"))
+        .expect("bundled Firmica stylesheet");
     let name = style.file_name().unwrap().to_str().unwrap();
     let hash = name
         .strip_prefix("firmica-dxh")
@@ -109,6 +108,10 @@ fn debian_payload_and_desktop_entry() {
         copyright,
         "usr/bin/firmica",
         "usr/bin/firmica-key-worker",
+        "usr/lib/Firmica/assets/pdf-preview/renderer.js",
+        "usr/lib/Firmica/assets/pdf-preview/renderer_bg.wasm",
+        "usr/lib/Firmica/assets/pdf-preview/worker.js",
+        "usr/lib/Firmica/assets/pdf-preview/LICENSE.txt",
     ]
     .into_iter()
     .map(PathBuf::from)

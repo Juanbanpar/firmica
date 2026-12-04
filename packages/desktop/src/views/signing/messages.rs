@@ -2,18 +2,20 @@ use crate::signing::Error;
 use firmica_core::signing::ApprovalError;
 use firmica_providers::{Error as ProviderError, WorkerError};
 use firmica_validation::Restriction;
+use std::path::PathBuf;
 use ui::tr;
 
 pub(super) enum Status {
     Idle,
+    ReadingDocument,
     Discovering,
     Opening,
     Ready,
-    ChoosingDestination,
+    ChoosingDestination { batch: bool },
     Signing,
     Cancelling,
     Cancelled,
-    Saved,
+    Saved(Vec<PathBuf>),
     Failed(Error),
 }
 
@@ -23,17 +25,14 @@ impl Status {
             Self::Idle => if external {
                 tr(
                     spanish,
-                    "Selecciona un certificado PKCS#12 para revisar la solicitud.",
-                    "Choose a PKCS#12 certificate to review the request.",
+                    "Selecciona un certificado para revisar la solicitud.",
+                    "Choose a certificate to review the request.",
                 )
             } else {
-                tr(
-                    spanish,
-                    "Selecciona un documento y un certificado.",
-                    "Choose a document and a certificate.",
-                )
+                ""
             }
             .to_owned(),
+            Self::ReadingDocument => tr(spanish, "Abriendo documento…", "Opening document…").into(),
             Self::Discovering => tr(
                 spanish,
                 "Buscando certificados…",
@@ -46,13 +45,14 @@ impl Status {
                 "Opening the certificate…",
             )
             .to_owned(),
-            Self::Ready => tr(
+            Self::Ready => String::new(),
+            Self::ChoosingDestination { batch: true } => tr(
                 spanish,
-                "Revisa los datos antes de autorizar la firma.",
-                "Review the details before authorizing signing.",
+                "Elige la carpeta donde guardar los documentos firmados.",
+                "Choose the folder where signed documents will be saved.",
             )
             .to_owned(),
-            Self::ChoosingDestination => tr(
+            Self::ChoosingDestination { batch: false } => tr(
                 spanish,
                 "Elige dónde guardar la firma.",
                 "Choose where to save the signature.",
@@ -69,7 +69,7 @@ impl Status {
             Self::Cancelled => {
                 tr(spanish, "Operación cancelada.", "Operation cancelled.").to_owned()
             }
-            Self::Saved => tr(spanish, "Firma guardada.", "Signature saved.").to_owned(),
+            Self::Saved(_) => String::new(),
             Self::Failed(error) => error_text(error, spanish),
         }
     }
@@ -79,6 +79,7 @@ fn error_text(error: &Error, es: bool) -> String {
     match error {
         Error::ReadInput => tr(es, "No se puede leer el archivo seleccionado. Debe ser un archivo normal.", "Cannot read the selected file. It must be a regular file."),
         Error::InputTooLarge => tr(es, "El archivo supera el límite indicado.", "The file exceeds the displayed size limit."),
+        Error::TooManyDocuments => tr(es, "Se supera el límite del lote (máximo 20 archivos y 64 MiB en total).", "Batch limit exceeded (up to 20 files and 64 MiB total)."),
         Error::Module(error) => crate::views::pkcs11_setup::error_text(error, es),
         Error::MissingWorker => tr(es, "Falta el componente de certificados. Revisa la instalación de Firmica.", "The certificate worker is missing or unprotected. Check the Firmica installation."),
         Error::Provider(ProviderError::Worker(WorkerError::Import(_))) => tr(es, "No se puede abrir el certificado. Revisa el archivo y la contraseña.", "Cannot open the certificate. Check the file and password."),

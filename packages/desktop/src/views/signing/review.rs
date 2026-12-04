@@ -5,14 +5,25 @@ use firmica_signing::{
     format::{Format, XmlMode},
     SignatureAlgorithm,
 };
-use ui::{algorithm_name, hex_lower as hex, Button, ButtonVariant, Card};
+use ui::{
+    algorithm_name, format_bytes, hex_lower as hex, Alert, AlertVariant, AppIcon, Badge,
+    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon,
+};
 
 #[derive(Clone, PartialEq)]
-pub(super) struct Details {
+pub(super) struct DocumentDetails {
     name: String,
     size: usize,
     hash: String,
+    format: Format,
+    pdf_preview: Option<std::sync::Arc<[u8]>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Details {
     source: &'static str,
+    holder: String,
+    issuer_display: String,
     subject: String,
     issuer: String,
     serial: String,
@@ -20,27 +31,72 @@ pub(super) struct Details {
     start: String,
     end: String,
     chosen_algorithm: SignatureAlgorithm,
-    format: Format,
+    documents: Vec<DocumentDetails>,
 }
 
 impl Details {
-    pub(super) fn from_review(review: &SigningReview, source: &'static str) -> Self {
-        let certificate = review.certificate();
+    pub(super) fn from_reviews(reviews: &[SigningReview], source: &'static str) -> Self {
+        let first = reviews.first().expect("non-empty review batch");
+        let certificate = first.certificate();
+        let documents = reviews
+            .iter()
+            .map(|review| DocumentDetails {
+                name: review.document_name().to_owned(),
+                size: review.document_size(),
+                hash: hex(review.document_hash()),
+                format: review.format().clone(),
+                pdf_preview: review.pdf_preview(),
+            })
+            .collect();
         Self {
-            name: review.document_name().to_owned(),
-            size: review.document_size(),
-            hash: hex(review.document_hash()),
             source,
+            holder: certificate
+                .subject_name()
+                .unwrap_or(certificate.subject())
+                .to_owned(),
+            issuer_display: certificate
+                .issuer_name()
+                .unwrap_or(certificate.issuer())
+                .to_owned(),
             subject: certificate.subject().to_owned(),
             issuer: certificate.issuer().to_owned(),
             serial: hex(certificate.serial()),
             fingerprint: hex(certificate.fingerprint()),
             start: date(certificate.not_before()),
             end: date(certificate.not_after()),
-            chosen_algorithm: review.algorithm(),
-            format: review.format().clone(),
+            chosen_algorithm: first.algorithm(),
+            documents,
         }
     }
+}
+
+fn appearance_summary(format: &Format, spanish: bool) -> Option<String> {
+    let Format::Pades(options) = format else {
+        return None;
+    };
+    Some(if let Some(appearance) = &options.appearance {
+        let pages = appearance.page_numbers();
+        let count = appearance.placements.len();
+        if pages.len() == 1 && count == 1 {
+            format!("{} {}", tr(spanish, "Página", "Page"), pages[0])
+        } else if pages.len() == 1 {
+            format!(
+                "{} {} ({count} {})",
+                tr(spanish, "Página", "Page"),
+                pages[0],
+                tr(spanish, "marcas", "marks")
+            )
+        } else {
+            format!(
+                "{} {} ({count} {})",
+                pages.len(),
+                tr(spanish, "páginas", "pages"),
+                tr(spanish, "marcas", "marks")
+            )
+        }
+    } else {
+        tr(spanish, "Invisible", "Invisible").to_owned()
+    })
 }
 
 #[component]
@@ -54,10 +110,9 @@ pub(super) fn Review(
     on_cancel: EventHandler<MouseEvent>,
 ) -> Element {
     let Details {
-        name,
-        size,
-        hash,
         source,
+        holder,
+        issuer_display,
         subject,
         issuer,
         serial,
@@ -65,55 +120,228 @@ pub(super) fn Review(
         start,
         end,
         chosen_algorithm,
-        format,
+        documents,
     } = details;
+    let count = documents.len();
+    let is_batch = count > 1;
+    let total_size: usize = documents.iter().map(|doc| doc.size).sum();
+    let has_enveloped_xml = documents
+        .iter()
+        .any(|doc| doc.format == Format::Xades(XmlMode::Enveloped));
+    let has_previews: Vec<bool> = documents
+        .iter()
+        .map(|doc| doc.pdf_preview.is_some())
+        .collect();
+    let initial_index = has_previews.iter().position(|&has| has).unwrap_or(0);
+    let mut selected_index = use_signal(move || initial_index);
+    let active_index = selected_index().min(count.saturating_sub(1));
+    let active = &documents[active_index];
+    let active_has_preview = active.pdf_preview.is_some();
+    let mut preview_ready = use_signal(move || !active_has_preview);
+    let prev_has_preview = active_index
+        .checked_sub(1)
+        .and_then(|idx| has_previews.get(idx).copied())
+        .unwrap_or(false);
+    let next_has_preview = has_previews
+        .get((active_index + 1).min(count.saturating_sub(1)))
+        .copied()
+        .unwrap_or(false);
+
     rsx! {
         Card { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
+            h2 { {tr(spanish, "Revisa y autoriza la firma", "Review and authorize signing")} }
             dl { class: "details",
-                dt { {tr(spanish, "Documento", "Document")} } dd { id: "sign-document-name", "{name}" }
-                dt { {tr(spanish, "Tamaño", "Size")} } dd { "{size} bytes" }
-                dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{hash}" }
-                dt { {tr(spanish, "Origen del certificado", "Certificate source")} } dd { id: "sign-review-source", "{source}" }
-                dt { {tr(spanish, "Titular declarado", "Claimed subject")} } dd { id: "sign-subject", "{subject}" }
-                dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} } dd { "{issuer}" }
-                dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
-                dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
-                dt { {tr(spanish, "Válido desde", "Valid from")} } dd { "{start}" }
-                dt { {tr(spanish, "Válido hasta", "Valid until")} } dd { "{end}" }
-                dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
-                dt { {tr(spanish, "Formato", "Format")} } dd { id: "sign-review-format", "{format.label()}" }
-                if let Format::Pades(options) = &format {
-                    dt { {tr(spanish, "Apariencia", "Appearance")} }
-                    dd { id: "sign-review-appearance",
-                        if let Some(appearance) = &options.appearance {
-                            "{appearance.text} — {appearance.page}: {appearance.rectangle:?}"
-                        } else { {tr(spanish, "Invisible", "Invisible")} }
+                if !is_batch {
+                    dt { {tr(spanish, "Documento", "Document")} }
+                    dd { id: "sign-document-name", "{active.name} · {format_bytes(active.size)}" }
+                } else {
+                    dt { {tr(spanish, "Documentos", "Documents")} }
+                    dd { id: "sign-document-name",
+                        "{count} " {tr(spanish, "archivos", "files")} " · {format_bytes(total_size)}"
+                    }
+                }
+                dt { {tr(spanish, "Certificado", "Certificate")} }
+                dd { id: "sign-subject", "{holder}" }
+                dt { {tr(spanish, "Emisor", "Issuer")} }
+                dd { "{issuer_display}" }
+                dt { {tr(spanish, "Origen", "Source")} }
+                dd { id: "sign-review-source", "{source}" }
+                if !is_batch {
+                    dt { {tr(spanish, "Formato", "Format")} }
+                    dd { id: "sign-review-format", "{active.format.label()}" }
+                    if let Some(mark) = appearance_summary(&active.format, spanish) {
+                        dt { {tr(spanish, "Marca visible", "Visible mark")} }
+                        dd { id: "sign-review-appearance", "{mark}" }
                     }
                 }
             }
-            if format == Format::Xades(XmlMode::Enveloped) {
-                p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no quedan firmados.", "The signature covers canonical XML; comments are not signed.")} }
-            }
-            p { id: "sign-unchecked", role: "alert",
-                {tr(spanish,
-                    "Las restricciones locales permiten firmar. No se han comprobado la firma del certificado, la cadena de confianza, la revocación ni la cualificación legal. Los nombres anteriores son declaraciones del certificado sin autenticar.",
-                    "Local constraints permit signing. The certificate signature, trust chain, revocation and legal qualification have not been checked. The names above are unauthenticated certificate claims.")}
-            }
-            label { class: "check-label",
-                input { id: "sign-acknowledge", r#type: "checkbox", checked: acknowledged(), disabled: busy,
-                    onchange: move |event| acknowledged.set(event.checked()),
+            if is_batch {
+                div { class: "doc-queue",
+                    div { class: "doc-queue-header",
+                        h3 { {tr(spanish, "Archivos incluidos", "Included files")} }
+                        div { class: "doc-queue-nav",
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Icon,
+                                disabled: busy || active_index == 0,
+                                aria_label: tr(spanish, "Documento anterior", "Previous document"),
+                                onclick: move |_| {
+                                    let next = active_index.saturating_sub(1);
+                                    selected_index.set(next);
+                                    preview_ready.set(!prev_has_preview);
+                                },
+                                AppIcon { icon: Icon::Back }
+                            }
+                            span { class: "doc-queue-counter", "{active_index + 1} / {count}" }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Icon,
+                                disabled: busy || active_index + 1 >= count,
+                                aria_label: tr(spanish, "Siguiente documento", "Next document"),
+                                onclick: move |_| {
+                                    let next = (active_index + 1).min(count - 1);
+                                    selected_index.set(next);
+                                    preview_ready.set(!next_has_preview);
+                                },
+                                AppIcon { icon: Icon::Next }
+                            }
+                        }
+                    }
+                    ul { class: "doc-queue-list", role: "list",
+                        for (idx, doc) in documents.iter().enumerate() {
+                            {
+                                let mark = appearance_summary(&doc.format, spanish);
+                                let badge_label = mark
+                                    .clone()
+                                    .unwrap_or_else(|| doc.format.label().to_owned());
+                                let badge_variant = if doc.pdf_preview.is_some() {
+                                    BadgeVariant::Primary
+                                } else {
+                                    BadgeVariant::Secondary
+                                };
+                                let has_preview = doc.pdf_preview.is_some();
+                                rsx! {
+                                    li {
+                                        key: "rev-row-{idx}",
+                                        class: "doc-queue-item",
+                                        "data-interactive": "true",
+                                        "data-active": if idx == active_index { "true" } else { "false" },
+                                        button {
+                                            r#type: "button",
+                                            class: "doc-queue-select",
+                                            disabled: busy,
+                                            aria_current: (idx == active_index).then_some("true"),
+                                            onclick: move |_| {
+                                                if idx != active_index {
+                                                    selected_index.set(idx);
+                                                    preview_ready.set(!has_preview);
+                                                }
+                                            },
+                                            span { class: "doc-queue-index", "{idx + 1}" }
+                                            span { class: "doc-queue-meta",
+                                                span { class: "doc-queue-name", title: "{doc.name}", "{doc.name}" }
+                                                span { class: "doc-queue-sub",
+                                                    "{format_bytes(doc.size)} · {doc.format.label()}"
+                                                }
+                                            }
+                                        }
+                                        Badge { variant: badge_variant, "{badge_label}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                {tr(spanish, "Autorizo la firma de este documento con este certificado y acepto las comprobaciones pendientes indicadas.", "I authorize signing this document with this certificate and accept the unchecked items shown above.")}
+                div { class: "review-doc-panel",
+                    div { class: "review-doc-header",
+                        strong { "{active.name}" }
+                        span { class: "supporting-text",
+                            "{format_bytes(active.size)} · {active.format.label()}"
+                        }
+                    }
+                    if let Format::Pades(options) = &active.format {
+                        if let (Some(bytes), Some(appearance)) =
+                            (active.pdf_preview.clone(), &options.appearance)
+                        {
+                            for preview_key in [active_index] {
+                                ui::ReviewAppearance {
+                                    key: "rev-preview-{preview_key}",
+                                    bytes: bytes.clone(),
+                                    pages: appearance.page_numbers(),
+                                    es: spanish,
+                                    on_ready: move |ready| preview_ready.set(ready),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Format::Pades(options) = &active.format {
+                if let (Some(bytes), Some(appearance)) =
+                    (active.pdf_preview.clone(), &options.appearance)
+                {
+                    ui::ReviewAppearance {
+                        bytes,
+                        pages: appearance.page_numbers(),
+                        es: spanish,
+                        on_ready: move |ready| preview_ready.set(ready),
+                    }
+                }
+            }
+            Collapsible { title: tr(spanish, "Detalles técnicos", "Technical details").to_owned(), class: "review-technical".to_owned(),
+                dl { class: "details",
+                    dt { {tr(spanish, "Titular (DN)", "Subject (DN)")} } dd { "{subject}" }
+                    dt { {tr(spanish, "Emisor (DN)", "Issuer (DN)")} } dd { "{issuer}" }
+                    if !is_batch {
+                        dt { {tr(spanish, "Tamaño exacto", "Exact size")} } dd { "{active.size} bytes" }
+                        dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{active.hash}" }
+                    } else {
+                        for (idx, doc) in documents.iter().enumerate() {
+                            Fragment { key: "doc-hash-{idx}",
+                                dt { "#{idx + 1} · {doc.name}" }
+                                dd { class: "technical-value", "{doc.hash} ({doc.size} B)" }
+                            }
+                        }
+                    }
+                    dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
+                    dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
+                    dt { {tr(spanish, "Validez", "Validity")} } dd { "{start} – {end}" }
+                    dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
+                }
+            }
+            if has_enveloped_xml {
+                p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no se incluyen.", "Canonical XML is signed; comments are excluded.")} }
+            }
+            Alert { id: "sign-unchecked".to_owned(), variant: AlertVariant::Warning,
+                {tr(spanish,
+                    "Comprobación local superada. La cadena de confianza, la revocación y la cualificación legal no se verifican aquí; los datos anteriores proceden del propio certificado.",
+                    "Local checks passed. Trust chain, revocation and legal qualification are not verified here; the identity details above come from the certificate itself.")}
+            }
+            ui::CheckField { id: "sign-acknowledge".to_owned(), checked: acknowledged(), disabled: busy || !preview_ready(),
+                on_change: move |checked| acknowledged.set(checked),
+                if is_batch {
+                    if spanish {
+                        "Confirmo que quiero firmar estos {count} documentos con este certificado."
+                    } else {
+                        "I authorize signing these {count} documents with this certificate."
+                    }
+                } else {
+                    {tr(spanish, "Confirmo que quiero firmar este documento con este certificado.", "I authorize signing this document with this certificate.")}
+                }
             }
             div { class: "actions",
-                Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !acknowledged(),
-                    onclick: move |event| on_sign.call(event), if external { {tr(spanish, "Firmar y enviar al navegador", "Sign and send to browser")} }
-                    else { {tr(spanish, "Firmar y guardar…", "Sign and save…")} }
+                Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !preview_ready() || !acknowledged(),
+                    onclick: move |event| on_sign.call(event),
+                    if external {
+                        {tr(spanish, "Firmar y enviar", "Sign and send")}
+                    } else if is_batch {
+                        {tr(spanish, "Elegir carpeta y firmar…", "Choose folder and sign…")}
+                    } else {
+                        {tr(spanish, "Firmar y guardar…", "Sign and save…")}
+                    }
                 }
-                Button { id: "sign-cancel", disabled: busy, onclick: move |event| on_cancel.call(event), {tr(spanish, "Cancelar", "Cancel")} }
-            }
-            if !external {
-                p { class: "supporting-text", {tr(spanish, "Elige un nombre nuevo: no se reemplazan archivos existentes.", "Choose a new filename: existing files are not replaced.")} }
+                Button { id: "sign-cancel", disabled: busy, onclick: move |event| on_cancel.call(event),
+                    {tr(spanish, "Cancelar", "Cancel")}
+                }
             }
         }
     }
@@ -123,4 +351,13 @@ pub(in crate::views) fn date(time: std::time::SystemTime) -> String {
     der::DateTime::from_system_time(time)
         .expect("assessed X.509 time")
         .to_string()
+}
+
+pub(super) fn short_date(time: std::time::SystemTime, spanish: bool) -> String {
+    let dt = der::DateTime::from_system_time(time).expect("assessed X.509 time");
+    if spanish {
+        format!("{:02}/{:02}/{:04}", dt.day(), dt.month(), dt.year())
+    } else {
+        format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
+    }
 }

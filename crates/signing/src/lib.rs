@@ -10,6 +10,9 @@
 
 pub mod format;
 pub mod limits;
+/// Offline cryptographic signature checks shared by document formats.
+#[cfg(feature = "verification")]
+pub mod verification;
 
 use sha2::{Digest, Sha256};
 

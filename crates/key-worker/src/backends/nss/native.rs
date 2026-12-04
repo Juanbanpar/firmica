@@ -290,7 +290,7 @@ impl Database<'_> {
                 native_mechanism,
                 capabilities: [InputKind::Message, InputKind::Sha256Digest]
                     .map(|input| SigningCapability { algorithm, input }),
-                used: false,
+                remaining_signs: crate::limits::MAX_SESSION_SIGNS,
             }))
         });
         drop(password);
@@ -329,7 +329,7 @@ pub(crate) struct NssKey<'a> {
     mechanism: Mechanism,
     native_mechanism: c_ulong,
     capabilities: [SigningCapability; 2],
-    used: bool,
+    remaining_signs: usize,
 }
 
 impl SigningKey for NssKey<'_> {
@@ -346,7 +346,7 @@ impl SigningKey for NssKey<'_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        if self.used
+        if self.remaining_signs == 0
             || !self.capabilities.contains(&SigningCapability {
                 algorithm,
                 input: input.kind(),
@@ -357,7 +357,7 @@ impl SigningKey for NssKey<'_> {
         self.profile
             .check()
             .map_err(|_| SigningError::BackendFailure)?;
-        self.used = true;
+        self.remaining_signs -= 1;
         let digest = input.sha256_digest();
         let mut signing_input = [0; 51];
         let signing_input = if self.native_mechanism == CKM_RSA_PKCS {

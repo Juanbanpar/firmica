@@ -201,6 +201,41 @@ fn xmlsec_independently_verifies_all_placements_rsa_ec_and_rejects_tampering() {
     }
 }
 
+#[test]
+fn offline_verifier_checks_all_local_xades_placements() {
+    use firmica_signing::verification::Integrity;
+    for algorithm in [
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::EcdsaP256Sha256,
+    ] {
+        let mut key = key(algorithm);
+        for mode in [XmlMode::Enveloped, XmlMode::Enveloping, XmlMode::Detached] {
+            let signed = sign(
+                &mut key,
+                b"<example>test</example>",
+                algorithm,
+                mode,
+                SystemTime::now(),
+            )
+            .unwrap();
+            assert_eq!(
+                firmica_xades::verify(&signed).unwrap().unwrap().status,
+                Integrity::Valid,
+                "{mode:?}"
+            );
+            let xml = String::from_utf8(signed).unwrap();
+            let changed = xml.replacen("<ds:DigestValue>", "<ds:DigestValue>A", 1);
+            assert_eq!(
+                firmica_xades::verify(changed.as_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                Integrity::Invalid
+            );
+        }
+    }
+}
+
 fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => {

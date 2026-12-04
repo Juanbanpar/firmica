@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
+[features]
+verification = ["dep:der", "dep:ring", "dep:x509-cert"]
+
 [dependencies]
 sha2.workspace = true
+der = { version = "0.7", features = ["std"], optional = true }
+ring = { version = "0.17", default-features = false, features = ["alloc", "wasm32_unknown_unknown_js"], optional = true }
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"], optional = true }
 thiserror.workspace = true

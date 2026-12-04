@@ -2,7 +2,7 @@
 
 use super::request::RequestGate;
 use firmica_signing::{
-    limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES},
+    limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES},
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
@@ -43,7 +43,9 @@ pub(crate) struct Document {
 }
 
 pub(crate) enum Action<'a> {
-    Open,
+    Open {
+        limit: usize,
+    },
     ChooseIdentity,
     Import {
         spanish: bool,
@@ -68,7 +70,7 @@ pub(crate) enum Reply {
     Imported(AndroidKey),
     Deleted,
     Authorized,
-    Exported,
+    Exported(Option<String>),
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -162,7 +164,28 @@ impl Activity {
             .map_err(|_| Failure::Cancelled)?
     }
 
+    pub(crate) fn show_export(&self, share: bool, spanish: bool) -> Result<()> {
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|_| Failure::Unavailable)?;
+        let result = env.call_method(
+            self.object.as_obj(),
+            "showSigningExport",
+            "(ZZ)V",
+            &[JValue::Bool(share.into()), JValue::Bool(spanish.into())],
+        );
+        if result.is_err() {
+            let _ = env.exception_clear();
+            return Err(Failure::Unavailable);
+        }
+        Ok(())
+    }
+
     fn dispatch(&self, id: jlong, action: Action<'_>) -> Result<()> {
+        if matches!(action, Action::Open { limit } if !(1..=MAX_EXPORT_BYTES).contains(&limit)) {
+            return Err(Failure::TooLarge);
+        }
         if matches!(action, Action::Export { bytes, .. } if bytes.is_empty() || bytes.len() > MAX_EXPORT_BYTES)
         {
             return Err(Failure::TooLarge);
@@ -174,9 +197,12 @@ impl Activity {
         let object = self.object.as_obj();
         let result = env.with_local_frame(8, |env| {
             match action {
-                Action::Open => {
-                    env.call_method(object, "openSigningDocument", "(J)V", &[JValue::Long(id)])?
-                }
+                Action::Open { limit } => env.call_method(
+                    object,
+                    "openSigningDocument",
+                    "(JI)V",
+                    &[JValue::Long(id), JValue::Int(limit as i32)],
+                )?,
                 Action::ChooseIdentity => {
                     env.call_method(object, "chooseSigningAlias", "(J)V", &[JValue::Long(id)])?
                 }
@@ -263,6 +289,15 @@ pub(crate) struct AndroidKey {
 }
 
 impl AndroidKey {
+    pub(crate) fn holder(&self) -> String {
+        use x509_cert::der::Decode;
+        x509_cert::Certificate::from_der(&self.identity.certificate_der)
+            .map(|certificate| certificate.tbs_certificate.subject.to_string())
+            .ok()
+            .filter(|subject| !subject.is_empty())
+            .unwrap_or_else(|| self.alias.clone())
+    }
+
     pub(crate) fn managed(&self) -> bool {
         self.managed
     }
@@ -468,11 +503,11 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
         3 => (|| {
             Some(Reply::Document(Document {
                 name: bounded_string(&mut env, &label)?,
-                bytes: bounded_bytes(&mut env, &data, MAX_CONTENT_BYTES)?,
+                bytes: bounded_bytes(&mut env, &data, MAX_EXPORT_BYTES)?,
             }))
         })()
         .ok_or(Failure::Unavailable),
-        4 => Ok(Reply::Exported),
+        4 => Ok(Reply::Exported(bounded_string(&mut env, &label))),
         5..=10 => {
             let algorithm = if outcome % 2 == 1 {
                 SignatureAlgorithm::RsaPkcs1v15Sha256

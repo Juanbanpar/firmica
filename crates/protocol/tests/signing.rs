@@ -150,11 +150,11 @@ fn decodes_format_specific_placement_and_pdf_appearance_without_ignoring_options
     assert_eq!(
         SignRequest::decode(&req).unwrap().format(),
         &Format::Pades(PdfOptions {
-            appearance: Some(Appearance {
-                page: 1,
-                rectangle: [40., 30., 400., 70.],
-                text: "Reviewed label  ".into()
-            })
+            appearance: Some(Appearance::single(
+                1,
+                [40., 30., 400., 70.],
+                "Reviewed label  ".into(),
+            ))
         })
     );
     for (name, properties) in [

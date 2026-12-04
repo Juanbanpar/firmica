@@ -5,11 +5,12 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-firmica-signing.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
 firmica-cades.workspace = true
 lopdf = { version = "0.45.0", default-features = false }
 der = { version = "0.7", features = ["std"] }
 sha2.workspace = true
+encoding_rs = "0.8"
 thiserror.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

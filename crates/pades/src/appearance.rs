@@ -1,29 +1,282 @@
-use crate::Appearance;
-use lopdf::{dictionary, Document, Object, ObjectId, Stream};
+use crate::{
+    preflight::{parse, resolve_box, resolve_rotate},
+    Appearance, AppearanceStyle, DrawingPosition, PadesError, PdfOptions,
+};
+use encoding_rs::WINDOWS_1252;
+use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
+use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
+use std::{collections::BTreeMap, fmt::Write as _};
 
-pub(super) fn add(document: &mut Document, appearance: &Appearance) -> ObjectId {
-    let rectangle = appearance.rectangle;
-    let width = rectangle[2] - rectangle[0];
-    let height = rectangle[3] - rectangle[1];
-    let font = document.add_object(
-        dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
-    );
-    let text = appearance
-        .text
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
-    let size = (width / (appearance.text.len() as f32 * 0.65))
-        .min(height * 0.5)
-        .min(12.0);
-    let graphics =
-        format!("q 0 0 {width} {height} re W n BT /F1 {size} Tf 2 2 Td ({text}) Tj ET Q");
+/// Maximum number of points across all strokes in an appearance.
+pub const MAX_DRAWING_POINTS: usize = 4096;
+
+/// Maximum number of visual placements allowed per PDF signature.
+pub const MAX_PLACEMENTS: usize = MAX_APPEARANCE_PLACEMENTS;
+
+/// Whether a label fits the PDF appearance's text and character limits.
+/// The built-in font supports Western European text, including Spanish accents.
+pub fn supports_appearance_text(text: &str) -> bool {
+    text.len() <= 2048
+        && text.lines().count() <= 8
+        && text.chars().all(|c| c == '\n' || !c.is_control())
+        && !WINDOWS_1252.encode(text).2
+}
+
+pub(super) fn valid(appearance: &Appearance) -> bool {
+    let count = appearance.drawing.iter().map(Vec::len).sum::<usize>();
+    appearance.template.is_none()
+        && !appearance.placements.is_empty()
+        && appearance.placements.len() <= MAX_PLACEMENTS
+        && (!appearance.text.trim().is_empty() || count > 0)
+        && supports_appearance_text(&appearance.text)
+        && count <= MAX_DRAWING_POINTS
+        && appearance
+            .drawing
+            .iter()
+            .all(|stroke| !stroke.is_empty() && stroke.iter().flatten().all(|coord| *coord <= 1000))
+}
+
+/// Compute the PDF-to-normalized-top-left-display transform `[a, b, c, d, tx, ty]`
+/// for every page of a valid PDF, in one-based page order.
+///
+/// Uses the same strict parser bounds as [`crate::preflight`] and never decodes
+/// page content streams.
+pub fn page_transforms(pdf: &[u8]) -> Result<Vec<[f64; 6]>, PadesError> {
+    let doc = parse(pdf, &PdfOptions::default())?;
+    let pages = doc.get_pages();
+    let mut transforms = Vec::with_capacity(pages.len());
+    for page_id in pages.values().copied() {
+        let media = resolve_box(&doc, page_id, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
+        let visible = match resolve_box(&doc, page_id, b"CropBox")? {
+            Some(crop) => [
+                media[0].max(crop[0]),
+                media[1].max(crop[1]),
+                media[2].min(crop[2]),
+                media[3].min(crop[3]),
+            ],
+            None => media,
+        };
+        let (x0, y0, x1, y1) = (
+            f64::from(visible[0]),
+            f64::from(visible[1]),
+            f64::from(visible[2]),
+            f64::from(visible[3]),
+        );
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+            return Err(PadesError::InvalidPdf);
+        }
+        let transform = match resolve_rotate(&doc, page_id)? {
+            90 => [0.0, 1.0 / w, 1.0 / h, 0.0, -y0 / h, -x0 / w],
+            180 => [-1.0 / w, 0.0, 0.0, 1.0 / h, x1 / w, -y0 / h],
+            270 => [0.0, -1.0 / w, -1.0 / h, 0.0, y1 / h, x1 / w],
+            _ => [1.0 / w, 0.0, 0.0, -1.0 / h, -x0 / w, y1 / h],
+        };
+        transforms.push(transform);
+    }
+    Ok(transforms)
+}
+
+/// Make an unsigned preview copy containing the exact appearance stream the
+/// signer will use across every configured placement. The original bytes remain
+/// the signing input.
+pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, PadesError> {
+    let parsed = parse(pdf, options)?;
+    let Some(appearance) = &options.appearance else {
+        return Ok(None);
+    };
+    let page_map = parsed.get_pages();
+    let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
+    for placement in &appearance.placements {
+        let page_id = *page_map
+            .get(&placement.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
+            let page = parsed.get_dictionary(page_id)?.clone();
+            let annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
+            slot.insert((page, annotations));
+        }
+    }
+    let mut copy = IncrementalDocument::create_from(pdf.to_vec(), parsed);
+    let doc = &mut copy.new_document;
+    for placement in &appearance.placements {
+        let page_id = *page_map
+            .get(&placement.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        let stream = add(
+            doc,
+            placement.rectangle,
+            &appearance.text,
+            &appearance.drawing,
+            appearance.style,
+        );
+        let annotation = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => placement.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+            "F" => 4,
+            "AP" => dictionary! { "N" => stream },
+        });
+        if let Some((_, annotations)) = touched_pages.get_mut(&page_id) {
+            annotations.push(annotation.into());
+        }
+    }
+    for (page_id, (mut page, annotations)) in touched_pages {
+        page.set("Annots", annotations);
+        doc.set_object(page_id, page);
+    }
+    let mut output = Vec::new();
+    copy.save_to(&mut output)
+        .map_err(|_| PadesError::Encoding)?;
+    if output.len() > crate::MAX_SIGNATURE_BYTES {
+        return Err(PadesError::InputTooLarge);
+    }
+    Ok(Some(output))
+}
+
+pub(super) fn add(
+    document: &mut Document,
+    rectangle: [f32; 4],
+    text: &str,
+    drawing: &[Vec<[u16; 2]>],
+    style: AppearanceStyle,
+) -> ObjectId {
+    let [x0, y0, x1, y1] = rectangle;
+    let (width, height) = (x1 - x0, y1 - y0);
+    let font = document.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let mut graphics = format!("q 0 0 {width:.4} {height:.4} re W n 0 g 0 G ");
+    if style.border && width > 2.0 && height > 2.0 {
+        let bw = 0.6_f32.min(width * 0.04).min(height * 0.04);
+        let inset = bw * 0.5;
+        let _ = write!(
+            graphics,
+            "q {bw:.4} w 0.55 G {inset:.4} {inset:.4} {:.4} {:.4} re S Q ",
+            width - bw,
+            height - bw
+        );
+    }
+    let pad = if style.border {
+        2.5_f32.min(width * 0.05).min(height * 0.05)
+    } else {
+        0.0
+    };
+    let inner_x = pad;
+    let inner_y = pad;
+    let inner_w = (width - 2.0 * pad).max(1.0);
+    let inner_h = (height - 2.0 * pad).max(1.0);
+    let has_drawing = !drawing.is_empty();
+    let trimmed = text.trim();
+    let has_text = !trimmed.is_empty();
+
+    let (text_x, text_y, text_w, text_h) = match (has_drawing, has_text, style.drawing_position) {
+        (true, false, _) => {
+            draw(&mut graphics, drawing, inner_x, inner_y, inner_w, inner_h);
+            (inner_x, inner_y, inner_w, inner_h)
+        }
+        (true, true, DrawingPosition::AboveText) => {
+            let split = inner_h * 0.42;
+            draw(
+                &mut graphics,
+                drawing,
+                inner_x,
+                inner_y + split,
+                inner_w,
+                inner_h - split,
+            );
+            (inner_x, inner_y, inner_w, split)
+        }
+        (true, true, DrawingPosition::BesideText) => {
+            let gap = 3.0_f32.min(inner_w * 0.04);
+            let draw_w = (inner_w - gap) * 0.36;
+            draw(&mut graphics, drawing, inner_x, inner_y, draw_w, inner_h);
+            (
+                inner_x + draw_w + gap,
+                inner_y,
+                (inner_w - draw_w - gap).max(1.0),
+                inner_h,
+            )
+        }
+        (false, _, _) => (inner_x, inner_y, inner_w, inner_h),
+    };
+
+    if has_text {
+        let lines: Vec<_> = trimmed
+            .lines()
+            .map(|line| WINDOWS_1252.encode(line).0)
+            .collect();
+        let longest = lines.iter().map(|line| line.len()).max().unwrap_or(1) as f32;
+        // A conservative Helvetica advance bound leaves room for wide glyphs.
+        let margin = 2.0_f32.min(text_w * 0.05).min(text_h * 0.05);
+        let size = ((text_w - 2.0 * margin) / (longest * 1.05))
+            .min((text_h - 2.0 * margin) / (lines.len() as f32 * 1.22))
+            .min(12.0);
+        let _ = write!(graphics, "BT /F1 {size:.4} Tf ");
+        let total_text_h = size * (1.0 + (lines.len().saturating_sub(1)) as f32 * 1.22);
+        let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_drawing {
+            text_y + (text_h + total_text_h) * 0.5 - size
+        } else {
+            text_y + text_h - margin - size
+        };
+        for (index, line) in lines.iter().enumerate() {
+            let y = top_baseline - size * (index as f32 * 1.22);
+            let x = text_x + margin;
+            let _ = write!(graphics, "1 0 0 1 {x:.4} {y:.4} Tm <");
+            for byte in line.as_ref() {
+                let _ = write!(graphics, "{byte:02X}");
+            }
+            graphics.push_str("> Tj ");
+        }
+        graphics.push_str("ET ");
+    }
+    graphics.push('Q');
     document.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
             "BBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
-            "Resources" => dictionary! {"Font" => dictionary! {"F1" => font}},
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
         },
         graphics.into_bytes(),
     ))
+}
+
+fn draw(
+    graphics: &mut String,
+    drawing: &[Vec<[u16; 2]>],
+    left_origin: f32,
+    bottom_origin: f32,
+    width: f32,
+    height: f32,
+) {
+    let points = drawing.iter().flatten();
+    let (mut left, mut right, mut low, mut high) = (1000_u16, 0_u16, 1000_u16, 0_u16);
+    for &[x, y] in points {
+        left = left.min(x);
+        right = right.max(x);
+        low = low.min(y);
+        high = high.max(y);
+    }
+    let stroke_width = 1.25_f32.min(height * 0.08).min(width * 0.08);
+    let available_width = (width - 4.0 * stroke_width).max(1.0);
+    let available_height = (height - 4.0 * stroke_width).max(1.0);
+    let dx = f32::from(right - left) * 2.5;
+    let dy = f32::from(high - low);
+    let scale = (available_width / dx.max(1.0)).min(available_height / dy.max(1.0));
+    let offset_x = left_origin + (width - dx * scale) * 0.5;
+    let offset_y = bottom_origin + (height + dy * scale) * 0.5;
+    let _ = write!(graphics, "{stroke_width:.4} w 1 J 1 j ");
+    for stroke in drawing {
+        for (index, &[x, y]) in stroke.iter().enumerate() {
+            let x = offset_x + f32::from(x - left) * 2.5 * scale;
+            let y = offset_y - f32::from(y - low) * scale;
+            let operator = if index == 0 { "m" } else { "l" };
+            let _ = write!(graphics, "{x:.4} {y:.4} {operator} ");
+            if stroke.len() == 1 {
+                let _ = write!(graphics, "{x:.4} {y:.4} l ");
+            }
+        }
+        graphics.push_str("S ");
+    }
 }

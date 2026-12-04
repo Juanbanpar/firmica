@@ -1,5 +1,5 @@
 use super::signing::{form::file_dialog, review::date};
-use crate::{signing::read_bounded, Route};
+use crate::signing::read_bounded;
 use dioxus::prelude::*;
 #[cfg(windows)]
 use firmica_providers::windows::{SystemStore, WindowsProvider};
@@ -10,7 +10,10 @@ use firmica_providers::{
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::ExposeSecret;
 use std::{path::Path, time::SystemTime};
-use ui::{hex_lower as hex, tr, Button, ButtonVariant};
+use ui::{
+    hex_lower as hex, tr, Alert, AlertVariant, Button, ButtonVariant, Card, Collapsible,
+    PageHeading,
+};
 
 enum Inspection {
     Empty,
@@ -40,66 +43,74 @@ fn assess(source: &impl Provider) -> Result<Vec<CertificateAssessment>, ()> {
 
 #[component]
 pub fn PublicCertificates() -> Element {
-    let mut spanish = use_signal(|| true);
-    let es = spanish();
+    let es = ui::use_spanish();
     let mut status = use_signal(|| Inspection::Empty);
     let mut busy = use_signal(|| false);
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
-            header { class: "page-heading",
-                h1 { {tr(es, "Inspeccionar certificados", "Inspect certificates")} }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| spanish.toggle(), if es { "English" } else { "Español" } }
+            PageHeading {
+                title: tr(es, "Certificados", "Certificates").to_owned(),
+                subtitle: tr(es, "Inspecciona certificados públicos X.509 o PKCS#7 sin verificar su cadena de confianza.", "Inspect public X.509 or PKCS#7 certificates without verifying trust chains.").to_owned(),
             }
-            p { {tr(es, "Certificados públicos. La identidad del emisor y la confianza no se verifican.", "Public certificates. Issuer identity and trust are unchecked.")} }
-            Button { disabled: busy(),
-                onclick: move |_| {
-                    if busy() { return; }
-                    busy.set(true);
-                    spawn(async move {
-                        if let Some(file) = file_dialog().pick_file().await {
-                            let path = file.path().to_owned();
-                            let result = tokio::task::spawn_blocking(move || inspect(&path)).await;
-                            status.set(match result {
-                                Ok(Ok(certificates)) => Inspection::Loaded(certificates),
-                                _ => Inspection::FileFailed,
-                            });
-                        }
-                        busy.set(false);
-                    });
-                },
-                {tr(es, "Abrir certificado X.509 o PKCS#7", "Open X.509 or PKCS#7")}
+            Card {
+                Button { variant: ButtonVariant::Primary, disabled: busy(),
+                    onclick: move |_| {
+                        if busy() { return; }
+                        busy.set(true);
+                        spawn(async move {
+                            if let Some(file) = file_dialog().pick_file().await {
+                                let path = file.path().to_owned();
+                                let result = tokio::task::spawn_blocking(move || inspect(&path)).await;
+                                status.set(match result {
+                                    Ok(Ok(certificates)) => Inspection::Loaded(certificates),
+                                    _ => Inspection::FileFailed,
+                                });
+                            }
+                            busy.set(false);
+                        });
+                    },
+                    {tr(es, "Abrir certificado…", "Open certificate…")}
+                }
+                {windows_stores(status, busy, es)}
             }
-            {windows_stores(status, busy, es)}
             match &*status.read() {
                 Inspection::Empty => rsx! {},
                 Inspection::FileFailed => rsx! {
-                    p { role: "alert", {tr(es, "No se pudo leer el archivo de certificados.", "Could not read the certificate file.")} }
+                    Alert { variant: AlertVariant::Destructive, {tr(es, "No se pudo leer el archivo de certificados.", "Could not read the certificate file.")} }
                 },
                 #[cfg(windows)]
                 Inspection::StoreFailed => rsx! {
-                    p { role: "alert", {tr(es, "No se pudo leer el almacén de Windows.", "Could not read the Windows certificate store.")} }
+                    Alert { variant: AlertVariant::Destructive, {tr(es, "No se pudo leer el almacén de Windows.", "Could not read the Windows certificate store.")} }
                 },
                 Inspection::Loaded(entries) if entries.is_empty() => rsx! {
-                    p { role: "status", {tr(es, "No hay certificados en el almacén.", "This store contains no certificates.")} }
+                    Alert { variant: AlertVariant::Info, {tr(es, "No hay certificados en esta ubicación.", "No certificates found here.")} }
                 },
                 Inspection::Loaded(entries) => rsx! {
                     for (index, entry) in entries.iter().enumerate() {
-                        dl { key: "{index}", class: "details list-card",
-                            dt { {tr(es, "Titular declarado", "Claimed subject")} }
-                            dd { "{entry.subject()}" }
-                            dt { {tr(es, "Emisor declarado", "Claimed issuer")} }
-                            dd { "{entry.issuer()}" }
-                            dt { {tr(es, "Número de serie", "Serial number")} }
-                            dd { class: "technical-value", "{hex(entry.serial())}" }
-                            dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }
-                            dd { class: "technical-value", "{hex(entry.fingerprint())}" }
-                            dt { {tr(es, "Validez", "Validity")} }
-                            dd { "{date(entry.not_before())} – {date(entry.not_after())}" }
+                        Card { key: "{index}",
+                            h2 { {entry.subject_name().unwrap_or(entry.subject())} }
+                            dl { class: "details",
+                                dt { {tr(es, "Emisor", "Issuer")} }
+                                dd { {entry.issuer_name().unwrap_or(entry.issuer())} }
+                                dt { {tr(es, "Validez", "Validity")} }
+                                dd { "{date(entry.not_before())} – {date(entry.not_after())}" }
+                            }
+                            Collapsible { title: tr(es, "Detalles técnicos", "Technical details").to_owned(),
+                                dl { class: "details",
+                                    dt { {tr(es, "Titular (DN)", "Subject (DN)")} }
+                                    dd { "{entry.subject()}" }
+                                    dt { {tr(es, "Emisor (DN)", "Issuer (DN)")} }
+                                    dd { "{entry.issuer()}" }
+                                    dt { {tr(es, "Número de serie", "Serial number")} }
+                                    dd { class: "technical-value", "{hex(entry.serial())}" }
+                                    dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }
+                                    dd { class: "technical-value", "{hex(entry.fingerprint())}" }
+                                }
+                            }
                         }
                     }
                 }
             }
-            Link { to: Route::LocalSigning {}, {tr(es, "Volver a firmar", "Back to signing")} }
         }
     }
 }
@@ -126,7 +137,7 @@ fn windows_stores(
     ];
     rsx! {
         fieldset { class: "actions",
-            legend { {tr(spanish, "Almacenes públicos de Windows", "Windows public certificate stores")} }
+            legend { {tr(spanish, "Almacenes públicos de Windows", "Windows public stores")} }
             for (store, label) in stores {
                 Button { key: "{label}", disabled: busy(),
                     onclick: move |_| {

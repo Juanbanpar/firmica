@@ -20,6 +20,8 @@ pub use pkcs11_setup::Pkcs11Setup;
 pub use public_certificates::PublicCertificates;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use signing::LocalSigning;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use signing::SigningDrafts;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod signing_unavailable;

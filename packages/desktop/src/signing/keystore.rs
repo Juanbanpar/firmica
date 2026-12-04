@@ -1,4 +1,4 @@
-use super::{read_bounded, Error, Prepared};
+use super::{read_bounded, DocumentInput, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
     keystore::{
@@ -118,6 +118,21 @@ impl KeyStoreSelection {
             .is_some_and(|entry| entry.eligible)
     }
 
+    pub fn selected_assessment(&self) -> Option<&CertificateAssessment> {
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.eligible)?
+            .assessment
+            .as_ref()
+    }
+
+    pub fn selected_alias(&self) -> Option<&str> {
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.eligible)
+            .map(|entry| entry.alias.as_str())
+    }
+
     pub fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
             .get(self.selected?)
@@ -148,6 +163,25 @@ impl KeyStoreSelection {
         algorithm: Option<SignatureAlgorithm>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Prepared, Error> {
+        self.prepare_batch(
+            vec![DocumentInput {
+                name,
+                bytes: document,
+                format,
+            }],
+            password,
+            algorithm,
+            cancelled,
+        )
+    }
+
+    pub fn prepare_batch(
+        self,
+        documents: Vec<DocumentInput>,
+        password: SecretString,
+        algorithm: Option<SignatureAlgorithm>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Prepared, Error> {
         let Self {
             provider,
             entries,
@@ -173,6 +207,6 @@ impl KeyStoreSelection {
             cancelled,
         )?;
         let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
-        Prepared::prepare(name, document, session, algorithm, format)
+        Prepared::prepare_batch(documents, session, algorithm)
     }
 }

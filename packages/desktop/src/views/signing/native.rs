@@ -1,4 +1,10 @@
-use super::{selection::certificate_details, tr};
+use super::{
+    selection::{
+        candidate_badge, certificate_details, holder_display, template_fields_from_assessment,
+        validity_summary, CertificateCard,
+    },
+    tr,
+};
 use crate::signing::{
     native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
     Error,
@@ -10,10 +16,10 @@ use firmica_providers::{
     pkcs11::Pkcs11Provider, Authentication, Availability, CertificateCandidate,
     Error as ProviderError,
 };
-use firmica_signing::SignatureAlgorithm;
+use firmica_signing::{format::TemplateFields, SignatureAlgorithm};
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use std::{collections::HashMap, time::SystemTime};
-use ui::{algorithm_name, hex_lower as hex, Button};
+use ui::{hex_lower as hex, Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -48,6 +54,7 @@ impl Entry {
                 || !self.candidate.capabilities().is_empty())
     }
 
+    #[cfg(test)]
     fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.candidate
             .capabilities()
@@ -66,57 +73,6 @@ impl Entry {
             .as_ref()
             .and_then(|location| location.label.as_deref())
     }
-
-    fn label(&self, source: NativeSource, spanish: bool) -> String {
-        let subject = self.assessment.as_ref().map_or_else(
-            || tr(spanish, "Certificado ilegible", "Unreadable certificate"),
-            CertificateAssessment::subject,
-        );
-        let status = if self.duplicate {
-            tr(spanish, "selección ambigua", "ambiguous selection")
-        } else if self.selectable() {
-            self.algorithm().map_or_else(
-                || {
-                    tr(
-                        spanish,
-                        "requiere autenticación del token",
-                        "token authentication required",
-                    )
-                },
-                algorithm_name,
-            )
-        } else if self.candidate.availability() == Availability::PublicOnly {
-            tr(spanish, "sin clave privada", "no private key")
-        } else if self.candidate.capabilities().is_empty() {
-            tr(
-                spanish,
-                "clave no disponible o incompatible",
-                "key unavailable or unsupported",
-            )
-        } else {
-            tr(spanish, "restricciones locales", "local restrictions")
-        };
-        let mut label = format!(
-            "{subject} · {status} · {}",
-            hex(self.candidate.fingerprint())
-        );
-        let identity_source = self.source(source);
-        if identity_source != source {
-            label.push_str(" · ");
-            label.push_str(source_label(identity_source, spanish));
-        }
-        if let Some(module) = self.location_label() {
-            label.push_str(" · ");
-            label.push_str(module);
-        }
-        if self.candidate.authentication() == Authentication::Pin {
-            if let Some(token) = Pkcs11Provider::selection_label(&self.candidate) {
-                label.push_str(" · ");
-                label.push_str(&token);
-            }
-        }
-        label
-    }
 }
 
 impl Picker {
@@ -131,12 +87,39 @@ impl Picker {
         self.source
     }
 
+    pub(super) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
     pub(super) fn selected(&self) -> Option<(NativeSource, CertificateCandidate)> {
         let source = self.source?;
         let entry = self.entries.get(self.selected?)?;
         entry
             .selectable()
             .then(|| (source, entry.candidate.clone()))
+    }
+
+    pub(super) fn selected_template_fields(&self) -> Option<TemplateFields> {
+        let entry = self.entries.get(self.selected?)?;
+        entry
+            .selectable()
+            .then(|| {
+                entry
+                    .assessment
+                    .as_ref()
+                    .map(template_fields_from_assessment)
+            })
+            .flatten()
+    }
+
+    pub(super) fn selected_holder(&self, spanish: bool) -> Option<String> {
+        let entry = self.entries.get(self.selected?)?;
+        entry.selectable().then(|| {
+            holder_display(
+                entry.assessment.as_ref(),
+                tr(spanish, "Certificado seleccionado", "Selected certificate"),
+            )
+        })
     }
 
     pub(super) fn has_selection(&self) -> bool {
@@ -155,6 +138,7 @@ impl Picker {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
             .get(self.selected?)
@@ -166,6 +150,13 @@ impl Picker {
         self.selected = None;
     }
 
+    fn select_index(&mut self, generation: u64, index: usize) {
+        if self.generation == generation && self.entries.get(index).is_some() {
+            self.selected = Some(index);
+        }
+    }
+
+    #[cfg(test)]
     fn select(&mut self, value: &str) {
         self.selected = value
             .split_once(':')
@@ -178,32 +169,18 @@ impl Picker {
 pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str {
     match source {
         #[cfg(windows)]
-        NativeSource::CurrentUser => tr(
-            spanish,
-            "Windows · Usuario actual",
-            "Windows · Current User",
-        ),
+        NativeSource::CurrentUser => tr(spanish, "Windows (usuario)", "Windows (Current User)"),
         #[cfg(windows)]
-        NativeSource::LocalMachine => {
-            tr(spanish, "Windows · Equipo local", "Windows · Local Machine")
-        }
+        NativeSource::LocalMachine => tr(spanish, "Windows (equipo)", "Windows (Local Machine)"),
         #[cfg(windows)]
-        NativeSource::WindowsPersonal => tr(
-            spanish,
-            "Almacenes personales de Windows",
-            "Windows personal stores",
-        ),
+        NativeSource::WindowsPersonal => tr(spanish, "Almacén de Windows", "Windows stores"),
         #[cfg(target_os = "macos")]
         NativeSource::Keychain => tr(spanish, "Llavero de macOS", "macOS Keychain"),
         #[cfg(target_os = "linux")]
-        NativeSource::SharedNss => tr(spanish, "NSS compartido", "Shared NSS"),
+        NativeSource::SharedNss => tr(spanish, "Sistema (NSS)", "System (NSS)"),
         NativeSource::Firefox => tr(spanish, "Perfil de Firefox", "Firefox profile"),
-        NativeSource::MozillaWithOs => tr(
-            spanish,
-            "Almacenes combinados de Mozilla",
-            "Combined Mozilla stores",
-        ),
-        NativeSource::Pkcs11 => tr(spanish, "Token PKCS#11", "PKCS#11 token"),
+        NativeSource::MozillaWithOs => tr(spanish, "Almacenes Mozilla", "Mozilla stores"),
+        NativeSource::Pkcs11 => tr(spanish, "Tarjeta / PKCS#11", "Smart card / PKCS#11"),
     }
 }
 
@@ -241,100 +218,239 @@ pub(super) fn CertificatePicker(
     on_selection_change: EventHandler<()>,
     on_refresh: EventHandler<MouseEvent>,
 ) -> Element {
+    let mut show_unavailable = use_signal(|| false);
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
     let store_unavailable = state.load_error.is_some()
         || (!state.unavailable.is_empty() && state.entries.iter().all(|entry| !entry.selectable()));
-    let no_certificates = state.loaded && state.entries.iter().all(|entry| !entry.selectable());
-    let selected = state
-        .selected
-        .map(|index| format!("{generation}:{index}"))
-        .unwrap_or_default();
-    let firefox_setup =
-        (browser_store.is_none() && source == Some(NativeSource::Firefox)).then(|| {
-            rsx! {
-                Link { to: crate::Route::NssSetup {},
-                    {tr(spanish, "Elegir perfil de Firefox", "Choose Firefox profile")}
-                }
-            }
-        });
+    let selectable_count = state.entries.iter().filter(|e| e.selectable()).count();
+    let unavailable_count = state.entries.len().saturating_sub(selectable_count);
+    let no_certificates = state.loaded && selectable_count == 0;
+
+    // Detect duplicate display names among selectable certs so we add a short fingerprint suffix only when needed.
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for entry in state.entries.iter().filter(|e| e.selectable()) {
+        let name = holder_display(
+            entry.assessment.as_ref(),
+            tr(spanish, "Certificado", "Certificate"),
+        );
+        *name_counts.entry(name).or_insert(0) += 1;
+    }
 
     rsx! {
         if let Some(source) = source {
-            if browser_store.is_none() && source == NativeSource::Pkcs11 {
-                Link { to: crate::Route::Pkcs11Setup {},
-                    {tr(spanish, "Configurar módulos PKCS#11", "Manage PKCS#11 modules")}
-                }
-            }
-            {firefox_setup}
-            if !state.unavailable.is_empty() {
-                p { role: "alert",
-                    {tr(spanish, "Almacenes no disponibles", "Unavailable certificate stores")} " · "
-                    {state.unavailable.iter().map(|source| source_label(*source, spanish)).collect::<Vec<_>>().join(", ")}
-                }
-            }
-            label { class: "field-label", {tr(spanish, "Certificado", "Certificate")}
-                select { id: "sign-native-certificate", class: "dx-input", value: selected,
-                    disabled: busy() || state.entries.is_empty(),
-                    onchange: move |event| {
-                        if !busy() {
-                            on_selection_change.call(());
-                            picker.write().select(&event.value());
+            div { class: "cert-picker-toolbar",
+                div { class: "actions",
+                    Button {
+                        id: "sign-native-refresh",
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        disabled: busy(),
+                        onclick: move |event| { if !busy() { on_refresh.call(event); } },
+                        AppIcon { icon: Icon::Refresh }
+                        if state.loaded {
+                            {tr(spanish, "Actualizar", "Refresh")}
+                        } else {
+                            {tr(spanish, "Cargar certificados", "Load certificates")}
                         }
-                    },
-                    option { value: "", {tr(spanish, "Selecciona un certificado", "Select a certificate")} }
-                    for (index, entry) in state.entries.iter().enumerate() {
-                        option { key: "{generation}:{index}", value: "{generation}:{index}",
-                            {entry.label(source, spanish)}
+                    }
+                    if browser_store.is_none() && source == NativeSource::Pkcs11 {
+                        Link { class: "inline-setup-link", to: crate::Route::Pkcs11Setup {},
+                            {tr(spanish, "Configurar módulos", "Configure modules")}
+                        }
+                    }
+                    if browser_store.is_none() && source == NativeSource::Firefox {
+                        Link { class: "inline-setup-link", to: crate::Route::NssSetup {},
+                            {tr(spanish, "Cambiar perfil de Firefox", "Change Firefox profile")}
                         }
                     }
                 }
             }
+
+            if !state.unavailable.is_empty() {
+                Alert { variant: AlertVariant::Warning,
+                    {tr(spanish, "Almacenes no disponibles:", "Unavailable stores:")} " "
+                    {state.unavailable.iter().map(|source| source_label(*source, spanish)).collect::<Vec<_>>().join(", ")}
+                }
+            }
+
+            if busy() && state.entries.is_empty() {
+                Alert { variant: AlertVariant::Info,
+                    {tr(spanish, "Buscando certificados…", "Looking for certificates…")}
+                }
+            } else if let Some(error) = &state.load_error {
+                Alert { variant: AlertVariant::Destructive,
+                    if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
+                        {tr(spanish, "Desbloquea el almacén de certificados y pulsa Actualizar.", "Unlock the certificate store and press Refresh.")}
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::WorkerError::NssRuntime))) {
+                        {super::messages::nss_runtime_unavailable(spanish)}
+                    } else {
+                        {tr(spanish, "No se pudo leer este almacén de certificados.", "Could not read this certificate store.")}
+                    }
+                }
+            } else if no_certificates {
+                Alert { variant: AlertVariant::Info,
+                    {tr(spanish,
+                        "No hay certificados aptos para firmar aquí. Prueba con otro origen o importa un archivo .p12.",
+                        "No signing certificates found here. Try another source or choose a .p12 file.")}
+                }
+            }
+
+            if selectable_count > 0 {
+                div { id: "sign-native-certificate", class: "cert-list", role: "group",
+                    aria_label: tr(spanish, "Certificados disponibles", "Available certificates"),
+                    for (index, entry) in state.entries.iter().enumerate() {
+                        if entry.selectable() {
+                            {
+                                let holder = holder_display(
+                                    entry.assessment.as_ref(),
+                                    tr(spanish, "Certificado", "Certificate"),
+                                );
+                                let issuer = entry
+                                    .assessment
+                                    .as_ref()
+                                    .and_then(|a| a.issuer_name().map(ToOwned::to_owned));
+                                let validity = validity_summary(entry.assessment.as_ref(), spanish);
+                                let mut extra_parts = Vec::new();
+                                let identity_source = entry.source(source);
+                                if identity_source != source {
+                                    extra_parts.push(source_label(identity_source, spanish).to_owned());
+                                }
+                                if let Some(module) = entry.location_label() {
+                                    extra_parts.push(module.to_owned());
+                                }
+                                if entry.candidate.authentication() == Authentication::Pin {
+                                    if let Some(token) = Pkcs11Provider::selection_label(&entry.candidate) {
+                                        extra_parts.push(token);
+                                    }
+                                }
+                                if name_counts.get(&holder).copied().unwrap_or(0) > 1 {
+                                    let fp = hex(entry.candidate.fingerprint());
+                                    let short = &fp[..8.min(fp.len())];
+                                    extra_parts.push(format!("#{short}"));
+                                }
+                                let extra = (!extra_parts.is_empty()).then(|| extra_parts.join(" · "));
+                                let (badge_text, badge_variant) = candidate_badge(
+                                    &entry.candidate,
+                                    entry.assessment.as_ref(),
+                                    true,
+                                    entry.duplicate,
+                                    spanish,
+                                );
+                                rsx! {
+                                    CertificateCard {
+                                        key: "{generation}:{index}",
+                                        holder,
+                                        issuer,
+                                        validity,
+                                        extra,
+                                        badge_text,
+                                        badge_variant,
+                                        selected: state.selected == Some(index),
+                                        selectable: true,
+                                        disabled: busy(),
+                                        onclick: move |_| {
+                                            if !busy() {
+                                                on_selection_change.call(());
+                                                picker.write().select_index(generation, index);
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if unavailable_count > 0 {
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Small,
+                    onclick: move |_| show_unavailable.toggle(),
+                    if show_unavailable() {
+                        {tr(spanish, "Ocultar no disponibles", "Hide unavailable")}
+                    } else {
+                        {tr(spanish, "Mostrar no disponibles", "Show unavailable")} " ({unavailable_count})"
+                    }
+                }
+                if show_unavailable() {
+                    div { class: "cert-list cert-list-muted",
+                        for (index, entry) in state.entries.iter().enumerate() {
+                            if !entry.selectable() {
+                                {
+                                    let holder = holder_display(
+                                        entry.assessment.as_ref(),
+                                        tr(spanish, "Certificado ilegible", "Unreadable certificate"),
+                                    );
+                                    let issuer = entry
+                                        .assessment
+                                        .as_ref()
+                                        .and_then(|a| a.issuer_name().map(ToOwned::to_owned));
+                                    let validity = validity_summary(entry.assessment.as_ref(), spanish);
+                                    let (badge_text, badge_variant) = candidate_badge(
+                                        &entry.candidate,
+                                        entry.assessment.as_ref(),
+                                        false,
+                                        entry.duplicate,
+                                        spanish,
+                                    );
+                                    rsx! {
+                                        CertificateCard {
+                                            key: "unavail-{generation}:{index}",
+                                            holder,
+                                            issuer,
+                                            validity,
+                                            extra: None,
+                                            badge_text,
+                                            badge_variant,
+                                            selected: false,
+                                            selectable: false,
+                                            disabled: true,
+                                            onclick: move |_| {},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(entry) = state.selected.and_then(|index| state.entries.get(index)) {
                 {
                     let token = Pkcs11Provider::selection_label(&entry.candidate);
                     let location = [entry.location_label(), token.as_deref()]
-                        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                    certificate_details(&entry.candidate, entry.assessment.as_ref(), source_label(entry.source(source), spanish), Some(&location), spanish)
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    certificate_details(
+                        &entry.candidate,
+                        entry.assessment.as_ref(),
+                        source_label(entry.source(source), spanish),
+                        Some(&location),
+                        spanish,
+                    )
                 }
                 if entry.candidate.authentication() == Authentication::ProviderManaged {
-                    p { class: "supporting-text", {tr(spanish,
-                    "El sistema puede solicitar autorización al firmar.",
-                    "The system may ask for authorization when you sign.")}
+                    p { class: "supporting-text",
+                        {tr(spanish,
+                            "El sistema puede pedir autorización en el último paso.",
+                            "The system may request authorization when signing.")}
                     }
                 }
             }
-            if busy() && state.entries.is_empty() {
-                p { role: "status", {tr(spanish, "Cargando certificados…", "Loading certificates…")} }
-            } else if let Some(error) = &state.load_error {
-                p { role: "alert",
-                    if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
-                        {tr(spanish, "Desbloquea el almacén de certificados y actualiza la lista.", "Unlock the certificate store and refresh the list.")}
-                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::WorkerError::NssRuntime))) {
-                        {super::messages::nss_runtime_unavailable(spanish)}
-                    } else {
-                        {tr(spanish, "No se pudo leer el almacén de certificados.", "The certificate store could not be read.")}
-                    }
-                }
-            } else if no_certificates {
-                p { role: "status", {tr(spanish,
-                    "No hay certificados disponibles para firmar en este almacén.",
-                    "This store has no certificates available for signing.")}
-                }
-            }
-            Button { id: "sign-native-refresh", disabled: busy(),
-                onclick: move |event| { if !busy() { on_refresh.call(event); } },
-                if state.loaded {
-                    {tr(spanish, "Actualizar certificados", "Refresh certificates")}
-                } else {
-                    {tr(spanish, "Cargar certificados", "Load certificates")}
-                }
-            }
+
             if browser_store.is_some() && !busy() && (store_unavailable || no_certificates) {
                 Button {
                     onclick: move |_| {
-                        let outcome = if store_unavailable { ReviewOutcome::StoreUnavailable } else { ReviewOutcome::NoCertificates };
+                        let outcome = if store_unavailable {
+                            ReviewOutcome::StoreUnavailable
+                        } else {
+                            ReviewOutcome::NoCertificates
+                        };
                         on_report_store_error.call(outcome);
                     },
                     {tr(spanish, "Finalizar solicitud", "End request")}
@@ -378,6 +494,7 @@ pub(super) fn load(
         let worker_cancellation = cancellation.clone();
         let reply = browser.as_ref().map(|browser| browser.reply.clone());
         let algorithm = browser.as_ref().map(|browser| browser.requested.algorithm);
+        let is_browser = browser.is_some();
         let entries = tokio::task::spawn_blocking(move || {
             discover_if_active(source, &|| {
                 worker_cancellation.load(Ordering::Acquire)
@@ -428,12 +545,21 @@ pub(super) fn load(
                 outcome = Some(ReviewOutcome::Rejected);
             }
             Ok((entries, unavailable)) => {
-                if entries.iter().all(|entry| !entry.selectable()) {
+                let selectable_indices: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.selectable())
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if selectable_indices.is_empty() {
                     outcome = Some(if !unavailable.is_empty() {
                         ReviewOutcome::StoreUnavailable
                     } else {
                         ReviewOutcome::NoCertificates
                     });
+                } else if !is_browser && selectable_indices.len() == 1 {
+                    // For local signing with a single usable certificate, pre-select it to save a click.
+                    state.selected = Some(selectable_indices[0]);
                 }
                 state.entries = entries;
                 state.unavailable = unavailable;

@@ -49,6 +49,7 @@ struct Inbox {
 struct State {
     pending: Option<(MobileInvocation, Instant)>,
     active: bool,
+    local: bool,
     seen: VecDeque<(SessionId, Instant)>,
 }
 
@@ -62,7 +63,8 @@ pub(crate) fn receive(request: ProtocolRequest) -> bool {
     state
         .seen
         .retain(|(_, start)| start.elapsed() < SESSION_LIFETIME);
-    if state.active
+    if state.local
+        || state.active
         || state
             .pending
             .as_ref()
@@ -82,6 +84,46 @@ pub(crate) fn receive(request: ProtocolRequest) -> bool {
     inbox.available.notify_one();
     inbox.route_requested.notify_one();
     true
+}
+
+/// Reserve the signing UI while a local document is being selected or reviewed.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) struct LocalDraft;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl LocalDraft {
+    pub(crate) fn begin() -> Option<Self> {
+        let inbox = INBOX.get_or_init(Default::default);
+        let mut state = inbox.state.lock().ok()?;
+        if state.local
+            || state.active
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|(_, received)| received.elapsed() < SESSION_LIFETIME)
+        {
+            return None;
+        }
+        state.local = true;
+        Some(Self)
+    }
+
+    pub(crate) fn active() -> bool {
+        INBOX
+            .get()
+            .is_some_and(|inbox| inbox.state.lock().map_or(true, |state| state.local))
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl Drop for LocalDraft {
+    fn drop(&mut self) {
+        if let Some(inbox) = INBOX.get() {
+            if let Ok(mut state) = inbox.state.lock() {
+                state.local = false;
+            }
+        }
+    }
 }
 
 pub(crate) struct Pending {

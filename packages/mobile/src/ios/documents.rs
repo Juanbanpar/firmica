@@ -1,7 +1,7 @@
 //! UIKit document selection and a single-use LocalAuthentication context.
 
 use std::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{c_char, c_void, CStr, CString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr::{self, NonNull},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use core_foundation::base::{CFType, TCFType};
-use firmica_signing::limits::MAX_CONTENT_BYTES;
+use firmica_core::verification::MAX_SIGNED_DOCUMENT_BYTES;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -43,7 +43,7 @@ pub enum PickerError {
 
 /// Select an iOS document and copy at most `limit` bytes while its URL is accessible.
 pub async fn open(limit: usize) -> Result<Document, PickerError> {
-    if !(1..=MAX_CONTENT_BYTES).contains(&limit) {
+    if !(1..=MAX_SIGNED_DOCUMENT_BYTES).contains(&limit) {
         return Err(PickerError::Unavailable);
     }
     request(limit, None).await?.ok_or(PickerError::Unavailable)
@@ -54,7 +54,41 @@ pub async fn open(limit: usize) -> Result<Document, PickerError> {
 /// The app stages a private copy and removes it when the picker closes.
 pub async fn export(extension: &str, bytes: Vec<u8>) -> Result<(), PickerError> {
     let name = export_filename(extension).ok_or(PickerError::Unavailable)?;
-    let staged = tokio::task::spawn_blocking(move || StagedExport::write(name, &bytes))
+    export_staged(name.to_owned(), bytes).await
+}
+
+/// Export a signature with a suggested leaf filename through the iOS document picker.
+pub async fn export_named(name: &str, bytes: Vec<u8>) -> Result<(), PickerError> {
+    export_staged(staged_name(name)?, bytes).await
+}
+
+fn staged_name(name: &str) -> Result<CString, PickerError> {
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    if name.len() > 255
+        || name.contains(['/', '\\'])
+        || extension.and_then(export_filename).is_none()
+    {
+        return Err(PickerError::Unavailable);
+    }
+    CString::new(name).map_err(|_| PickerError::Unavailable)
+}
+
+/// Present a preview or the system share sheet for a private copy of a signed file.
+pub async fn show_export(name: &str, bytes: Vec<u8>, share: bool) -> Result<(), PickerError> {
+    let name = staged_name(name)?;
+    let mut staged = tokio::task::spawn_blocking(move || StagedExport::write(&name, &bytes))
+        .await
+        .map_err(|_| PickerError::Unavailable)??;
+    let path = staged.0.as_ref().ok_or(PickerError::Unavailable)?;
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| PickerError::Unavailable)?;
+    // UIKit copies the path before dispatch and owns cleanup until presentation closes.
+    unsafe { firmica_ios_show_export(path.as_ptr(), share) };
+    staged.0.take();
+    Ok(())
+}
+
+async fn export_staged(name: CString, bytes: Vec<u8>) -> Result<(), PickerError> {
+    let staged = tokio::task::spawn_blocking(move || StagedExport::write(&name, &bytes))
         .await
         .map_err(|_| PickerError::Unavailable)??;
     request(0, Some(staged)).await.map(|_| ())
@@ -244,6 +278,7 @@ extern "C" {
     fn firmica_ios_stage(bytes: *const u8, length: usize, filename: *const c_char) -> *mut c_char;
     fn firmica_ios_pick(token: u64, limit: usize, path: *const c_char, callback: Callback);
     fn firmica_ios_cancel_picker(token: u64);
+    fn firmica_ios_show_export(path: *const c_char, share: bool);
     fn firmica_ios_authorization(spanish: bool) -> *mut c_void;
     fn firmica_ios_authorize(handle: *mut c_void) -> bool;
     fn firmica_ios_invalidate(handle: *mut c_void);

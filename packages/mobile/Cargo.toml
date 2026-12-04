@@ -10,7 +10,7 @@ required-features = ["mobile"]
 
 [dependencies]
 dioxus = { workspace = true, features = ["router"], optional = true }
-ui = { workspace = true, optional = true }
+ui = { workspace = true, optional = true, features = ["local-signing"] }
 
 firmica-core = { workspace = true, optional = true }
 firmica-protocol = { workspace = true, optional = true }
@@ -35,6 +35,7 @@ firmica-protocol = { workspace = true, optional = true, features = ["mobile"] }
 firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 firmica-signing.workspace = true
 tokio = { workspace = true, optional = true }
 jni.workspace = true

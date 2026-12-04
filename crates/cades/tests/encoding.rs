@@ -289,6 +289,50 @@ fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
     }
 }
 
+#[test]
+fn offline_verification_requires_exact_detached_content() {
+    use firmica_cades::Verification;
+    use firmica_signing::verification::Integrity;
+    for algorithm in [
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::EcdsaP256Sha256,
+    ] {
+        let mut fixture = fixture(algorithm);
+        let detached = sign(
+            &mut fixture.provider,
+            b"example",
+            options(algorithm, ContentMode::Detached),
+        )
+        .unwrap();
+        assert!(matches!(
+            firmica_cades::verify(&detached, None),
+            Ok(Verification::NeedsOriginal)
+        ));
+        for (original, expected) in [
+            (b"example".as_slice(), Integrity::Valid),
+            (b"tampered".as_slice(), Integrity::Invalid),
+        ] {
+            let Verification::Signatures(checks) =
+                firmica_cades::verify(&detached, Some(original)).unwrap()
+            else {
+                panic!("expected signature checks");
+            };
+            assert_eq!(checks[0].status, expected);
+        }
+        let attached = sign(
+            &mut fixture.provider,
+            b"example",
+            options(algorithm, ContentMode::Attached),
+        )
+        .unwrap();
+        let Verification::Signatures(checks) = firmica_cades::verify(&attached, None).unwrap()
+        else {
+            panic!("expected signature checks");
+        };
+        assert_eq!(checks[0].status, Integrity::Valid);
+    }
+}
+
 fn encode(data: &SignedData) -> Vec<u8> {
     ContentInfo {
         content_type: oid("1.2.840.113549.1.7.2"),

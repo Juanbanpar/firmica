@@ -99,11 +99,7 @@ pub(super) fn decode_format(
                 {
                     return Err(RequestError::Unsupported);
                 }
-                Some(Appearance {
-                    page,
-                    rectangle,
-                    text,
-                })
+                Some(Appearance::single(page, rectangle, text))
             } else {
                 None
             };

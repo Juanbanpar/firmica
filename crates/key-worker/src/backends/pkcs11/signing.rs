@@ -100,7 +100,7 @@ pub(crate) struct TokenKey<'a, 'module> {
     context: Option<SecretText>,
     context_path: bool,
     policy: SigningPolicy,
-    used: bool,
+    remaining_signs: usize,
 }
 
 impl<'a, 'module> TokenKey<'a, 'module> {
@@ -189,7 +189,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             context,
             context_path,
             policy,
-            used: false,
+            remaining_signs: crate::limits::MAX_SESSION_SIGNS,
         })
     }
 }
@@ -208,7 +208,7 @@ impl SigningKey for TokenKey<'_, '_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        if self.used
+        if self.remaining_signs == 0
             || !self.capabilities.contains(&SigningCapability {
                 algorithm,
                 input: input.kind(),
@@ -216,7 +216,7 @@ impl SigningKey for TokenKey<'_, '_> {
         {
             return Err(SigningError::UnsupportedOperation);
         }
-        self.used = true;
+        self.remaining_signs -= 1;
         let current = self
             .session
             .export_public(&self.reference)
@@ -233,14 +233,12 @@ impl SigningKey for TokenKey<'_, '_> {
             },
             pss: None,
         };
-        let context = self.context.take();
         let pin = if self.context_path {
             Some(Pin::ProtectedPath)
         } else {
-            context.as_ref().map(Pin::Value)
+            self.context.as_ref().map(Pin::Value)
         };
         let signature = self.session.sign(&self.key, &request, &self.policy, pin);
-        drop(context);
         let mut value = signature.map_err(|_| SigningError::BackendFailure)?;
         self.certificate
             .verify_signature(&request, &value)

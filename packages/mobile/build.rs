@@ -11,6 +11,7 @@ fn main() {
         .flag("-fobjc-arc")
         .compile("firmica_ios_signing");
     for framework in [
+        "CoreGraphics",
         "Foundation",
         "UIKit",
         "LocalAuthentication",

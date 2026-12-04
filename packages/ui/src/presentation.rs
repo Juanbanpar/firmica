@@ -35,3 +35,63 @@ fn hex(bytes: &[u8], digits: &[u8; 16]) -> String {
     }
     output
 }
+
+/// Format a byte length into a concise human-readable label.
+pub fn format_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MIB {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{:.2} MB", bytes as f64 / MIB)
+    }
+}
+
+/// Suggest an output filename derived from the source basename and format extension.
+pub fn signed_filename(document: &str, extension: &str) -> String {
+    let name = document.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .trim_matches(['.', ' ']);
+    let sanitized: String = stem
+        .chars()
+        .filter(|character| !character.is_control())
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .take(48)
+        .collect();
+    let stem = if sanitized.is_empty() {
+        "document"
+    } else {
+        &sanitized
+    };
+    format!("{stem}-signed.{extension}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggests_a_bounded_leaf_name_for_the_chosen_format() {
+        assert_eq!(
+            signed_filename("Directory/Contrato.pdf", "pdf"),
+            "Contrato-signed.pdf"
+        );
+        assert_eq!(
+            signed_filename(r"C:\Documents\autorización.txt", "csig"),
+            "autorización-signed.csig"
+        );
+        assert_eq!(
+            signed_filename("document:a.xml", "xsig"),
+            "document_a-signed.xsig"
+        );
+        assert!(signed_filename(&"💡".repeat(200), "pdf").len() < 255);
+    }
+}

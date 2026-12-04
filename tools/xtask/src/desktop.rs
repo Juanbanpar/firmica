@@ -1,12 +1,7 @@
 use crate::run as checked;
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use serde::Deserialize;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, fs, path::Path, process::Command};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -23,11 +18,6 @@ pub struct Options {
     debug: bool,
 }
 
-#[derive(Deserialize)]
-struct Metadata {
-    target_directory: PathBuf,
-}
-
 pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         bail!("desktop packaging requires a native Linux, macOS or Windows host");
@@ -41,17 +31,8 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
     let release = options.release || (bundle && !options.debug);
     let profile = if release { "release" } else { "debug" };
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let metadata = Command::new(&cargo)
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    if !metadata.status.success() {
-        bail!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&metadata.stderr)
-        );
-    }
-    let target = serde_json::from_slice::<Metadata>(&metadata.stdout)?.target_directory;
+    let target = crate::preview::target_directory(root)?;
+    crate::preview::build(root, &target)?;
     let mut build = Command::new(&cargo);
     build
         .current_dir(root)
@@ -152,27 +133,46 @@ fn output(command: &mut Command) -> Result<String> {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn stylesheet(assets: &Path) -> Result<PathBuf> {
-    let mut entries = fs::read_dir(assets)
-        .with_context(|| format!("cannot read application assets at {}", assets.display()))?;
-    let entry = entries.next().context("missing desktop stylesheet")??;
-    let filename = entry.file_name();
-    let hash = filename
-        .to_str()
-        .and_then(|name| name.strip_prefix("firmica-dxh"))
-        .and_then(|name| name.strip_suffix(".css"));
-    let metadata = entry.metadata()?;
-    if entries.next().is_some()
-        || !metadata.is_file()
-        || metadata.len() == 0
-        || !hash.is_some_and(|hash| {
-            !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+fn runtime_assets(assets: &Path) -> Result<Vec<std::path::PathBuf>> {
+    use std::path::PathBuf;
+    let mut stylesheet = None;
+    for entry in fs::read_dir(assets)
+        .with_context(|| format!("cannot read application assets at {}", assets.display()))?
     {
-        bail!(
-            "expected just the bundled Firmica stylesheet in {}",
-            assets.display()
-        );
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == crate::preview::DIRECTORY && entry.file_type()?.is_dir() {
+            continue;
+        }
+        let hash = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("firmica-dxh"))
+            .and_then(|name| name.strip_suffix(".css"));
+        if stylesheet.is_some()
+            || !entry.file_type()?.is_file()
+            || entry.metadata()?.len() == 0
+            || !hash.is_some_and(|hash| {
+                !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            bail!("unexpected bundled Firmica asset {}", path.display());
+        }
+        stylesheet = Some(PathBuf::from(name));
     }
-    Ok(entry.path())
+    let mut paths = vec![stylesheet.context("missing desktop stylesheet")?];
+    let preview = Path::new(crate::preview::DIRECTORY);
+    let entries = fs::read_dir(assets.join(preview))?.collect::<std::io::Result<Vec<_>>>()?;
+    if entries.len() != crate::preview::FILES.len() {
+        bail!("unexpected PDF preview asset count");
+    }
+    for name in crate::preview::FILES {
+        let path = preview.join(name);
+        let metadata = fs::symlink_metadata(assets.join(&path))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            bail!("invalid bundled PDF preview asset {}", path.display());
+        }
+        paths.push(path);
+    }
+    Ok(paths)
 }

@@ -1,6 +1,9 @@
 //! Owned format choices shared by protocol decoding, review and encoders.
 //! Contains no parsers, platform dependencies or authorization decisions.
 
+/// Maximum number of visual signature placements per PDF signature.
+pub const MAX_APPEARANCE_PLACEMENTS: usize = 512;
+
 /// Whether CMS embeds the exact document bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentMode {
@@ -10,15 +13,274 @@ pub enum ContentMode {
     Detached,
 }
 
-/// Optional PDF signature appearance in page user-space coordinates.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Appearance {
+/// One visual placement of the signature on a specific PDF page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignaturePlacement {
     /// One-based page number.
     pub page: u32,
     /// Lower-left x/y and upper-right x/y, within the page MediaBox.
     pub rectangle: [f32; 4],
-    /// One line of printable ASCII, up to 120 characters; no trust claim.
+}
+
+/// Relative placement of a hand-drawn signature when combined with text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawingPosition {
+    /// Place the drawing above the text lines.
+    #[default]
+    AboveText,
+    /// Place the drawing on the left beside the text lines.
+    BesideText,
+}
+
+/// Visual layout styling for a PDF signature appearance box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppearanceStyle {
+    /// How the freehand drawing is positioned relative to the text.
+    pub drawing_position: DrawingPosition,
+    /// Draw a thin border around the signature box.
+    pub border: bool,
+}
+
+/// Optional PDF signature appearance in page user-space coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Appearance {
+    /// Visual placements across one or more PDF pages.
+    ///
+    /// The first placement holds the `/Sig` widget annotation; additional
+    /// placements render matching visual stamps within the same signed revision.
+    pub placements: Vec<SignaturePlacement>,
+    /// Fixed multiline label as rendered on each placement.
     pub text: String,
+    /// Optional template to resolve from the selected certificate during review preparation.
+    pub template: Option<SignatureTemplate>,
+    /// Freehand strokes using normalized 0–1000 coordinates from the top left.
+    pub drawing: Vec<Vec<[u16; 2]>>,
+    /// Layout and border styling for each placement box.
+    pub style: AppearanceStyle,
+}
+
+impl Appearance {
+    /// Build a single-placement appearance with fixed text and no drawing.
+    pub fn single(page: u32, rectangle: [f32; 4], text: String) -> Self {
+        Self {
+            placements: vec![SignaturePlacement { page, rectangle }],
+            text,
+            template: None,
+            drawing: Vec::new(),
+            style: AppearanceStyle::default(),
+        }
+    }
+
+    /// One-based page number of the primary signature widget, when present.
+    pub fn primary_page(&self) -> Option<u32> {
+        self.placements.first().map(|placement| placement.page)
+    }
+
+    /// Sorted, deduplicated one-based page numbers carrying this appearance.
+    pub fn page_numbers(&self) -> Vec<u32> {
+        let mut pages: Vec<u32> = self.placements.iter().map(|p| p.page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+}
+
+/// Template for generating visible signature text from the selected certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureTemplate {
+    /// Template body supporting AutoFirma-style `$$...$$` placeholders.
+    pub body: String,
+    /// Whether locale-dependent defaults (fallbacks and `$$SIGNDATE$$`) use Spanish.
+    pub spanish: bool,
+}
+
+impl SignatureTemplate {
+    /// Default multi-line signature text template for Spanish or English.
+    pub fn default_body(spanish: bool) -> &'static str {
+        if spanish {
+            "Firmado por $$SUBJECTCN$$\nEmisor: $$ISSUERCN$$\nFecha: $$SIGNDATE=dd/MM/yyyy$$"
+        } else {
+            "Signed by $$SUBJECTCN$$\nIssuer: $$ISSUERCN$$\nDate: $$SIGNDATE=yyyy-MM-dd$$"
+        }
+    }
+
+    /// Construct the default template for the requested locale.
+    pub fn standard(spanish: bool) -> Self {
+        Self {
+            body: Self::default_body(spanish).to_owned(),
+            spanish,
+        }
+    }
+}
+
+/// Certificate display claims used to render a [`SignatureTemplate`].
+///
+/// These are unauthenticated certificate claims for visual display only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemplateFields {
+    /// Subject common name or organization.
+    pub subject_cn: Option<String>,
+    /// Issuer common name or organization.
+    pub issuer_cn: Option<String>,
+    /// Subject organization (`O`).
+    pub subject_o: Option<String>,
+    /// Subject given name (`givenName`).
+    pub given_name: Option<String>,
+    /// Subject surname (`SN`).
+    pub surname: Option<String>,
+    /// Subject serial number attribute (`2.5.4.5`).
+    pub subject_serial: Option<String>,
+    /// Certificate serial number in uppercase hexadecimal.
+    pub cert_serial: Option<String>,
+}
+
+/// UTC calendar components reported by the device clock for template rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TemplateDate {
+    /// Four-digit year.
+    pub year: u16,
+    /// Month (1–12).
+    pub month: u8,
+    /// Day of month (1–31).
+    pub day: u8,
+    /// Hour (0–23, UTC).
+    pub hour: u8,
+    /// Minute (0–59, UTC).
+    pub minute: u8,
+    /// Second (0–59, UTC).
+    pub second: u8,
+}
+
+/// Render a [`SignatureTemplate`] into concrete display text.
+///
+/// Supports `$$SUBJECTCN$$`, `$$ISSUERCN$$`, `$$SUBJECTO$$`, `$$GIVENNAME$$`,
+/// `$$SURNAME$$`, `$$SUBJECTSERIAL$$`, `$$CERTSERIAL$$`, `$$SIGNDATE$$`,
+/// `$$SIGNDATETIME$$`, and `$$SIGNDATE=<pattern>$$` (with `yyyy`, `MM`, `dd`,
+/// `HH`, `mm`, `ss` tokens).
+pub fn render_signature_template(
+    template: &SignatureTemplate,
+    fields: &TemplateFields,
+    date: Option<TemplateDate>,
+) -> String {
+    let unnamed = if template.spanish {
+        "Sin nombre"
+    } else {
+        "Unnamed"
+    };
+    let bounded = |value: Option<&str>, fallback: &str| -> String {
+        let raw = value.unwrap_or(fallback);
+        let mut chars = raw.chars();
+        let mut out: String = chars.by_ref().take(80).collect();
+        if chars.next().is_some() {
+            out.push('…');
+        }
+        out
+    };
+    let subject_cn = bounded(fields.subject_cn.as_deref(), unnamed);
+    let issuer_cn = bounded(fields.issuer_cn.as_deref(), unnamed);
+    let subject_o = bounded(fields.subject_o.as_deref(), "");
+    let given_name = bounded(fields.given_name.as_deref(), "");
+    let surname = bounded(fields.surname.as_deref(), "");
+    let subject_serial = bounded(fields.subject_serial.as_deref(), "");
+    let cert_serial = bounded(fields.cert_serial.as_deref(), "");
+
+    let format_date = |pattern: &str| -> String {
+        let Some(date) = date else {
+            return String::new();
+        };
+        let mut result = String::with_capacity(pattern.len() + 8);
+        let bytes = pattern.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let rest = &pattern[i..];
+            if rest.starts_with("yyyy") {
+                result.push_str(&format!("{:04}", date.year));
+                i += 4;
+            } else if rest.starts_with("MM") {
+                result.push_str(&format!("{:02}", date.month));
+                i += 2;
+            } else if rest.starts_with("dd") {
+                result.push_str(&format!("{:02}", date.day));
+                i += 2;
+            } else if rest.starts_with("HH") {
+                result.push_str(&format!("{:02}", date.hour));
+                i += 2;
+            } else if rest.starts_with("mm") {
+                result.push_str(&format!("{:02}", date.minute));
+                i += 2;
+            } else if rest.starts_with("ss") {
+                result.push_str(&format!("{:02}", date.second));
+                i += 2;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                result.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        result
+    };
+
+    let default_date = if template.spanish {
+        format_date("dd/MM/yyyy")
+    } else {
+        format_date("yyyy-MM-dd")
+    };
+    let default_datetime = if template.spanish {
+        format!("{} UTC", format_date("dd/MM/yyyy HH:mm"))
+    } else {
+        format!("{} UTC", format_date("yyyy-MM-dd HH:mm"))
+    };
+
+    let mut rendered = String::with_capacity(template.body.len() + 64);
+    let mut rest = template.body.as_str();
+    while let Some(start) = rest.find("$$") {
+        rendered.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("$$") else {
+            rendered.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let token = &after_start[..end];
+        match token {
+            "SUBJECTCN" => rendered.push_str(&subject_cn),
+            "ISSUERCN" => rendered.push_str(&issuer_cn),
+            "SUBJECTO" => rendered.push_str(&subject_o),
+            "GIVENNAME" => rendered.push_str(&given_name),
+            "SURNAME" => rendered.push_str(&surname),
+            "SUBJECTSERIAL" => rendered.push_str(&subject_serial),
+            "CERTSERIAL" => rendered.push_str(&cert_serial),
+            "SIGNDATE" => rendered.push_str(&default_date),
+            "SIGNDATETIME" => rendered.push_str(&default_datetime),
+            _ if token.starts_with("SIGNDATE=") => {
+                let pattern = &token["SIGNDATE=".len()..];
+                if !pattern.is_empty()
+                    && pattern.len() <= 32
+                    && !pattern.chars().any(char::is_control)
+                {
+                    rendered.push_str(&format_date(pattern));
+                } else {
+                    rendered.push_str(&default_date);
+                }
+            }
+            _ => {
+                // Keep unknown markers verbatim rather than silently dropping user text.
+                rendered.push_str("$$");
+                rendered.push_str(token);
+                rendered.push_str("$$");
+            }
+        }
+        rest = &after_start[end + 2..];
+    }
+    rendered.push_str(rest);
+
+    // Drop lines that became blank only after optional placeholder expansion.
+    rendered
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// PDF signature placement.
@@ -76,5 +338,78 @@ impl Format {
             Self::Pades(_) => "pdf",
             Self::Xades(_) => "xsig",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_autofirma_style_placeholders_and_custom_dates() {
+        let fields = TemplateFields {
+            subject_cn: Some("María Pérez Gómez".into()),
+            issuer_cn: Some("AC FNMT Usuarios".into()),
+            subject_o: None,
+            given_name: Some("María".into()),
+            surname: Some("Pérez Gómez".into()),
+            subject_serial: Some("IDCES-12345678A".into()),
+            cert_serial: Some("01AB".into()),
+        };
+        let date = Some(TemplateDate {
+            year: 2026,
+            month: 12,
+            day: 4,
+            hour: 9,
+            minute: 5,
+            second: 7,
+        });
+        let standard = SignatureTemplate::standard(true);
+        assert_eq!(
+            render_signature_template(&standard, &fields, date),
+            "Firmado por María Pérez Gómez\nEmisor: AC FNMT Usuarios\nFecha: 04/12/2026"
+        );
+        let custom = SignatureTemplate {
+            body: "$$GIVENNAME$$ $$SURNAME$$ ($$SUBJECTSERIAL$$)\n$$SUBJECTO$$\n$$SIGNDATE=dd/MM/yyyy HH:mm:ss$$ · #$$CERTSERIAL$$".into(),
+            spanish: true,
+        };
+        assert_eq!(
+            render_signature_template(&custom, &fields, date),
+            "María Pérez Gómez (IDCES-12345678A)\n04/12/2026 09:05:07 · #01AB"
+        );
+    }
+
+    #[test]
+    fn preserves_unknown_tokens_and_deduplicates_page_numbers() {
+        let template = SignatureTemplate {
+            body: "Signed by $$SUBJECTCN$$\n$$UNKNOWN$$".into(),
+            spanish: false,
+        };
+        assert_eq!(
+            render_signature_template(&template, &TemplateFields::default(), None),
+            "Signed by Unnamed\n$$UNKNOWN$$"
+        );
+        let appearance = Appearance {
+            placements: vec![
+                SignaturePlacement {
+                    page: 3,
+                    rectangle: [0.0, 0.0, 10.0, 10.0],
+                },
+                SignaturePlacement {
+                    page: 1,
+                    rectangle: [0.0, 0.0, 10.0, 10.0],
+                },
+                SignaturePlacement {
+                    page: 3,
+                    rectangle: [20.0, 20.0, 30.0, 30.0],
+                },
+            ],
+            text: "ok".into(),
+            template: None,
+            drawing: Vec::new(),
+            style: AppearanceStyle::default(),
+        };
+        assert_eq!(appearance.primary_page(), Some(3));
+        assert_eq!(appearance.page_numbers(), vec![1, 3]);
     }
 }

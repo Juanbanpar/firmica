@@ -32,6 +32,7 @@ pub fn Home() -> Element {
     use firmica_core::{Inbox, ReviewOutcome};
     use firmica_protocol::signing::{RequestError, SignRequest};
     use firmica_protocol::Operation;
+    let es = ui::use_spanish();
     let incoming = use_context::<Inbox>();
     // The generic review retains unsupported/direct URI behavior. Only a live
     // transport reply can receive signing output; a bare URI never supplies one.
@@ -39,13 +40,15 @@ pub fn Home() -> Element {
     let mut browser = use_signal(|| None::<BrowserOperation>);
     let mut completion = use_signal(|| None::<BrowserCompletion>);
     let mut fallback_busy = use_signal(|| false);
+    let drafts = use_context::<super::SigningDrafts>();
+    let local_active = use_signal(|| drafts.has_documents());
     use_future(move || {
         let incoming = incoming.clone();
         let fallback = fallback.clone();
         async move {
             let mut generation = 0_u64;
             while let Ok(incoming) = incoming.receiver.recv().await {
-                if browser.peek().is_some() || *fallback_busy.peek() {
+                if browser.peek().is_some() || *fallback_busy.peek() || *local_active.peek() {
                     if let Some(reply) = incoming.reply {
                         let _ = reply.try_send(ReviewOutcome::Unsupported);
                     }
@@ -115,18 +118,30 @@ pub fn Home() -> Element {
             }
         } else {
             if let Some(result) = completion() {
-                p { id: "browser-status", role: "status", class: "page-banner",
+                ui::Alert {
+                    id: "browser-status".to_owned(),
+                    class: "page-banner".to_owned(),
+                    variant: match result {
+                        BrowserCompletion::Sent => ui::AlertVariant::Success,
+                        BrowserCompletion::Failed
+                        | BrowserCompletion::StoreUnavailable
+                        | BrowserCompletion::NoCertificates => ui::AlertVariant::Destructive,
+                        BrowserCompletion::Rejected | BrowserCompletion::Expired => ui::AlertVariant::Warning,
+                    },
                     match result {
-                        BrowserCompletion::Sent => "Firma preparada. Comprueba el resultado en el navegador. / Signature prepared. Check the result in the browser.",
-                        BrowserCompletion::Rejected => "Solicitud rechazada. / Request rejected.",
-                        BrowserCompletion::Failed => "La firma falló. No se ha enviado ningún resultado. / Signing failed. No result was sent.",
-                        BrowserCompletion::Expired => "La solicitud ha caducado. Inicia una nueva operación desde el navegador. / The request has expired. Start a new operation from the browser.",
-                        BrowserCompletion::StoreUnavailable => "El almacén solicitado no está disponible. / The requested certificate store is unavailable.",
-                        BrowserCompletion::NoCertificates => "No hay certificados aptos para esta firma. / No certificates are eligible for this signature.",
+                        BrowserCompletion::Sent => ui::tr(es, "Firma enviada. Comprueba el resultado en el navegador.", "Signature sent. Check the result in your browser."),
+                        BrowserCompletion::Rejected => ui::tr(es, "Solicitud rechazada.", "Request rejected."),
+                        BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la firma.", "Signing failed. No result was sent."),
+                        BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva desde el navegador.", "The request expired. Start a new one from your browser."),
+                        BrowserCompletion::StoreUnavailable => ui::tr(es, "El almacén de certificados solicitado no está disponible.", "The requested certificate store is unavailable."),
+                        BrowserCompletion::NoCertificates => ui::tr(es, "No hay certificados aptos para esta firma.", "No eligible certificates found for this signature."),
                     }
                 }
             }
-            ui::InvocationReview { on_pending: move |pending| fallback_busy.set(pending) }
+            ui::InvocationReview { hide_idle: true, on_pending: move |pending| fallback_busy.set(pending) }
+            if !fallback_busy() {
+                super::signing::LocalSigning { local_active }
+            }
         }
     }
 }
