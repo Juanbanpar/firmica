@@ -172,6 +172,7 @@ pub fn Switch(
                 id,
                 r#type: "button",
                 role: "switch",
+                aria_label: label.clone(),
                 class: "dx-switch",
                 "data-slot": "switch",
                 "data-state": state,
