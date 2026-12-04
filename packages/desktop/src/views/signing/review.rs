@@ -232,8 +232,10 @@ pub(super) fn Review(
                                             disabled: busy,
                                             aria_current: (idx == active_index).then_some("true"),
                                             onclick: move |_| {
-                                                selected_index.set(idx);
-                                                preview_ready.set(!has_preview);
+                                                if idx != active_index {
+                                                    selected_index.set(idx);
+                                                    preview_ready.set(!has_preview);
+                                                }
                                             },
                                             span { class: "doc-queue-index", "{idx + 1}" }
                                             span { class: "doc-queue-meta",
