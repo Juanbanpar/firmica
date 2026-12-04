@@ -74,7 +74,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         }
     });
 
-    let mut choose_document = move |is_container| {
+    let mut choose_document = move |is_container: bool| {
         if operation.peek().is_some() || review.peek().is_some() {
             return;
         }
