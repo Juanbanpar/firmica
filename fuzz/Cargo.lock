@@ -714,6 +714,7 @@ name = "firmica-pades"
 version = "0.1.0"
 dependencies = [
  "der 0.7.10",
+ "encoding_rs",
  "firmica-cades",
  "firmica-signing",
  "lopdf",
@@ -742,8 +743,11 @@ dependencies = [
 name = "firmica-signing"
 version = "0.1.0"
 dependencies = [
+ "der 0.7.10",
+ "ring",
  "sha2 0.10.9",
  "thiserror",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -881,8 +885,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1110,6 +1116,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
 dependencies = [
  "cfg-if",
+ "futures-util",
  "wasm-bindgen",
 ]
 
