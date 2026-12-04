@@ -73,8 +73,8 @@ impl SigningReview {
         let pdf_preview = match &mut format {
             Format::Pades(options) => {
                 if let Some(appearance) = &mut options.appearance {
-                    if let Some(caption) = appearance.caption.take() {
-                        appearance.text = certificate_caption(&assessment, now, caption)?;
+                    if let Some(template) = appearance.template.take() {
+                        appearance.text = render_template(&assessment, now, &template)?;
                     }
                 }
                 firmica_pades::preview(&document, options)?.map(Arc::from)
@@ -144,47 +144,37 @@ impl SigningReview {
     }
 }
 
-fn certificate_caption(
+fn render_template(
     certificate: &CertificateAssessment,
     now: SystemTime,
-    caption: firmica_signing::format::CertificateCaption,
+    template: &firmica_signing::format::SignatureTemplate,
 ) -> Result<String, firmica_pades::PadesError> {
-    let (holder_label, issuer_label, date_label, unavailable) = if caption.spanish {
-        (
-            "Titular",
-            "Emisor",
-            "Fecha del dispositivo (UTC)",
-            "Sin nombre",
-        )
-    } else {
-        ("Holder", "Issuer", "Device date (UTC)", "Unnamed")
+    use firmica_signing::format::{render_signature_template, TemplateDate, TemplateFields};
+    let at =
+        der::DateTime::from_system_time(now).map_err(|_| firmica_pades::PadesError::InvalidTime)?;
+    let serial_hex: String = certificate
+        .serial()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    let fields = TemplateFields {
+        subject_cn: certificate.subject_name().map(ToOwned::to_owned),
+        issuer_cn: certificate.issuer_name().map(ToOwned::to_owned),
+        subject_o: certificate.subject_organization().map(ToOwned::to_owned),
+        given_name: certificate.subject_given_name().map(ToOwned::to_owned),
+        surname: certificate.subject_surname().map(ToOwned::to_owned),
+        subject_serial: certificate.subject_serial_number().map(ToOwned::to_owned),
+        cert_serial: (!serial_hex.is_empty()).then_some(serial_hex),
     };
-    let name = |value: Option<&str>| -> String {
-        let value = value.unwrap_or(unavailable);
-        let mut chars = value.chars();
-        let mut text: String = chars.by_ref().take(80).collect();
-        if chars.next().is_some() {
-            text.push('…');
-        }
-        text
+    let date = TemplateDate {
+        year: at.year(),
+        month: at.month(),
+        day: at.day(),
+        hour: at.hour(),
+        minute: at.minutes(),
+        second: at.seconds(),
     };
-    let mut text = format!(
-        "{holder_label}: {}\n{issuer_label}: {}",
-        name(certificate.subject_name()),
-        name(certificate.issuer_name()),
-    );
-    if caption.device_date {
-        let at = der::DateTime::from_system_time(now)
-            .map_err(|_| firmica_pades::PadesError::InvalidTime)?;
-        let date = if caption.spanish {
-            format!("{:02}/{:02}/{:04}", at.day(), at.month(), at.year())
-        } else {
-            format!("{:04}-{:02}-{:02}", at.year(), at.month(), at.day())
-        };
-        use std::fmt::Write as _;
-        let _ = write!(text, "\n{date_label}: {date}");
-    }
-    Ok(text)
+    Ok(render_signature_template(template, &fields, Some(date)))
 }
 
 pub(super) fn require_capability(

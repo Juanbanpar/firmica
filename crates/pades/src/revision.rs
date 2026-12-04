@@ -5,8 +5,10 @@ use crate::{
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
 use firmica_signing::{SignatureAlgorithm, SigningKey};
-use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, StringFormat};
-use std::time::SystemTime;
+use lopdf::{
+    dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, StringFormat,
+};
+use std::{collections::BTreeMap, time::SystemTime};
 
 /// Append one approval signature; invokes the provider once after PDF preflight.
 ///
@@ -54,12 +56,31 @@ pub fn sign(
         return Err(PadesError::UnsupportedPdf);
     }
     let mut fields = array_value(&doc, &acroform, b"Fields")?;
-    let page_id = *doc
-        .get_pages()
-        .get(&options.appearance.as_ref().map_or(1, |a| a.page))
-        .ok_or(PadesError::InvalidPdf)?;
-    let mut page = doc.get_dictionary(page_id)?.clone();
-    let mut annotations = array_value(&doc, &page, b"Annots")?;
+    let page_map = doc.get_pages();
+    let primary_page = options
+        .appearance
+        .as_ref()
+        .and_then(|a| a.primary_page())
+        .unwrap_or(1);
+    let primary_page_id = *page_map.get(&primary_page).ok_or(PadesError::InvalidPdf)?;
+    let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
+    let mut register_page = |page_id: ObjectId| -> Result<(), PadesError> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
+            let page = doc.get_dictionary(page_id)?.clone();
+            let annotations = array_value(&doc, &page, b"Annots")?;
+            slot.insert((page, annotations));
+        }
+        Ok(())
+    };
+    register_page(primary_page_id)?;
+    if let Some(appearance) = &options.appearance {
+        for placement in &appearance.placements {
+            let page_id = *page_map
+                .get(&placement.page)
+                .ok_or(PadesError::InvalidAppearance)?;
+            register_page(page_id)?;
+        }
+    }
     let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
     let new = &mut update.new_document;
     let sig = new.add_object(dictionary! {
@@ -68,26 +89,55 @@ pub fn sign(
         "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
         "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
     });
-    let rectangle = options
+    let primary_rectangle = options
         .appearance
         .as_ref()
-        .map_or([0.0; 4], |a| a.rectangle);
+        .and_then(|a| a.placements.first())
+        .map_or([0.0; 4], |p| p.rectangle);
     // Object numbers are unique across all revisions; the name avoids earlier field names.
     let field_name = format!("FirmicaSignature{}", sig.0);
     inspect_objects(update.get_prev_documents(), Some(&field_name))?;
     let new = &mut update.new_document;
     let mut widget = dictionary! {
         "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig", "F" => 132,
-        "T" => Object::string_literal(field_name), "V" => sig, "P" => page_id,
-        "Rect" => rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+        "T" => Object::string_literal(field_name), "V" => sig, "P" => primary_page_id,
+        "Rect" => primary_rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
     };
     if let Some(appearance) = &options.appearance {
-        let stream = appearance::add(new, appearance);
-        widget.set("AP", dictionary! {"N" => stream});
+        if let Some(first) = appearance.placements.first() {
+            let stream =
+                appearance::add(new, first.rectangle, &appearance.text, &appearance.drawing);
+            widget.set("AP", dictionary! {"N" => stream});
+        }
     }
     let widget_id = new.add_object(widget);
     fields.push(widget_id.into());
-    annotations.push(widget_id.into());
+    if let Some((_, annotations)) = touched_pages.get_mut(&primary_page_id) {
+        annotations.push(widget_id.into());
+    }
+    if let Some(appearance) = &options.appearance {
+        for placement in appearance.placements.iter().skip(1) {
+            let page_id = *page_map
+                .get(&placement.page)
+                .ok_or(PadesError::InvalidAppearance)?;
+            let stream = appearance::add(
+                new,
+                placement.rectangle,
+                &appearance.text,
+                &appearance.drawing,
+            );
+            let stamp_id = new.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Stamp",
+                "Rect" => placement.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+                "F" => 4,
+                "AP" => dictionary! { "N" => stream },
+            });
+            if let Some((_, annotations)) = touched_pages.get_mut(&page_id) {
+                annotations.push(stamp_id.into());
+            }
+        }
+    }
     let flags = acroform
         .get(b"SigFlags")
         .and_then(Object::as_i64)
@@ -125,9 +175,11 @@ pub fn sign(
         );
     }
     catalog.set("Extensions", extensions);
-    page.set("Annots", annotations);
     update.new_document.set_object(root, catalog);
-    update.new_document.set_object(page_id, page);
+    for (page_id, (mut page, annotations)) in touched_pages {
+        page.set("Annots", annotations);
+        update.new_document.set_object(page_id, page);
+    }
     let mut output = Vec::new();
     update
         .save_to(&mut output)

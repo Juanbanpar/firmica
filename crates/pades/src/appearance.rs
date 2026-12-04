@@ -1,10 +1,17 @@
-use crate::{preflight::parse, Appearance, PadesError, PdfOptions};
+use crate::{
+    preflight::{parse, resolve_box, resolve_rotate},
+    Appearance, PadesError, PdfOptions,
+};
 use encoding_rs::WINDOWS_1252;
-use lopdf::{dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
-use std::fmt::Write as _;
+use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
+use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
+use std::{collections::BTreeMap, fmt::Write as _};
 
 /// Maximum number of points across all strokes in an appearance.
 pub const MAX_DRAWING_POINTS: usize = 4096;
+
+/// Maximum number of visual placements allowed per PDF signature.
+pub const MAX_PLACEMENTS: usize = MAX_APPEARANCE_PLACEMENTS;
 
 /// Whether a label fits the PDF appearance's text and character limits.
 /// The built-in font supports Western European text, including Spanish accents.
@@ -17,7 +24,9 @@ pub fn supports_appearance_text(text: &str) -> bool {
 
 pub(super) fn valid(appearance: &Appearance) -> bool {
     let count = appearance.drawing.iter().map(Vec::len).sum::<usize>();
-    appearance.caption.is_none()
+    appearance.template.is_none()
+        && !appearance.placements.is_empty()
+        && appearance.placements.len() <= MAX_PLACEMENTS
         && (!appearance.text.trim().is_empty() || count > 0)
         && supports_appearance_text(&appearance.text)
         && count <= MAX_DRAWING_POINTS
@@ -27,32 +36,94 @@ pub(super) fn valid(appearance: &Appearance) -> bool {
             .all(|stroke| !stroke.is_empty() && stroke.iter().flatten().all(|coord| *coord <= 1000))
 }
 
+/// Compute the PDF-to-normalized-top-left-display transform `[a, b, c, d, tx, ty]`
+/// for every page of a valid PDF, in one-based page order.
+///
+/// Uses the same strict parser bounds as [`crate::preflight`] and never decodes
+/// page content streams.
+pub fn page_transforms(pdf: &[u8]) -> Result<Vec<[f64; 6]>, PadesError> {
+    let doc = parse(pdf, &PdfOptions::default())?;
+    let pages = doc.get_pages();
+    let mut transforms = Vec::with_capacity(pages.len());
+    for page_id in pages.values().copied() {
+        let media = resolve_box(&doc, page_id, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
+        let visible = match resolve_box(&doc, page_id, b"CropBox")? {
+            Some(crop) => [
+                media[0].max(crop[0]),
+                media[1].max(crop[1]),
+                media[2].min(crop[2]),
+                media[3].min(crop[3]),
+            ],
+            None => media,
+        };
+        let (x0, y0, x1, y1) = (
+            f64::from(visible[0]),
+            f64::from(visible[1]),
+            f64::from(visible[2]),
+            f64::from(visible[3]),
+        );
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+            return Err(PadesError::InvalidPdf);
+        }
+        let transform = match resolve_rotate(&doc, page_id)? {
+            90 => [0.0, 1.0 / w, 1.0 / h, 0.0, -y0 / h, -x0 / w],
+            180 => [-1.0 / w, 0.0, 0.0, 1.0 / h, x1 / w, -y0 / h],
+            270 => [0.0, -1.0 / w, -1.0 / h, 0.0, y1 / h, x1 / w],
+            _ => [1.0 / w, 0.0, 0.0, -1.0 / h, -x0 / w, y1 / h],
+        };
+        transforms.push(transform);
+    }
+    Ok(transforms)
+}
+
 /// Make an unsigned preview copy containing the exact appearance stream the
-/// signer will use. The original bytes remain the signing input.
+/// signer will use across every configured placement. The original bytes remain
+/// the signing input.
 pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, PadesError> {
     let parsed = parse(pdf, options)?;
     let Some(appearance) = &options.appearance else {
         return Ok(None);
     };
-    let page_id = *parsed
-        .get_pages()
-        .get(&appearance.page)
-        .ok_or(PadesError::InvalidAppearance)?;
-    let mut page = parsed.get_dictionary(page_id)?.clone();
-    let mut annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
+    let page_map = parsed.get_pages();
+    let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
+    for placement in &appearance.placements {
+        let page_id = *page_map
+            .get(&placement.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
+            let page = parsed.get_dictionary(page_id)?.clone();
+            let annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
+            slot.insert((page, annotations));
+        }
+    }
     let mut copy = IncrementalDocument::create_from(pdf.to_vec(), parsed);
     let doc = &mut copy.new_document;
-    let stream = add(doc, appearance);
-    let annotation = doc.add_object(dictionary! {
-        "Type" => "Annot",
-        "Subtype" => "Stamp",
-        "Rect" => appearance.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
-        "F" => 4,
-        "AP" => dictionary! { "N" => stream },
-    });
-    annotations.push(annotation.into());
-    page.set("Annots", annotations);
-    doc.set_object(page_id, page);
+    for placement in &appearance.placements {
+        let page_id = *page_map
+            .get(&placement.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        let stream = add(
+            doc,
+            placement.rectangle,
+            &appearance.text,
+            &appearance.drawing,
+        );
+        let annotation = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => placement.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+            "F" => 4,
+            "AP" => dictionary! { "N" => stream },
+        });
+        if let Some((_, annotations)) = touched_pages.get_mut(&page_id) {
+            annotations.push(annotation.into());
+        }
+    }
+    for (page_id, (mut page, annotations)) in touched_pages {
+        page.set("Annots", annotations);
+        doc.set_object(page_id, page);
+    }
     let mut output = Vec::new();
     copy.save_to(&mut output)
         .map_err(|_| PadesError::Encoding)?;
@@ -62,8 +133,13 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     Ok(Some(output))
 }
 
-pub(super) fn add(document: &mut Document, appearance: &Appearance) -> ObjectId {
-    let [x0, y0, x1, y1] = appearance.rectangle;
+pub(super) fn add(
+    document: &mut Document,
+    rectangle: [f32; 4],
+    text: &str,
+    drawing: &[Vec<[u16; 2]>],
+) -> ObjectId {
+    let [x0, y0, x1, y1] = rectangle;
     let (width, height) = (x1 - x0, y1 - y0);
     let font = document.add_object(dictionary! {
         "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
@@ -71,16 +147,16 @@ pub(super) fn add(document: &mut Document, appearance: &Appearance) -> ObjectId 
     });
     let mut graphics = format!("q 0 0 {width:.4} {height:.4} re W n 0 g 0 G ");
     let mut text_height = height;
-    if !appearance.drawing.is_empty() {
-        let bottom = if appearance.text.trim().is_empty() {
+    if !drawing.is_empty() {
+        let bottom = if text.trim().is_empty() {
             0.0
         } else {
             height * 0.42
         };
         text_height = bottom;
-        draw(&mut graphics, &appearance.drawing, width, height, bottom);
+        draw(&mut graphics, drawing, width, height, bottom);
     }
-    let text = appearance.text.trim();
+    let text = text.trim();
     if !text.is_empty() {
         let lines: Vec<_> = text
             .lines()

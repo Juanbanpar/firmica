@@ -1,5 +1,7 @@
 use firmica_certificates::SoftwareKey;
-use firmica_pades::{preflight, sign, Appearance, PadesError, PdfOptions};
+use firmica_pades::{
+    page_transforms, preflight, sign, Appearance, PadesError, PdfOptions, SignaturePlacement,
+};
 use firmica_signing::{CertificateIdentity, SignatureAlgorithm};
 use lopdf::{dictionary, Document, Object, Stream};
 use openssl::{
@@ -151,13 +153,11 @@ fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl(
             &first,
             algorithm,
             &PdfOptions {
-                appearance: Some(Appearance {
-                    page: 1,
-                    rectangle: [40., 30., 400., 70.],
-                    text: "Signed by synthetic test (not trusted)".into(),
-                    caption: None,
-                    drawing: Vec::new(),
-                }),
+                appearance: Some(Appearance::single(
+                    1,
+                    [40., 30., 400., 70.],
+                    "Signed by synthetic test (not trusted)".into(),
+                )),
             },
             SystemTime::now(),
         )
@@ -185,10 +185,12 @@ fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
     let mut key = key(algorithm);
     let options = PdfOptions {
         appearance: Some(Appearance {
-            page: 1,
-            rectangle: [40., 30., 400., 95.],
+            placements: vec![SignaturePlacement {
+                page: 1,
+                rectangle: [40., 30., 400., 95.],
+            }],
             text: "Titular: María Pérez\nEmisor: Certificación".into(),
-            caption: None,
+            template: None,
             drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
         }),
     };
@@ -276,33 +278,15 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
     let original = pdf();
     for appearance in [
         Appearance {
-            page: 0,
-            rectangle: [1., 1., 2., 2.],
+            placements: Vec::new(),
             text: "test".into(),
-            caption: None,
+            template: None,
             drawing: Vec::new(),
         },
-        Appearance {
-            page: 1,
-            rectangle: [1., 1., f32::NAN, 2.],
-            text: "test".into(),
-            caption: None,
-            drawing: Vec::new(),
-        },
-        Appearance {
-            page: 1,
-            rectangle: [1., 1., 999., 2.],
-            text: "test".into(),
-            caption: None,
-            drawing: Vec::new(),
-        },
-        Appearance {
-            page: 1,
-            rectangle: [1., 1., 2., 2.],
-            text: "\n".into(),
-            caption: None,
-            drawing: Vec::new(),
-        },
+        Appearance::single(0, [1., 1., 2., 2.], "test".into()),
+        Appearance::single(1, [1., 1., f32::NAN, 2.], "test".into()),
+        Appearance::single(1, [1., 1., 999., 2.], "test".into()),
+        Appearance::single(1, [1., 1., 2., 2.], "\n".into()),
     ] {
         assert_eq!(
             preflight(
@@ -369,13 +353,11 @@ fn poppler_independently_verifies_both_revisions_and_renders_appearance() {
             &first,
             algorithm,
             &PdfOptions {
-                appearance: Some(Appearance {
-                    page: 1,
-                    rectangle: [40., 30., 400., 70.],
-                    text: "Firmica independent verification".into(),
-                    caption: None,
-                    drawing: Vec::new(),
-                }),
+                appearance: Some(Appearance::single(
+                    1,
+                    [40., 30., 400., 70.],
+                    "Firmica independent verification".into(),
+                )),
             },
             SystemTime::now(),
         )
@@ -416,4 +398,123 @@ fn poppler_independently_verifies_both_revisions_and_renders_appearance() {
             .unwrap();
         }
     }
+}
+
+fn two_page_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let pages = doc.new_object_id();
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font", "Subtype"=>"Type1", "BaseFont"=>"Helvetica"});
+    let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+    let content1 = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 18 Tf 50 700 Td (Page one) Tj ET".to_vec(),
+    ));
+    let content2 = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 18 Tf 50 400 Td (Page two) Tj ET".to_vec(),
+    ));
+    let page1 = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => resources, "Contents" => content1,
+    });
+    let page2 = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 842.into(), 595.into()],
+        "Rotate" => 90,
+        "Resources" => resources, "Contents" => content2,
+    });
+    doc.objects.insert(
+        pages,
+        Object::Dictionary(
+            dictionary! {"Type" => "Pages", "Kids" => vec![page1.into(), page2.into()], "Count" => 2},
+        ),
+    );
+    let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
+    use firmica_signing::verification::Integrity;
+
+    let original = two_page_pdf();
+    let transforms = page_transforms(&original).unwrap();
+    assert_eq!(transforms.len(), 2);
+    // Page 1: upright 595x842
+    assert!((transforms[0][0] - 1.0 / 595.0).abs() < 1e-9);
+    assert!((transforms[0][3] + 1.0 / 842.0).abs() < 1e-9);
+    // Page 2: rotated 90 degrees, 842x595
+    assert!((transforms[1][1] - 1.0 / 842.0).abs() < 1e-9);
+    assert!((transforms[1][2] - 1.0 / 595.0).abs() < 1e-9);
+
+    let options = PdfOptions {
+        appearance: Some(Appearance {
+            placements: vec![
+                SignaturePlacement {
+                    page: 1,
+                    rectangle: [40., 40., 240., 100.],
+                },
+                SignaturePlacement {
+                    page: 1,
+                    rectangle: [300., 40., 500., 100.],
+                },
+                SignaturePlacement {
+                    page: 2,
+                    rectangle: [50., 50., 250., 120.],
+                },
+            ],
+            text: "Firmado por María Pérez\nFecha: 04/12/2026".into(),
+            template: None,
+            drawing: Vec::new(),
+        }),
+    };
+    let preview = firmica_pades::preview(&original, &options)
+        .unwrap()
+        .unwrap();
+    let preview_doc = Document::load_mem(&preview).unwrap();
+    let p1_annots = preview_doc
+        .get_dictionary(*preview_doc.get_pages().get(&1).unwrap())
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let p2_annots = preview_doc
+        .get_dictionary(*preview_doc.get_pages().get(&2).unwrap())
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(p1_annots.len(), 2);
+    assert_eq!(p2_annots.len(), 1);
+
+    let algorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    let mut key = key(algorithm);
+    let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
+    assert!(verify(&signed));
+    let checks = firmica_pades::verify(&signed).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+    assert!(!checks[0].later_revision);
+    let signed_doc = Document::load_mem(&signed).unwrap();
+    let signed_p1 = signed_doc
+        .get_dictionary(*signed_doc.get_pages().get(&1).unwrap())
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let signed_p2 = signed_doc
+        .get_dictionary(*signed_doc.get_pages().get(&2).unwrap())
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(signed_p1.len(), 2);
+    assert_eq!(signed_p2.len(), 1);
 }

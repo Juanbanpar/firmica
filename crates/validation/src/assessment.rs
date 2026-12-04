@@ -64,6 +64,10 @@ pub struct CertificateAssessment {
     subject: String,
     issuer: String,
     subject_name: Option<String>,
+    subject_organization: Option<String>,
+    subject_given_name: Option<String>,
+    subject_surname: Option<String>,
+    subject_serial_number: Option<String>,
     issuer_name: Option<String>,
     serial: Vec<u8>,
     fingerprint: [u8; 32],
@@ -87,6 +91,26 @@ impl CertificateAssessment {
     /// Common name or organization claimed by the subject, without other DN fields.
     pub fn subject_name(&self) -> Option<&str> {
         self.subject_name.as_deref()
+    }
+
+    /// Organization (`O`) claimed by the subject, when present.
+    pub fn subject_organization(&self) -> Option<&str> {
+        self.subject_organization.as_deref()
+    }
+
+    /// Given name (`givenName`) claimed by the subject, when present.
+    pub fn subject_given_name(&self) -> Option<&str> {
+        self.subject_given_name.as_deref()
+    }
+
+    /// Surname (`SN`) claimed by the subject, when present.
+    pub fn subject_surname(&self) -> Option<&str> {
+        self.subject_surname.as_deref()
+    }
+
+    /// Subject serial number (`serialNumber`, e.g. national ID claim), when present.
+    pub fn subject_serial_number(&self) -> Option<&str> {
+        self.subject_serial_number.as_deref()
     }
 
     /// Common name or organization claimed by the issuer, without other DN fields.
@@ -179,6 +203,10 @@ pub fn assess_document_signing(
         subject: tbs.subject.to_string(),
         issuer: tbs.issuer.to_string(),
         subject_name: display_name(&tbs.subject),
+        subject_organization: rdn_attribute(&tbs.subject, "2.5.4.10"),
+        subject_given_name: rdn_attribute(&tbs.subject, "2.5.4.42"),
+        subject_surname: rdn_attribute(&tbs.subject, "2.5.4.4"),
+        subject_serial_number: rdn_attribute(&tbs.subject, "2.5.4.5"),
         issuer_name: display_name(&tbs.issuer),
         serial: serial.as_bytes().to_vec(),
         fingerprint: certificate_fingerprint(encoded),
@@ -190,28 +218,32 @@ pub fn assess_document_signing(
 }
 
 fn display_name(name: &x509_cert::name::Name) -> Option<String> {
+    rdn_attribute(name, "2.5.4.3").or_else(|| rdn_attribute(name, "2.5.4.10"))
+}
+
+fn rdn_attribute(name: &x509_cert::name::Name, oid: &str) -> Option<String> {
     use der::asn1::{ObjectIdentifier, PrintableStringRef, Utf8StringRef};
-    let fields = name.0.iter().flat_map(|rdn| rdn.0.iter());
-    for oid in [
-        ObjectIdentifier::new_unwrap("2.5.4.3"),
-        ObjectIdentifier::new_unwrap("2.5.4.10"),
-    ] {
-        for field in fields.clone().filter(|field| field.oid == oid) {
-            let value = field
-                .value
-                .decode_as::<Utf8StringRef<'_>>()
-                .map(|text| text.as_str())
-                .or_else(|_| {
-                    field
-                        .value
-                        .decode_as::<PrintableStringRef<'_>>()
-                        .map(|text| text.as_str())
-                });
-            if let Ok(value) = value {
-                let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !name.is_empty() {
-                    return Some(name);
-                }
+    let target = ObjectIdentifier::new_unwrap(oid);
+    for field in name
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter())
+        .filter(|field| field.oid == target)
+    {
+        let value = field
+            .value
+            .decode_as::<Utf8StringRef<'_>>()
+            .map(|text| text.as_str())
+            .or_else(|_| {
+                field
+                    .value
+                    .decode_as::<PrintableStringRef<'_>>()
+                    .map(|text| text.as_str())
+            });
+        if let Ok(value) = value {
+            let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                return Some(text);
             }
         }
     }

@@ -17,10 +17,12 @@ mod error;
 mod preflight;
 mod revision;
 mod verification;
-pub use appearance::{preview, supports_appearance_text, MAX_DRAWING_POINTS};
+pub use appearance::{
+    page_transforms, preview, supports_appearance_text, MAX_DRAWING_POINTS, MAX_PLACEMENTS,
+};
 
 pub use error::PadesError;
-pub use firmica_signing::format::{Appearance, PdfOptions};
+pub use firmica_signing::format::{Appearance, PdfOptions, SignaturePlacement};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 pub use revision::sign;

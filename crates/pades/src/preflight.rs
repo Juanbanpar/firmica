@@ -1,5 +1,6 @@
 use crate::{PadesError, PdfOptions, MAX_CONTENT_BYTES};
-use lopdf::{Dictionary, Document, LoadOptions, Object};
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
+use std::collections::BTreeMap;
 
 /// Validate the PDF and appearance without accessing a private key.
 ///
@@ -50,46 +51,91 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         return Err(PadesError::InvalidPdf);
     }
     if let Some(appearance) = &options.appearance {
-        let page = *pages
-            .get(&appearance.page)
-            .ok_or(PadesError::InvalidAppearance)?;
-        let [x0, y0, x1, y1] = appearance.rectangle;
-        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
-            || x1 <= x0
-            || y1 <= y0
-            || !(x1 - x0).is_finite()
-            || !(y1 - y0).is_finite()
-            || !crate::appearance::valid(appearance)
-        {
+        if !crate::appearance::valid(appearance) {
             return Err(PadesError::InvalidAppearance);
         }
-        // Resolve inherited page geometry with a bounded parent walk.
-        let mut current = page;
-        let mut media_box = None;
-        for _ in 0..100 {
-            let dict = doc.get_dictionary(current)?;
-            if let Ok(value) = dict.get(b"MediaBox") {
-                let (_, value) = doc.dereference(value)?;
-                let values = value.as_array()?;
-                if values.len() != 4 {
-                    return Err(PadesError::InvalidPdf);
-                }
-                media_box = Some([
-                    values[0].as_float()?,
-                    values[1].as_float()?,
-                    values[2].as_float()?,
-                    values[3].as_float()?,
-                ]);
-                break;
+        let mut media_boxes = BTreeMap::new();
+        for placement in &appearance.placements {
+            let page = *pages
+                .get(&placement.page)
+                .ok_or(PadesError::InvalidAppearance)?;
+            let [x0, y0, x1, y1] = placement.rectangle;
+            if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
+                || x1 <= x0
+                || y1 <= y0
+                || !(x1 - x0).is_finite()
+                || !(y1 - y0).is_finite()
+            {
+                return Err(PadesError::InvalidAppearance);
             }
-            current = dict.get(b"Parent")?.as_reference()?;
-        }
-        let [mx0, my0, mx1, my1] = media_box.ok_or(PadesError::InvalidPdf)?;
-        if x0 < mx0 || y0 < my0 || x1 > mx1 || y1 > my1 {
-            return Err(PadesError::InvalidAppearance);
+            let [mx0, my0, mx1, my1] = if let Some(&cached) = media_boxes.get(&page) {
+                cached
+            } else {
+                let resolved =
+                    resolve_box(&doc, page, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
+                media_boxes.insert(page, resolved);
+                resolved
+            };
+            if x0 < mx0 || y0 < my0 || x1 > mx1 || y1 > my1 {
+                return Err(PadesError::InvalidAppearance);
+            }
         }
     }
     Ok(doc)
+}
+
+pub(super) fn resolve_box(
+    doc: &Document,
+    page: ObjectId,
+    key: &[u8],
+) -> Result<Option<[f32; 4]>, PadesError> {
+    let mut current = page;
+    for _ in 0..100 {
+        let dict = doc.get_dictionary(current)?;
+        if let Ok(value) = dict.get(key) {
+            let (_, value) = doc.dereference(value)?;
+            let values = value.as_array()?;
+            if values.len() != 4 {
+                return Err(PadesError::InvalidPdf);
+            }
+            let coords = [
+                values[0].as_float()?,
+                values[1].as_float()?,
+                values[2].as_float()?,
+                values[3].as_float()?,
+            ];
+            if !coords.iter().all(|v| v.is_finite()) {
+                return Err(PadesError::InvalidPdf);
+            }
+            return Ok(Some([
+                coords[0].min(coords[2]),
+                coords[1].min(coords[3]),
+                coords[0].max(coords[2]),
+                coords[1].max(coords[3]),
+            ]));
+        }
+        let Ok(parent) = dict.get(b"Parent") else {
+            return Ok(None);
+        };
+        current = parent.as_reference()?;
+    }
+    Err(PadesError::InvalidPdf)
+}
+
+pub(super) fn resolve_rotate(doc: &Document, page: ObjectId) -> Result<i64, PadesError> {
+    let mut current = page;
+    for _ in 0..100 {
+        let dict = doc.get_dictionary(current)?;
+        if let Ok(value) = dict.get(b"Rotate") {
+            let (_, value) = doc.dereference(value)?;
+            return Ok(value.as_i64()?.rem_euclid(360));
+        }
+        let Ok(parent) = dict.get(b"Parent") else {
+            return Ok(0);
+        };
+        current = parent.as_reference()?;
+    }
+    Err(PadesError::InvalidPdf)
 }
 
 pub(super) fn dictionary_value(
