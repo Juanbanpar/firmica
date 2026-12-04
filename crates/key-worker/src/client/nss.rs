@@ -20,6 +20,7 @@ pub struct NssCertificate {
 /// Discover public software certificates in one locally selected NSS SQL database.
 ///
 /// No authentication is attempted. Only the internal NSS software slot is opened.
+///
 /// # Errors
 /// Fails on inaccessible databases, missing NSS, cancellation or worker failure.
 pub fn discover_nss(
@@ -43,10 +44,11 @@ pub fn discover_nss(
 }
 
 impl WorkerKey {
-    /// Open a locally selected NSS software identity for one signature.
+    /// Open a locally selected NSS software identity.
     ///
-    /// The password travels through the worker pipe. Call [Self::close] and check
+    /// The password travels through the worker pipe. Call [`Self::close`] and check
     /// cleanup before publishing output.
+    ///
     /// # Errors
     /// Fails for an incorrect password, a stale identity or a worker failure.
     pub fn open_nss(

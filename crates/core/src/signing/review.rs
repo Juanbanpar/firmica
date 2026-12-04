@@ -112,7 +112,7 @@ impl SigningReview {
         &self.document_hash
     }
 
-    /// Unsigned visualization of the frozen visible PDF mark on its document page.
+    /// Unsigned visualization of the frozen visible PDF signature on its signed pages.
     pub fn pdf_preview(&self) -> Option<Arc<[u8]>> {
         self.pdf_preview.clone()
     }

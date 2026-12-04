@@ -41,7 +41,7 @@ impl Review {
         }
     }
 
-    /// Acknowledges review, but never pretends a signing engine exists.
+    /// Marks a reviewed invocation as unsupported and releases its parameters.
     pub fn acknowledge(&mut self) {
         if self.state == ReviewState::AwaitingConsent {
             self.state = ReviewState::Unsupported;

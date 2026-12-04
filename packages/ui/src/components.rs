@@ -1,4 +1,4 @@
-//! Adapted from Dioxus Components (v0.7, https://dioxuslabs.com/components/).
+//! Adapted from Dioxus Components (v0.7, <https://dioxuslabs.com/components/>).
 //! The bundled stylesheet carries the upstream MIT notice.
 
 use crate::{AppIcon, Icon};
@@ -155,7 +155,7 @@ pub fn CheckField(
     }
 }
 
-/// Accessible toggle switch adapted from Dioxus Components Switch.
+/// Accessible toggle switch.
 #[component]
 pub fn Switch(
     id: Option<String>,
@@ -203,7 +203,7 @@ pub fn Switch(
     }
 }
 
-/// Status or category pill adapted from Dioxus Components Badge.
+/// Visual variant for a [`Badge`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum BadgeVariant {
     #[default]

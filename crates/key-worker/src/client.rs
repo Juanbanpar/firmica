@@ -125,7 +125,7 @@ impl WorkerKey {
     ///
     /// # Errors
     /// Returns a signing error on cancellation, unsupported input or worker
-    /// failure. Call `close` to confirm cleanup before publishing a result.
+    /// failure. Call [`Self::close`] to confirm cleanup before publishing a result.
     pub fn sign_if_active(
         &mut self,
         algorithm: SignatureAlgorithm,

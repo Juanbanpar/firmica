@@ -203,7 +203,7 @@ pub fn InvocationReview(
     }
 }
 
-/// Generated platform routers supply their own links through this shared component.
+/// Platform routers supply their navigation links through this shared component.
 #[component]
 pub fn Navbar(children: Element) -> Element {
     let es = use_spanish();

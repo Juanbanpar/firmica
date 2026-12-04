@@ -1,6 +1,6 @@
 //! Read-only NSS software certificate provider backed by the controlled key worker.
 //!
-//! Supported on Linux, Windows and macOS with NSS 3.98 or later for the worker’s
+//! Supported on Linux, Windows and macOS with NSS 3.98 or later for the worker's
 //! architecture. The directory must contain `cert9.db` and `key4.db`. The worker
 //! uses the software slot. Configure external modules with the PKCS#11 provider.
 

@@ -1,9 +1,10 @@
 //! Signing-provider contracts and owned format choices, independent of encoders,
-//! key storage and UI.
+//! key storage, and UI.
 //!
-//! These operations neither authorize a signature nor establish certificate trust.
-//! Callers must obtain consent and apply certificate policy before signing. Implementations
-//! may block for native cryptography or token I/O; use them outside the UI event loop.
+//! These operations neither authorize a signature nor establish certificate trust;
+//! callers must obtain consent and apply certificate policy before signing.
+//! Implementations may block for native cryptography or token I/O; call them off
+//! the main thread.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -16,7 +17,7 @@ pub mod verification;
 
 use sha2::{Digest, Sha256};
 
-/// Precisely specified initial algorithms; no implicit hash or RSA padding selection.
+/// Supported signature algorithms; no implicit hash or RSA padding selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureAlgorithm {
     /// RSASSA-PKCS1-v1_5 with SHA-256 and a modulus of at least 2048 bits.
@@ -195,7 +196,7 @@ pub enum SigningError {
 /// the selected leaf certificate before returning it. Authentication and native-session
 /// cleanup are separate lifecycle responsibilities documented by each provider.
 pub trait SigningKey {
-    /// Selected identity; this does not imply trust, validity or signing authorization.
+    /// Selected leaf and additional certificates.
     fn identity(&self) -> &CertificateIdentity;
 
     /// Supported algorithm/input pairs, without a promise of token availability.

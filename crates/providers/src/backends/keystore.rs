@@ -21,9 +21,9 @@ pub struct KeyStoreProvider {
 
 impl KeyStoreProvider {
     /// Load a keystore snapshot in the worker and return public entry metadata.
-    /// The Java variants use the detected file type. Compare [Self::format] if
-    /// the caller requires a specific Java format. Entry passwords are supplied
-    /// separately to [Provider::open].
+    /// Java requests detect the concrete format; compare [`Self::format`] if a
+    /// specific variant is required. Entry passwords are supplied separately to
+    /// [`Provider::open`].
     ///
     /// # Errors
     /// Reports invalid inputs, authentication failures and worker failures.

@@ -1,12 +1,17 @@
-//! Incremental PDF approval signatures using an opaque signing provider.
+//! Incremental PAdES B-B signing, visible appearance preview, and offline verification.
 //!
-//! Uses the PAdES B-B building blocks of ETSI EN 319 142-1 §6.3: detached DER
-//! CMS, SHA-256, SigningCertificateV2, `/M`, and `/ETSI.CAdES.detached`. This is
-//! not a conformance assessment, trust decision or timestamp service. Existing
-//! revisions remain byte-for-byte intact; existing signatures are not validated.
-//! Encrypted PDFs, certification permissions, field locks and XFA are rejected.
-//! No JavaScript, actions, embedded files or page content are executed or rendered.
-//! Run parsing and signing outside the UI loop; close the provider before publication.
+//! Uses detached DER CMS (`ETSI.CAdES.detached`), SHA-256, `SigningCertificateV2`,
+//! and `/M` per ETSI EN 319 142-1 §6.3, plus optional multi-page visible
+//! appearance stamps, unsigned PDF preview generation ([`preview`]), and page
+//! geometry inspection ([`page_transforms`]).
+//!
+//! Scope limits: existing revisions remain byte-for-byte intact; encrypted PDFs,
+//! certification permissions, field locks, and XFA are rejected. No JavaScript,
+//! actions, or embedded files are executed. Does not establish certificate trust,
+//! revocation, or trusted timestamps.
+//!
+//! Parsing and signing may block; run them off the main thread and confirm
+//! provider cleanup succeeds before publishing output.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

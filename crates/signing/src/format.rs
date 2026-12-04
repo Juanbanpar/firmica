@@ -310,7 +310,7 @@ pub enum XmlMode {
 pub enum Format {
     /// CMS/CAdES content placement.
     Cades(ContentMode),
-    /// Incremental PDF signature and optional visible widget.
+    /// Incremental PDF signature with optional visible placements.
     Pades(PdfOptions),
     /// XML signature with fixed local references and transforms.
     Xades(XmlMode),
@@ -323,7 +323,7 @@ impl From<ContentMode> for Format {
 }
 
 impl Format {
-    /// User-visible format and content placement, without a trust/profile claim.
+    /// Display label for the format and content placement.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Cades(ContentMode::Attached) => "CAdES (attached)",

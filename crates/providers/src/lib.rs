@@ -1,8 +1,14 @@
-//! Certificate provider discovery, selection and checked signing-session cleanup.
+//! Certificate provider discovery, selection, and checked signing-session cleanup.
 //!
-//! Discovery is non-interactive. Opening may require explicit user interaction.
-//! The caller applies certificate policy and obtains consent before signing, then
-//! checks session cleanup before publishing output. Provider operations can block.
+//! Backends cover worker-isolated keystores (PKCS#12, JKS, CaseExactJKS,
+//! JCEKS), encrypted PKCS#8, Mozilla NSS databases, and PKCS#11 modules, plus
+//! platform stores (macOS Keychain, Windows CAPI/CNG) and public certificate
+//! files.
+//!
+//! Discovery is non-interactive; opening a key may require explicit user
+//! interaction. Callers apply certificate policy and obtain consent before
+//! signing, then confirm [`SigningSession::close`] succeeds before publishing
+//! output. Provider operations can block.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 #![deny(unsafe_code)]

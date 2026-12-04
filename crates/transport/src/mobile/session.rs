@@ -58,6 +58,7 @@ enum DeliveryState {
 impl MobileSession {
     /// Bind the invocation to an independently approved endpoint pair.
     /// Calling this function does not contact a server or authorize signing.
+    ///
     /// # Errors
     /// Fails for expired requests or endpoints outside the approved pair.
     pub fn authorize(
@@ -110,6 +111,7 @@ impl MobileSession {
 
     /// Fetch and decode the indirect input before presenting a signing review.
     /// The decoded request must match the original session and endpoints.
+    ///
     /// # Errors
     /// Fails on inline requests, invalid data, timeouts or connection failure.
     pub async fn retrieve(&self) -> Result<SignRequest, Error> {
@@ -132,6 +134,7 @@ impl MobileSession {
     /// Deliver a verified result, cancellation or error to the original session.
     /// An explicit retry must reuse the same result after an unsuccessful exchange.
     /// The servlet's acknowledgement does not prove the browser received it.
+    ///
     /// # Errors
     /// Fails if the result changes, belongs to another session, was already
     /// acknowledged, or the exchange fails.

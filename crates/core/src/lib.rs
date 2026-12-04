@@ -1,6 +1,8 @@
-//! Invocation review and explicit local signing approval, independent of Dioxus.
-//! Browser invocation review never authorizes a signature.
-//! Enable `signing` for document review, approval and encoding.
+//! Invocation review, local signing approval, and offline signature verification.
+//!
+//! Independent of Dioxus. Browser invocation review never authorizes a signature.
+//! Enable the `signing` feature for document review, approval, encoding, and
+//! offline verification (`signing` and `verification` modules).
 
 #[cfg(feature = "signing")]
 pub mod signing;

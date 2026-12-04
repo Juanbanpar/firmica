@@ -1,19 +1,18 @@
-//! Single-signer CMS/CAdES encoding through opaque signing keys.
+//! Single-signer CMS/CAdES B-B encoding and offline verification.
 //!
-//! Produces DER SignedData with SHA-256, content-type, message-digest, signing-time
-//! and SigningCertificateV2 attributes. The attribute set follows the minimal
-//! CAdES-B-B structure in ETSI EN 319 122-1 V1.3.1, clauses 5 and 6.3. This is an
-//! encoder, not a certificate validator or a baseline conformance assessment.
-//! Trust, validity, revocation, key usage and consent remain caller responsibilities.
-//! Signing time is a caller's claim, not a trusted timestamp. No policy identifier,
-//! revocation evidence, timestamp, co-signature or countersignature is added.
+//! Produces and verifies DER `SignedData` with SHA-256, `content-type`,
+//! `message-digest`, `signing-time`, and `SigningCertificateV2` attributes
+//! following [CMS (RFC 5652)](https://www.rfc-editor.org/rfc/rfc5652),
+//! [ESSCertIDv2 (RFC 5035)](https://www.rfc-editor.org/rfc/rfc5035), and
+//! [ETSI EN 319 122-1 V1.3.1](https://www.etsi.org/deliver/etsi_en/319100_319199/31912201/01.03.01_60/en_31912201v010301p.pdf)
+//! clauses 5 and 6.3.
 //!
-//! Encoding references: [CMS](https://www.rfc-editor.org/rfc/rfc5652),
-//! [ESSCertIDv2](https://www.rfc-editor.org/rfc/rfc5035), and
-//! [CAdES](https://www.etsi.org/deliver/etsi_en/319100_319199/31912201/01.03.01_60/en_31912201v010301p.pdf).
+//! Scope limits: does not perform certificate trust/revocation checks, add
+//! timestamps or signature policies, or support co-/countersignatures. Signing
+//! time is an unauthenticated caller claim.
 //!
-//! Providers may block for cryptography or token I/O. Call outside the UI loop and
-//! complete the provider's required cleanup before publishing the returned bytes.
+//! Signing providers may block; run encoding off the main thread and confirm
+//! provider cleanup succeeds before publishing output.
 //!
 //! # Example
 //! ```no_run

@@ -117,7 +117,7 @@ impl KeyStore {
     }
 
     /// Unlock the selected entry. Consumes the discovery state and returns a
-    /// normal key proxy. Check [WorkerKey::close] before publishing a signature.
+    /// key proxy. Confirm [`WorkerKey::close`] succeeds before publishing a signature.
     ///
     /// # Errors
     /// Rejects an unknown entry, bad password, unmatched certificate or worker failure.

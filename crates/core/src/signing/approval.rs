@@ -10,12 +10,12 @@ use std::time::SystemTime;
 pub struct ApprovedSignature(pub(super) SigningReview);
 
 impl ApprovedSignature {
-    /// Recheck the selected identity, capability and certificate constraints, then sign.
+    /// Recheck the selected identity, capability, and certificate constraints, then sign.
     ///
     /// Consumes approval on success or failure. Uses the local clock immediately
     /// before encoding; the resulting claimed signing time is not trusted time.
     /// The provider must honor the [`SigningKey`] contract, including verification
-    /// against its selected certificate. Perform this blocking work off the UI loop.
+    /// against its selected certificate. Perform this blocking work off the main thread.
     ///
     /// **Before publishing any returned bytes**, complete the provider's required
     /// cleanup and check its result (for example, `WorkerKey::close`). Cleanup failure
