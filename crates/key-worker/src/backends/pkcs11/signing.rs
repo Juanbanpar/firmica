@@ -100,7 +100,6 @@ pub(crate) struct TokenKey<'a, 'module> {
     context: Option<SecretText>,
     context_path: bool,
     policy: SigningPolicy,
-    remaining_signs: usize,
 }
 
 impl<'a, 'module> TokenKey<'a, 'module> {
@@ -189,7 +188,6 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             context,
             context_path,
             policy,
-            remaining_signs: crate::limits::MAX_SESSION_SIGNS,
         })
     }
 }
@@ -208,15 +206,12 @@ impl SigningKey for TokenKey<'_, '_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        if self.remaining_signs == 0
-            || !self.capabilities.contains(&SigningCapability {
-                algorithm,
-                input: input.kind(),
-            })
-        {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: input.kind(),
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
-        self.remaining_signs -= 1;
         let current = self
             .session
             .export_public(&self.reference)

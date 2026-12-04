@@ -33,6 +33,7 @@ pub fn sign(
         return Err(XadesError::InputTooLarge);
     }
     let mut certificates = String::new();
+    let mut seen: Vec<&[u8]> = Vec::new();
     for cert in std::iter::once(&identity.certificate_der).chain(&identity.additional_certificates)
     {
         let parsed =
@@ -44,6 +45,10 @@ pub fn sign(
         {
             return Err(XadesError::InvalidCertificate);
         }
+        if seen.contains(&cert.as_slice()) {
+            continue;
+        }
+        seen.push(cert.as_slice());
         certificates.push_str(&format!(
             "<ds:X509Certificate>{}</ds:X509Certificate>",
             B64.encode(cert)

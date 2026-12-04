@@ -239,7 +239,7 @@ fn verification_pick(limit: usize) -> ui::DocumentPicker {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             use secrecy::ExposeSecretMut;
-            let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
+            let Some(file) = views::file_dialog().pick_file().await else {
                 return Ok(None);
             };
             let path = file.path().to_owned();

@@ -118,7 +118,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         if operation.peek().is_some() {
             return;
         }
-        let Some(input) = container.write().take() else {
+        let Some(input) = container.peek().clone() else {
             return;
         };
         let password = SecretString::from(std::mem::take(&mut **password.write()));
@@ -135,6 +135,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             .await
             {
                 Ok(Ok((keys, labels))) => {
+                    container.set(None);
                     *imported.borrow_mut() = keys;
                     candidates.set(labels);
                     status.set(Status::Idle);

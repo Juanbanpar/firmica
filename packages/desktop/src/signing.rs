@@ -53,11 +53,8 @@ pub enum Error {
 
 impl From<firmica_providers::Error> for Error {
     fn from(error: firmica_providers::Error) -> Self {
-        use firmica_providers::{Error as ProviderError, WorkerError};
         match error {
-            ProviderError::Cancelled | ProviderError::Worker(WorkerError::Cancelled) => {
-                Self::Cancelled
-            }
+            firmica_providers::Error::Cancelled => Self::Cancelled,
             error => Self::Provider(error),
         }
     }

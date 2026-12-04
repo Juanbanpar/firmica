@@ -88,6 +88,48 @@ fn rejects_dtd_wrapping_duplicate_ids_and_external_base() {
 }
 
 #[test]
+fn deduplicates_leaf_certificate_when_repeated_in_additional_certificates() {
+    struct DuplicateChainKey {
+        inner: SoftwareKey,
+        identity: firmica_signing::CertificateIdentity,
+    }
+    impl SigningKey for DuplicateChainKey {
+        fn identity(&self) -> &firmica_signing::CertificateIdentity {
+            &self.identity
+        }
+        fn capabilities(&self) -> &[firmica_signing::SigningCapability] {
+            self.inner.capabilities()
+        }
+        fn sign(
+            &mut self,
+            algorithm: SignatureAlgorithm,
+            input: firmica_signing::SigningInput<'_>,
+        ) -> Result<firmica_signing::Signature, firmica_signing::SigningError> {
+            self.inner.sign(algorithm, input)
+        }
+    }
+    let inner = key(SignatureAlgorithm::EcdsaP256Sha256);
+    let mut identity = inner.identity().clone();
+    identity
+        .additional_certificates
+        .push(identity.certificate_der.clone());
+    let mut wrapped = DuplicateChainKey { inner, identity };
+    let signed = sign(
+        &mut wrapped,
+        b"<doc/>",
+        SignatureAlgorithm::EcdsaP256Sha256,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let check = firmica_xades::verify(&signed).unwrap().unwrap();
+    assert_eq!(
+        check.status,
+        firmica_signing::verification::Integrity::Valid
+    );
+}
+
+#[test]
 fn properties_bind_the_certificate_content_reference_and_claimed_time() {
     let mut key = key(SignatureAlgorithm::EcdsaP256Sha256);
     for mode in [XmlMode::Enveloped, XmlMode::Enveloping, XmlMode::Detached] {

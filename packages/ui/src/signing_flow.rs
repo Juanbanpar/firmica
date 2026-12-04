@@ -240,6 +240,7 @@ pub fn SignatureStep(
     es: bool,
     #[props(default)] desktop: bool,
     #[props(default)] busy: bool,
+    #[props(default)] initial_visible: bool,
     #[props(default = 1)] pdf_count: usize,
     on_format_change: Option<EventHandler<(Format, bool)>>,
     on_apply_all_pdfs: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
@@ -249,8 +250,10 @@ pub fn SignatureStep(
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
     let current = format();
-    let mut visible =
-        use_signal(|| matches!(&current, Format::Pades(options) if options.appearance.is_some()));
+    let mut visible = use_signal(|| {
+        initial_visible
+            || matches!(&current, Format::Pades(options) if options.appearance.is_some())
+    });
     let mut blueprint = use_signal(|| None::<PdfPlacementBlueprint>);
     let is_pades = matches!(current, Format::Pades(_));
     let appearance = match &current {

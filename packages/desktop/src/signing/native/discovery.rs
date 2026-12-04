@@ -8,7 +8,7 @@ use firmica_providers::nss::NssProvider;
 use firmica_providers::windows::{SystemStore, WindowsProvider};
 use firmica_providers::{
     pkcs11::Pkcs11Provider, CertificateCandidate, Error as ProviderError, Provider, ProviderId,
-    Registry, WorkerError,
+    Registry,
 };
 use std::collections::HashMap;
 
@@ -148,11 +148,7 @@ fn can_continue(error: &Error, cancelled: &dyn Fn() -> bool) -> bool {
         && !matches!(
             error,
             Error::Cancelled
-                | Error::Provider(
-                    ProviderError::Cleanup
-                        | ProviderError::DuplicateProvider
-                        | ProviderError::Worker(WorkerError::CleanupFailed)
-                )
+                | Error::Provider(ProviderError::Cleanup | ProviderError::DuplicateProvider)
         )
 }
 
@@ -234,6 +230,7 @@ mod tests {
     use super::*;
     use crate::signing::native::browser_allows_file;
     use firmica_protocol::signing::CertificateStore;
+    use firmica_providers::WorkerError;
     use firmica_providers::{Credentials, Selection};
 
     struct TestProvider {
@@ -361,9 +358,7 @@ mod tests {
         };
         assert!(matches!(
             discover_sources(make_sources(), true, &|| false),
-            Err(Error::Provider(ProviderError::Worker(
-                WorkerError::CleanupFailed
-            )))
+            Err(Error::Provider(ProviderError::Cleanup))
         ));
         assert!(matches!(
             discover_sources(make_sources(), true, &|| true),

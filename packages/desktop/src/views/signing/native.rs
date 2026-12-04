@@ -531,12 +531,7 @@ pub(super) fn load(
         state.loaded = true;
         let mut outcome = None;
         match entries {
-            Err(
-                error @ Error::Provider(
-                    ProviderError::Cleanup
-                    | ProviderError::Worker(firmica_providers::WorkerError::CleanupFailed),
-                ),
-            ) => {
+            Err(error @ Error::Provider(ProviderError::Cleanup)) => {
                 status.set(Status::Failed(error));
                 outcome = Some(ReviewOutcome::Failed);
             }

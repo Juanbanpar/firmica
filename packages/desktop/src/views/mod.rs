@@ -21,7 +21,7 @@ pub use public_certificates::PublicCertificates;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use signing::LocalSigning;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) use signing::SigningDrafts;
+pub(crate) use signing::{form::file_dialog, SigningDrafts};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod signing_unavailable;

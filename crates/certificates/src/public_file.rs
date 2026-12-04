@@ -65,8 +65,11 @@ fn collection(bytes: &[u8]) -> Result<Vec<Vec<u8>>, CertificateError> {
     let certificates = message
         .signed()
         .and_then(|message| message.certificates())
-        .filter(|stack| (1..=MAX_CERTIFICATES).contains(&stack.len()))
+        .filter(|stack| !stack.is_empty())
         .ok_or(CertificateError::EmptyCertificateSet)?;
+    if certificates.len() > MAX_CERTIFICATES {
+        return Err(CertificateError::InvalidEncoding);
+    }
     certificates
         .iter()
         .map(|certificate| {

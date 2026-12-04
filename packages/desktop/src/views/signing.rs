@@ -505,7 +505,14 @@ pub fn LocalSigning(
     });
 
     #[cfg(target_os = "linux")]
-    crate::linux_drop::use_file_drop("sign-drop-zone", add_documents);
+    crate::linux_drop::use_file_drop(
+        "sign-drop-zone",
+        EventHandler::new(move |paths| {
+            if !external {
+                add_documents.call(paths);
+            }
+        }),
+    );
 
     let on_cancel_review = move |_| {
         let needs_reload =

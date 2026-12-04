@@ -363,7 +363,7 @@ fn PlacementEditor(
     });
 
     // Placements state: per-page boxes for Selected mode, shared template boxes for All mode.
-    let initial_boxes = {
+    let (initial_scope, initial_map, initial_all) = use_hook(|| {
         let mut map = BTreeMap::<u32, Vec<BoxPosition>>::new();
         let initial_transforms = transforms.peek();
         if let Some(existing) = initial.as_ref().filter(|a| !a.placements.is_empty()) {
@@ -380,22 +380,17 @@ fn PlacementEditor(
         if map.is_empty() {
             map.insert(1, vec![BoxPosition::default()]);
         }
-        (map, all)
-    };
-    let mut scope = use_signal(|| {
-        if initial_boxes.1.is_some() {
+        let scope = if all.is_some() {
             PageScope::All
         } else {
             PageScope::Selected
-        }
+        };
+        let all_boxes = all.unwrap_or_else(|| vec![BoxPosition::default()]);
+        (scope, map, all_boxes)
     });
-    let mut boxes_by_page = use_signal(|| initial_boxes.0.clone());
-    let mut all_boxes = use_signal(|| {
-        initial_boxes
-            .1
-            .clone()
-            .unwrap_or_else(|| vec![BoxPosition::default()])
-    });
+    let mut scope = use_signal(|| initial_scope);
+    let mut boxes_by_page = use_signal(move || initial_map);
+    let mut all_boxes = use_signal(move || initial_all);
     let mut selected_box = use_signal(|| 0_usize);
     let mut dragging = use_signal(|| None::<DragState>);
     let mut last_touch = use_signal(|| None::<(f64, f64)>);
@@ -500,11 +495,15 @@ fn PlacementEditor(
             PageScope::All => {
                 let expected = (current.pages as usize).saturating_mul(current_all_boxes.len());
                 if expected > MAX_PLACEMENTS {
-                    too_many_placements.set(true);
+                    if !*too_many_placements.peek() {
+                        too_many_placements.set(true);
+                    }
                     emit_none(true);
                     return;
                 }
-                too_many_placements.set(false);
+                if *too_many_placements.peek() {
+                    too_many_placements.set(false);
+                }
                 for page_num in 1..=current.pages {
                     let Some(tr_mat) = transform_for(page_num) else {
                         emit_none(true);
@@ -525,11 +524,15 @@ fn PlacementEditor(
             PageScope::Selected => {
                 let expected: usize = current_boxes_map.values().map(Vec::len).sum();
                 if expected > MAX_PLACEMENTS {
-                    too_many_placements.set(true);
+                    if !*too_many_placements.peek() {
+                        too_many_placements.set(true);
+                    }
                     emit_none(true);
                     return;
                 }
-                too_many_placements.set(false);
+                if *too_many_placements.peek() {
+                    too_many_placements.set(false);
+                }
                 for (&page_num, list) in &current_boxes_map {
                     if page_num == 0 || page_num > current.pages {
                         continue;
@@ -590,7 +593,6 @@ fn PlacementEditor(
             return;
         }
         selected_box.set(0);
-        on_change.call(None);
         loading.set(true);
         if bridge
             .peek()
@@ -599,6 +601,7 @@ fn PlacementEditor(
         {
             failed.set(true);
             loading.set(false);
+            on_change.call(None);
         }
     };
 
@@ -680,11 +683,14 @@ fn PlacementEditor(
         }
     };
 
-    let preview_text = if include_text() {
-        preview_template_text(&template_body(), es, certificate.as_ref())
-    } else {
-        String::new()
-    };
+    let preview_cert = certificate.clone();
+    let preview_text = use_memo(move || {
+        if include_text() {
+            preview_template_text(&template_body(), es, preview_cert.as_ref())
+        } else {
+            String::new()
+        }
+    })();
     let active_drawing = if include_drawing() {
         drawing()
     } else {

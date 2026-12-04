@@ -169,12 +169,7 @@ impl Provider for KeyStoreProvider {
         };
         let index = entry.index;
         let store = self.store.take().ok_or(Error::Unavailable)?;
-        let key = store
-            .unlock(index, password, cancelled)
-            .map_err(|error| match error {
-                WorkerError::Cancelled => Error::Cancelled,
-                _ => error.into(),
-            })?;
+        let key = store.unlock(index, password, cancelled)?;
         Ok(Box::new(WorkerProviderKey::new(key, reference.clone())))
     }
 }

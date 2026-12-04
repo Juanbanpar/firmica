@@ -495,11 +495,18 @@ pub fn SavedTemplatesSettings() -> Element {
                                 let text = body();
                                 async move {
                                     let mut next = items();
-                                    let id = format!("tpl-{}", std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis())
-                                        .unwrap_or(0));
-                                    next.push(SavedTemplate { id, name: label, body: text });
+                                    if let Some(existing) = next
+                                        .iter_mut()
+                                        .find(|t| t.name.eq_ignore_ascii_case(&label))
+                                    {
+                                        existing.body = text;
+                                    } else {
+                                        let id = format!("tpl-{}", std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis())
+                                            .unwrap_or(0));
+                                        next.push(SavedTemplate { id, name: label, body: text });
+                                    }
                                     if save_templates(&next).await {
                                         items.set(next);
                                         name.set(String::new());

@@ -420,7 +420,7 @@ pub fn SavedDrawingSettings() -> Element {
                                         return;
                                     }
                                     let mut next = items();
-                                    let name = if label.is_empty() {
+                                    let entry_name = if label.is_empty() {
                                         format!("{} {}", tr(es, "Firma", "Signature"), next.len() + 1)
                                     } else {
                                         label
@@ -429,10 +429,11 @@ pub fn SavedDrawingSettings() -> Element {
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_millis())
                                         .unwrap_or(0));
-                                    next.push(SavedDrawing { id, name, strokes });
+                                    next.push(SavedDrawing { id, name: entry_name, strokes });
                                     if save_drawings(&next).await {
                                         items.set(next);
                                         draft.write().clear();
+                                        name.set(String::new());
                                         adding.set(false);
                                         feedback.set(Some((true, tr(es, "Firma guardada.", "Signature saved."))));
                                     } else {

@@ -320,19 +320,25 @@ impl Snapshot {
         for index in 0..count {
             let safe = at::<ffi::PKCS7>(safes.ptr.as_ptr(), index)?;
             let typ = unsafe { ffi::OBJ_obj2nid(safe.as_ref().type_) };
-            let stack = match typ {
-                ffi::NID_pkcs7_data => unsafe { PKCS12_unpack_p7data(safe.as_ptr()) },
+            let (stack, unpack_err) = match typ {
+                ffi::NID_pkcs7_data => (
+                    unsafe { PKCS12_unpack_p7data(safe.as_ptr()) },
+                    Error::InvalidContainer,
+                ),
                 ffi::NID_pkcs7_encrypted => {
                     budget.encrypted_safe(safe)?;
                     let Some(password) = password else {
                         continue;
                     };
                     let (ptr, len) = password.parts();
-                    unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) }
+                    (
+                        unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) },
+                        Error::UnlockFailed,
+                    )
                 }
                 _ => return Err(Error::InvalidContainer),
             };
-            let stack = OwnedStack::new(stack, free_bag).ok_or(Error::UnlockFailed)?;
+            let stack = OwnedStack::new(stack, free_bag).ok_or(unpack_err)?;
             contents.visit(stack.ptr.as_ptr(), password, budget, 0)?;
             bags.push(stack);
         }

@@ -291,7 +291,7 @@ fn file_source(java_mode: bool, spanish: bool) -> &'static str {
     }
 }
 
-pub(in crate::views) fn file_dialog() -> rfd::AsyncFileDialog {
+pub(crate) fn file_dialog() -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
     #[cfg(any(windows, target_os = "macos"))]
     let dialog = dialog.set_parent(dioxus::desktop::window().window.as_ref());

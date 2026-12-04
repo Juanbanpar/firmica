@@ -22,12 +22,16 @@ pub(super) async fn exchange(
         .map_err(|_| Error::Connection)?;
     let mut addresses = Vec::new();
     for address in resolved {
-        if !is_public(address.ip()) || addresses.len() >= MAX_ADDRESSES {
+        if !is_public(address.ip()) {
             return Err(Error::Address);
         }
-        if !addresses.contains(&address) {
-            addresses.push(address);
+        if addresses.contains(&address) {
+            continue;
         }
+        if addresses.len() >= MAX_ADDRESSES {
+            return Err(Error::Address);
+        }
+        addresses.push(address);
     }
     if addresses.is_empty() {
         return Err(Error::Connection);
