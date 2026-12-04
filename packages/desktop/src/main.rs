@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 
 use ui::{
     tr, use_sidebar, AppIcon, Icon, Item, PageHeading, PreferencesPanel, PreferencesRoot, Sidebar,
-    SidebarCollapsible, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent,
-    SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel,
-    SidebarProvider, SidebarTopbar,
+    SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel,
+    SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel, SidebarProvider,
+    SidebarTopbar,
 };
 use views::Home;
 
@@ -21,14 +21,6 @@ enum Route {
     #[layout(DesktopNavbar)]
     #[route("/")]
     Home {},
-    #[route("/sign")]
-    LocalSigning {},
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[route("/sign/java")]
-    JavaSigning {},
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[route("/sign/pkcs8")]
-    Pkcs8Signing {},
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/certificates")]
     PublicCertificates {},
@@ -91,13 +83,7 @@ fn DesktopSidebarLayout() -> Element {
     }));
 
     let verifying = matches!(route, Route::Verify {});
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let signing = matches!(
-        route,
-        Route::Home {} | Route::LocalSigning {} | Route::JavaSigning {} | Route::Pkcs8Signing {}
-    );
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let signing = matches!(route, Route::Home {} | Route::LocalSigning {});
+    let signing = matches!(route, Route::Home {});
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let certificate_page = matches!(route, Route::PublicCertificates {});
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -131,7 +117,7 @@ fn DesktopSidebarLayout() -> Element {
     let certificates_item = VNode::empty();
 
     rsx! {
-        Sidebar { collapsible: SidebarCollapsible::Icon,
+        Sidebar {
             SidebarHeader {
                 div { class: "app-brand",
                     span { class: "brand-mark", AppIcon { icon: Icon::Sign } }
@@ -307,11 +293,6 @@ fn Diagnostics() -> Element {
     rsx! { ui::Diagnostics { capabilities } }
 }
 
-#[component]
-fn LocalSigning() -> Element {
-    rsx! { Home {} }
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[component]
 fn BrowserSetup() -> Element {
@@ -328,18 +309,6 @@ fn Pkcs11Setup() -> Element {
 #[component]
 fn NssSetup() -> Element {
     rsx! { views::NssSetup {} }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[component]
-fn JavaSigning() -> Element {
-    rsx! { views::LocalSigning { java_file: true } }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[component]
-fn Pkcs8Signing() -> Element {
-    rsx! { views::LocalSigning { pkcs8_file: true } }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

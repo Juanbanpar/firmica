@@ -17,9 +17,6 @@ enum Route {
     #[layout(MobileNavbar)]
     #[route("/")]
     Home {},
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    #[route("/sign")]
-    SignDocument {},
     #[route("/verify")]
     Verify {},
     #[route("/settings")]
@@ -114,9 +111,6 @@ fn MobileNavbar() -> Element {
     let es = ui::use_spanish();
     let route = use_route::<Route>();
     let verifying = matches!(route, Route::Verify {});
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let signing = matches!(route, Route::Home {} | Route::SignDocument {});
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let signing = matches!(route, Route::Home {});
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let browser_redirect = (!signing).then(|| rsx! { BrowserSigningRedirect {} });
@@ -180,12 +174,6 @@ fn BrowserSigningRedirect() -> Element {
         let _ = navigator.replace(Route::Home {});
     });
     VNode::empty()
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-#[component]
-fn SignDocument() -> Element {
-    rsx! { Home {} }
 }
 
 #[component]

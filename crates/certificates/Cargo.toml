@@ -1,14 +1,18 @@
 [package]
 name = "firmica-certificates"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Software PKCS#12/PKCS#8 key wrappers and public X.509/PKCS#7 inspection"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 firmica-signing.workspace = true
 openssl.workspace = true
-pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+pem-rfc7468.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

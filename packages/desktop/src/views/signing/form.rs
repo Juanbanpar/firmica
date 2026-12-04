@@ -377,13 +377,12 @@ pub(super) fn DocumentPickerButton(
 }
 
 #[component]
-pub(super) fn FileSelection(
+fn FileSelection(
     id: &'static str,
     mut selected: Signal<Option<PathBuf>>,
     mut busy: Signal<bool>,
     certificate: bool,
     spanish: bool,
-    on_select: Option<EventHandler<PathBuf>>,
 ) -> Element {
     let name = selected
         .read()
@@ -396,18 +395,12 @@ pub(super) fn FileSelection(
             accept: if certificate { ".p12,.pfx" } else { "" }, disabled: busy(),
             onchange: move |event| {
                 if let Some(file) = event.files().into_iter().next() {
-                    let path = file.path();
-                    selected.set(Some(path.clone()));
-                    if let Some(handler) = on_select {
-                        handler.call(path);
-                    }
+                    selected.set(Some(file.path()));
                 }
             },
         }
-        span { id: "{id}-selected",
-            class: if id == "sign-document" { "file-picker file-picker-primary" } else { "file-picker" },
+        span { id: "{id}-selected", class: "file-picker",
             if let Some(name) = name { "{name}" }
-            else if id == "sign-document" { {tr(spanish, "Seleccionar documento…", "Choose document…")} }
             else { {tr(spanish, "Seleccionar archivo…", "Choose file…")} }
         } }
     }
@@ -415,8 +408,8 @@ pub(super) fn FileSelection(
     {
         rsx! {
             Button { id,
-                variant: if id == "sign-document" { ButtonVariant::Primary } else { ButtonVariant::Outline },
-                class: if id == "sign-document" { "file-picker file-picker-primary" } else { "file-picker" }, disabled: busy(),
+                variant: ButtonVariant::Outline,
+                class: "file-picker", disabled: busy(),
                 onclick: move |_| {
                     if busy() { return; }
                     busy.set(true);
@@ -426,16 +419,11 @@ pub(super) fn FileSelection(
                         let chosen = dialog.pick_file().await;
                         busy.set(false);
                         if let Some(file) = chosen {
-                            let path = file.path().to_owned();
-                            selected.set(Some(path.clone()));
-                            if let Some(handler) = on_select {
-                                handler.call(path);
-                            }
+                            selected.set(Some(file.path().to_owned()));
                         }
                     });
                 },
                 if let Some(name) = name { "{name}" }
-                else if id == "sign-document" { {tr(spanish, "Seleccionar documento…", "Choose document…")} }
                 else { {tr(spanish, "Seleccionar archivo…", "Choose file…")} }
             }
         }

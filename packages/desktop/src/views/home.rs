@@ -41,14 +41,13 @@ pub fn Home() -> Element {
     let mut completion = use_signal(|| None::<BrowserCompletion>);
     let mut fallback_busy = use_signal(|| false);
     let drafts = use_context::<super::SigningDrafts>();
-    let local_active = use_signal(|| drafts.has_documents());
     use_future(move || {
         let incoming = incoming.clone();
         let fallback = fallback.clone();
         async move {
             let mut generation = 0_u64;
             while let Ok(incoming) = incoming.receiver.recv().await {
-                if browser.peek().is_some() || *fallback_busy.peek() || *local_active.peek() {
+                if browser.peek().is_some() || *fallback_busy.peek() || drafts.is_active() {
                     if let Some(reply) = incoming.reply {
                         let _ = reply.try_send(ReviewOutcome::Unsupported);
                     }
@@ -140,7 +139,7 @@ pub fn Home() -> Element {
             }
             ui::InvocationReview { hide_idle: true, on_pending: move |pending| fallback_busy.set(pending) }
             if !fallback_busy() {
-                super::signing::LocalSigning { local_active }
+                super::signing::LocalSigning {}
             }
         }
     }

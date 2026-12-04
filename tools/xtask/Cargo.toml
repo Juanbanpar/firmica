@@ -1,17 +1,19 @@
 [package]
 name = "xtask"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Workspace build, PDF preview generation, and desktop packaging tasks"
 publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
 sha2.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-tempfile = "3"
+tempfile.workspace = true

@@ -16,12 +16,11 @@ const MAX_TEMPLATES: usize = 20;
 const MAX_NAME_LEN: usize = 60;
 const MAX_BODY_LEN: usize = 1024;
 
-/// A user-saved visible signature text template stored locally in WebView storage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedTemplate {
-    pub id: String,
-    pub name: String,
-    pub body: String,
+struct SavedTemplate {
+    id: String,
+    name: String,
+    body: String,
 }
 
 impl SavedTemplate {
@@ -35,8 +34,7 @@ impl SavedTemplate {
     }
 }
 
-/// Built-in templates offered alongside user-saved templates.
-pub fn builtin_templates(es: bool) -> [(&'static str, &'static str); 3] {
+fn builtin_templates(es: bool) -> [(&'static str, &'static str); 3] {
     if es {
         [
             ("Estándar", SignatureTemplate::default_body(true)),

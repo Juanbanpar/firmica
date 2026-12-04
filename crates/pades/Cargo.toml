@@ -1,14 +1,18 @@
 [package]
 name = "firmica-pades"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Incremental PAdES-B-B PDF signing, visible marks, and offline verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }
 firmica-cades.workspace = true
 lopdf = { version = "0.45.0", default-features = false }
-der = { version = "0.7", features = ["std"] }
+der.workspace = true
 sha2.workspace = true
 encoding_rs = "0.8"
 thiserror.workspace = true
@@ -19,4 +23,4 @@ lopdf = { version = "0.45.0", default-features = false, features = ["wasm_js"] }
 [dev-dependencies]
 firmica-certificates.workspace = true
 openssl.workspace = true
-tempfile = "3"
+tempfile.workspace = true

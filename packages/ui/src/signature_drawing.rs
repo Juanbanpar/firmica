@@ -16,12 +16,11 @@ const LEGACY_STORAGE_KEY: &str = "org.firmica.signature-drawing";
 const MAX_SAVED_DRAWINGS: usize = 12;
 const MAX_NAME_LEN: usize = 48;
 
-/// One named freehand signature stored locally on this device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedDrawing {
-    pub id: String,
-    pub name: String,
-    pub strokes: Strokes,
+struct SavedDrawing {
+    id: String,
+    name: String,
+    strokes: Strokes,
 }
 
 impl SavedDrawing {

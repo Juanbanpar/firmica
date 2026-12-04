@@ -22,7 +22,7 @@ mod verification;
 pub use chrome::{AppIcon, Icon, Item, PageHeading};
 pub use components::{
     Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CheckField,
-    Collapsible, Input, Separator, Stylesheet, Switch, TabContent, TabList, TabTrigger, Tabs,
+    Collapsible, Input, Stylesheet, Switch, TabContent, TabList, TabTrigger, Tabs,
 };
 pub use diagnostics::{Capabilities, Diagnostics};
 #[cfg(feature = "local-signing")]
@@ -30,9 +30,9 @@ pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
 pub use preferences::{use_spanish, PreferencesPanel, PreferencesRoot};
 pub use presentation::{algorithm_name, format_bytes, hex_lower, hex_upper, signed_filename, tr};
 pub use sidebar::{
-    use_sidebar, Sidebar, SidebarCollapsible, SidebarContent, SidebarContext, SidebarFooter,
-    SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
-    SidebarMenuItem, SidebarMenuLabel, SidebarProvider, SidebarTopbar, SidebarTrigger,
+    use_sidebar, Sidebar, SidebarContent, SidebarContext, SidebarFooter, SidebarGroup,
+    SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
+    SidebarMenuItem, SidebarMenuLabel, SidebarProvider, SidebarTopbar,
 };
 #[cfg(feature = "local-signing")]
 pub use signature_drawing::SavedDrawingSettings;

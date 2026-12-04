@@ -1,8 +1,12 @@
 [package]
 name = "firmica-protocol"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "AutoFirma URI, WebSocket, and mobile servlet protocol parsing"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 mobile = [
@@ -22,12 +26,12 @@ required-features = ["mobile"]
 [dependencies]
 thiserror.workspace = true
 percent-encoding.workspace = true
-base64 = "0.22"
+base64.workspace = true
 firmica-signing.workspace = true
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 cbc = { version = "0.2", features = ["alloc", "zeroize"], optional = true }
-roxmltree = { version = "0.20", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
-url = { version = "2", optional = true }
-zeroize = { version = "1", optional = true }
+roxmltree = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }

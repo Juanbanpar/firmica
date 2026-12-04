@@ -1,7 +1,12 @@
 [package]
 name = "mobile"
-version = "0.1.0"
-edition = "2021"
+description = "Firmica Android and iOS electronic-signature client"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "mobile"
@@ -11,7 +16,6 @@ required-features = ["mobile"]
 [dependencies]
 dioxus = { workspace = true, features = ["router"], optional = true }
 ui = { workspace = true, optional = true, features = ["local-signing"] }
-
 firmica-core = { workspace = true, optional = true }
 firmica-protocol = { workspace = true, optional = true }
 
@@ -35,22 +39,22 @@ firmica-protocol = { workspace = true, optional = true, features = ["mobile"] }
 firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+x509-cert.workspace = true
 firmica-signing.workspace = true
 tokio = { workspace = true, optional = true }
 jni.workspace = true
 cesu8.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
-core-foundation = "0.10.1"
+core-foundation.workspace = true
 tokio = { workspace = true, optional = true }
-zeroize = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 firmica-signing.workspace = true
 secrecy.workspace = true
-security-framework = "3.7.0"
-security-framework-sys = "2.17.0"
+security-framework.workspace = true
+security-framework-sys.workspace = true
 thiserror.workspace = true
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+x509-cert.workspace = true
 
 [dev-dependencies]
 firmica-protocol = { workspace = true, features = ["mobile"] }
