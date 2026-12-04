@@ -1,4 +1,5 @@
 use super::{
+    queue::QueuedDocument,
     selection::{
         candidate_badge, certificate_details, holder_display, validity_summary, CertificateCard,
         CertificateSource,
@@ -9,22 +10,19 @@ use crate::signing::keystore::KeyStoreSelection;
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
-use firmica_signing::format::Format;
 use secrecy::SecretString;
 use std::path::PathBuf;
 use ui::{
-    Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon,
-    Input, SelectedDocument,
+    Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Input,
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Inputs {
-    pub(super) document: Signal<Option<SelectedDocument>>,
+    pub(super) documents: Signal<Vec<QueuedDocument>>,
     pub(super) certificate: Signal<Option<PathBuf>>,
     pub(super) password: Signal<SecretString>,
     pub(super) context_pin: Signal<Option<SecretString>>,
     pub(super) password_generation: Signal<u64>,
-    pub(super) format: Signal<Format>,
     pub(super) native_certificates: Signal<super::native::Picker>,
     pub(super) keystore: Signal<Option<KeyStoreSelection>>,
     pub(super) key_file: Signal<Option<PathBuf>>,
@@ -45,7 +43,7 @@ pub(super) fn SigningForm(
     on_select_source: EventHandler<CertificateSource>,
 ) -> Element {
     let Inputs {
-        document,
+        documents,
         certificate,
         mut password,
         mut context_pin,
@@ -54,7 +52,6 @@ pub(super) fn SigningForm(
         keystore,
         key_file,
         mut chain_file,
-        ..
     } = inputs;
     let native_source = source.native();
     let authentication = native_certificates.read().authentication();
@@ -163,7 +160,7 @@ pub(super) fn SigningForm(
                 Button {
                     variant: ButtonVariant::Primary,
                     id: if external { "sign-prepare" } else { "sign-next-signature" },
-                    disabled: busy() || (!external && document.read().is_none()) || !certificate_ready,
+                    disabled: busy() || (!external && documents.read().is_empty()) || !certificate_ready,
                     onclick: move |event| on_continue.call(event),
                     if external {
                         {tr(spanish, "Revisar solicitud", "Review request")}
@@ -299,6 +296,84 @@ pub(in crate::views) fn file_dialog() -> rfd::AsyncFileDialog {
     #[cfg(any(windows, target_os = "macos"))]
     let dialog = dialog.set_parent(dioxus::desktop::window().window.as_ref());
     dialog
+}
+
+#[component]
+pub(super) fn DocumentPickerButton(
+    id: &'static str,
+    mut busy: Signal<bool>,
+    has_documents: bool,
+    spanish: bool,
+    on_select: EventHandler<Vec<PathBuf>>,
+) -> Element {
+    let mut generation = use_signal(|| 0_u64);
+    let label = if has_documents {
+        tr(spanish, "Añadir más archivos…", "Add more files…")
+    } else {
+        tr(spanish, "Seleccionar documentos…", "Choose documents…")
+    };
+    #[cfg(target_os = "linux")]
+    {
+        rsx! {
+            for gen in [generation()] {
+                input {
+                    key: "{id}-{gen}",
+                    id,
+                    class: "file-input",
+                    r#type: "file",
+                    multiple: true,
+                    disabled: busy(),
+                    onchange: move |event| {
+                        let paths: Vec<PathBuf> = event
+                            .files()
+                            .into_iter()
+                            .map(|file| file.path())
+                            .collect();
+                        *generation.write() += 1;
+                        if !paths.is_empty() {
+                            on_select.call(paths);
+                        }
+                    },
+                }
+            }
+            span {
+                id: "{id}-selected",
+                class: if has_documents { "file-picker" } else { "file-picker file-picker-primary" },
+                "{label}"
+            }
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let _ = &mut generation;
+        rsx! {
+            Button {
+                id,
+                variant: if has_documents { ButtonVariant::Outline } else { ButtonVariant::Primary },
+                class: if has_documents { "file-picker" } else { "file-picker file-picker-primary" },
+                disabled: busy(),
+                onclick: move |_| {
+                    if busy() {
+                        return;
+                    }
+                    busy.set(true);
+                    let dialog = file_dialog();
+                    spawn(async move {
+                        let chosen = dialog.pick_files().await;
+                        busy.set(false);
+                        if let Some(files) = chosen {
+                            let paths: Vec<PathBuf> =
+                                files.into_iter().map(|file| file.path().to_owned()).collect();
+                            if !paths.is_empty() {
+                                on_select.call(paths);
+                            }
+                        }
+                    });
+                },
+                "{label}"
+            }
+        }
+    }
 }
 
 #[component]

@@ -8,12 +8,13 @@ use crate::{
         native::NativeSource,
         packaged_worker,
         pkcs8::Pkcs8Paths,
-        Error, Prepared,
+        DocumentInput, Error, Prepared,
     },
     views::signing::{
         browser::{browser_reply, finish_browser},
         form::Inputs,
         messages::Status,
+        queue::QueuedDocument,
     },
 };
 use dioxus::prelude::*;
@@ -147,7 +148,7 @@ impl Operations {
             ..
         } = *self;
         let Inputs {
-            document,
+            documents,
             certificate,
             key_file,
             chain_file,
@@ -156,8 +157,6 @@ impl Operations {
             mut password_generation,
             native_certificates,
             mut keystore,
-            format,
-            ..
         } = inputs;
         let external = browser.is_some();
         let java_mode = source == CertificateSource::Java;
@@ -166,7 +165,7 @@ impl Operations {
         if busy() {
             return;
         }
-        let snapshot = document.peek().clone();
+        let queued = documents.peek().clone();
         let inline = browser.and_then(|browser| {
             browser
                 .peek()
@@ -181,6 +180,9 @@ impl Operations {
                 })
         });
         if external && inline.is_none() {
+            return;
+        }
+        if !external && (queued.is_empty() || queued.iter().any(|item| item.visible_incomplete)) {
             return;
         }
         let input = if pkcs8_mode {
@@ -240,7 +242,6 @@ impl Operations {
         let Some(input) = input else {
             return;
         };
-        let format = format();
         open_cancellation.store(false, Ordering::Release);
         let cancellation = open_cancellation.clone();
         let reply = browser_reply(browser);
@@ -254,13 +255,21 @@ impl Operations {
                     opening.load(Ordering::Acquire)
                         || original.as_ref().is_some_and(|reply| reply.is_closed())
                 };
+                let local_batch = || -> Result<Vec<DocumentInput>, Error> {
+                    if queued.is_empty() {
+                        return Err(Error::ReadInput);
+                    }
+                    Ok(queued
+                        .into_iter()
+                        .map(QueuedDocument::into_signing_input)
+                        .collect())
+                };
                 match input {
-                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8_document(
+                    CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8_documents(
                         &packaged_worker()?,
-                        snapshot.ok_or(Error::ReadInput)?.into_signing_input(),
+                        local_batch()?,
                         paths,
                         secret,
-                        format,
                         &invalidated,
                     ),
                     CertificateInput::KeyStore(keystore, secret) => {
@@ -276,33 +285,30 @@ impl Operations {
                                 &invalidated,
                             )
                         } else {
-                            let document = snapshot.ok_or(Error::ReadInput)?.into_signing_input();
-                            keystore.prepare(document, secret, format, None, &invalidated)
+                            keystore.prepare_batch(local_batch()?, secret, None, &invalidated)
                         }
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
-                        let (document, algorithm, format) =
+                        let (documents, algorithm) =
                             if let Some((document, algorithm, format)) = inline {
                                 (
-                                    (
-                                        "Browser document / Documento del navegador".into(),
-                                        document,
-                                    ),
+                                    vec![DocumentInput {
+                                        name: "Browser document / Documento del navegador".into(),
+                                        bytes: document,
+                                        format,
+                                    }],
                                     Some(algorithm),
-                                    format,
                                 )
                             } else {
-                                let document =
-                                    snapshot.ok_or(Error::ReadInput)?.into_signing_input();
-                                (document, None, format)
+                                (local_batch()?, None)
                             };
                         let (source, registry) = source.resolve(&candidate, &invalidated)?;
-                        Prepared::open_native(
-                            document,
+                        Prepared::open_native_batch(
+                            documents,
                             source,
                             &candidate,
                             credentials,
-                            (algorithm, format),
+                            algorithm,
                             registry,
                             &invalidated,
                         )

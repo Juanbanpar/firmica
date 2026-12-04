@@ -26,7 +26,7 @@ pub use components::{
 };
 pub use diagnostics::{Capabilities, Diagnostics};
 #[cfg(feature = "local-signing")]
-pub use pdf_placement::ReviewAppearance;
+pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
 pub use preferences::{use_spanish, PreferencesPanel, PreferencesRoot};
 pub use presentation::{algorithm_name, format_bytes, hex_lower, hex_upper, signed_filename, tr};
 pub use sidebar::{

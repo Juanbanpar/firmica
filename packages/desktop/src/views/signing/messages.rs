@@ -11,11 +11,11 @@ pub(super) enum Status {
     Discovering,
     Opening,
     Ready,
-    ChoosingDestination,
+    ChoosingDestination { batch: bool },
     Signing,
     Cancelling,
     Cancelled,
-    Saved(PathBuf),
+    Saved(Vec<PathBuf>),
     Failed(Error),
 }
 
@@ -46,7 +46,13 @@ impl Status {
             )
             .to_owned(),
             Self::Ready => String::new(),
-            Self::ChoosingDestination => tr(
+            Self::ChoosingDestination { batch: true } => tr(
+                spanish,
+                "Elige la carpeta donde guardar los documentos firmados.",
+                "Choose the folder where signed documents will be saved.",
+            )
+            .to_owned(),
+            Self::ChoosingDestination { batch: false } => tr(
                 spanish,
                 "Elige dónde guardar la firma.",
                 "Choose where to save the signature.",
@@ -73,6 +79,7 @@ fn error_text(error: &Error, es: bool) -> String {
     match error {
         Error::ReadInput => tr(es, "No se puede leer el archivo seleccionado. Debe ser un archivo normal.", "Cannot read the selected file. It must be a regular file."),
         Error::InputTooLarge => tr(es, "El archivo supera el límite indicado.", "The file exceeds the displayed size limit."),
+        Error::TooManyDocuments => tr(es, "Se supera el límite del lote (máximo 20 archivos y 64 MiB en total).", "Batch limit exceeded (up to 20 files and 64 MiB total)."),
         Error::Module(error) => crate::views::pkcs11_setup::error_text(error, es),
         Error::MissingWorker => tr(es, "Falta el componente de certificados. Revisa la instalación de Firmica.", "The certificate worker is missing or unprotected. Check the Firmica installation."),
         Error::Provider(ProviderError::Worker(WorkerError::Import(_))) => tr(es, "No se puede abrir el certificado. Revisa el archivo y la contraseña.", "Cannot open the certificate. Check the file and password."),

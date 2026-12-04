@@ -1,4 +1,4 @@
-use super::{read_bounded, Error, Prepared};
+use super::{read_bounded, DocumentInput, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{
     keystore::{
@@ -163,6 +163,25 @@ impl KeyStoreSelection {
         algorithm: Option<SignatureAlgorithm>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Prepared, Error> {
+        self.prepare_batch(
+            vec![DocumentInput {
+                name,
+                bytes: document,
+                format,
+            }],
+            password,
+            algorithm,
+            cancelled,
+        )
+    }
+
+    pub fn prepare_batch(
+        self,
+        documents: Vec<DocumentInput>,
+        password: SecretString,
+        algorithm: Option<SignatureAlgorithm>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Prepared, Error> {
         let Self {
             provider,
             entries,
@@ -188,6 +207,6 @@ impl KeyStoreSelection {
             cancelled,
         )?;
         let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
-        Prepared::prepare(name, document, session, algorithm, format)
+        Prepared::prepare_batch(documents, session, algorithm)
     }
 }

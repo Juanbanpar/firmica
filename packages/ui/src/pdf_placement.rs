@@ -22,7 +22,7 @@ const SCRIPT: &str = include_str!("pdf_preview.js");
 const CHUNK_BYTES: usize = 96 * 1024;
 const MAX_BOXES_PER_PAGE: usize = 12;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct BoxPosition {
     x: f64,
     y: f64,
@@ -164,6 +164,98 @@ struct PreviewSetup {
     single_page: bool,
 }
 
+/// Reusable normalized PDF visible-signature configuration that can be mapped
+/// onto other PDF documents with different page sizes, rotations or page counts.
+#[derive(Clone, PartialEq)]
+pub struct PdfPlacementBlueprint {
+    all_pages: bool,
+    all_boxes: Vec<BoxPosition>,
+    boxes_by_page: BTreeMap<u32, Vec<BoxPosition>>,
+    template: Option<SignatureTemplate>,
+    drawing: Strokes,
+    style: AppearanceStyle,
+}
+
+impl PdfPlacementBlueprint {
+    /// Map this normalized placement onto `target_pdf`, using each page's own
+    /// CropBox and rotation. Returns `None` if `target_pdf` cannot be parsed,
+    /// exceeds placement limits, or has no pages matching a selected-page blueprint.
+    pub fn apply_to_pdf(&self, target_pdf: &[u8]) -> Option<Appearance> {
+        let transforms = firmica_pades::page_transforms(target_pdf).ok()?;
+        if transforms.is_empty() {
+            return None;
+        }
+        let mut placements = Vec::new();
+        if self.all_pages {
+            if transforms.len().saturating_mul(self.all_boxes.len()) > MAX_PLACEMENTS {
+                return None;
+            }
+            for (index, &tr_mat) in transforms.iter().enumerate() {
+                let page = u32::try_from(index + 1).ok()?;
+                for pos in &self.all_boxes {
+                    let rectangle = transform_to_rectangle(tr_mat, *pos)?;
+                    placements.push(SignaturePlacement { page, rectangle });
+                }
+            }
+        } else {
+            for (&page, boxes) in &self.boxes_by_page {
+                let Some(&tr_mat) = transforms.get(page.saturating_sub(1) as usize) else {
+                    continue;
+                };
+                if placements.len().saturating_add(boxes.len()) > MAX_PLACEMENTS {
+                    return None;
+                }
+                for pos in boxes {
+                    let rectangle = transform_to_rectangle(tr_mat, *pos)?;
+                    placements.push(SignaturePlacement { page, rectangle });
+                }
+            }
+        }
+        if placements.is_empty() {
+            return None;
+        }
+        Some(Appearance {
+            placements,
+            text: String::new(),
+            template: self.template.clone(),
+            drawing: self.drawing.clone(),
+            style: self.style,
+        })
+    }
+}
+
+fn same_box(a: BoxPosition, b: BoxPosition) -> bool {
+    (a.x - b.x).abs() < 1e-3
+        && (a.y - b.y).abs() < 1e-3
+        && (a.width - b.width).abs() < 1e-3
+        && (a.height - b.height).abs() < 1e-3
+}
+
+fn detect_all_pages(
+    map: &BTreeMap<u32, Vec<BoxPosition>>,
+    total_pages: usize,
+) -> Option<Vec<BoxPosition>> {
+    if total_pages <= 1 || map.len() != total_pages {
+        return None;
+    }
+    let first = map.get(&1)?;
+    if first.is_empty() {
+        return None;
+    }
+    for page in 2..=(total_pages as u32) {
+        let boxes = map.get(&page)?;
+        if boxes.len() != first.len()
+            || !boxes
+                .iter()
+                .zip(first.iter())
+                .all(|(a, b)| same_box(*a, *b))
+        {
+            return None;
+        }
+    }
+    Some(first.clone())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode {
     Move,
@@ -189,6 +281,7 @@ pub(super) fn PdfPlacement(
     certificate: Option<TemplateFields>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
+    on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
 ) -> Element {
     let mut revision = use_signal(|| 0_u64);
     rsx! {
@@ -199,6 +292,7 @@ pub(super) fn PdfPlacement(
             certificate,
             es,
             on_change,
+            on_blueprint,
             on_retry: move |_| revision += 1,
         }
     }
@@ -211,6 +305,7 @@ fn PlacementEditor(
     certificate: Option<TemplateFields>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
+    on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
     on_retry: EventHandler<MouseEvent>,
 ) -> Element {
     let transforms = use_memo(use_reactive((&document,), |(doc,)| {
@@ -268,8 +363,7 @@ fn PlacementEditor(
     });
 
     // Placements state: per-page boxes for Selected mode, shared template boxes for All mode.
-    let mut scope = use_signal(|| PageScope::Selected);
-    let mut boxes_by_page = use_signal(|| {
+    let initial_boxes = {
         let mut map = BTreeMap::<u32, Vec<BoxPosition>>::new();
         let initial_transforms = transforms.peek();
         if let Some(existing) = initial.as_ref().filter(|a| !a.placements.is_empty()) {
@@ -282,12 +376,26 @@ fn PlacementEditor(
                 map.entry(placement.page).or_default().push(pos);
             }
         }
+        let all = detect_all_pages(&map, initial_transforms.len());
         if map.is_empty() {
             map.insert(1, vec![BoxPosition::default()]);
         }
-        map
+        (map, all)
+    };
+    let mut scope = use_signal(|| {
+        if initial_boxes.1.is_some() {
+            PageScope::All
+        } else {
+            PageScope::Selected
+        }
     });
-    let mut all_boxes = use_signal(|| vec![BoxPosition::default()]);
+    let mut boxes_by_page = use_signal(|| initial_boxes.0.clone());
+    let mut all_boxes = use_signal(|| {
+        initial_boxes
+            .1
+            .clone()
+            .unwrap_or_else(|| vec![BoxPosition::default()])
+    });
     let mut selected_box = use_signal(|| 0_usize);
     let mut dragging = use_signal(|| None::<DragState>);
     let mut last_touch = use_signal(|| None::<(f64, f64)>);
@@ -301,7 +409,12 @@ fn PlacementEditor(
         .unwrap_or(1);
     let render_doc = document.clone();
     let mounted = move |_| {
-        on_change.call(None);
+        if !has_initial {
+            on_change.call(None);
+        }
+        if let Some(handler) = on_blueprint {
+            handler.call(None);
+        }
         let mut evaluator = document::eval(SCRIPT);
         let started = evaluator.send(PreviewSetup {
             assets: ASSETS.to_string(),
@@ -336,12 +449,20 @@ fn PlacementEditor(
     // Emit the updated Appearance whenever placements, template, or drawing change.
     let mut too_many_placements = use_signal(|| false);
     use_effect(move || {
+        let emit_none = |clear_appearance: bool| {
+            if clear_appearance {
+                on_change.call(None);
+            }
+            if let Some(handler) = on_blueprint {
+                handler.call(None);
+            }
+        };
         let Some(current) = page() else {
-            on_change.call(None);
+            emit_none(!has_initial);
             return;
         };
         if loading() || failed() {
-            on_change.call(None);
+            emit_none(failed() || !has_initial);
             return;
         }
         let body = if include_text() {
@@ -357,7 +478,7 @@ fn PlacementEditor(
         let has_text = !body.trim().is_empty();
         let text_ok = firmica_pades::supports_appearance_text(&body);
         if (!has_text && strokes.is_empty()) || !text_ok {
-            on_change.call(None);
+            emit_none(true);
             return;
         }
         let all_transforms = transforms();
@@ -372,24 +493,26 @@ fn PlacementEditor(
         };
 
         let mut placements = Vec::new();
-        match scope() {
+        let current_scope = scope();
+        let current_all_boxes = all_boxes();
+        let current_boxes_map = boxes_by_page();
+        match current_scope {
             PageScope::All => {
-                let shared = all_boxes();
-                let expected = (current.pages as usize).saturating_mul(shared.len());
+                let expected = (current.pages as usize).saturating_mul(current_all_boxes.len());
                 if expected > MAX_PLACEMENTS {
                     too_many_placements.set(true);
-                    on_change.call(None);
+                    emit_none(true);
                     return;
                 }
                 too_many_placements.set(false);
                 for page_num in 1..=current.pages {
                     let Some(tr_mat) = transform_for(page_num) else {
-                        on_change.call(None);
+                        emit_none(true);
                         return;
                     };
-                    for pos in &shared {
+                    for pos in &current_all_boxes {
                         let Some(rectangle) = transform_to_rectangle(tr_mat, *pos) else {
-                            on_change.call(None);
+                            emit_none(true);
                             return;
                         };
                         placements.push(SignaturePlacement {
@@ -400,25 +523,24 @@ fn PlacementEditor(
                 }
             }
             PageScope::Selected => {
-                let map = boxes_by_page();
-                let expected: usize = map.values().map(Vec::len).sum();
+                let expected: usize = current_boxes_map.values().map(Vec::len).sum();
                 if expected > MAX_PLACEMENTS {
                     too_many_placements.set(true);
-                    on_change.call(None);
+                    emit_none(true);
                     return;
                 }
                 too_many_placements.set(false);
-                for (&page_num, list) in &map {
+                for (&page_num, list) in &current_boxes_map {
                     if page_num == 0 || page_num > current.pages {
                         continue;
                     }
                     let Some(tr_mat) = transform_for(page_num) else {
-                        on_change.call(None);
+                        emit_none(true);
                         return;
                     };
                     for pos in list {
                         let Some(rectangle) = transform_to_rectangle(tr_mat, *pos) else {
-                            on_change.call(None);
+                            emit_none(true);
                             return;
                         };
                         placements.push(SignaturePlacement {
@@ -430,7 +552,7 @@ fn PlacementEditor(
             }
         }
         if placements.is_empty() {
-            on_change.call(None);
+            emit_none(true);
             return;
         }
         let style = AppearanceStyle {
@@ -441,6 +563,16 @@ fn PlacementEditor(
             body: body.clone(),
             spanish: es,
         });
+        if let Some(handler) = on_blueprint {
+            handler.call(Some(PdfPlacementBlueprint {
+                all_pages: current_scope == PageScope::All,
+                all_boxes: current_all_boxes,
+                boxes_by_page: current_boxes_map,
+                template: template.clone(),
+                drawing: strokes.clone(),
+                style,
+            }));
+        }
         on_change.call(Some(Appearance {
             placements,
             text: String::new(),
@@ -1209,5 +1341,76 @@ mod tests {
         assert!(parse_page_selection("0", 5).is_err());
         assert!(parse_page_selection("4-2", 5).is_err());
         assert!(parse_page_selection("1-6", 5).is_err());
+    }
+
+    #[test]
+    fn blueprint_maps_all_pages_and_selected_pages_onto_target_pdfs() {
+        let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf");
+        let style = AppearanceStyle {
+            drawing_position: DrawingPosition::BesideText,
+            border: true,
+        };
+        let template = Some(SignatureTemplate {
+            body: "Firmado por $$SUBJECTCN$$".into(),
+            spanish: true,
+        });
+        let all_blueprint = PdfPlacementBlueprint {
+            all_pages: true,
+            all_boxes: vec![BoxPosition::default()],
+            boxes_by_page: BTreeMap::new(),
+            template: template.clone(),
+            drawing: vec![vec![[100, 200], [500, 600]]],
+            style,
+        };
+        let applied = all_blueprint.apply_to_pdf(pdf).unwrap();
+        assert_eq!(applied.placements.len(), 1);
+        assert_eq!(applied.placements[0].page, 1);
+        assert_eq!(applied.style, style);
+        assert_eq!(applied.template, template);
+        assert_eq!(applied.drawing.len(), 1);
+
+        // Selected page 3 on a 1-page PDF must fail closed rather than silently moving the mark.
+        let mut missing_pages = BTreeMap::new();
+        missing_pages.insert(3, vec![BoxPosition::default()]);
+        let selected_blueprint = PdfPlacementBlueprint {
+            all_pages: false,
+            all_boxes: Vec::new(),
+            boxes_by_page: missing_pages,
+            template,
+            drawing: Vec::new(),
+            style,
+        };
+        assert!(selected_blueprint.apply_to_pdf(pdf).is_none());
+
+        // Matching page 1 + out-of-range page 4 maps page 1 cleanly.
+        let mut mixed_pages = BTreeMap::new();
+        mixed_pages.insert(1, vec![BoxPosition::default(), BoxPosition::cascaded(1)]);
+        mixed_pages.insert(4, vec![BoxPosition::default()]);
+        let mixed_blueprint = PdfPlacementBlueprint {
+            all_pages: false,
+            all_boxes: Vec::new(),
+            boxes_by_page: mixed_pages,
+            template: None,
+            drawing: Vec::new(),
+            style,
+        };
+        let mapped = mixed_blueprint.apply_to_pdf(pdf).unwrap();
+        assert_eq!(mapped.placements.len(), 2);
+        assert!(mapped.placements.iter().all(|p| p.page == 1));
+    }
+
+    #[test]
+    fn detects_uniform_all_page_placements() {
+        let mut uniform = BTreeMap::new();
+        uniform.insert(1, vec![BoxPosition::default()]);
+        uniform.insert(2, vec![BoxPosition::default()]);
+        assert_eq!(
+            detect_all_pages(&uniform, 2),
+            Some(vec![BoxPosition::default()])
+        );
+        assert_eq!(detect_all_pages(&uniform, 3), None);
+        assert_eq!(detect_all_pages(&uniform, 1), None);
+        uniform.insert(2, vec![BoxPosition::cascaded(2)]);
+        assert_eq!(detect_all_pages(&uniform, 2), None);
     }
 }

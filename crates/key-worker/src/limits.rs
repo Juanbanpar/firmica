@@ -2,6 +2,8 @@ use std::time::Duration;
 
 /// Maximum UTF-8 password length accepted before launching a worker.
 pub const MAX_PASSWORD_BYTES: usize = 4096;
+/// Maximum signing operations permitted inside one opened worker session.
+pub const MAX_SESSION_SIGNS: usize = 64;
 /// Maximum message length sent through [`firmica_signing::SigningKey::sign`] (1 MiB).
 /// Larger messages can use the fixed-size SHA-256 digest input.
 pub const MAX_SIGNING_INPUT_BYTES: usize = 1024 * 1024;

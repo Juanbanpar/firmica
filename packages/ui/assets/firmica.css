@@ -1713,3 +1713,190 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
 .verification-page { max-width: 52rem; }
 .verification-results { display: grid; gap: 0.9rem; }
 .verification-entry .dx-button { justify-self: start; }
+
+/* -------------------------------------------------------------------------- */
+/* Multi-document queue & batch signing                                       */
+/* -------------------------------------------------------------------------- */
+
+.doc-queue {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.doc-queue-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.doc-queue-header h3 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+}
+
+.doc-queue-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.doc-queue-counter {
+  min-width: 3.2rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.doc-queue-list {
+  display: grid;
+  gap: 0.45rem;
+  max-height: 17rem;
+  overflow-y: auto;
+  padding: 0.1rem;
+  margin: 0;
+  list-style: none;
+}
+
+.doc-queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--surface);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.doc-queue-item[data-interactive="true"] {
+  cursor: pointer;
+}
+
+.doc-queue-item[data-interactive="true"]:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+}
+
+.doc-queue-item[data-active="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.doc-queue-select {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.doc-queue-select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 0.35rem;
+}
+
+.doc-queue-index {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.doc-queue-item[data-active="true"] .doc-queue-index {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.doc-queue-meta {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.doc-queue-name {
+  overflow: hidden;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-queue-sub {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.doc-queue-trailing {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.doc-queue-actions {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.apply-all-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.apply-all-notice {
+  font-size: 0.84rem;
+}
+
+.review-doc-panel {
+  display: grid;
+  gap: 0.85rem;
+  padding: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+  background: var(--surface-muted);
+}
+
+.review-doc-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.result-batch-card {
+  gap: 1.1rem;
+}
+
+.result-batch-card .doc-queue-list {
+  width: 100%;
+  max-height: 22rem;
+  text-align: start;
+}

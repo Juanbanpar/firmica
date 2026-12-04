@@ -1,4 +1,4 @@
-use super::{read_bounded, read_document, Error, Prepared};
+use super::{read_bounded, read_document, DocumentInput, Error, Prepared};
 use firmica_providers::{
     pkcs8::{
         Pkcs8Certificates, Pkcs8Provider, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES,
@@ -44,6 +44,27 @@ impl Prepared {
         format: Format,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
+        Self::open_pkcs8_documents(
+            executable,
+            vec![DocumentInput {
+                name,
+                bytes: document,
+                format,
+            }],
+            paths,
+            password,
+            cancelled,
+        )
+    }
+
+    /// Open an encrypted key for one or more frozen document snapshots.
+    pub fn open_pkcs8_documents(
+        executable: &Path,
+        documents: Vec<DocumentInput>,
+        paths: Pkcs8Paths,
+        password: SecretString,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         let key = read_bounded(&paths.key, MAX_PKCS8_KEY_BYTES)?;
         let mut leaf = read_bounded(&paths.leaf, MAX_PKCS8_LEAF_BYTES)?;
         let additional = paths
@@ -71,6 +92,6 @@ impl Prepared {
             cancelled,
         )?;
         let algorithm = session.capabilities()[0].algorithm;
-        Self::prepare(name, document, session, algorithm, format)
+        Self::prepare_batch(documents, session, algorithm)
     }
 }

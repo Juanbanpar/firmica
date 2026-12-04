@@ -2,7 +2,11 @@
 
 mod support;
 
-use desktop::signing::{native::NativeSource, read_bounded, read_document, Error, Prepared};
+use desktop::signing::{
+    keystore::{FileType, KeyStoreSelection},
+    native::NativeSource,
+    read_bounded, read_document, DocumentInput, Error, Prepared,
+};
 use firmica_core::signing::ApprovalError;
 use firmica_providers::{Credentials, Registry, Selection};
 use firmica_signing::{
@@ -436,4 +440,135 @@ fn windows_device_and_pipe_paths_are_rejected_before_opening() {
             Err(Error::ReadInput)
         ));
     }
+}
+
+#[test]
+#[ignore = "requires FIRMICA_TEST_WORKER; run serially against the built companion"]
+fn batch_signing_signs_multiple_formats_and_closes_worker_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    fixture(temp.path(), EC, false);
+    let output_dir = temp.path().join("signed-batch");
+    fs::create_dir(&output_dir).unwrap();
+
+    let before = children();
+    let selection = KeyStoreSelection::load(
+        &worker(),
+        &temp.path().join("identity.p12"),
+        SecretString::from(PASSWORD),
+        FileType::Pkcs12,
+        Some(EC),
+        &|| false,
+    )
+    .unwrap();
+    let pending = selection
+        .prepare_batch(
+            vec![
+                DocumentInput {
+                    name: "contract.pdf".into(),
+                    bytes: PDF.to_vec(),
+                    format: Format::Pades(PdfOptions::default()),
+                },
+                DocumentInput {
+                    name: "contract.pdf".into(),
+                    bytes: PDF.to_vec(),
+                    format: Format::Pades(PdfOptions::default()),
+                },
+                DocumentInput {
+                    name: "invoice.xml".into(),
+                    bytes: b"<invoice><total>42</total></invoice>".to_vec(),
+                    format: Format::Xades(XmlMode::Enveloped),
+                },
+                DocumentInput {
+                    name: "notes.bin".into(),
+                    bytes: DOCUMENT.to_vec(),
+                    format: Format::Cades(ContentMode::Attached),
+                },
+            ],
+            SecretString::default(),
+            Some(EC),
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(pending.reviews().len(), 4);
+    assert_eq!(children().difference(&before).count(), 1);
+
+    let saved = pending
+        .sign_batch_and_save(&output_dir, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(
+        children(),
+        before,
+        "worker cleanup must complete before batch publication"
+    );
+    assert_eq!(saved.len(), 4);
+    assert_eq!(
+        saved[0].file_name().unwrap().to_string_lossy(),
+        "contract-signed.pdf"
+    );
+    assert_eq!(
+        saved[1].file_name().unwrap().to_string_lossy(),
+        "contract-signed-2.pdf"
+    );
+    assert_eq!(
+        saved[2].file_name().unwrap().to_string_lossy(),
+        "invoice-signed.xsig"
+    );
+    assert_eq!(
+        saved[3].file_name().unwrap().to_string_lossy(),
+        "notes-signed.csig"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        verify_pdf_or_xml(
+            temp.path(),
+            &Format::Pades(PdfOptions::default()),
+            &fs::read(&saved[0]).unwrap(),
+        );
+        verify_pdf_or_xml(
+            temp.path(),
+            &Format::Pades(PdfOptions::default()),
+            &fs::read(&saved[1]).unwrap(),
+        );
+        verify_pdf_or_xml(
+            temp.path(),
+            &Format::Xades(XmlMode::Enveloped),
+            &fs::read(&saved[2]).unwrap(),
+        );
+    }
+
+    // Re-running into the same directory must reject before signing and leave no worker alive.
+    let second = KeyStoreSelection::load(
+        &worker(),
+        &temp.path().join("identity.p12"),
+        SecretString::from(PASSWORD),
+        FileType::Pkcs12,
+        Some(EC),
+        &|| false,
+    )
+    .unwrap()
+    .prepare_batch(
+        vec![
+            DocumentInput {
+                name: "fresh.bin".into(),
+                bytes: DOCUMENT.to_vec(),
+                format: Format::Cades(ContentMode::Attached),
+            },
+            DocumentInput {
+                name: "notes.bin".into(),
+                bytes: DOCUMENT.to_vec(),
+                format: Format::Cades(ContentMode::Attached),
+            },
+        ],
+        SecretString::default(),
+        Some(EC),
+        &|| false,
+    )
+    .unwrap();
+    assert!(matches!(
+        second.sign_batch_and_save(&output_dir, &AtomicBool::new(false)),
+        Err(Error::DestinationExists)
+    ));
+    assert!(!output_dir.join("fresh-signed.csig").exists());
+    assert_eq!(children(), before);
 }

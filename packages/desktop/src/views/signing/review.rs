@@ -6,15 +6,21 @@ use firmica_signing::{
     SignatureAlgorithm,
 };
 use ui::{
-    algorithm_name, format_bytes, hex_lower as hex, Alert, AlertVariant, Button, ButtonVariant,
-    Card, Collapsible,
+    algorithm_name, format_bytes, hex_lower as hex, Alert, AlertVariant, AppIcon, Badge,
+    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon,
 };
 
 #[derive(Clone, PartialEq)]
-pub(super) struct Details {
+pub(super) struct DocumentDetails {
     name: String,
     size: usize,
     hash: String,
+    format: Format,
+    pdf_preview: Option<std::sync::Arc<[u8]>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Details {
     source: &'static str,
     holder: String,
     issuer_display: String,
@@ -25,17 +31,24 @@ pub(super) struct Details {
     start: String,
     end: String,
     chosen_algorithm: SignatureAlgorithm,
-    format: Format,
-    pdf_preview: Option<std::sync::Arc<[u8]>>,
+    documents: Vec<DocumentDetails>,
 }
 
 impl Details {
-    pub(super) fn from_review(review: &SigningReview, source: &'static str) -> Self {
-        let certificate = review.certificate();
+    pub(super) fn from_reviews(reviews: &[SigningReview], source: &'static str) -> Self {
+        let first = reviews.first().expect("non-empty review batch");
+        let certificate = first.certificate();
+        let documents = reviews
+            .iter()
+            .map(|review| DocumentDetails {
+                name: review.document_name().to_owned(),
+                size: review.document_size(),
+                hash: hex(review.document_hash()),
+                format: review.format().clone(),
+                pdf_preview: review.pdf_preview(),
+            })
+            .collect();
         Self {
-            name: review.document_name().to_owned(),
-            size: review.document_size(),
-            hash: hex(review.document_hash()),
             source,
             holder: certificate
                 .subject_name()
@@ -51,11 +64,39 @@ impl Details {
             fingerprint: hex(certificate.fingerprint()),
             start: date(certificate.not_before()),
             end: date(certificate.not_after()),
-            chosen_algorithm: review.algorithm(),
-            format: review.format().clone(),
-            pdf_preview: review.pdf_preview(),
+            chosen_algorithm: first.algorithm(),
+            documents,
         }
     }
+}
+
+fn appearance_summary(format: &Format, spanish: bool) -> Option<String> {
+    let Format::Pades(options) = format else {
+        return None;
+    };
+    Some(if let Some(appearance) = &options.appearance {
+        let pages = appearance.page_numbers();
+        let count = appearance.placements.len();
+        if pages.len() == 1 && count == 1 {
+            format!("{} {}", tr(spanish, "Página", "Page"), pages[0])
+        } else if pages.len() == 1 {
+            format!(
+                "{} {} ({count} {})",
+                tr(spanish, "Página", "Page"),
+                pages[0],
+                tr(spanish, "marcas", "marks")
+            )
+        } else {
+            format!(
+                "{} {} ({count} {})",
+                pages.len(),
+                tr(spanish, "páginas", "pages"),
+                tr(spanish, "marcas", "marks")
+            )
+        }
+    } else {
+        tr(spanish, "Invisible", "Invisible").to_owned()
+    })
 }
 
 #[component]
@@ -69,9 +110,6 @@ pub(super) fn Review(
     on_cancel: EventHandler<MouseEvent>,
 ) -> Element {
     let Details {
-        name,
-        size,
-        hash,
         source,
         holder,
         issuer_display,
@@ -82,57 +120,163 @@ pub(super) fn Review(
         start,
         end,
         chosen_algorithm,
-        format,
-        pdf_preview,
+        documents,
     } = details;
-    let mut preview_ready = use_signal(|| pdf_preview.is_none());
+    let count = documents.len();
+    let is_batch = count > 1;
+    let total_size: usize = documents.iter().map(|doc| doc.size).sum();
+    let has_enveloped_xml = documents
+        .iter()
+        .any(|doc| doc.format == Format::Xades(XmlMode::Enveloped));
+    let has_previews: Vec<bool> = documents
+        .iter()
+        .map(|doc| doc.pdf_preview.is_some())
+        .collect();
+    let initial_index = has_previews.iter().position(|&has| has).unwrap_or(0);
+    let mut selected_index = use_signal(move || initial_index);
+    let active_index = selected_index().min(count.saturating_sub(1));
+    let active = &documents[active_index];
+    let active_has_preview = active.pdf_preview.is_some();
+    let mut preview_ready = use_signal(move || !active_has_preview);
+    let prev_has_preview = active_index
+        .checked_sub(1)
+        .and_then(|idx| has_previews.get(idx).copied())
+        .unwrap_or(false);
+    let next_has_preview = has_previews
+        .get((active_index + 1).min(count.saturating_sub(1)))
+        .copied()
+        .unwrap_or(false);
+
     rsx! {
         Card { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
             h2 { {tr(spanish, "Revisa y autoriza la firma", "Review and authorize signing")} }
             dl { class: "details",
-                dt { {tr(spanish, "Documento", "Document")} }
-                dd { id: "sign-document-name", "{name} · {format_bytes(size)}" }
+                if !is_batch {
+                    dt { {tr(spanish, "Documento", "Document")} }
+                    dd { id: "sign-document-name", "{active.name} · {format_bytes(active.size)}" }
+                } else {
+                    dt { {tr(spanish, "Documentos", "Documents")} }
+                    dd { id: "sign-document-name",
+                        "{count} " {tr(spanish, "archivos", "files")} " · {format_bytes(total_size)}"
+                    }
+                }
                 dt { {tr(spanish, "Certificado", "Certificate")} }
                 dd { id: "sign-subject", "{holder}" }
                 dt { {tr(spanish, "Emisor", "Issuer")} }
                 dd { "{issuer_display}" }
                 dt { {tr(spanish, "Origen", "Source")} }
                 dd { id: "sign-review-source", "{source}" }
-                dt { {tr(spanish, "Formato", "Format")} }
-                dd { id: "sign-review-format", "{format.label()}" }
-                if let Format::Pades(options) = &format {
-                    dt { {tr(spanish, "Marca visible", "Visible mark")} }
-                    dd { id: "sign-review-appearance",
-                        if let Some(appearance) = &options.appearance {
-                            {
-                                let pages = appearance.page_numbers();
-                                let count = appearance.placements.len();
-                                if pages.len() == 1 && count == 1 {
-                                    format!("{} {}", tr(spanish, "Página", "Page"), pages[0])
-                                } else if pages.len() == 1 {
-                                    format!(
-                                        "{} {} ({count} {})",
-                                        tr(spanish, "Página", "Page"),
-                                        pages[0],
-                                        tr(spanish, "marcas", "marks")
-                                    )
-                                } else {
-                                    format!(
-                                        "{} {} ({count} {})",
-                                        pages.len(),
-                                        tr(spanish, "páginas", "pages"),
-                                        tr(spanish, "marcas", "marks")
-                                    )
-                                }
-                            }
-                        } else {
-                            {tr(spanish, "Invisible", "Invisible")}
-                        }
+                if !is_batch {
+                    dt { {tr(spanish, "Formato", "Format")} }
+                    dd { id: "sign-review-format", "{active.format.label()}" }
+                    if let Some(mark) = appearance_summary(&active.format, spanish) {
+                        dt { {tr(spanish, "Marca visible", "Visible mark")} }
+                        dd { id: "sign-review-appearance", "{mark}" }
                     }
                 }
             }
-            if let Format::Pades(options) = &format {
-                if let (Some(bytes), Some(appearance)) = (pdf_preview, &options.appearance) {
+            if is_batch {
+                div { class: "doc-queue",
+                    div { class: "doc-queue-header",
+                        h3 { {tr(spanish, "Archivos incluidos", "Included files")} }
+                        div { class: "doc-queue-nav",
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Icon,
+                                disabled: busy || active_index == 0,
+                                aria_label: tr(spanish, "Documento anterior", "Previous document"),
+                                onclick: move |_| {
+                                    let next = active_index.saturating_sub(1);
+                                    selected_index.set(next);
+                                    preview_ready.set(!prev_has_preview);
+                                },
+                                AppIcon { icon: Icon::Back }
+                            }
+                            span { class: "doc-queue-counter", "{active_index + 1} / {count}" }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Icon,
+                                disabled: busy || active_index + 1 >= count,
+                                aria_label: tr(spanish, "Siguiente documento", "Next document"),
+                                onclick: move |_| {
+                                    let next = (active_index + 1).min(count - 1);
+                                    selected_index.set(next);
+                                    preview_ready.set(!next_has_preview);
+                                },
+                                AppIcon { icon: Icon::Next }
+                            }
+                        }
+                    }
+                    ul { class: "doc-queue-list", role: "list",
+                        for (idx, doc) in documents.iter().enumerate() {
+                            {
+                                let mark = appearance_summary(&doc.format, spanish);
+                                let badge_label = mark
+                                    .clone()
+                                    .unwrap_or_else(|| doc.format.label().to_owned());
+                                let badge_variant = if doc.pdf_preview.is_some() {
+                                    BadgeVariant::Primary
+                                } else {
+                                    BadgeVariant::Secondary
+                                };
+                                let has_preview = doc.pdf_preview.is_some();
+                                rsx! {
+                                    li {
+                                        key: "rev-row-{idx}",
+                                        class: "doc-queue-item",
+                                        "data-interactive": "true",
+                                        "data-active": if idx == active_index { "true" } else { "false" },
+                                        button {
+                                            r#type: "button",
+                                            class: "doc-queue-select",
+                                            disabled: busy,
+                                            aria_current: (idx == active_index).then_some("true"),
+                                            onclick: move |_| {
+                                                selected_index.set(idx);
+                                                preview_ready.set(!has_preview);
+                                            },
+                                            span { class: "doc-queue-index", "{idx + 1}" }
+                                            span { class: "doc-queue-meta",
+                                                span { class: "doc-queue-name", title: "{doc.name}", "{doc.name}" }
+                                                span { class: "doc-queue-sub",
+                                                    "{format_bytes(doc.size)} · {doc.format.label()}"
+                                                }
+                                            }
+                                        }
+                                        Badge { variant: badge_variant, "{badge_label}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "review-doc-panel",
+                    div { class: "review-doc-header",
+                        strong { "{active.name}" }
+                        span { class: "supporting-text",
+                            "{format_bytes(active.size)} · {active.format.label()}"
+                        }
+                    }
+                    if let Format::Pades(options) = &active.format {
+                        if let (Some(bytes), Some(appearance)) =
+                            (active.pdf_preview.clone(), &options.appearance)
+                        {
+                            for preview_key in [active_index] {
+                                ui::ReviewAppearance {
+                                    key: "rev-preview-{preview_key}",
+                                    bytes: bytes.clone(),
+                                    pages: appearance.page_numbers(),
+                                    es: spanish,
+                                    on_ready: move |ready| preview_ready.set(ready),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Format::Pades(options) = &active.format {
+                if let (Some(bytes), Some(appearance)) =
+                    (active.pdf_preview.clone(), &options.appearance)
+                {
                     ui::ReviewAppearance {
                         bytes,
                         pages: appearance.page_numbers(),
@@ -145,15 +289,24 @@ pub(super) fn Review(
                 dl { class: "details",
                     dt { {tr(spanish, "Titular (DN)", "Subject (DN)")} } dd { "{subject}" }
                     dt { {tr(spanish, "Emisor (DN)", "Issuer (DN)")} } dd { "{issuer}" }
-                    dt { {tr(spanish, "Tamaño exacto", "Exact size")} } dd { "{size} bytes" }
-                    dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{hash}" }
+                    if !is_batch {
+                        dt { {tr(spanish, "Tamaño exacto", "Exact size")} } dd { "{active.size} bytes" }
+                        dt { "SHA-256" } dd { id: "sign-document-hash", class: "technical-value", "{active.hash}" }
+                    } else {
+                        for (idx, doc) in documents.iter().enumerate() {
+                            Fragment { key: "doc-hash-{idx}",
+                                dt { "#{idx + 1} · {doc.name}" }
+                                dd { class: "technical-value", "{doc.hash} ({doc.size} B)" }
+                            }
+                        }
+                    }
                     dt { {tr(spanish, "Número de serie", "Serial number")} } dd { class: "technical-value", "{serial}" }
                     dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} } dd { id: "sign-fingerprint", class: "technical-value", "{fingerprint}" }
                     dt { {tr(spanish, "Validez", "Validity")} } dd { "{start} – {end}" }
                     dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { {algorithm_name(chosen_algorithm)} }
                 }
             }
-            if format == Format::Xades(XmlMode::Enveloped) {
+            if has_enveloped_xml {
                 p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no se incluyen.", "Canonical XML is signed; comments are excluded.")} }
             }
             Alert { id: "sign-unchecked".to_owned(), variant: AlertVariant::Warning,
@@ -163,13 +316,26 @@ pub(super) fn Review(
             }
             ui::CheckField { id: "sign-acknowledge".to_owned(), checked: acknowledged(), disabled: busy || !preview_ready(),
                 on_change: move |checked| acknowledged.set(checked),
-                {tr(spanish, "Confirmo que quiero firmar este documento con este certificado.", "I authorize signing this document with this certificate.")}
+                if is_batch {
+                    if spanish {
+                        "Confirmo que quiero firmar estos {count} documentos con este certificado."
+                    } else {
+                        "I authorize signing these {count} documents with this certificate."
+                    }
+                } else {
+                    {tr(spanish, "Confirmo que quiero firmar este documento con este certificado.", "I authorize signing this document with this certificate.")}
+                }
             }
             div { class: "actions",
                 Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !preview_ready() || !acknowledged(),
                     onclick: move |event| on_sign.call(event),
-                    if external { {tr(spanish, "Firmar y enviar", "Sign and send")} }
-                    else { {tr(spanish, "Firmar y guardar…", "Sign and save…")} }
+                    if external {
+                        {tr(spanish, "Firmar y enviar", "Sign and send")}
+                    } else if is_batch {
+                        {tr(spanish, "Elegir carpeta y firmar…", "Choose folder and sign…")}
+                    } else {
+                        {tr(spanish, "Firmar y guardar…", "Sign and save…")}
+                    }
                 }
                 Button { id: "sign-cancel", disabled: busy, onclick: move |event| on_cancel.call(event),
                     {tr(spanish, "Cancelar", "Cancel")}

@@ -1,5 +1,6 @@
 use crate::{
-    format_bytes, tr, AppIcon, Button, ButtonVariant, Card, Collapsible, Icon, Item, Switch,
+    format_bytes, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item,
+    PdfPlacementBlueprint, Switch,
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{ContentMode, Format, PdfOptions, TemplateFields, XmlMode};
@@ -31,7 +32,8 @@ impl SelectedDocument {
         &self.bytes
     }
 
-    fn is_pdf(&self) -> bool {
+    /// Report whether this document looks like a PDF by header or filename extension.
+    pub fn is_pdf(&self) -> bool {
         self.bytes.starts_with(b"%PDF-") || self.name.to_ascii_lowercase().ends_with(".pdf")
     }
 
@@ -238,11 +240,18 @@ pub fn SignatureStep(
     es: bool,
     #[props(default)] desktop: bool,
     #[props(default)] busy: bool,
+    #[props(default = 1)] pdf_count: usize,
+    on_format_change: Option<EventHandler<(Format, bool)>>,
+    on_apply_all_pdfs: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
+    apply_notice: Option<String>,
+    next_label: Option<String>,
+    #[props(default)] next_disabled: bool,
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
     let current = format();
     let mut visible =
         use_signal(|| matches!(&current, Format::Pades(options) if options.appearance.is_some()));
+    let mut blueprint = use_signal(|| None::<PdfPlacementBlueprint>);
     let is_pades = matches!(current, Format::Pades(_));
     let appearance = match &current {
         Format::Pades(options) => options.appearance.clone(),
@@ -258,7 +267,8 @@ pub fn SignatureStep(
             _ => Format::Cades(ContentMode::Attached),
         };
         visible.set(false);
-        format.set(next);
+        blueprint.set(None);
+        emit_format(format, on_format_change, next, false);
     };
     let format_value = match current {
         Format::Pades(_) => "pades",
@@ -282,6 +292,8 @@ pub fn SignatureStep(
         )
     }
     .to_owned();
+    let review_label =
+        next_label.unwrap_or_else(|| tr(es, "Revisar y firmar", "Review and sign").to_owned());
     rsx! {
         Card {
             h2 { {tr(es, "Colocar la firma", "Configure signature")} }
@@ -295,9 +307,50 @@ pub fn SignatureStep(
                     on_change: move |checked| {
                         visible.set(checked);
                         if !checked {
-                            format.set(Format::Pades(PdfOptions::default()));
+                            blueprint.set(None);
+                            emit_format(
+                                format,
+                                on_format_change,
+                                Format::Pades(PdfOptions::default()),
+                                false,
+                            );
+                        } else {
+                            let current = format.peek().clone();
+                            emit_format(format, on_format_change, current, true);
                         }
                     },
+                }
+                if pdf_count > 1 {
+                    if let Some(apply_all) = on_apply_all_pdfs {
+                        div { class: "apply-all-bar",
+                            if visible() {
+                                Button {
+                                    id: "sign-apply-all-pdfs",
+                                    variant: ButtonVariant::Secondary,
+                                    size: ButtonSize::Small,
+                                    disabled: busy || blueprint().is_none(),
+                                    onclick: move |_| {
+                                        if let Some(bp) = blueprint.peek().clone() {
+                                            apply_all.call(Some(bp));
+                                        }
+                                    },
+                                    {tr(es, "Aplicar posición a todos los PDF", "Apply placement to all PDFs")} " ({pdf_count})"
+                                }
+                            } else {
+                                Button {
+                                    id: "sign-apply-all-pdfs",
+                                    variant: ButtonVariant::Secondary,
+                                    size: ButtonSize::Small,
+                                    disabled: busy,
+                                    onclick: move |_| apply_all.call(None),
+                                    {tr(es, "Sin marca visible en todos los PDF", "Set invisible on all PDFs")} " ({pdf_count})"
+                                }
+                            }
+                            if let Some(notice) = apply_notice {
+                                span { class: "supporting-text apply-all-notice", role: "status", "{notice}" }
+                            }
+                        }
+                    }
                 }
                 if visible() {
                     crate::pdf_placement::PdfPlacement {
@@ -305,7 +358,15 @@ pub fn SignatureStep(
                         initial: appearance.clone(),
                         certificate: certificate.clone(),
                         es,
-                        on_change: move |appearance| format.set(Format::Pades(PdfOptions { appearance })),
+                        on_change: move |appearance| {
+                            emit_format(
+                                format,
+                                on_format_change,
+                                Format::Pades(PdfOptions { appearance }),
+                                true,
+                            );
+                        },
+                        on_blueprint: move |next| blueprint.set(next),
                     }
                 }
             } else {
@@ -331,13 +392,27 @@ pub fn SignatureStep(
                 Button {
                     id: "sign-prepare",
                     variant: ButtonVariant::Primary,
-                    disabled: busy || (is_pades && visible() && appearance.is_none()),
+                    disabled: busy || next_disabled || (is_pades && visible() && appearance.is_none()),
                     onclick: on_next,
-                    {tr(es, "Revisar y firmar", "Review and sign")}
+                    "{review_label}"
                     AppIcon { icon: Icon::Next }
                 }
             }
         }
+    }
+}
+
+fn emit_format(
+    mut format: Signal<Format>,
+    on_format_change: Option<EventHandler<(Format, bool)>>,
+    next: Format,
+    visible_on: bool,
+) {
+    let incomplete =
+        matches!(&next, Format::Pades(options) if visible_on && options.appearance.is_none());
+    format.set(next.clone());
+    if let Some(handler) = on_format_change {
+        handler.call((next, incomplete));
     }
 }
 

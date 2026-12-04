@@ -1,0 +1,316 @@
+use crate::signing::DocumentInput;
+use dioxus::prelude::*;
+use firmica_signing::format::{Format, PdfOptions, TemplateFields};
+use std::path::PathBuf;
+use ui::{
+    format_bytes, tr, AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Icon,
+    PdfPlacementBlueprint, SelectedDocument, SignatureStep,
+};
+
+/// One queued local document and its independent signature settings.
+#[derive(Clone, PartialEq)]
+pub(super) struct QueuedDocument {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub document: SelectedDocument,
+    pub format: Format,
+    pub visible_incomplete: bool,
+    pub revision: u64,
+}
+
+impl QueuedDocument {
+    pub(super) fn new(id: u64, path: Option<PathBuf>, document: SelectedDocument) -> Self {
+        let format = document.default_format();
+        Self {
+            id,
+            path,
+            document,
+            format,
+            visible_incomplete: false,
+            revision: 0,
+        }
+    }
+
+    pub(super) fn is_pdf_target(&self) -> bool {
+        self.document.is_pdf() || matches!(self.format, Format::Pades(_))
+    }
+
+    pub(super) fn into_signing_input(self) -> DocumentInput {
+        let (name, bytes) = self.document.into_signing_input();
+        DocumentInput {
+            name,
+            bytes,
+            format: self.format,
+        }
+    }
+}
+
+pub(super) fn format_badge(
+    format: &Format,
+    visible_incomplete: bool,
+    spanish: bool,
+) -> (String, BadgeVariant) {
+    if visible_incomplete {
+        return (
+            tr(spanish, "Sin posición", "Needs position").to_owned(),
+            BadgeVariant::Warning,
+        );
+    }
+    match format {
+        Format::Pades(options) => {
+            if let Some(appearance) = &options.appearance {
+                let count = appearance.placements.len();
+                let label = if count == 1 {
+                    tr(spanish, "Visible (1 marca)", "Visible (1 mark)").to_owned()
+                } else {
+                    format!("{} ({count})", tr(spanish, "Visible", "Visible"))
+                };
+                (label, BadgeVariant::Primary)
+            } else {
+                (
+                    tr(spanish, "PDF · Invisible", "PDF · Invisible").to_owned(),
+                    BadgeVariant::Secondary,
+                )
+            }
+        }
+        other => (other.label().to_owned(), BadgeVariant::Secondary),
+    }
+}
+
+pub(super) fn apply_to_all_pdfs(
+    queue: &mut [QueuedDocument],
+    blueprint: Option<PdfPlacementBlueprint>,
+    spanish: bool,
+) -> String {
+    let mut total = 0_usize;
+    let mut updated = 0_usize;
+    for item in queue.iter_mut() {
+        if !item.is_pdf_target() {
+            continue;
+        }
+        total += 1;
+        match &blueprint {
+            Some(bp) => {
+                if let Some(appearance) = bp.apply_to_pdf(item.document.bytes()) {
+                    item.format = Format::Pades(PdfOptions {
+                        appearance: Some(appearance),
+                    });
+                    item.visible_incomplete = false;
+                    item.revision += 1;
+                    updated += 1;
+                }
+            }
+            None => {
+                item.format = Format::Pades(PdfOptions::default());
+                item.visible_incomplete = false;
+                item.revision += 1;
+                updated += 1;
+            }
+        }
+    }
+    if blueprint.is_none() {
+        if spanish {
+            format!("Firma invisible aplicada a los {updated} PDF.")
+        } else {
+            format!("Invisible signature applied to all {updated} PDFs.")
+        }
+    } else if updated == total {
+        if spanish {
+            format!("Posición aplicada a los {updated} PDF.")
+        } else {
+            format!("Placement applied to all {updated} PDFs.")
+        }
+    } else {
+        let skipped = total.saturating_sub(updated);
+        if spanish {
+            format!("Aplicado a {updated} de {total} PDF ({skipped} sin esas páginas).")
+        } else {
+            format!("Applied to {updated} of {total} PDFs ({skipped} lacked those pages).")
+        }
+    }
+}
+
+#[component]
+pub(super) fn QueueSignatureWorkspace(
+    mut documents: Signal<Vec<QueuedDocument>>,
+    mut active_index: Signal<usize>,
+    certificate: Option<TemplateFields>,
+    es: bool,
+    busy: bool,
+    on_remove: EventHandler<usize>,
+    on_next: EventHandler<MouseEvent>,
+) -> Element {
+    let mut apply_notice = use_signal(|| None::<String>);
+    let list = documents.read();
+    let count = list.len();
+    if count == 0 {
+        return rsx! {};
+    }
+    let current_index = active_index().min(count - 1);
+    let active = list[current_index].clone();
+    let pdf_count = list.iter().filter(|item| item.is_pdf_target()).count();
+    let any_incomplete = list.iter().any(|item| item.visible_incomplete);
+    let rows: Vec<(u64, String, usize, String, BadgeVariant)> = list
+        .iter()
+        .map(|item| {
+            let (badge, variant) = format_badge(&item.format, item.visible_incomplete, es);
+            (
+                item.id,
+                item.document.name().to_owned(),
+                item.document.bytes().len(),
+                badge,
+                variant,
+            )
+        })
+        .collect();
+    drop(list);
+
+    let next_label = if count > 1 {
+        Some(format!(
+            "{} ({count})",
+            tr(es, "Revisar y firmar", "Review and sign")
+        ))
+    } else {
+        None
+    };
+
+    rsx! {
+        if count > 1 {
+            Card { class: "doc-queue".to_owned(),
+                div { class: "doc-queue-header",
+                    h3 {
+                        {tr(es, "Documentos a firmar", "Documents to sign")} " ({count})"
+                    }
+                    div { class: "doc-queue-nav",
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Icon,
+                            disabled: busy || current_index == 0,
+                            aria_label: tr(es, "Documento anterior", "Previous document"),
+                            onclick: move |_| {
+                                apply_notice.set(None);
+                                active_index.set(current_index.saturating_sub(1));
+                            },
+                            AppIcon { icon: Icon::Back }
+                        }
+                        span { class: "doc-queue-counter", "{current_index + 1} / {count}" }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Icon,
+                            disabled: busy || current_index + 1 >= count,
+                            aria_label: tr(es, "Siguiente documento", "Next document"),
+                            onclick: move |_| {
+                                apply_notice.set(None);
+                                active_index.set((current_index + 1).min(count - 1));
+                            },
+                            AppIcon { icon: Icon::Next }
+                        }
+                    }
+                }
+                ul { class: "doc-queue-list", role: "list",
+                    aria_label: tr(es, "Lista de documentos a firmar", "List of documents to sign"),
+                    for (idx, (doc_id, name, size, badge_text, badge_variant)) in rows.into_iter().enumerate() {
+                        li {
+                            key: "queue-row-{doc_id}",
+                            class: "doc-queue-item",
+                            "data-interactive": "true",
+                            "data-active": if idx == current_index { "true" } else { "false" },
+                            button {
+                                r#type: "button",
+                                class: "doc-queue-select",
+                                disabled: busy,
+                                aria_current: (idx == current_index).then_some("true"),
+                                onclick: move |_| {
+                                    apply_notice.set(None);
+                                    active_index.set(idx);
+                                },
+                                span { class: "doc-queue-index", "{idx + 1}" }
+                                span { class: "doc-queue-meta",
+                                    span { class: "doc-queue-name", title: "{name}", "{name}" }
+                                    span { class: "doc-queue-sub", "{format_bytes(size)}" }
+                                }
+                            }
+                            span { class: "doc-queue-trailing",
+                                Badge { variant: badge_variant, "{badge_text}" }
+                                if count > 1 {
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::Icon,
+                                        disabled: busy,
+                                        aria_label: tr(es, "Quitar documento", "Remove document"),
+                                        onclick: move |_| {
+                                            apply_notice.set(None);
+                                            on_remove.call(idx);
+                                        },
+                                        AppIcon { icon: Icon::Close }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for editor_key in [format!("doc-editor-{}-{}", active.id, active.revision)] {
+            ActiveDocumentEditor {
+                key: "{editor_key}",
+                document: active.document.clone(),
+                initial_format: active.format.clone(),
+                certificate: certificate.clone(),
+                es,
+                busy,
+                pdf_count,
+                apply_notice: apply_notice(),
+                next_label: next_label.clone(),
+                next_disabled: any_incomplete,
+                on_format_change: move |(next_format, incomplete)| {
+                    let mut list = documents.write();
+                    if let Some(entry) = list.get_mut(current_index) {
+                        entry.format = next_format;
+                        entry.visible_incomplete = incomplete;
+                    }
+                },
+                on_apply_all_pdfs: move |blueprint| {
+                    let notice = apply_to_all_pdfs(&mut documents.write(), blueprint, es);
+                    apply_notice.set(Some(notice));
+                },
+                on_next,
+            }
+        }
+    }
+}
+
+#[component]
+fn ActiveDocumentEditor(
+    document: SelectedDocument,
+    initial_format: Format,
+    certificate: Option<TemplateFields>,
+    es: bool,
+    busy: bool,
+    pdf_count: usize,
+    apply_notice: Option<String>,
+    next_label: Option<String>,
+    next_disabled: bool,
+    on_format_change: EventHandler<(Format, bool)>,
+    on_apply_all_pdfs: EventHandler<Option<PdfPlacementBlueprint>>,
+    on_next: EventHandler<MouseEvent>,
+) -> Element {
+    let format = use_signal(|| initial_format);
+    rsx! {
+        SignatureStep {
+            document,
+            format,
+            certificate,
+            es,
+            desktop: true,
+            busy,
+            pdf_count,
+            on_format_change,
+            on_apply_all_pdfs,
+            apply_notice,
+            next_label,
+            next_disabled,
+            on_next,
+        }
+    }
+}

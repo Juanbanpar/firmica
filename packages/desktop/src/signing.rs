@@ -9,10 +9,23 @@ use firmica_signing::limits::MAX_CONTENT_BYTES;
 use firmica_signing::{SignatureAlgorithm, SigningKey};
 use secrecy::{ExposeSecretMut, SecretBox};
 use std::{
+    collections::HashSet,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Maximum number of documents permitted in one local batch signing review.
+pub const MAX_BATCH_DOCUMENTS: usize = 20;
+/// Maximum combined input size across all documents in one local batch (64 MiB).
+pub const MAX_BATCH_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// One owned document and its chosen signature format for local signing.
+pub struct DocumentInput {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub format: Format,
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
@@ -25,6 +38,7 @@ pub mod pkcs8;
 pub enum Error {
     ReadInput,
     InputTooLarge,
+    TooManyDocuments,
     MissingWorker,
     Module(crate::module_config::Error),
     Provider(firmica_providers::Error),
@@ -103,48 +117,66 @@ fn worker_beside(application: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// Opaque, single-use signing session and frozen review. No Clone/Debug implementation.
+/// Opaque, single-use signing session and frozen review(s). No Clone/Debug implementation.
 pub struct Prepared {
     session: Option<SigningSession>,
-    review: Option<SigningReview>,
+    reviews: Vec<SigningReview>,
     native_source: Option<native::NativeSource>,
 }
 
 impl Prepared {
-    fn prepare(
-        name: String,
-        document: Vec<u8>,
+    fn prepare_batch(
+        documents: Vec<DocumentInput>,
         session: SigningSession,
         algorithm: SignatureAlgorithm,
-        format: impl Into<Format>,
     ) -> Result<Self, Error> {
-        match SigningReview::prepare(
-            name,
-            document,
-            session.identity(),
-            session.capabilities(),
-            algorithm,
-            format,
-        ) {
-            Ok(review) => Ok(Self {
-                session: Some(session),
-                review: Some(review),
-                native_source: None,
-            }),
-            Err(error) => {
-                session.close().map_err(Error::Provider)?;
-                Err(Error::Approval(error))
+        if documents.is_empty() {
+            session.close().map_err(Error::Provider)?;
+            return Err(Error::ReadInput);
+        }
+        let total_bytes: usize = documents
+            .iter()
+            .try_fold(0_usize, |acc, doc| acc.checked_add(doc.bytes.len()))
+            .unwrap_or(usize::MAX);
+        if documents.len() > MAX_BATCH_DOCUMENTS || total_bytes > MAX_BATCH_TOTAL_BYTES {
+            session.close().map_err(Error::Provider)?;
+            return Err(Error::TooManyDocuments);
+        }
+        let mut reviews = Vec::with_capacity(documents.len());
+        for document in documents {
+            match SigningReview::prepare(
+                document.name,
+                document.bytes,
+                session.identity(),
+                session.capabilities(),
+                algorithm,
+                document.format,
+            ) {
+                Ok(review) => reviews.push(review),
+                Err(error) => {
+                    session.close().map_err(Error::Provider)?;
+                    return Err(Error::Approval(error));
+                }
             }
         }
+        Ok(Self {
+            session: Some(session),
+            reviews,
+            native_source: None,
+        })
     }
 
     pub fn review(&self) -> &SigningReview {
-        self.review.as_ref().expect("live review")
+        self.reviews.first().expect("live review")
+    }
+
+    pub fn reviews(&self) -> &[SigningReview] {
+        &self.reviews
     }
 
     /// Explicit cancellation confirms cleanup without calling the private key.
     pub fn cancel(mut self) -> Result<(), Error> {
-        self.review.take();
+        self.reviews.clear();
         self.session
             .take()
             .expect("live session")
@@ -152,9 +184,13 @@ impl Prepared {
             .map_err(Error::Provider)
     }
 
-    /// Called only after explicit UI approval and destination selection. Cleanup
-    /// failure takes precedence over signing failure; no output is published then.
+    /// Called only after explicit UI approval and destination selection for a single document.
+    /// Cleanup failure takes precedence over signing failure; no output is published then.
     pub fn sign_and_save(self, path: &Path, cancelled: &AtomicBool) -> Result<(), Error> {
+        if self.reviews.len() != 1 {
+            self.cancel()?;
+            return Err(Error::Save);
+        }
         let destination = match path.try_exists() {
             Ok(true) => Err(Error::DestinationExists),
             Err(_) => Err(Error::Save),
@@ -164,8 +200,41 @@ impl Prepared {
             self.cancel()?;
             return Err(error);
         }
-        let (_, signature) = self.sign_bytes(&|| cancelled.load(Ordering::Acquire))?;
+        let (_, mut signatures) = self.sign_all_bytes(&|| cancelled.load(Ordering::Acquire))?;
+        let signature = signatures.pop().ok_or(Error::Save)?;
         save_new(path, &signature, cancelled)
+    }
+
+    /// Sign every reviewed document in the batch, confirm worker/provider cleanup,
+    /// and then publish all signed files into `directory` without overwriting any existing file.
+    pub fn sign_batch_and_save(
+        self,
+        directory: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<PathBuf>, Error> {
+        let destinations = match batch_output_paths(directory, &self.reviews) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.cancel()?;
+                return Err(error);
+            }
+        };
+        for path in &destinations {
+            match path.try_exists() {
+                Ok(true) => {
+                    self.cancel()?;
+                    return Err(Error::DestinationExists);
+                }
+                Err(_) => {
+                    self.cancel()?;
+                    return Err(Error::Save);
+                }
+                Ok(false) => {}
+            }
+        }
+        let (_, signatures) = self.sign_all_bytes(&|| cancelled.load(Ordering::Acquire))?;
+        save_all_new(directory, &destinations, &signatures, cancelled)?;
+        Ok(destinations)
     }
 
     /// Releases a bounded protocol response only after signing and confirmed
@@ -174,11 +243,19 @@ impl Prepared {
         self,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SignResponse, Error> {
-        let (certificate, signature) = self.sign_bytes(cancelled)?;
+        if self.reviews.len() != 1 {
+            self.cancel()?;
+            return Err(Error::Response);
+        }
+        let (certificate, mut signatures) = self.sign_all_bytes(cancelled)?;
+        let signature = signatures.pop().ok_or(Error::Response)?;
         SignResponse::new(&certificate, &signature).map_err(|_| Error::Response)
     }
 
-    fn sign_bytes(mut self, cancelled: &dyn Fn() -> bool) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    fn sign_all_bytes(
+        mut self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
         let native_deadline = self
             .native_source
             .filter(|source| *source != native::NativeSource::Pkcs11)
@@ -187,15 +264,36 @@ impl Prepared {
         let inactive = || cancelled() || expired();
         let mut session = self.session.take().expect("live session");
         let certificate = session.identity().certificate_der.clone();
+        let reviews = std::mem::take(&mut self.reviews);
         let result = if cancelled() {
             Err(Error::Cancelled)
         } else {
-            self.review
-                .take()
-                .expect("live review")
-                .approve()
-                .sign(&mut session.cancellable_with(inactive))
-                .map_err(Error::Approval)
+            let mut outputs = Vec::with_capacity(reviews.len());
+            let mut signing_error = None;
+            for review in reviews {
+                if inactive() {
+                    signing_error = Some(if cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::AuthorizationTimedOut
+                    });
+                    break;
+                }
+                match review
+                    .approve()
+                    .sign(&mut session.cancellable_with(inactive))
+                {
+                    Ok(signed) => outputs.push(signed),
+                    Err(error) => {
+                        signing_error = Some(Error::Approval(error));
+                        break;
+                    }
+                }
+            }
+            match signing_error {
+                Some(error) => Err(error),
+                None => Ok(outputs),
+            }
         };
         session.close_if_active(&inactive)?;
         if cancelled() {
@@ -299,6 +397,67 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<SecretBox<Vec<u8>>, Err
     }
     bytes.expose_secret_mut().truncate(length);
     Ok(bytes)
+}
+
+fn batch_output_paths(directory: &Path, reviews: &[SigningReview]) -> Result<Vec<PathBuf>, Error> {
+    if !std::fs::metadata(directory)
+        .map_err(|_| Error::Save)?
+        .is_dir()
+    {
+        return Err(Error::Save);
+    }
+    let mut used = HashSet::with_capacity(reviews.len());
+    let mut paths = Vec::with_capacity(reviews.len());
+    for review in reviews {
+        let extension = review.format().extension();
+        let base = ui::signed_filename(review.document_name(), extension);
+        let suffix = format!(".{extension}");
+        let stem = base.strip_suffix(&suffix).unwrap_or(&base);
+        let mut candidate = base.clone();
+        let mut counter = 2_usize;
+        while !used.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{stem}-{counter}{suffix}");
+            counter += 1;
+        }
+        paths.push(directory.join(candidate));
+    }
+    Ok(paths)
+}
+
+fn save_all_new(
+    directory: &Path,
+    destinations: &[PathBuf],
+    signatures: &[Vec<u8>],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    if destinations.len() != signatures.len() {
+        return Err(Error::Save);
+    }
+    let mut staged = Vec::with_capacity(destinations.len());
+    for (path, signature) in destinations.iter().zip(signatures) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|_| Error::Save)?;
+        #[cfg(target_os = "macos")]
+        crate::private_fs::ensure_no_acl(temporary.as_file()).map_err(|_| Error::Save)?;
+        temporary.write_all(signature).map_err(|_| Error::Save)?;
+        temporary.as_file().sync_all().map_err(|_| Error::Save)?;
+        staged.push((temporary, path));
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    for (temporary, path) in staged {
+        temporary.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::DestinationExists
+            } else {
+                Error::Save
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn save_new(path: &Path, signature: &[u8], cancelled: &AtomicBool) -> Result<(), Error> {
@@ -437,5 +596,42 @@ mod tests {
                 Err(Error::MissingWorker)
             ));
         }
+    }
+
+    #[test]
+    fn batch_publication_is_private_disambiguates_names_and_honors_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = AtomicBool::new(false);
+        let first = temp.path().join("doc-signed.pdf");
+        let second = temp.path().join("doc-signed-2.pdf");
+        save_all_new(
+            temp.path(),
+            &[first.clone(), second.clone()],
+            &[b"first".to_vec(), b"second".to_vec()],
+            &active,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(first.metadata().unwrap().mode() & 0o777, 0o600);
+            assert_eq!(second.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+
+        // Cancelled batch leaves no new files or leftover temporaries.
+        let c1 = temp.path().join("cancelled-1.csig");
+        let c2 = temp.path().join("cancelled-2.csig");
+        assert!(matches!(
+            save_all_new(
+                temp.path(),
+                &[c1.clone(), c2.clone()],
+                &[b"a".to_vec(), b"b".to_vec()],
+                &AtomicBool::new(true),
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(!c1.exists() && !c2.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 }

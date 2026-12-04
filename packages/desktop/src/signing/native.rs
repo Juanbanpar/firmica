@@ -1,4 +1,4 @@
-use super::{Error, Prepared};
+use super::{DocumentInput, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{CertificateCandidate, Credentials, Registry, Selection};
 use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
@@ -113,10 +113,35 @@ impl Prepared {
         candidate: &CertificateCandidate,
         credentials: Credentials,
         (algorithm, format): (Option<SignatureAlgorithm>, Format),
+        registry: Registry,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        let (name, bytes) = document;
+        Self::open_native_batch(
+            vec![DocumentInput {
+                name,
+                bytes,
+                format,
+            }],
+            source,
+            candidate,
+            credentials,
+            algorithm,
+            registry,
+            cancelled,
+        )
+    }
+
+    /// Open an explicitly selected identity from the resolved desktop provider for a local batch.
+    pub fn open_native_batch(
+        documents: Vec<DocumentInput>,
+        source: NativeSource,
+        candidate: &CertificateCandidate,
+        credentials: Credentials,
+        algorithm: Option<SignatureAlgorithm>,
         mut registry: Registry,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
-        let (name, document) = document;
         if !registry
             .provider_ids()
             .any(|id| id == candidate.reference().provider())
@@ -126,7 +151,7 @@ impl Prepared {
         let session =
             registry.open_if_active(Selection::Candidate(candidate), credentials, cancelled)?;
         let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
-        let mut prepared = Self::prepare(name, document, session, algorithm, format)?;
+        let mut prepared = Self::prepare_batch(documents, session, algorithm)?;
         prepared.native_source = Some(source);
         Ok(prepared)
     }

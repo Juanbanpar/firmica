@@ -2,11 +2,10 @@ use super::home::{BrowserCompletion, BrowserOperation};
 use crate::signing::{
     keystore::{requested_format, FileType, KeyStoreSelection},
     native::{browser_allows_file, NativeSource},
-    read_document, Error, Prepared,
+    read_document, Error, Prepared, MAX_BATCH_DOCUMENTS, MAX_BATCH_TOTAL_BYTES,
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_providers::{Error as ProviderError, WorkerError};
-use firmica_signing::format::{ContentMode, Format};
 use secrecy::SecretString;
 use std::{
     path::PathBuf,
@@ -21,19 +20,22 @@ pub(super) mod form;
 mod messages;
 mod native;
 mod operations;
+mod queue;
 mod result;
 pub(super) mod review;
 mod selection;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
-use form::{FileSelection, Inputs, SigningForm};
+use form::{DocumentPickerButton, Inputs, SigningForm};
 use messages::Status;
 use operations::Operations;
+use queue::{QueueSignatureWorkspace, QueuedDocument};
 use review::{Details, Review};
 use selection::{holder_display, template_fields_from_assessment, CertificateSource};
 use ui::{
-    algorithm_name, tr, Alert, AlertVariant, Button, ButtonVariant, Card, ContinueSigning,
-    PageHeading, SelectedDocument, SignatureStep, SigningLayout, SigningStep,
+    algorithm_name, format_bytes, tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button,
+    ButtonSize, ButtonVariant, Card, ContinueSigning, Icon, PageHeading, SelectedDocument,
+    SigningLayout, SigningStep,
 };
 
 #[component]
@@ -44,8 +46,9 @@ pub fn LocalSigning(
     #[props(default)] java_file: bool,
     #[props(default)] pkcs8_file: bool,
 ) -> Element {
-    let mut selected_path = use_signal(|| None::<PathBuf>);
-    let mut document = use_signal(|| None::<SelectedDocument>);
+    let mut documents = use_signal(Vec::<QueuedDocument>::new);
+    let mut active_doc_index = use_signal(|| 0_usize);
+    let mut next_doc_id = use_signal(|| 1_u64);
     let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
     let initial_source = if pkcs8_file {
@@ -65,7 +68,6 @@ pub fn LocalSigning(
     let mut context_pin = use_signal(|| None::<SecretString>);
     let mut password_generation = use_signal(|| 0_u64);
     let native_certificates = use_signal(|| native::Picker::for_source(initial_source.native()));
-    let mut format = use_signal(|| Format::Cades(ContentMode::Attached));
     let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut prepared = use_signal(|| None::<Prepared>);
     let mut busy = use_signal(|| false);
@@ -158,26 +160,25 @@ pub fn LocalSigning(
         let source = pending
             .native_source()
             .map_or(file, |store| native::source_label(store, spanish));
-        Details::from_review(pending.review(), source)
+        Details::from_reviews(pending.reviews(), source)
     });
     let text = status.read().text(external, spanish);
     let failed = matches!(&*status.read(), Status::Failed(_));
-    let saved_output = match &*status.read() {
-        Status::Saved(path) => Some(path.clone()),
+    let saved_outputs = match &*status.read() {
+        Status::Saved(paths) => Some(paths.clone()),
         _ => None,
     };
-    let saved = saved_output.is_some();
+    let saved = saved_outputs.is_some();
     let can_stop = matches!(
         &*status.read(),
         Status::Discovering | Status::Opening | Status::Signing
     );
     let inputs = Inputs {
-        document,
+        documents,
         certificate,
         password,
         context_pin,
         password_generation,
-        format,
         native_certificates,
         keystore,
         key_file,
@@ -238,10 +239,26 @@ pub fn LocalSigning(
     };
     let select_source = EventHandler::new(on_select_source);
     let open_cancellation = cancelled;
-    let snapshot = document.read().clone();
-    let document_summary = snapshot
-        .as_ref()
-        .map(|value| (value.name().to_owned(), value.bytes().len()));
+    let queued_docs = documents.read().clone();
+    let total_queue_bytes: usize = queued_docs
+        .iter()
+        .map(|item| item.document.bytes().len())
+        .sum();
+    let document_summary = match queued_docs.as_slice() {
+        [] => None,
+        [single] => Some((
+            single.document.name().to_owned(),
+            single.document.bytes().len(),
+        )),
+        many => Some((
+            if spanish {
+                format!("{} documentos", many.len())
+            } else {
+                format!("{} documents", many.len())
+            },
+            total_queue_bytes,
+        )),
+    };
     let current_step = if details.is_some() || saved || matches!(&*status.read(), Status::Signing) {
         SigningStep::Review
     } else {
@@ -315,9 +332,9 @@ pub fn LocalSigning(
         }
     });
 
-    let reset_document = move |_| {
-        document.set(None);
-        selected_path.set(None);
+    let reset_documents = move |_| {
+        documents.write().clear();
+        active_doc_index.set(0);
         keystore.set(None);
         password.set(SecretString::default());
         context_pin.set(None);
@@ -329,44 +346,118 @@ pub fn LocalSigning(
         }
     };
 
+    let remove_document = EventHandler::new(move |index: usize| {
+        if busy() {
+            return;
+        }
+        let mut list = documents.write();
+        if index < list.len() {
+            list.remove(index);
+        }
+        let len = list.len();
+        drop(list);
+        if len == 0 {
+            active_doc_index.set(0);
+            step.set(SigningStep::Document);
+            if let Some(mut active) = local_active {
+                active.set(false);
+            }
+        } else if active_doc_index() >= len {
+            active_doc_index.set(len - 1);
+        }
+    });
+
     let enter_certificates = EventHandler::new(move |()| {
+        if documents.peek().is_empty() {
+            return;
+        }
         step.set(SigningStep::Certificate);
         if native_certificates.peek().source().is_some() && !native_certificates.peek().loaded() {
             select_source.call(source);
         }
     });
 
-    let choose_document = EventHandler::new(move |path: PathBuf| {
-        if busy() {
+    let add_documents = EventHandler::new(move |paths: Vec<PathBuf>| {
+        if busy() || paths.is_empty() {
             return;
         }
+        let existing_paths: Vec<Option<PathBuf>> = documents
+            .peek()
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        let existing_count = existing_paths.len();
+        let existing_bytes: usize = documents
+            .peek()
+            .iter()
+            .map(|item| item.document.bytes().len())
+            .sum();
         if let Some(mut active) = local_active {
             active.set(true);
         }
-        document.set(None);
         busy.set(true);
         status.set(Status::ReadingDocument);
         spawn(async move {
-            match tokio::task::spawn_blocking(move || read_document(&path))
-                .await
-                .unwrap_or(Err(Error::Task))
-            {
-                Ok((name, bytes)) => {
-                    let snapshot = SelectedDocument::new(name, bytes);
-                    format.set(snapshot.default_format());
-                    document.set(Some(snapshot));
-                    status.set(Status::Idle);
-                    busy.set(false);
-                    enter_certificates.call(());
-                    return;
-                }
-                Err(error) => {
-                    selected_path.set(None);
-                    status.set(Status::Failed(error));
-                    if let Some(mut active) = local_active {
-                        active.set(false);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut added = Vec::new();
+                let mut seen: Vec<PathBuf> = existing_paths.into_iter().flatten().collect();
+                let mut total_count = existing_count;
+                let mut total_bytes = existing_bytes;
+                let mut first_error = None;
+                for path in paths {
+                    if seen.iter().any(|existing| existing == &path) {
+                        continue;
+                    }
+                    if total_count >= MAX_BATCH_DOCUMENTS {
+                        first_error.get_or_insert(Error::TooManyDocuments);
+                        break;
+                    }
+                    match read_document(&path) {
+                        Ok((name, bytes)) => {
+                            let Some(next_bytes) = total_bytes.checked_add(bytes.len()) else {
+                                first_error.get_or_insert(Error::TooManyDocuments);
+                                continue;
+                            };
+                            if next_bytes > MAX_BATCH_TOTAL_BYTES {
+                                first_error.get_or_insert(Error::TooManyDocuments);
+                                continue;
+                            }
+                            total_count += 1;
+                            total_bytes = next_bytes;
+                            seen.push(path.clone());
+                            added.push((path, name, bytes));
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
+                (added, first_error)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), Some(Error::Task)));
+
+            let (added, first_error) = outcome;
+            if !added.is_empty() {
+                let mut list = documents.write();
+                for (path, name, bytes) in added {
+                    let id = *next_doc_id.peek();
+                    *next_doc_id.write() += 1;
+                    list.push(QueuedDocument::new(
+                        id,
+                        Some(path),
+                        SelectedDocument::new(name, bytes),
+                    ));
+                }
+            }
+            if documents.peek().is_empty() {
+                if let Some(mut active) = local_active {
+                    active.set(false);
+                }
+            }
+            match first_error {
+                Some(error) => status.set(Status::Failed(error)),
+                None => status.set(Status::Idle),
             }
             busy.set(false);
         });
@@ -386,7 +477,7 @@ pub fn LocalSigning(
     } else if external {
         tr(spanish, "Solicitud de firma", "Signing request")
     } else {
-        tr(spanish, "Firmar documento", "Sign a document")
+        tr(spanish, "Firmar documentos", "Sign documents")
     }
     .to_owned();
 
@@ -459,25 +550,88 @@ pub fn LocalSigning(
                                     if busy() {
                                         return;
                                     }
-                                    if let Some(file) = event.files().into_iter().next() {
-                                        let path = file.path();
-                                        selected_path.set(Some(path.clone()));
-                                        choose_document.call(path);
+                                    let paths: Vec<PathBuf> = event
+                                        .files()
+                                        .into_iter()
+                                        .map(|file| file.path())
+                                        .collect();
+                                    if !paths.is_empty() {
+                                        add_documents.call(paths);
                                     }
                                 },
                                 span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
-                                h2 { {tr(spanish, "Elige o arrastra el archivo", "Choose or drop a file")} }
-                                p { class: "supporting-text", {tr(spanish, "PDF, XML u otros documentos de hasta 16 MiB.", "PDF, XML or other documents up to 16 MiB.")} }
+                                h2 {
+                                    {tr(spanish, "Elige o arrastra uno o varios archivos", "Choose or drop one or more files")}
+                                }
+                                p { class: "supporting-text",
+                                    {tr(
+                                        spanish,
+                                        "PDF, XML u otros documentos (hasta 16 MiB por archivo, máximo 20).",
+                                        "PDF, XML or other documents (up to 16 MiB each, up to 20 files).",
+                                    )}
+                                }
                                 label { class: "field-label",
-                                    FileSelection { id: "sign-document", selected: selected_path, busy,
-                                        certificate: false, spanish, on_select: choose_document,
+                                    DocumentPickerButton {
+                                        id: "sign-document",
+                                        busy,
+                                        has_documents: !queued_docs.is_empty(),
+                                        spanish,
+                                        on_select: add_documents,
                                     }
                                 }
-                                if snapshot.is_some() {
+                            }
+                            if !queued_docs.is_empty() {
+                                Card { class: "doc-queue".to_owned(),
+                                    div { class: "doc-queue-header",
+                                        h3 {
+                                            if queued_docs.len() == 1 {
+                                                {tr(spanish, "1 documento seleccionado", "1 document selected")}
+                                            } else if spanish {
+                                                "{queued_docs.len()} documentos seleccionados"
+                                            } else {
+                                                "{queued_docs.len()} documents selected"
+                                            }
+                                        }
+                                        span { class: "supporting-text", "{format_bytes(total_queue_bytes)}" }
+                                    }
+                                    ul { class: "doc-queue-list", role: "list",
+                                        aria_label: tr(spanish, "Documentos seleccionados", "Selected documents"),
+                                        for (idx, item) in queued_docs.iter().enumerate() {
+                                            {
+                                                let name = item.document.name().to_owned();
+                                                let size = item.document.bytes().len();
+                                                let format_label = item.format.label();
+                                                rsx! {
+                                                    li { key: "selected-{item.id}", class: "doc-queue-item",
+                                                        span { class: "doc-queue-index", "{idx + 1}" }
+                                                        span { class: "doc-queue-meta",
+                                                            span { class: "doc-queue-name", title: "{name}", "{name}" }
+                                                            span { class: "doc-queue-sub", "{format_bytes(size)}" }
+                                                        }
+                                                        span { class: "doc-queue-trailing",
+                                                            Badge { variant: BadgeVariant::Secondary, "{format_label}" }
+                                                            Button {
+                                                                variant: ButtonVariant::Ghost,
+                                                                size: ButtonSize::Icon,
+                                                                disabled: busy(),
+                                                                aria_label: tr(spanish, "Quitar documento", "Remove document"),
+                                                                onclick: move |_| remove_document.call(idx),
+                                                                AppIcon { icon: Icon::Close }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     div { class: "actions",
                                         ContinueSigning { es: spanish, disabled: busy(), onclick: move |_| enter_certificates.call(()) }
-                                        Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: reset_document,
-                                            {tr(spanish, "Quitar", "Remove")}
+                                        Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: reset_documents,
+                                            if queued_docs.len() == 1 {
+                                                {tr(spanish, "Quitar", "Remove")}
+                                            } else {
+                                                {tr(spanish, "Vaciar lista", "Clear list")}
+                                            }
                                         }
                                     }
                                 }
@@ -492,16 +646,14 @@ pub fn LocalSigning(
                             }
                         },
                         SigningStep::Signature => rsx! {
-                            if let Some(document) = snapshot {
-                                SignatureStep {
-                                    document,
-                                    format,
-                                    certificate: selected_certificate_fields,
-                                    es: spanish,
-                                    desktop: true,
-                                    busy: busy(),
-                                    on_next: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
-                                }
+                            QueueSignatureWorkspace {
+                                documents,
+                                active_index: active_doc_index,
+                                certificate: selected_certificate_fields,
+                                es: spanish,
+                                busy: busy(),
+                                on_remove: remove_document,
+                                on_next: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
                             }
                         },
                         SigningStep::Review => rsx! {
@@ -510,8 +662,8 @@ pub fn LocalSigning(
                                     on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
                                     on_cancel: on_cancel_review,
                                 }
-                            } else if let Some(output) = saved_output {
-                                result::SavedResult { es: spanish, path: output, on_reset: reset_document }
+                            } else if let Some(outputs) = saved_outputs {
+                                result::SavedResult { es: spanish, paths: outputs, on_reset: reset_documents }
                             }
                         },
                     }
