@@ -1,8 +1,8 @@
 //! Multiple saved hand-drawn signatures and interactive drawing pad.
 
 use crate::{
-    tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize,
-    ButtonVariant, Card, Icon, Input,
+    storage, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button,
+    ButtonSize, ButtonVariant, Card, Icon, Input,
 };
 use dioxus::prelude::*;
 use firmica_pades::MAX_DRAWING_POINTS;
@@ -67,32 +67,11 @@ async fn load_drawings(es: bool) -> Vec<SavedDrawing> {
 }
 
 async fn load_default_id() -> Option<String> {
-    document::eval(&format!(
-        "try {{ return localStorage.getItem('{DEFAULT_STORAGE_KEY}'); }} catch {{ return null; }}"
-    ))
-    .join::<Option<String>>()
-    .await
-    .ok()
-    .flatten()
-    .filter(|id| !id.is_empty())
+    storage::get_string(DEFAULT_STORAGE_KEY).await
 }
 
 async fn save_default_id(id: Option<&str>) -> bool {
-    let eval = match id {
-        Some(value) => {
-            let e = document::eval(&format!(
-                "try {{ localStorage.setItem('{DEFAULT_STORAGE_KEY}', await dioxus.recv()); return true; }} catch {{ return false; }}"
-            ));
-            if e.send(value).is_err() {
-                return false;
-            }
-            e
-        }
-        None => document::eval(&format!(
-            "try {{ localStorage.removeItem('{DEFAULT_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
-        )),
-    };
-    eval.join::<bool>().await.unwrap_or(false)
+    storage::set_or_remove_string(DEFAULT_STORAGE_KEY, id).await
 }
 
 /// Load the strokes of the user's default saved hand-drawn signature, when configured.
@@ -106,10 +85,11 @@ pub(crate) async fn load_default_drawing(es: bool) -> Option<Strokes> {
 }
 
 async fn save_drawings(items: &[SavedDrawing]) -> bool {
-    let eval = document::eval(&format!(
-        "try {{ localStorage.setItem('{STORAGE_KEY}', JSON.stringify(await dioxus.recv())); localStorage.removeItem('{LEGACY_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
-    ));
-    eval.send(items).is_ok() && eval.join::<bool>().await.unwrap_or(false)
+    let saved = storage::set_json(STORAGE_KEY, items).await;
+    if saved {
+        let _ = storage::set_or_remove_string(LEGACY_STORAGE_KEY, None).await;
+    }
+    saved
 }
 
 #[component]
@@ -242,10 +222,7 @@ pub(crate) fn DrawingPad(es: bool, mut drawing: Signal<Strokes>) -> Element {
                             } else {
                                 label
                             };
-                            let id = format!("sig-{}", std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0));
+                            let id = storage::timestamp_id("sig");
                             next.push(SavedDrawing { id, name, strokes });
                             if save_drawings(&next).await {
                                 saved.set(next);
@@ -424,10 +401,7 @@ pub fn SavedDrawingSettings() -> Element {
                                     } else {
                                         label
                                     };
-                                    let id = format!("sig-{}", std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis())
-                                        .unwrap_or(0));
+                                    let id = storage::timestamp_id("sig");
                                     next.push(SavedDrawing { id, name: entry_name, strokes });
                                     if save_drawings(&next).await {
                                         items.set(next);

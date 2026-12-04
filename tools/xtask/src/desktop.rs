@@ -1,7 +1,7 @@
-use crate::run as checked;
+use crate::{cargo, output, run as checked};
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use std::{env, fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -30,10 +30,9 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
     let suffix = if windows_host { ".exe" } else { "" };
     let release = options.release || (bundle && !options.debug);
     let profile = if release { "release" } else { "debug" };
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = crate::preview::target_directory(root)?;
     crate::preview::build(root, &target)?;
-    let mut build = Command::new(&cargo);
+    let mut build = cargo();
     build
         .current_dir(root)
         .args(["build", "--locked", "-p", "firmica-key-worker"]);
@@ -43,11 +42,7 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     macos::configure(&mut build)?;
     checked(&mut build)?;
-    let version = Command::new("rustc").arg("-vV").output()?;
-    if !version.status.success() {
-        bail!("rustc -vV failed");
-    }
-    let version = String::from_utf8(version.stdout)?;
+    let version = output(Command::new("rustc").arg("-vV"))?;
     let triple = version
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
@@ -119,17 +114,6 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
         }
         Ok(())
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn output(command: &mut Command) -> Result<String> {
-    let output = command
-        .output()
-        .with_context(|| format!("cannot run {command:?}"))?;
-    if !output.status.success() {
-        bail!("{command:?}: {}", String::from_utf8_lossy(&output.stderr));
-    }
-    Ok(String::from_utf8(output.stdout)?)
 }
 
 #[cfg(any(target_os = "macos", windows, test))]

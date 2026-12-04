@@ -224,19 +224,10 @@ fn verification_pick(limit: usize) -> ui::DocumentPicker {
     Box::pin(async move {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            use secrecy::ExposeSecretMut;
             let Some(file) = views::file_dialog().pick_file().await else {
                 return Ok(None);
             };
-            let path = file.path().to_owned();
-            let name = path.file_name().ok_or(())?.to_string_lossy().into_owned();
-            let bytes = tokio::task::spawn_blocking(move || {
-                let mut bytes = signing::read_bounded(&path, limit).map_err(|_| ())?;
-                Ok(std::mem::take(bytes.expose_secret_mut()))
-            })
-            .await
-            .map_err(|_| ())??;
-            Ok(Some(ui::SelectedDocument::new(name, bytes)))
+            verification_read_path((file.path().to_owned(), limit)).await
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {

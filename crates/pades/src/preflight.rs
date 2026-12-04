@@ -45,7 +45,7 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     if dictionary_value(&doc, catalog, b"AcroForm")?.has(b"XFA") {
         return Err(PadesError::UnsupportedPdf);
     }
-    inspect_objects(&doc, None)?;
+    inspect_objects(&doc)?;
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Err(PadesError::InvalidPdf);
@@ -84,35 +84,16 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     Ok(doc)
 }
 
-pub(super) fn resolve_box(
-    doc: &Document,
+fn resolve_inherited<'a>(
+    doc: &'a Document,
     page: ObjectId,
     key: &[u8],
-) -> Result<Option<[f32; 4]>, PadesError> {
+) -> Result<Option<&'a Object>, PadesError> {
     let mut current = page;
     for _ in 0..100 {
         let dict = doc.get_dictionary(current)?;
         if let Ok(value) = dict.get(key) {
-            let (_, value) = doc.dereference(value)?;
-            let values = value.as_array()?;
-            if values.len() != 4 {
-                return Err(PadesError::InvalidPdf);
-            }
-            let coords = [
-                values[0].as_float()?,
-                values[1].as_float()?,
-                values[2].as_float()?,
-                values[3].as_float()?,
-            ];
-            if !coords.iter().all(|v| v.is_finite()) {
-                return Err(PadesError::InvalidPdf);
-            }
-            return Ok(Some([
-                coords[0].min(coords[2]),
-                coords[1].min(coords[3]),
-                coords[0].max(coords[2]),
-                coords[1].max(coords[3]),
-            ]));
+            return Ok(Some(doc.dereference(value)?.1));
         }
         let Ok(parent) = dict.get(b"Parent") else {
             return Ok(None);
@@ -122,20 +103,40 @@ pub(super) fn resolve_box(
     Err(PadesError::InvalidPdf)
 }
 
-pub(super) fn resolve_rotate(doc: &Document, page: ObjectId) -> Result<i64, PadesError> {
-    let mut current = page;
-    for _ in 0..100 {
-        let dict = doc.get_dictionary(current)?;
-        if let Ok(value) = dict.get(b"Rotate") {
-            let (_, value) = doc.dereference(value)?;
-            return Ok(value.as_i64()?.rem_euclid(360));
-        }
-        let Ok(parent) = dict.get(b"Parent") else {
-            return Ok(0);
-        };
-        current = parent.as_reference()?;
+pub(super) fn resolve_box(
+    doc: &Document,
+    page: ObjectId,
+    key: &[u8],
+) -> Result<Option<[f32; 4]>, PadesError> {
+    let Some(value) = resolve_inherited(doc, page, key)? else {
+        return Ok(None);
+    };
+    let values = value.as_array()?;
+    if values.len() != 4 {
+        return Err(PadesError::InvalidPdf);
     }
-    Err(PadesError::InvalidPdf)
+    let coords = [
+        values[0].as_float()?,
+        values[1].as_float()?,
+        values[2].as_float()?,
+        values[3].as_float()?,
+    ];
+    if !coords.iter().all(|v| v.is_finite()) {
+        return Err(PadesError::InvalidPdf);
+    }
+    Ok(Some([
+        coords[0].min(coords[2]),
+        coords[1].min(coords[3]),
+        coords[0].max(coords[2]),
+        coords[1].max(coords[3]),
+    ]))
+}
+
+pub(super) fn resolve_rotate(doc: &Document, page: ObjectId) -> Result<i64, PadesError> {
+    match resolve_inherited(doc, page, b"Rotate")? {
+        Some(value) => Ok(value.as_i64()?.rem_euclid(360)),
+        None => Ok(0),
+    }
 }
 
 pub(super) fn dictionary_value(
@@ -149,7 +150,40 @@ pub(super) fn dictionary_value(
     Ok(doc.dereference(dict.get(key)?)?.1.as_dict()?.clone())
 }
 
-pub(super) fn inspect_objects(doc: &Document, new_field: Option<&str>) -> Result<(), PadesError> {
+pub(super) fn has_field_name(doc: &Document, target: &str) -> Result<bool, PadesError> {
+    let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
+    let mut count = 0;
+    while let Some((object, depth)) = stack.pop() {
+        count += 1;
+        if count > 1_000_000 || depth > 128 {
+            return Err(PadesError::InputTooLarge);
+        }
+        let dictionary = match object {
+            Object::Dictionary(dictionary) => Some(dictionary),
+            Object::Stream(stream) => Some(&stream.dict),
+            Object::Array(values) => {
+                stack.extend(values.iter().map(|v| (v, depth + 1)));
+                None
+            }
+            _ => None,
+        };
+        if let Some(dictionary) = dictionary {
+            if let Ok(value) = dictionary.get(b"T") {
+                if lopdf::decode_text_string(doc.dereference(value)?.1)
+                    .ok()
+                    .as_deref()
+                    == Some(target)
+                {
+                    return Ok(true);
+                }
+            }
+            stack.extend(dictionary.iter().map(|(_, value)| (value, depth + 1)));
+        }
+    }
+    Ok(false)
+}
+
+fn inspect_objects(doc: &Document) -> Result<(), PadesError> {
     let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
     let mut count = 0;
     while let Some((object, depth)) = stack.pop() {
@@ -172,15 +206,6 @@ pub(super) fn inspect_objects(doc: &Document, new_field: Option<&str>) -> Result
                 || dictionary.has(b"TransformMethod")
             {
                 return Err(PadesError::UnsupportedPdf);
-            }
-            if let (Some(name), Ok(value)) = (new_field, dictionary.get(b"T")) {
-                if lopdf::decode_text_string(doc.dereference(value)?.1)
-                    .ok()
-                    .as_deref()
-                    == Some(name)
-                {
-                    return Err(PadesError::UnsupportedPdf);
-                }
             }
             stack.extend(dictionary.iter().map(|(_, value)| (value, depth + 1)));
         }

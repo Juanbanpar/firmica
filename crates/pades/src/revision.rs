@@ -1,7 +1,7 @@
 use crate::{
     appearance,
     byte_range::embed,
-    preflight::{dictionary_value, inspect_objects, parse},
+    preflight::{dictionary_value, has_field_name, parse},
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
 use firmica_signing::{SignatureAlgorithm, SigningKey};
@@ -52,9 +52,6 @@ pub fn sign(
     let root = doc.trailer.get(b"Root")?.as_reference()?;
     let mut catalog = doc.catalog()?.clone();
     let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
-    if acroform.has(b"XFA") {
-        return Err(PadesError::UnsupportedPdf);
-    }
     let mut fields = array_value(&doc, &acroform, b"Fields")?;
     let page_map = doc.get_pages();
     let primary_page = options
@@ -96,8 +93,15 @@ pub fn sign(
         .map_or([0.0; 4], |p| p.rectangle);
     // Object numbers are unique across all revisions; the name avoids earlier field names.
     let field_name = format!("FirmicaSignature{}", sig.0);
-    inspect_objects(update.get_prev_documents(), Some(&field_name))?;
+    if has_field_name(update.get_prev_documents(), &field_name)? {
+        return Err(PadesError::UnsupportedPdf);
+    }
     let new = &mut update.new_document;
+    let font = options
+        .appearance
+        .as_ref()
+        .filter(|a| !a.text.trim().is_empty())
+        .map(|_| appearance::add_font(new));
     let mut widget = dictionary! {
         "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig", "F" => 132,
         "T" => Object::string_literal(field_name), "V" => sig, "P" => primary_page_id,
@@ -111,6 +115,7 @@ pub fn sign(
                 &appearance.text,
                 &appearance.drawing,
                 appearance.style,
+                font,
             );
             widget.set("AP", dictionary! {"N" => stream});
         }
@@ -131,6 +136,7 @@ pub fn sign(
                 &appearance.text,
                 &appearance.drawing,
                 appearance.style,
+                font,
             );
             let stamp_id = new.add_object(dictionary! {
                 "Type" => "Annot",
@@ -158,17 +164,7 @@ pub fn sign(
     {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
     }
-    let extensions = catalog.get(b"Extensions").ok().cloned();
-    let mut extensions = if let Some(value) = extensions {
-        update
-            .get_prev_documents()
-            .dereference(&value)?
-            .1
-            .as_dict()?
-            .clone()
-    } else {
-        Dictionary::new()
-    };
+    let mut extensions = dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
     if dictionary_value(update.get_prev_documents(), &extensions, b"ESIC")?
         .get(b"ExtensionLevel")
         .and_then(Object::as_i64)

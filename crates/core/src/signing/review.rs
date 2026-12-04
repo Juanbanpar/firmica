@@ -144,20 +144,16 @@ impl SigningReview {
     }
 }
 
-fn render_template(
+/// Extract signature-template display fields from an assessed leaf certificate.
+pub fn template_fields_from_assessment(
     certificate: &CertificateAssessment,
-    now: SystemTime,
-    template: &firmica_signing::format::SignatureTemplate,
-) -> Result<String, firmica_pades::PadesError> {
-    use firmica_signing::format::{render_signature_template, TemplateDate, TemplateFields};
-    let at =
-        der::DateTime::from_system_time(now).map_err(|_| firmica_pades::PadesError::InvalidTime)?;
+) -> firmica_signing::format::TemplateFields {
     let serial_hex: String = certificate
         .serial()
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect();
-    let fields = TemplateFields {
+    firmica_signing::format::TemplateFields {
         subject_cn: certificate.subject_name().map(ToOwned::to_owned),
         issuer_cn: certificate.issuer_name().map(ToOwned::to_owned),
         subject_o: certificate.subject_organization().map(ToOwned::to_owned),
@@ -165,7 +161,26 @@ fn render_template(
         surname: certificate.subject_surname().map(ToOwned::to_owned),
         subject_serial: certificate.subject_serial_number().map(ToOwned::to_owned),
         cert_serial: (!serial_hex.is_empty()).then_some(serial_hex),
-    };
+    }
+}
+
+/// Extract signature-template display fields from a DER-encoded X.509 leaf certificate.
+pub fn template_fields_from_der(
+    certificate_der: &[u8],
+) -> Option<firmica_signing::format::TemplateFields> {
+    let assessment = assess_document_signing(certificate_der, SystemTime::now()).ok()?;
+    Some(template_fields_from_assessment(&assessment))
+}
+
+fn render_template(
+    certificate: &CertificateAssessment,
+    now: SystemTime,
+    template: &firmica_signing::format::SignatureTemplate,
+) -> Result<String, firmica_pades::PadesError> {
+    use firmica_signing::format::{render_signature_template, TemplateDate};
+    let at =
+        der::DateTime::from_system_time(now).map_err(|_| firmica_pades::PadesError::InvalidTime)?;
+    let fields = template_fields_from_assessment(certificate);
     let date = TemplateDate {
         year: at.year(),
         month: at.month(),

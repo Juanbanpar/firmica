@@ -16,6 +16,7 @@ mod signature_drawing;
 mod signature_templates;
 #[cfg(feature = "local-signing")]
 mod signing_flow;
+mod storage;
 #[cfg(feature = "local-signing")]
 mod verification;
 
@@ -40,7 +41,8 @@ pub use signature_drawing::SavedDrawingSettings;
 pub use signature_templates::SavedTemplatesSettings;
 #[cfg(feature = "local-signing")]
 pub use signing_flow::{
-    ContinueSigning, SelectedDocument, SignatureStep, SigningLayout, SigningResult, SigningStep,
+    appearance_summary, ContinueSigning, SelectedDocument, SignatureStep, SigningLayout,
+    SigningResult, SigningStep,
 };
 #[cfg(feature = "local-signing")]
 pub use verification::{

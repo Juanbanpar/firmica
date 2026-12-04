@@ -6,7 +6,7 @@ use crate::{
     Provider, ProviderId, ProviderKey, Selection,
 };
 use firmica_key_worker::{KeyStore, WorkerError};
-use firmica_signing::{InputKind, SigningCapability};
+use firmica_signing::SigningCapability;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -101,11 +101,7 @@ impl Provider for KeyStoreProvider {
             .map(|certificate| {
                 let capabilities = certificate
                     .algorithm
-                    .map(|algorithm| {
-                        [InputKind::Message, InputKind::Sha256Digest]
-                            .map(|input| SigningCapability { algorithm, input })
-                            .to_vec()
-                    })
+                    .map(|algorithm| SigningCapability::both_inputs(algorithm).to_vec())
                     .unwrap_or_default();
                 CertificateCandidate::new(
                     IdentityReference::new(self.id.clone(), vec![certificate.index]),

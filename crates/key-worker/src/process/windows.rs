@@ -19,7 +19,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        SetHandleInformation, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
@@ -170,7 +171,7 @@ impl Process {
         let error = owned(unsafe {
             CreateFileW(
                 null_name.as_ptr(),
-                0x40000000,
+                GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &security,
                 OPEN_EXISTING,

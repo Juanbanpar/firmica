@@ -99,6 +99,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     }
     let mut copy = IncrementalDocument::create_from(pdf.to_vec(), parsed);
     let doc = &mut copy.new_document;
+    let font = (!appearance.text.trim().is_empty()).then(|| add_font(doc));
     for placement in &appearance.placements {
         let page_id = *page_map
             .get(&placement.page)
@@ -109,6 +110,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
             &appearance.text,
             &appearance.drawing,
             appearance.style,
+            font,
         );
         let annotation = doc.add_object(dictionary! {
             "Type" => "Annot",
@@ -134,19 +136,23 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     Ok(Some(output))
 }
 
+pub(super) fn add_font(document: &mut Document) -> ObjectId {
+    document.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    })
+}
+
 pub(super) fn add(
     document: &mut Document,
     rectangle: [f32; 4],
     text: &str,
     drawing: &[Vec<[u16; 2]>],
     style: AppearanceStyle,
+    font: Option<ObjectId>,
 ) -> ObjectId {
     let [x0, y0, x1, y1] = rectangle;
     let (width, height) = (x1 - x0, y1 - y0);
-    let font = document.add_object(dictionary! {
-        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
     let mut graphics = format!("q 0 0 {width:.4} {height:.4} re W n 0 g 0 G ");
     if style.border && width > 2.0 && height > 2.0 {
         let bw = 0.6_f32.min(width * 0.04).min(height * 0.04);
@@ -232,11 +238,16 @@ pub(super) fn add(
         graphics.push_str("ET ");
     }
     graphics.push('Q');
+    let resources = if let Some(font_id) = font.filter(|_| has_text) {
+        dictionary! { "Font" => dictionary! { "F1" => font_id } }
+    } else {
+        Dictionary::new()
+    };
     document.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
             "BBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
-            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "Resources" => resources,
         },
         graphics.into_bytes(),
     ))

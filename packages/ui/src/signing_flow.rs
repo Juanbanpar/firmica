@@ -405,6 +405,36 @@ pub fn SignatureStep(
     }
 }
 
+/// Concise localized summary of a PDF signature's visible placement, or `None` for non-PDF formats.
+pub fn appearance_summary(format: &Format, es: bool) -> Option<String> {
+    let Format::Pades(options) = format else {
+        return None;
+    };
+    Some(if let Some(appearance) = &options.appearance {
+        let pages = appearance.page_numbers();
+        let count = appearance.placements.len();
+        if pages.len() == 1 && count == 1 {
+            format!("{} {}", tr(es, "Página", "Page"), pages[0])
+        } else if pages.len() == 1 {
+            format!(
+                "{} {} ({count} {})",
+                tr(es, "Página", "Page"),
+                pages[0],
+                tr(es, "marcas", "marks")
+            )
+        } else {
+            format!(
+                "{} {} ({count} {})",
+                pages.len(),
+                tr(es, "páginas", "pages"),
+                tr(es, "marcas", "marks")
+            )
+        }
+    } else {
+        tr(es, "Invisible", "Invisible").to_owned()
+    })
+}
+
 fn emit_format(
     mut format: Signal<Format>,
     on_format_change: Option<EventHandler<(Format, bool)>>,

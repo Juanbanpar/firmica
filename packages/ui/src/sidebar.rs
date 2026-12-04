@@ -1,15 +1,12 @@
 //! Collapsible Sidebar layout adapted from Dioxus Components (v0.7).
 
-use crate::{tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
+use crate::{storage, tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
 use dioxus::prelude::*;
 
 const SIDEBAR_STORAGE_KEY: &str = "org.firmica.sidebar-open";
 
 fn persist_sidebar(open: bool) {
-    let value = if open { "1" } else { "0" };
-    let _ = document::eval(&format!(
-        "try {{ localStorage.setItem('{SIDEBAR_STORAGE_KEY}', '{value}'); }} catch {{}}"
-    ));
+    storage::set_string_fire_and_forget(SIDEBAR_STORAGE_KEY, if open { "1" } else { "0" });
 }
 
 /// Reactive state shared across the [`SidebarProvider`] subtree.
@@ -53,12 +50,7 @@ pub fn SidebarProvider(#[props(default)] class: String, children: Element) -> El
     let ctx = SidebarContext { open, mobile_open };
     use_context_provider(|| ctx);
     use_future(move || async move {
-        let stored = document::eval(&format!(
-            "try {{ return localStorage.getItem('{SIDEBAR_STORAGE_KEY}'); }} catch {{ return null; }}"
-        ))
-        .join::<Option<String>>()
-        .await;
-        if let Ok(Some(value)) = stored {
+        if let Some(value) = storage::get_string(SIDEBAR_STORAGE_KEY).await {
             match value.as_str() {
                 "0" => open.set(false),
                 "1" => open.set(true),

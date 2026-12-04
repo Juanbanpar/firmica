@@ -1,4 +1,7 @@
-use crate::{DATA, MAX_CONTENT_BYTES};
+use crate::{
+    CONTENT_TYPE, DATA, ECDSA_SHA256, MAX_CONTENT_BYTES, MESSAGE_DIGEST, RSA_ENCRYPTION,
+    RSA_SHA256, SHA256, SIGNED_DATA, SIGNING_CERTIFICATE_V2,
+};
 use cms::{
     cert::CertificateChoices,
     content_info::ContentInfo,
@@ -14,13 +17,6 @@ use firmica_signing::{
 };
 use sha2::{Digest, Sha256};
 use x509_cert::{ext::pkix::SubjectKeyIdentifier, Certificate};
-
-const SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
-const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
-const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
-const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
 
 /// Result of inspecting a CMS SignedData container.
 #[derive(Debug)]
@@ -134,8 +130,8 @@ fn check_signer(
     {
         return Err(Integrity::Unsupported);
     }
-    let algorithm = match signer.signature_algorithm.oid.to_string().as_str() {
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.11"
+    let algorithm = match signer.signature_algorithm.oid {
+        RSA_ENCRYPTION | RSA_SHA256
             if signer
                 .signature_algorithm
                 .parameters
@@ -144,7 +140,7 @@ fn check_signer(
         {
             SignatureAlgorithm::RsaPkcs1v15Sha256
         }
-        "1.2.840.10045.4.3.2" if signer.signature_algorithm.parameters.is_none() => {
+        ECDSA_SHA256 if signer.signature_algorithm.parameters.is_none() => {
             SignatureAlgorithm::EcdsaP256Sha256
         }
         _ => return Err(Integrity::Unsupported),

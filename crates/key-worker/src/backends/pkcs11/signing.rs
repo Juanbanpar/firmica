@@ -1,9 +1,9 @@
 use crate::WorkerError;
+use firmica_certificates::ecdsa_p256_fixed_to_der;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use pkcs11_client::{
     object_reference, token_uri, Authentication, Certificate, DigestAlgorithm, ErrorKind,
     HashingPolicy, KeyKind, ManagementSession, NamedCurve, ObjectRef, Pin, Pkcs11Uri,
@@ -239,16 +239,7 @@ impl SigningKey for TokenKey<'_, '_> {
             .verify_signature(&request, &value)
             .map_err(|_| SigningError::InvalidSignature)?;
         if algorithm == SignatureAlgorithm::EcdsaP256Sha256 {
-            let fixed: &[u8; 64] = value
-                .as_slice()
-                .try_into()
-                .map_err(|_| SigningError::InvalidSignature)?;
-            let (r, s) = fixed.split_at(32);
-            value = (|| {
-                EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?
-                    .to_der()
-            })()
-            .map_err(|_| SigningError::InvalidSignature)?;
+            value = ecdsa_p256_fixed_to_der(&value)?;
         }
         Ok(Signature { algorithm, value })
     }

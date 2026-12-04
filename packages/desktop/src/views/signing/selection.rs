@@ -8,11 +8,10 @@ use crate::signing::{keystore::requested_format, native::NativeSource};
 use dioxus::prelude::*;
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{Authentication, Availability, CertificateCandidate};
-use firmica_signing::format::TemplateFields;
 use firmica_validation::{CertificateAssessment, Restriction};
 use ui::{
-    algorithm_name, hex_lower as hex, hex_upper, Badge, BadgeVariant, Button, ButtonSize,
-    ButtonVariant, Collapsible,
+    algorithm_name, hex_lower as hex, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant,
+    Collapsible,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,21 +95,7 @@ impl CertificateSource {
     }
 }
 
-/// Extract display template fields from a locally assessed certificate.
-pub(super) fn template_fields_from_assessment(
-    assessment: &CertificateAssessment,
-) -> TemplateFields {
-    let cert_serial = hex_upper(assessment.serial());
-    TemplateFields {
-        subject_cn: assessment.subject_name().map(ToOwned::to_owned),
-        issuer_cn: assessment.issuer_name().map(ToOwned::to_owned),
-        subject_o: assessment.subject_organization().map(ToOwned::to_owned),
-        given_name: assessment.subject_given_name().map(ToOwned::to_owned),
-        surname: assessment.subject_surname().map(ToOwned::to_owned),
-        subject_serial: assessment.subject_serial_number().map(ToOwned::to_owned),
-        cert_serial: (!cert_serial.is_empty()).then_some(cert_serial),
-    }
-}
+pub(super) use firmica_core::signing::template_fields_from_assessment;
 
 /// Short human-readable holder name for certificate cards and summaries.
 pub(super) fn holder_display(assessment: Option<&CertificateAssessment>, fallback: &str) -> String {

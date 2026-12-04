@@ -112,6 +112,20 @@ pub struct SigningCapability {
 }
 
 impl SigningCapability {
+    /// Both message and precomputed SHA-256 digest capabilities for `algorithm`.
+    pub const fn both_inputs(algorithm: SignatureAlgorithm) -> [Self; 2] {
+        [
+            Self {
+                algorithm,
+                input: InputKind::Message,
+            },
+            Self {
+                algorithm,
+                input: InputKind::Sha256Digest,
+            },
+        ]
+    }
+
     /// Select an advertised input for a message, preferring provider-side hashing.
     pub fn preferred_input(
         capabilities: &[Self],

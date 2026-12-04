@@ -1,4 +1,7 @@
-use crate::{attributes::signed_attributes, CadesError, ContentMode, DATA, MAX_CONTENT_BYTES};
+use crate::{
+    attributes::signed_attributes, CadesError, ContentMode, DATA, MAX_CONTENT_BYTES, SHA256,
+    SIGNED_DATA,
+};
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
     content_info::{CmsVersion, ContentInfo},
@@ -16,8 +19,6 @@ use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
 
-const SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
-const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 
 /// Explicit choices for one signing operation; no algorithm or clock defaults.

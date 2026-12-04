@@ -173,75 +173,59 @@ impl Operations {
                 busy.set(false);
                 return;
             };
-            if let Some((filename, extension)) = single_defaults {
+            enum SaveTarget {
+                File(std::path::PathBuf),
+                Directory(std::path::PathBuf),
+            }
+            let target = if let Some((filename, extension)) = single_defaults {
                 status.set(Status::ChoosingDestination { batch: false });
-                let destination = file_dialog()
+                file_dialog()
                     .set_title(tr(spanish, "Guardar firma", "Save signature"))
                     .set_file_name(filename)
                     .add_filter(tr(spanish, "Firma", "Signature"), &[extension])
                     .save_file()
-                    .await;
-                if let Some(destination) = destination {
-                    let pending = prepared.write().take();
-                    if let Some(pending) = pending {
-                        status.set(Status::Signing);
-                        let destination = destination.path().to_owned();
-                        let output = destination.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            pending.sign_and_save(&destination, &cancellation)
-                        })
-                        .await
-                        .unwrap_or(Err(Error::Task));
-                        status.set(match result {
-                            Ok(()) => {
-                                documents.write().clear();
-                                certificate.set(None);
-                                native_certificates.write().clear_selection();
-                                Status::Saved(vec![output])
-                            }
-                            Err(Error::Cancelled) => Status::Cancelled,
-                            Err(error) => Status::Failed(error),
-                        });
-                        acknowledged.set(false);
-                    }
-                } else {
-                    status.set(Status::Ready);
-                }
+                    .await
+                    .map(|file| SaveTarget::File(file.path().to_owned()))
             } else {
                 status.set(Status::ChoosingDestination { batch: true });
-                let folder = file_dialog()
+                file_dialog()
                     .set_title(tr(
                         spanish,
                         "Elegir carpeta de destino",
                         "Choose output folder",
                     ))
                     .pick_folder()
-                    .await;
-                if let Some(folder) = folder {
-                    let pending = prepared.write().take();
-                    if let Some(pending) = pending {
-                        status.set(Status::Signing);
-                        let directory = folder.path().to_owned();
-                        let result = tokio::task::spawn_blocking(move || {
+                    .await
+                    .map(|folder| SaveTarget::Directory(folder.path().to_owned()))
+            };
+            if let Some(target) = target {
+                let pending = prepared.write().take();
+                if let Some(pending) = pending {
+                    status.set(Status::Signing);
+                    let result = tokio::task::spawn_blocking(move || match target {
+                        SaveTarget::File(path) => pending
+                            .sign_and_save(&path, &cancellation)
+                            .map(|()| vec![path]),
+                        SaveTarget::Directory(directory) => {
                             pending.sign_batch_and_save(&directory, &cancellation)
-                        })
-                        .await
-                        .unwrap_or(Err(Error::Task));
-                        status.set(match result {
-                            Ok(outputs) => {
-                                documents.write().clear();
-                                certificate.set(None);
-                                native_certificates.write().clear_selection();
-                                Status::Saved(outputs)
-                            }
-                            Err(Error::Cancelled) => Status::Cancelled,
-                            Err(error) => Status::Failed(error),
-                        });
-                        acknowledged.set(false);
-                    }
-                } else {
-                    status.set(Status::Ready);
+                        }
+                    })
+                    .await
+                    .unwrap_or(Err(Error::Task));
+                    status.set(match result {
+                        Ok(outputs) => {
+                            documents.write().clear();
+                            certificate.set(None);
+                            native_certificates.write().clear_selection();
+                            Status::Saved(outputs)
+                        }
+                        Err(Error::Cancelled) => Status::Cancelled,
+                        Err(error) => Status::Failed(error),
+                    });
+                    acknowledged.set(false);
                 }
+            } else {
+                status.set(Status::Ready);
             }
             busy.set(false);
         });

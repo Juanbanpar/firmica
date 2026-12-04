@@ -1,6 +1,6 @@
 use crate::{signature_algorithm, verify_sha256_signature, CertificateError};
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
+    CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
 use openssl::{
@@ -63,8 +63,7 @@ impl SoftwareKey {
             key,
             certificate,
             identity,
-            capabilities: [InputKind::Message, InputKind::Sha256Digest]
-                .map(|input| SigningCapability { algorithm, input }),
+            capabilities: SigningCapability::both_inputs(algorithm),
         })
     }
 }

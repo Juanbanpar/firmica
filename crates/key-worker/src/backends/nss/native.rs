@@ -2,11 +2,11 @@
 
 use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
+use firmica_certificates::ecdsa_p256_fixed_to_der;
 use firmica_signing::{
-    certificate_fingerprint, CertificateIdentity, InputKind, Signature, SignatureAlgorithm,
-    SigningCapability, SigningError, SigningInput, SigningKey,
+    certificate_fingerprint, CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability,
+    SigningError, SigningInput, SigningKey,
 };
-use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use pkcs11_client::{
     Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism,
@@ -288,8 +288,7 @@ impl Database<'_> {
                 key,
                 mechanism,
                 native_mechanism,
-                capabilities: [InputKind::Message, InputKind::Sha256Digest]
-                    .map(|input| SigningCapability { algorithm, input }),
+                capabilities: SigningCapability::both_inputs(algorithm),
             }))
         });
         drop(password);
@@ -405,15 +404,7 @@ impl SigningKey for NssKey<'_> {
             .map_err(|_| SigningError::InvalidSignature)?;
 
         let value = if self.native_mechanism == CKM_ECDSA {
-            if raw.len() != 64 {
-                return Err(SigningError::InvalidSignature);
-            }
-            let (r, s) = raw.split_at(32);
-            (|| {
-                EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?
-                    .to_der()
-            })()
-            .map_err(|_| SigningError::InvalidSignature)?
+            ecdsa_p256_fixed_to_der(&raw)?
         } else {
             raw
         };

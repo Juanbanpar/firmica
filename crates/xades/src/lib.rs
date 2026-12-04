@@ -26,6 +26,14 @@ pub use preflight::preflight;
 pub use verification::{verify, VerificationError};
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
+const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
+const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
+const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+const BASE64: &str = "http://www.w3.org/2000/09/xmldsig#base64";
+const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 
-/// Bound including base64 content, certificates and XML markup.
+/// Maximum signed XML output size, including base64 content, certificates, and markup.
 pub const MAX_SIGNATURE_BYTES: usize = 26 * 1024 * 1024;
