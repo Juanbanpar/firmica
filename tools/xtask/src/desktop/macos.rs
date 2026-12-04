@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::Value;
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 pub(super) fn configure(command: &mut Command) -> Result<()> {
     if env::var_os("OPENSSL_DIR").is_none() {

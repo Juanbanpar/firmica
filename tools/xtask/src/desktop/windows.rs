@@ -1,5 +1,7 @@
 use super::*;
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(windows)]
+use std::path::PathBuf;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const BINARIES: [&str; 4] = [
