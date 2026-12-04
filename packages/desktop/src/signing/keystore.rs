@@ -118,6 +118,21 @@ impl KeyStoreSelection {
             .is_some_and(|entry| entry.eligible)
     }
 
+    pub fn selected_assessment(&self) -> Option<&CertificateAssessment> {
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.eligible)?
+            .assessment
+            .as_ref()
+    }
+
+    pub fn selected_alias(&self) -> Option<&str> {
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.eligible)
+            .map(|entry| entry.alias.as_str())
+    }
+
     pub fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
             .get(self.selected?)

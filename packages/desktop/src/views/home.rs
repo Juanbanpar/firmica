@@ -117,14 +117,23 @@ pub fn Home() -> Element {
             }
         } else {
             if let Some(result) = completion() {
-                p { id: "browser-status", role: "status", class: "page-banner",
+                ui::Alert {
+                    id: "browser-status".to_owned(),
+                    class: "page-banner".to_owned(),
+                    variant: match result {
+                        BrowserCompletion::Sent => ui::AlertVariant::Success,
+                        BrowserCompletion::Failed
+                        | BrowserCompletion::StoreUnavailable
+                        | BrowserCompletion::NoCertificates => ui::AlertVariant::Destructive,
+                        BrowserCompletion::Rejected | BrowserCompletion::Expired => ui::AlertVariant::Warning,
+                    },
                     match result {
-                        BrowserCompletion::Sent => ui::tr(es, "Firma preparada. Comprueba el resultado en el navegador.", "Signature prepared. Check the result in the browser."),
+                        BrowserCompletion::Sent => ui::tr(es, "Firma enviada. Comprueba el resultado en el navegador.", "Signature sent. Check the result in your browser."),
                         BrowserCompletion::Rejected => ui::tr(es, "Solicitud rechazada.", "Request rejected."),
-                        BrowserCompletion::Failed => ui::tr(es, "La firma falló. No se ha enviado ningún resultado.", "Signing failed. No result was sent."),
-                        BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva operación desde el navegador.", "The request has expired. Start a new operation from the browser."),
-                        BrowserCompletion::StoreUnavailable => ui::tr(es, "El almacén solicitado no está disponible.", "The requested certificate store is unavailable."),
-                        BrowserCompletion::NoCertificates => ui::tr(es, "No hay certificados aptos para esta firma.", "No certificates are eligible for this signature."),
+                        BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la firma.", "Signing failed. No result was sent."),
+                        BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva desde el navegador.", "The request expired. Start a new one from your browser."),
+                        BrowserCompletion::StoreUnavailable => ui::tr(es, "El almacén de certificados solicitado no está disponible.", "The requested certificate store is unavailable."),
+                        BrowserCompletion::NoCertificates => ui::tr(es, "No hay certificados aptos para esta firma.", "No eligible certificates found for this signature."),
                     }
                 }
             }

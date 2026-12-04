@@ -20,7 +20,7 @@ use ui::{
 };
 use zeroize::Zeroizing;
 
-use super::signing_review::{ReviewDetails, ReviewSummary};
+use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::browser_signing::LocalDraft;
 
 type Identities = Vec<(String, StoredSigningIdentity)>;
@@ -99,7 +99,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                             SelectedDocument::new(input.name, std::mem::take(&mut *input.bytes));
                         format.set(snapshot.default_format());
                         document.set(Some(snapshot));
-                        step.set(SigningStep::Signature);
+                        step.set(SigningStep::Certificate);
                     }
                     status.set(Status::Idle);
                 }
@@ -351,12 +351,25 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     } else {
         step()
     };
+    let cert_fields = selected
+        .read()
+        .as_ref()
+        .and_then(|item| template_fields_from_der(&item.identity().certificate_der));
+    let cert_label = cert_fields.as_ref().and_then(|f| f.subject_cn.clone());
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
             if current_step == SigningStep::Document {
-                ui::PageHeading { title: tr(es, "Firmar un documento", "Sign a document").to_owned() }
+                ui::PageHeading { title: tr(es, "Firmar documento", "Sign a document").to_owned() }
             }
-            SigningLayout { step: current_step, es, mobile: true, finished: saved, document: summary, on_close_review: cancel, busy: busy || editing_identity,
+            SigningLayout {
+                step: current_step,
+                es,
+                mobile: true,
+                finished: saved,
+                document: summary,
+                certificate_label: cert_label,
+                on_close_review: cancel,
+                busy: busy || editing_identity,
                 on_back: move |_| {
                     if !busy && !editing_identity {
                         if let Some(previous) = current_step.previous() { step.set(previous); }
@@ -366,7 +379,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     SigningStep::Document => rsx! {
                         Card { class: "document-entry",
                             span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
-                            h2 { {tr(es, "Documento para firmar", "Document to sign")} }
+                            h2 { {tr(es, "Elige el documento", "Choose the document")} }
                             Button { variant: ButtonVariant::Primary, onclick: move |_| choose_document(false), disabled: busy,
                                 {tr(es, "Seleccionar documento…", "Choose document…")}
                             }
@@ -375,36 +388,29 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                             }
                             div { class: "actions",
                                 if snapshot.is_some() {
-                                    ContinueSigning { es, disabled: busy, onclick: move |_| step.set(SigningStep::Signature) }
+                                    ContinueSigning { es, disabled: busy, onclick: move |_| step.set(SigningStep::Certificate) }
                                     Button { variant: ButtonVariant::Ghost, disabled: busy, onclick: move |_| {
                                             document.set(None);
                                             draft.set(None);
                                             status.set(Status::Idle);
                                         },
-                                        {tr(es, "Quitar documento", "Remove document")}
+                                        {tr(es, "Quitar", "Remove")}
                                     }
                                 }
-                            }
-                        }
-                    },
-                    SigningStep::Signature => rsx! {
-                        if let Some(document) = snapshot {
-                            SignatureStep { document, format, es,
-                                on_next: move |_| step.set(SigningStep::Certificate),
                             }
                         }
                     },
                     SigningStep::Certificate => rsx! {
                         if !busy {
                         Card {
-                            h2 { {tr(es, "Elige un certificado", "Choose a certificate")} }
+                            h2 { {tr(es, "Elige tu certificado", "Choose your certificate")} }
                         if delete_confirmation() {
-                            p { {tr(es, "¿Eliminar la identidad seleccionada del llavero de Firmica?", "Delete the selected identity from Firmica’s Keychain?")} }
+                            p { {tr(es, "¿Eliminar el certificado seleccionado del llavero de Firmica?", "Delete the selected certificate from Firmica’s Keychain?")} }
                             Button { variant: ButtonVariant::Destructive, onclick: delete, {tr(es, "Eliminar", "Delete")} }
                         } else if let Some(input) = container.read().as_ref() {
                             p { class: "wrap-value", "{input.name}" }
                             form { class: "stack", onsubmit: unlock,
-                                label { class: "field-label", {tr(es, "Contraseña del archivo PKCS#12", "PKCS#12 file password")}
+                                label { class: "field-label", {tr(es, "Contraseña del archivo .p12", ".p12 file password")}
                                     Input { r#type: "password", autocomplete: "off", maxlength: "4096",
                                         oninput: move |event: FormEvent| password.set(Zeroizing::new(event.value())),
                                     }
@@ -412,7 +418,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                 Button { variant: ButtonVariant::Primary, r#type: "submit", {tr(es, "Abrir archivo", "Open file")} }
                             }
                         } else if !candidates.read().is_empty() {
-                            p { {tr(es, "Elige la identidad que quieres guardar en el llavero de iOS.", "Choose the identity to save in the iOS Keychain.")} }
+                            p { {tr(es, "Elige el certificado que quieres guardar.", "Choose the certificate to save.")} }
                             ul { class: "stack",
                                 for (index, identity) in candidates.read().iter().enumerate() {
                                     li { key: "{index}",
@@ -421,12 +427,12 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                 }
                             }
                         } else {
-                            label { class: "field-label", {tr(es, "Identidad del llavero", "Keychain identity")}
+                            label { class: "field-label", {tr(es, "Certificado guardado", "Saved certificate")}
                                 select {
                                     class: "dx-input",
                                     onchange: move |event| selected.set(identities.peek().iter()
                                         .find(|(_, item)| hex(item.fingerprint()) == event.value()).map(|(_, item)| item.clone())),
-                                    option { value: "", selected: selected.read().is_none(), {tr(es, "Seleccionar identidad", "Choose an identity")} }
+                                    option { value: "", selected: selected.read().is_none(), {tr(es, "Selecciona un certificado", "Select a certificate")} }
                                     for (label, item) in identities.read().iter() {
                                         option { key: "{hex(item.fingerprint())}", value: hex(item.fingerprint()),
                                             selected: selected.read().as_ref().is_some_and(|choice| choice.fingerprint() == item.fingerprint()),
@@ -435,24 +441,33 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                     }
                                 }
                             }
-                            details { class: "signing-options",
-                                summary { {tr(es, "Gestionar certificados", "Manage certificates")} }
+                            ui::Collapsible { title: tr(es, "Gestionar certificados", "Manage certificates").to_owned(),
                                 div { class: "actions",
                                     Button { onclick: move |_| choose_container(true),
-                                        {tr(es, "Importar un archivo PKCS#12…", "Import a PKCS#12 file…")}
+                                        {tr(es, "Importar archivo .p12…", "Import .p12 file…")}
                                     }
                                     if selected.read().is_some() {
                                         Button { variant: ButtonVariant::Destructive, onclick: move |_| delete_confirmation.set(true),
-                                            {tr(es, "Eliminar identidad…", "Delete identity…")}
+                                            {tr(es, "Eliminar certificado…", "Delete certificate…")}
                                         }
                                     }
                                 }
                             }
-                            Button { variant: ButtonVariant::Primary, disabled: selected.read().is_none(), onclick: prepare,
-                                {tr(es, "Revisar", "Review")}
+                            ContinueSigning { es, disabled: selected.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
+                        }
+                        }
+                        }
+                    },
+                    SigningStep::Signature => rsx! {
+                        if let Some(document) = snapshot {
+                            SignatureStep {
+                                document,
+                                format,
+                                certificate: cert_fields,
+                                es,
+                                busy,
+                                on_next: prepare,
                             }
-                        }
-                        }
                         }
                     },
                     SigningStep::Review => rsx! {

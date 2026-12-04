@@ -238,6 +238,7 @@ fn Settings() -> Element {
             PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
             PreferencesPanel {}
             ui::SavedDrawingSettings {}
+            ui::SavedTemplatesSettings {}
             ui::Card { class: "settings-group",
                 Link { class: "settings-row", to: Route::Diagnostics {},
                     Item { label: tr(es, "Diagnóstico", "Diagnostics").to_owned() }

@@ -1,6 +1,11 @@
 use dioxus::prelude::*;
 
-use ui::{tr, AppIcon, Icon, Item, Navbar, PageHeading, PreferencesPanel, PreferencesRoot};
+use ui::{
+    tr, use_sidebar, AppIcon, Icon, Item, PageHeading, PreferencesPanel, PreferencesRoot, Sidebar,
+    SidebarCollapsible, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent,
+    SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel,
+    SidebarProvider, SidebarTopbar,
+};
 use views::Home;
 
 mod invocation;
@@ -63,8 +68,22 @@ fn App() -> Element {
 
 #[component]
 fn DesktopNavbar() -> Element {
+    rsx! {
+        SidebarProvider { class: "desktop-shell",
+            DesktopSidebarLayout {}
+        }
+    }
+}
+
+#[component]
+fn DesktopSidebarLayout() -> Element {
     let es = ui::use_spanish();
     let route = use_route::<Route>();
+    let sidebar = use_sidebar();
+    use_effect(use_reactive((&route,), move |_| {
+        sidebar.close_mobile();
+    }));
+
     let verifying = matches!(route, Route::Verify {});
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let signing = matches!(
@@ -77,31 +96,89 @@ fn DesktopNavbar() -> Element {
     let certificate_page = matches!(route, Route::PublicCertificates {});
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let certificate_page = false;
+    let in_settings = !verifying && !signing && !certificate_page;
+
+    let section_title = if signing {
+        tr(es, "Firmar", "Sign")
+    } else if verifying {
+        tr(es, "Verificar", "Verify")
+    } else if certificate_page {
+        tr(es, "Certificados", "Certificates")
+    } else {
+        tr(es, "Ajustes", "Settings")
+    };
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let certificates = rsx! {
-        Link { to: Route::PublicCertificates {}, aria_current: certificate_page.then_some("page"),
-            Item { label: tr(es, "Certificados", "Certificates").to_owned(), icon: Icon::Certificate }
+    let certificates_item = rsx! {
+        SidebarMenuItem {
+            Link {
+                class: "dx-sidebar-menu-button",
+                to: Route::PublicCertificates {},
+                aria_current: certificate_page.then_some("page"),
+                "data-active": if certificate_page { "true" } else { "false" },
+                title: tr(es, "Certificados", "Certificates"),
+                SidebarMenuLabel { icon: Icon::Certificate, label: tr(es, "Certificados", "Certificates").to_owned() }
+            }
         }
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let certificates = VNode::empty();
+    let certificates_item = VNode::empty();
+
     rsx! {
-        div { class: "app-shell desktop-shell",
-            aside { class: "app-sidebar",
-                div { class: "app-brand", span { class: "brand-mark", AppIcon { icon: Icon::Sign } } span { "Firmica" } }
-                Navbar {
-                    Link { to: Route::Home {}, aria_current: signing.then_some("page"),
-                        Item { label: tr(es, "Firmar", "Sign").to_owned(), icon: Icon::Sign }
-                    }
-                    {certificates}
-                    Link { to: Route::Verify {}, aria_current: verifying.then_some("page"),
-                        Item { label: tr(es, "Verificar", "Verify").to_owned(), icon: Icon::Verify }
-                    }
-                    Link { to: Route::Settings {}, aria_current: (!verifying && !signing && !certificate_page).then_some("page"),
-                        Item { label: tr(es, "Ajustes", "Settings").to_owned(), icon: Icon::Settings }
+        Sidebar { collapsible: SidebarCollapsible::Icon,
+            SidebarHeader {
+                div { class: "app-brand",
+                    span { class: "brand-mark", AppIcon { icon: Icon::Sign } }
+                    span { class: "app-brand-name", "Firmica" }
+                }
+            }
+            SidebarContent {
+                SidebarGroup {
+                    SidebarGroupLabel { {tr(es, "Documentos", "Documents")} }
+                    SidebarGroupContent {
+                        SidebarMenu {
+                            SidebarMenuItem {
+                                Link {
+                                    class: "dx-sidebar-menu-button",
+                                    to: Route::Home {},
+                                    aria_current: signing.then_some("page"),
+                                    "data-active": if signing { "true" } else { "false" },
+                                    title: tr(es, "Firmar", "Sign"),
+                                    SidebarMenuLabel { icon: Icon::Sign, label: tr(es, "Firmar", "Sign").to_owned() }
+                                }
+                            }
+                            SidebarMenuItem {
+                                Link {
+                                    class: "dx-sidebar-menu-button",
+                                    to: Route::Verify {},
+                                    aria_current: verifying.then_some("page"),
+                                    "data-active": if verifying { "true" } else { "false" },
+                                    title: tr(es, "Verificar", "Verify"),
+                                    SidebarMenuLabel { icon: Icon::Verify, label: tr(es, "Verificar", "Verify").to_owned() }
+                                }
+                            }
+                            {certificates_item}
+                        }
                     }
                 }
             }
+            SidebarFooter {
+                SidebarMenu {
+                    SidebarMenuItem {
+                        Link {
+                            class: "dx-sidebar-menu-button",
+                            to: Route::Settings {},
+                            aria_current: in_settings.then_some("page"),
+                            "data-active": if in_settings { "true" } else { "false" },
+                            title: tr(es, "Ajustes", "Settings"),
+                            SidebarMenuLabel { icon: Icon::Settings, label: tr(es, "Ajustes", "Settings").to_owned() }
+                        }
+                    }
+                }
+            }
+        }
+        SidebarInset {
+            SidebarTopbar { title: section_title.to_owned() }
             div { class: "app-content", Outlet::<Route> {} }
         }
     }
@@ -163,6 +240,7 @@ fn Settings() -> Element {
             PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
             PreferencesPanel {}
             ui::SavedDrawingSettings {}
+            ui::SavedTemplatesSettings {}
             ui::Card { class: "settings-group",
                 {providers}
                 Link { class: "settings-row", to: Route::Diagnostics {},

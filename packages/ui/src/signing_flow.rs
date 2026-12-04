@@ -1,6 +1,8 @@
-use crate::{tr, AppIcon, Button, ButtonVariant, Card, CheckField, Icon, Item};
+use crate::{
+    format_bytes, tr, AppIcon, Button, ButtonVariant, Card, Collapsible, Icon, Item, Switch,
+};
 use dioxus::prelude::*;
-use firmica_signing::format::{ContentMode, Format, PdfOptions, XmlMode};
+use firmica_signing::format::{ContentMode, Format, PdfOptions, TemplateFields, XmlMode};
 use std::sync::Arc;
 
 /// One immutable selection shared by the preview and the signing review.
@@ -48,12 +50,12 @@ impl SelectedDocument {
     }
 }
 
-/// The local signing screen. A pending review owns the transition into Review.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The local signing screen steps: Document -> Certificate -> Signature -> Review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SigningStep {
     Document,
-    Signature,
     Certificate,
+    Signature,
     Review,
 }
 
@@ -62,28 +64,29 @@ impl SigningStep {
     pub fn previous(self) -> Option<Self> {
         match self {
             Self::Document => None,
-            Self::Signature => Some(Self::Document),
-            Self::Certificate => Some(Self::Signature),
-            Self::Review => Some(Self::Certificate),
+            Self::Certificate => Some(Self::Document),
+            Self::Signature => Some(Self::Certificate),
+            Self::Review => Some(Self::Signature),
         }
     }
 
     fn title(self, es: bool) -> &'static str {
         match self {
             Self::Document => tr(es, "Documento", "Document"),
-            Self::Signature => tr(es, "Firma", "Signature"),
             Self::Certificate => tr(es, "Certificado", "Certificate"),
+            Self::Signature => tr(es, "Firma", "Signature"),
             Self::Review => tr(es, "Revisar y firmar", "Review and sign"),
         }
     }
 }
 
-/// Present the current signing step and keep the selected document in view.
+/// Present the current signing step and keep the selected document and certificate in view.
 #[component]
 pub fn SigningLayout(
     step: SigningStep,
     es: bool,
     document: Option<(String, usize)>,
+    certificate_label: Option<String>,
     #[props(default)] mobile: bool,
     #[props(default)] finished: bool,
     busy: bool,
@@ -105,17 +108,12 @@ pub fn SigningLayout(
     }));
     let labels = [
         SigningStep::Document,
-        SigningStep::Signature,
         SigningStep::Certificate,
+        SigningStep::Signature,
         SigningStep::Review,
     ];
-    let layout = if document.is_some()
-        && matches!(step, SigningStep::Signature | SigningStep::Certificate)
-    {
-        "signing-layout has-document"
-    } else {
-        "signing-layout"
-    };
+    let show_summary =
+        document.is_some() && matches!(step, SigningStep::Certificate | SigningStep::Signature);
     let back = step.previous().is_some() && step != SigningStep::Review;
     let number = labels
         .iter()
@@ -145,16 +143,24 @@ pub fn SigningLayout(
             }
         } else if !mobile && !finished {
             ol { class: "signing-steps", role: "list", aria_label: tr(es, "Pasos de la firma", "Signing steps"),
-                for item in labels {
-                    li { aria_current: (item == step).then_some("step"), {item.title(es)} }
+                for (index, item) in labels.into_iter().enumerate() {
+                    li {
+                        aria_current: (item == step).then_some("step"),
+                        "data-complete": if index + 1 < number { "true" } else { "false" },
+                        span { class: "step-number", "{index + 1}" }
+                        span { {item.title(es)} }
+                    }
                 }
             }
         }
-        div { class: layout,
-            if let Some((name, size)) = document {
-                if step != SigningStep::Document && step != SigningStep::Review {
-                    aside { class: "selected-document", aria_label: tr(es, "Documento seleccionado", "Selected document"),
-                        Item { label: name, icon: Icon::Document, description: format!("{size} bytes") }
+        div { class: "signing-layout",
+            if show_summary {
+                if let Some((name, size)) = document {
+                    aside { class: "selection-strip", aria_label: tr(es, "Selección actual", "Current selection"),
+                        Item { label: name, icon: Icon::Document, description: format_bytes(size) }
+                        if let Some(cert) = certificate_label.filter(|_| step == SigningStep::Signature) {
+                            Item { label: cert, icon: Icon::Certificate }
+                        }
                     }
                 }
             }
@@ -185,8 +191,8 @@ pub fn SigningResult(
     rsx! {
         Card { class: "result-card",
             span { class: "entry-icon", AppIcon { icon: Icon::Done } }
-            h2 { role: "status", {tr(es, "Firma guardada", "Signature saved")} }
-            if let Some(output) = output { p { class: "wrap-value", "{output}" } }
+            h2 { role: "status", {tr(es, "Documento firmado", "Document signed")} }
+            if let Some(output) = output { p { class: "wrap-value supporting-text", "{output}" } }
             div { class: "actions",
                 if let Some(open) = on_open {
                     Button { onclick: open, {tr(es, "Abrir copia firmada", "Open signed copy")} }
@@ -196,15 +202,17 @@ pub fn SigningResult(
                 }
                 if let Some(verify) = on_verify {
                     Button { variant: ButtonVariant::Primary, onclick: verify,
-                        {tr(es, "Verificar este archivo", "Verify this file")}
+                        {tr(es, "Verificar archivo", "Verify file")}
                     }
                 }
                 Button { variant: if on_verify.is_some() { ButtonVariant::Ghost } else { ButtonVariant::Primary },
-                    onclick: on_reset, "data-native-back": "true", {tr(es, "Listo", "Done")}
+                    onclick: on_reset, "data-native-back": "true", {tr(es, "Firmar otro", "Sign another")}
                 }
             }
             if action_error {
-                p { role: "alert", {tr(es, "No se pudo acceder a la copia firmada.", "Could not access the signed copy.")} }
+                crate::Alert { variant: crate::AlertVariant::Destructive,
+                    {tr(es, "No se pudo abrir la copia firmada.", "Could not open the signed copy.")}
+                }
             }
         }
     }
@@ -216,6 +224,7 @@ pub fn ContinueSigning(es: bool, disabled: bool, onclick: EventHandler<MouseEven
     rsx! {
         Button { variant: ButtonVariant::Primary, disabled, onclick,
             {tr(es, "Continuar", "Continue")}
+            AppIcon { icon: Icon::Next }
         }
     }
 }
@@ -225,8 +234,10 @@ pub fn ContinueSigning(es: bool, disabled: bool, onclick: EventHandler<MouseEven
 pub fn SignatureStep(
     document: SelectedDocument,
     mut format: Signal<Format>,
+    certificate: Option<TemplateFields>,
     es: bool,
     #[props(default)] desktop: bool,
+    #[props(default)] busy: bool,
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
     let current = format();
@@ -257,50 +268,74 @@ pub fn SignatureStep(
         Format::Xades(XmlMode::Enveloping) => "enveloping",
         Format::Xades(XmlMode::Detached) => "internal",
     };
+    let visible_description = if visible() {
+        tr(
+            es,
+            "Arrastra la firma a la posición deseada. Puedes añadir varias o repetirla en todas las páginas.",
+            "Drag the mark where you want it. You can add several or repeat it on all pages.",
+        )
+    } else {
+        tr(
+            es,
+            "Sin marca visible: la firma digital queda integrada en el archivo PDF.",
+            "No visible mark: the digital signature is embedded in the PDF file.",
+        )
+    }
+    .to_owned();
     rsx! {
         Card {
-            h2 { {tr(es, "Elige la firma", "Choose the signature")} }
+            h2 { {tr(es, "Colocar la firma", "Configure signature")} }
             if is_pades {
-                p { class: "supporting-text",
-                    if visible() { {tr(es, "Coloca la firma sobre una página del PDF.", "Place the signature on a page of the PDF.")} }
-                    else { {tr(es, "La firma digital se añade al PDF sin marcas visibles en la página.", "The PDF is digitally signed without adding a visible mark to the page.")} }
-                }
-                CheckField { id: "sign-visible".to_owned(), checked: visible(),
+                Switch {
+                    id: "sign-visible".to_owned(),
+                    checked: visible(),
+                    disabled: busy,
+                    label: tr(es, "Firma visible en el PDF", "Visible signature on PDF").to_owned(),
+                    description: visible_description,
                     on_change: move |checked| {
                         visible.set(checked);
                         if !checked {
                             format.set(Format::Pades(PdfOptions::default()));
                         }
                     },
-                    {tr(es, "Firma visible", "Visible signature")}
                 }
                 if visible() {
                     crate::pdf_placement::PdfPlacement {
-                        document: document.clone(), initial: appearance.clone(), es,
+                        document: document.clone(),
+                        initial: appearance.clone(),
+                        certificate: certificate.clone(),
+                        es,
                         on_change: move |appearance| format.set(Format::Pades(PdfOptions { appearance })),
                     }
                 }
             } else {
-                p { class: "supporting-text", "{current.label()}" }
+                p { class: "supporting-text",
+                    {tr(es, "Formato seleccionado:", "Selected format:")} " {current.label()}"
+                }
             }
-            details { class: "signing-options",
-                summary { {tr(es, "Opciones de formato avanzadas", "Advanced format options")} }
+            Collapsible { title: tr(es, "Opciones de formato", "Format options").to_owned(),
                 label { class: "field-label", {tr(es, "Formato", "Format")}
-                    select { id: "sign-format", class: "dx-input", onchange: choose,
-                        option { value: "pades", selected: format_value == "pades", "PAdES" }
-                        option { value: "attached", selected: format_value == "attached", {tr(es, "CAdES adjunto", "Attached CAdES")} }
-                        option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado", "Detached CAdES")} }
-                        option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES (en el XML)", "XAdES (enveloped)")} }
+                    select { id: "sign-format", class: "dx-input", disabled: busy, onchange: choose,
+                        option { value: "pades", selected: format_value == "pades", "PAdES (PDF)" }
+                        option { value: "attached", selected: format_value == "attached", {tr(es, "CAdES adjunto (.csig)", "Attached CAdES (.csig)")} }
+                        option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado (.csig)", "Detached CAdES (.csig)")} }
+                        option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
                         if desktop {
-                            option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES (envolvente)", "XAdES (enveloping)")} }
-                            option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES (separado interno)", "XAdES (internally detached)")} }
+                            option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
+                            option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
                         }
                     }
                 }
             }
-            Button { variant: ButtonVariant::Primary, disabled: is_pades && visible() && appearance.is_none(), onclick: on_next,
-                {tr(es, "Elegir certificado", "Choose certificate")}
-                AppIcon { icon: Icon::Next }
+            div { class: "actions",
+                Button {
+                    id: "sign-prepare",
+                    variant: ButtonVariant::Primary,
+                    disabled: busy || (is_pades && visible() && appearance.is_none()),
+                    onclick: on_next,
+                    {tr(es, "Revisar y firmar", "Review and sign")}
+                    AppIcon { icon: Icon::Next }
+                }
             }
         }
     }
@@ -329,5 +364,19 @@ mod tests {
         }
         let input = SelectedDocument::new("document.xml".into(), b"<doc/>".to_vec());
         assert_eq!(input.default_format(), Format::Cades(ContentMode::Attached));
+    }
+
+    #[test]
+    fn signing_steps_place_certificate_before_signature() {
+        assert_eq!(SigningStep::Document.previous(), None);
+        assert_eq!(
+            SigningStep::Certificate.previous(),
+            Some(SigningStep::Document)
+        );
+        assert_eq!(
+            SigningStep::Signature.previous(),
+            Some(SigningStep::Certificate)
+        );
+        assert_eq!(SigningStep::Review.previous(), Some(SigningStep::Signature));
     }
 }

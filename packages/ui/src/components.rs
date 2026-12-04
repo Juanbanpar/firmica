@@ -1,6 +1,7 @@
-//! Adapted from Dioxus Components (v0.7, 8db95e8d6e024f3181547100ba74724db0793780).
+//! Adapted from Dioxus Components (v0.7, https://dioxuslabs.com/components/).
 //! The bundled stylesheet carries the upstream MIT notice.
 
+use crate::{AppIcon, Icon};
 use dioxus::prelude::*;
 
 const STYLE: Asset = asset!(
@@ -21,6 +22,7 @@ pub fn Stylesheet() -> Element {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum ButtonVariant {
     Primary,
+    Secondary,
     #[default]
     Outline,
     Ghost,
@@ -31,9 +33,29 @@ impl ButtonVariant {
     fn style(self) -> &'static str {
         match self {
             Self::Primary => "primary",
+            Self::Secondary => "secondary",
             Self::Outline => "outline",
             Self::Ghost => "ghost",
             Self::Destructive => "destructive",
+        }
+    }
+}
+
+/// Size density for a [`Button`].
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum ButtonSize {
+    #[default]
+    Default,
+    Small,
+    Icon,
+}
+
+impl ButtonSize {
+    fn attr(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Small => "sm",
+            Self::Icon => "icon",
         }
     }
 }
@@ -42,6 +64,7 @@ impl ButtonVariant {
 #[component]
 pub fn Button(
     #[props(default)] variant: ButtonVariant,
+    #[props(default)] size: ButtonSize,
     #[props(default = "button")] r#type: &'static str,
     #[props(default)] class: String,
     onclick: Option<EventHandler<MouseEvent>>,
@@ -53,7 +76,9 @@ pub fn Button(
     rsx! {
         button {
             class: "dx-button {class}",
+            "data-slot": "button",
             "data-style": variant.style(),
+            "data-size": size.attr(),
             r#type,
             onclick: move |event| {
                 if let Some(handler) = onclick {
@@ -85,7 +110,7 @@ pub fn Input(
     #[props(extends = input)]
     attributes: Vec<Attribute>,
 ) -> Element {
-    rsx! { input { class: "dx-input", spellcheck, oninput: move |event| oninput.call(event), ..attributes } }
+    rsx! { input { class: "dx-input", "data-slot": "input", spellcheck, oninput: move |event| oninput.call(event), ..attributes } }
 }
 
 /// A labeled native checkbox for signature options and explicit consent.
@@ -100,7 +125,270 @@ pub fn CheckField(
     rsx! {
         label { class: "check-label", "data-slot": "checkbox",
             input { id, r#type: "checkbox", checked, disabled, onchange: move |event| on_change.call(event.checked()) }
+            span { {children} }
+        }
+    }
+}
+
+/// Accessible toggle switch adapted from Dioxus Components Switch.
+#[component]
+pub fn Switch(
+    id: Option<String>,
+    checked: bool,
+    #[props(default)] disabled: bool,
+    label: String,
+    description: Option<String>,
+    on_change: EventHandler<bool>,
+) -> Element {
+    let state = if checked { "checked" } else { "unchecked" };
+    rsx! {
+        div { class: "dx-switch-field", "data-slot": "switch-field",
+            button {
+                id,
+                r#type: "button",
+                role: "switch",
+                class: "dx-switch",
+                "data-slot": "switch",
+                "data-state": state,
+                "aria-checked": if checked { "true" } else { "false" },
+                disabled,
+                onclick: move |_| {
+                    if !disabled {
+                        on_change.call(!checked);
+                    }
+                },
+                span { class: "dx-switch-thumb", "data-slot": "switch-thumb" }
+            }
+            div { class: "dx-switch-copy",
+                span {
+                    class: "dx-switch-label",
+                    onclick: move |_| {
+                        if !disabled {
+                            on_change.call(!checked);
+                        }
+                    },
+                    "{label}"
+                }
+                if let Some(description) = description {
+                    span { class: "dx-switch-description", "{description}" }
+                }
+            }
+        }
+    }
+}
+
+/// Status or category pill adapted from Dioxus Components Badge.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum BadgeVariant {
+    #[default]
+    Secondary,
+    Primary,
+    Outline,
+    Success,
+    Warning,
+    Destructive,
+}
+
+impl BadgeVariant {
+    fn style(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+            Self::Outline => "outline",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Destructive => "destructive",
+        }
+    }
+}
+
+/// Compact pill for certificate status, page counts, and verification summaries.
+#[component]
+pub fn Badge(
+    #[props(default)] variant: BadgeVariant,
+    #[props(default)] class: String,
+    children: Element,
+) -> Element {
+    rsx! {
+        span { class: "dx-badge {class}", "data-slot": "badge", "data-style": variant.style(), {children} }
+    }
+}
+
+/// Severity for an inline [`Alert`] callout.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlertVariant {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Destructive,
+}
+
+impl AlertVariant {
+    fn style(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Destructive => "destructive",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Info => Icon::Info,
+            Self::Success => Icon::Done,
+            Self::Warning | Self::Destructive => Icon::AlertCircle,
+        }
+    }
+}
+
+/// Concise status, warning or error callout with semantic ARIA role.
+#[component]
+pub fn Alert(
+    id: Option<String>,
+    #[props(default)] variant: AlertVariant,
+    #[props(default)] class: String,
+    title: Option<String>,
+    children: Element,
+) -> Element {
+    let role = match variant {
+        AlertVariant::Warning | AlertVariant::Destructive => "alert",
+        AlertVariant::Info | AlertVariant::Success => "status",
+    };
+    rsx! {
+        div {
+            id,
+            role,
+            class: "dx-alert {class}",
+            "data-slot": "alert",
+            "data-style": variant.style(),
+            AppIcon { icon: variant.icon() }
+            div { class: "dx-alert-body",
+                if let Some(title) = title {
+                    p { class: "dx-alert-title", "{title}" }
+                }
+                div { class: "dx-alert-content", {children} }
+            }
+        }
+    }
+}
+
+/// Visual horizontal divider adapted from Dioxus Components Separator.
+#[component]
+pub fn Separator(#[props(default)] class: String) -> Element {
+    rsx! { hr { class: "dx-separator {class}", "data-slot": "separator" } }
+}
+
+/// Expandable disclosure section adapted from Dioxus Components Collapsible.
+#[component]
+pub fn Collapsible(
+    title: String,
+    #[props(default)] default_open: bool,
+    #[props(default)] class: String,
+    children: Element,
+) -> Element {
+    let mut open = use_signal(|| default_open);
+    let state = if open() { "open" } else { "closed" };
+    rsx! {
+        div { class: "dx-collapsible {class}", "data-slot": "collapsible", "data-state": state,
+            button {
+                r#type: "button",
+                class: "dx-collapsible-trigger",
+                "data-slot": "collapsible-trigger",
+                "aria-expanded": if open() { "true" } else { "false" },
+                onclick: move |_| open.toggle(),
+                span { "{title}" }
+                AppIcon { icon: Icon::ChevronDown }
+            }
+            if open() {
+                div { class: "dx-collapsible-content", "data-slot": "collapsible-content",
+                    {children}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TabsState {
+    active: Signal<String>,
+    on_change: Option<EventHandler<String>>,
+}
+
+/// Tabbed section container adapted from Dioxus Components Tabs.
+#[component]
+pub fn Tabs(
+    default_value: String,
+    value: Option<String>,
+    on_value_change: Option<EventHandler<String>>,
+    #[props(default)] class: String,
+    children: Element,
+) -> Element {
+    let mut active = use_signal(|| value.clone().unwrap_or(default_value));
+    if let Some(controlled) = value {
+        if *active.peek() != controlled {
+            active.set(controlled);
+        }
+    }
+    use_context_provider(|| TabsState {
+        active,
+        on_change: on_value_change,
+    });
+    rsx! {
+        div { class: "dx-tabs {class}", "data-slot": "tabs", {children} }
+    }
+}
+
+/// Horizontal tab strip inside [`Tabs`].
+#[component]
+pub fn TabList(#[props(default)] class: String, children: Element) -> Element {
+    rsx! {
+        div { class: "dx-tabs-list {class}", role: "tablist", "data-slot": "tabs-list", {children} }
+    }
+}
+
+/// Selectable trigger inside [`TabList`].
+#[component]
+pub fn TabTrigger(
+    value: String,
+    #[props(default)] disabled: bool,
+    #[props(default)] class: String,
+    children: Element,
+) -> Element {
+    let mut state = use_context::<TabsState>();
+    let selected = state.active.read().as_str() == value.as_str();
+    let target = value.clone();
+    rsx! {
+        button {
+            r#type: "button",
+            role: "tab",
+            class: "dx-tabs-trigger {class}",
+            "data-slot": "tabs-trigger",
+            "data-state": if selected { "active" } else { "inactive" },
+            "aria-selected": if selected { "true" } else { "false" },
+            disabled,
+            onclick: move |_| {
+                if !disabled {
+                    state.active.set(target.clone());
+                    if let Some(handler) = state.on_change {
+                        handler.call(target.clone());
+                    }
+                }
+            },
             {children}
         }
+    }
+}
+
+/// Tab panel rendered when its value matches the active [`Tabs`] value.
+#[component]
+pub fn TabContent(value: String, #[props(default)] class: String, children: Element) -> Element {
+    let state = use_context::<TabsState>();
+    if state.active.read().as_str() != value.as_str() {
+        return VNode::empty();
+    }
+    rsx! {
+        div { class: "dx-tabs-content {class}", role: "tabpanel", "data-slot": "tabs-content", {children} }
     }
 }

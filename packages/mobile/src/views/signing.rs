@@ -1,4 +1,4 @@
-use super::signing_review::{ReviewDetails, ReviewSummary};
+use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::android::signing::{Action, Activity, AndroidKey, Failure, Reply};
 use crate::browser_signing::LocalDraft;
 use dioxus::{dioxus_core::Task, prelude::*};
@@ -74,7 +74,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     let snapshot = SelectedDocument::new(selected.name, selected.bytes);
                     format.set(snapshot.default_format());
                     document.set(Some(snapshot));
-                    step.set(SigningStep::Signature);
+                    step.set(SigningStep::Certificate);
                     status.set(Status::Idle);
                 }
                 Ok(Reply::Imported(selected)) => {
@@ -135,7 +135,10 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     acknowledged.set(false);
                     status.set(Status::Idle);
                 }
-                _ => status.set(Status::ReviewFailed),
+                _ => {
+                    step.set(SigningStep::Certificate);
+                    status.set(Status::ReviewFailed);
+                }
             }
             operation.set(None);
         });
@@ -224,7 +227,9 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             cancelled.store(true, Ordering::Release);
             task.cancel();
         }
-        review.set(None);
+        if let Some((_, restored_key)) = review.write().take() {
+            key.set(Some(restored_key));
+        }
         acknowledged.set(false);
         if document.peek().is_none() {
             draft.set(None);
@@ -263,12 +268,30 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     } else {
         step()
     };
+    let cert_fields = key
+        .read()
+        .as_ref()
+        .and_then(|k| template_fields_from_der(&k.identity().certificate_der));
+    let cert_label = key.read().as_ref().map(|k| {
+        cert_fields
+            .as_ref()
+            .and_then(|f| f.subject_cn.clone())
+            .unwrap_or_else(|| k.holder())
+    });
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
             if current_step == SigningStep::Document {
-                ui::PageHeading { title: tr(es, "Firmar un documento", "Sign a document").to_owned() }
+                ui::PageHeading { title: tr(es, "Firmar documento", "Sign a document").to_owned() }
             }
-            SigningLayout { step: current_step, es, mobile: true, finished: saved, document: summary, on_close_review: cancel, busy,
+            SigningLayout {
+                step: current_step,
+                es,
+                mobile: true,
+                finished: saved,
+                document: summary,
+                certificate_label: cert_label,
+                on_close_review: cancel,
+                busy,
                 on_back: move |_| {
                     if !busy {
                         if let Some(previous) = current_step.previous() { step.set(previous); }
@@ -278,7 +301,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     SigningStep::Document => rsx! {
                         Card { class: "document-entry",
                             span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
-                            h2 { {tr(es, "Documento para firmar", "Document to sign")} }
+                            h2 { {tr(es, "Elige el documento", "Choose the document")} }
                             Button { variant: ButtonVariant::Primary, onclick: move |_| pick_document(Action::Open { limit: firmica_signing::limits::MAX_CONTENT_BYTES }), disabled: busy,
                                 {tr(es, "Seleccionar documento…", "Choose document…")}
                             }
@@ -287,32 +310,25 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                             }
                             div { class: "actions",
                                 if snapshot.is_some() {
-                                    ContinueSigning { es, disabled: busy, onclick: move |_| step.set(SigningStep::Signature) }
+                                    ContinueSigning { es, disabled: busy, onclick: move |_| step.set(SigningStep::Certificate) }
                                     Button { variant: ButtonVariant::Ghost, disabled: busy, onclick: move |_| {
                                             document.set(None);
                                             draft.set(None);
                                             status.set(Status::Idle);
                                         },
-                                        {tr(es, "Quitar documento", "Remove document")}
+                                        {tr(es, "Quitar", "Remove")}
                                     }
                                 }
                             }
                         }
                     },
-                    SigningStep::Signature => rsx! {
-                        if let Some(document) = snapshot {
-                            SignatureStep { document, format, es,
-                                on_next: move |_| step.set(SigningStep::Certificate),
-                            }
-                        }
-                    },
                     SigningStep::Certificate => rsx! {
                         Card {
-                            h2 { {tr(es, "Elige un certificado", "Choose a certificate")} }
+                            h2 { {tr(es, "Elige tu certificado", "Choose your certificate")} }
                             div { class: "provider-list",
                                 Button { class: "provider-row", disabled: busy, onclick: move |_| pick_key(Action::ChooseIdentity),
                                     ui::Item { icon: ui::Icon::Certificate,
-                                        label: tr(es, "Certificado del dispositivo", "Certificate on this device").to_owned(),
+                                        label: tr(es, "Certificado del dispositivo", "Device certificate").to_owned(),
                                         description: "Android KeyChain".to_owned(),
                                     }
                                     ui::AppIcon { icon: ui::Icon::Next }
@@ -325,25 +341,38 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                     ui::AppIcon { icon: ui::Icon::Next }
                                 }
                             }
-                            if let Some(key) = key.read().as_ref() {
+                            if let Some(selected_key) = key.read().as_ref() {
                                 p { class: "selected-provider", role: "status",
-                                    ui::Item { icon: ui::Icon::Done, label: key.holder(), description: source_name(key, es).to_owned() }
+                                    ui::Item {
+                                        icon: ui::Icon::Done,
+                                        label: cert_fields.as_ref().and_then(|f| f.subject_cn.clone()).unwrap_or_else(|| selected_key.holder()),
+                                        description: source_name(selected_key, es).to_owned(),
+                                    }
                                 }
                             }
-                            details { class: "signing-options",
-                                summary { {tr(es, "Gestionar certificados", "Manage certificates")} }
+                            ui::Collapsible { title: tr(es, "Gestionar certificados", "Manage certificates").to_owned(),
                                 div { class: "actions",
                                     Button { disabled: busy, onclick: move |_| import_key(Action::Import { spanish: es }),
-                                        {tr(es, "Importar un archivo PKCS#12…", "Import a PKCS#12 file…")}
+                                        {tr(es, "Importar archivo .p12…", "Import .p12 file…")}
                                     }
                                     Button { variant: ButtonVariant::Destructive, disabled: busy,
                                         onclick: move |_| delete_imported(Action::ManagedIdentities { delete: true, spanish: es }),
-                                        {tr(es, "Eliminar identidad importada…", "Delete imported identity…")}
+                                        {tr(es, "Eliminar importado…", "Delete imported…")}
                                     }
                                 }
                             }
-                            Button { variant: ButtonVariant::Primary, disabled: busy || key.read().is_none(),
-                                onclick: prepare, {tr(es, "Revisar", "Review")}
+                            ContinueSigning { es, disabled: busy || key.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
+                        }
+                    },
+                    SigningStep::Signature => rsx! {
+                        if let Some(document) = snapshot {
+                            SignatureStep {
+                                document,
+                                format,
+                                certificate: cert_fields,
+                                es,
+                                busy,
+                                on_next: prepare,
                             }
                         }
                     },

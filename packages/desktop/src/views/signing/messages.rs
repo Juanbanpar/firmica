@@ -45,12 +45,7 @@ impl Status {
                 "Opening the certificate…",
             )
             .to_owned(),
-            Self::Ready => tr(
-                spanish,
-                "Revisa los datos antes de autorizar la firma.",
-                "Review the details before authorizing signing.",
-            )
-            .to_owned(),
+            Self::Ready => String::new(),
             Self::ChoosingDestination => tr(
                 spanish,
                 "Elige dónde guardar la firma.",

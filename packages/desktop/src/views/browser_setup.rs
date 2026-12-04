@@ -1,6 +1,9 @@
-use crate::local_tls::{self, ProfileStatus, Profiles};
+use crate::{
+    local_tls::{self, ProfileStatus, Profiles},
+    Route,
+};
 use dioxus::prelude::*;
-use ui::{Button, ButtonVariant, Card, Input};
+use ui::{AppIcon, Button, ButtonVariant, Card, Icon, Input};
 
 enum Change {
     Refresh,
@@ -67,8 +70,12 @@ pub fn BrowserSetup() -> Element {
     let has_profile = profile.is_some();
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
+            Link { class: "back-link", to: Route::Settings {},
+                AppIcon { icon: Icon::Back }
+                {t("Ajustes", "Settings")}
+            }
             header { class: "page-heading",
-                h1 { {t("Configurar el navegador", "Browser setup")} }
+                h1 { {t("Firma desde el navegador", "Browser signing")} }
             }
             div { class: "status-row",
                 p { id: "browser-tls-status", role: "status",

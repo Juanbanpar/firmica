@@ -5,6 +5,7 @@ use crate::signing::{
     read_document, Error, Prepared,
 };
 use dioxus::prelude::*;
+use firmica_providers::{Error as ProviderError, WorkerError};
 use firmica_signing::format::{ContentMode, Format};
 use secrecy::SecretString;
 use std::{
@@ -29,10 +30,10 @@ use form::{FileSelection, Inputs, SigningForm};
 use messages::Status;
 use operations::Operations;
 use review::{Details, Review};
-use selection::CertificateSource;
+use selection::{holder_display, template_fields_from_assessment, CertificateSource};
 use ui::{
-    algorithm_name, tr, Button, ButtonVariant, Card, ContinueSigning, SelectedDocument,
-    SignatureStep, SigningLayout, SigningStep,
+    algorithm_name, tr, Alert, AlertVariant, Button, ButtonVariant, Card, ContinueSigning,
+    PageHeading, SelectedDocument, SignatureStep, SigningLayout, SigningStep,
 };
 
 #[component]
@@ -235,14 +236,6 @@ pub fn LocalSigning(
         );
     };
     let select_source = EventHandler::new(on_select_source);
-    let enter_certificates = move |_| {
-        step.set(SigningStep::Certificate);
-        if native_certificates.peek().source().is_some()
-            && !native_certificates.peek().has_selection()
-        {
-            select_source.call(source);
-        }
-    };
     let open_cancellation = cancelled;
     let snapshot = document.read().clone();
     let document_summary = snapshot
@@ -253,6 +246,66 @@ pub fn LocalSigning(
     } else {
         step()
     };
+
+    // Extract selected certificate preview info for Step 3 (Signature placement).
+    let selected_certificate_fields = if java_mode || source == CertificateSource::Pkcs12 {
+        keystore
+            .read()
+            .as_ref()
+            .and_then(KeyStoreSelection::selected_assessment)
+            .map(template_fields_from_assessment)
+    } else {
+        native_certificates.read().selected_template_fields()
+    };
+    let selected_certificate_label = if pkcs8_mode {
+        certificate
+            .read()
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+    } else if java_mode || source == CertificateSource::Pkcs12 {
+        keystore.read().as_ref().map(|ks| {
+            holder_display(
+                ks.selected_assessment(),
+                ks.selected_alias().unwrap_or(tr(
+                    spanish,
+                    "Certificado seleccionado",
+                    "Selected certificate",
+                )),
+            )
+        })
+    } else {
+        native_certificates.read().selected_holder(spanish)
+    };
+
+    // If review preparation fails because of authentication or a stale/unloaded certificate,
+    // return to the Certificate step so the user can fix credentials immediately.
+    use_effect(move || {
+        if !external && *step.peek() == SigningStep::Signature {
+            let needs_cert_step = matches!(
+                &*status.read(),
+                Status::Failed(
+                    Error::Provider(
+                        ProviderError::AuthenticationRequired
+                            | ProviderError::StaleIdentity
+                            | ProviderError::NotSigningIdentity
+                            | ProviderError::Worker(
+                                WorkerError::Import(_)
+                                    | WorkerError::TokenAuthentication
+                                    | WorkerError::NssAuthentication
+                            )
+                    ) | Error::Approval(
+                        firmica_core::signing::ApprovalError::CertificateRestricted(_)
+                            | firmica_core::signing::ApprovalError::UnsupportedAlgorithm
+                    )
+                )
+            );
+            if needs_cert_step {
+                step.set(SigningStep::Certificate);
+            }
+        }
+    });
+
     use_effect(move || {
         if matches!(&*status.read(), Status::Saved(_)) {
             if let Some(mut active) = local_active {
@@ -260,6 +313,7 @@ pub fn LocalSigning(
             }
         }
     });
+
     let reset_document = move |_| {
         document.set(None);
         selected_path.set(None);
@@ -273,6 +327,14 @@ pub fn LocalSigning(
             active.set(false);
         }
     };
+
+    let enter_certificates = EventHandler::new(move |()| {
+        step.set(SigningStep::Certificate);
+        if native_certificates.peek().source().is_some() && !native_certificates.peek().loaded() {
+            select_source.call(source);
+        }
+    });
+
     let choose_document = move |path: PathBuf| {
         if busy() {
             return;
@@ -292,8 +354,10 @@ pub fn LocalSigning(
                     let snapshot = SelectedDocument::new(name, bytes);
                     format.set(snapshot.default_format());
                     document.set(Some(snapshot));
-                    step.set(SigningStep::Signature);
                     status.set(Status::Idle);
+                    busy.set(false);
+                    enter_certificates.call(());
+                    return;
                 }
                 Err(error) => {
                     selected_path.set(None);
@@ -307,25 +371,43 @@ pub fn LocalSigning(
         });
     };
 
+    let on_cancel_review = move |_| {
+        let needs_reload =
+            (java_mode || source == CertificateSource::Pkcs12) && keystore.peek().is_none();
+        actions.cancel();
+        if !external && needs_reload {
+            step.set(SigningStep::Certificate);
+        }
+    };
+
+    let page_title = if saved {
+        tr(spanish, "Firma completada", "Signing complete")
+    } else if external {
+        tr(spanish, "Solicitud de firma", "Signing request")
+    } else {
+        tr(spanish, "Firmar documento", "Sign a document")
+    }
+    .to_owned();
+
     rsx! {
         main { class: "page", lang: if spanish { "es" } else { "en" },
-            header { class: "page-heading",
-                h1 {
-                    if saved { {tr(spanish, "Resultado", "Result")} }
-                    else if external { {tr(spanish, "Solicitud de firma", "Signing request")} }
-                    else { {tr(spanish, "Firmar un documento", "Sign a document")} }
-                }
-            }
+            PageHeading { title: page_title }
             if let Some((version, origin, summary, request)) = browser_request {
                 BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
             }
-            div { class: "status-row",
-                if !text.is_empty() {
-                    p { id: "sign-status", role: if failed { "alert" } else { "status" }, "{text}" }
-                }
-                if can_stop {
-                    Button { variant: ButtonVariant::Destructive, id: "sign-stop", onclick: move |_| actions.stop(&stop_cancellation),
-                        {tr(spanish, "Detener operación", "Stop operation")}
+            if !text.is_empty() || can_stop {
+                div { class: "status-row",
+                    if !text.is_empty() {
+                        Alert {
+                            id: "sign-status".to_owned(),
+                            variant: if failed { AlertVariant::Destructive } else { AlertVariant::Info },
+                            "{text}"
+                        }
+                    }
+                    if can_stop {
+                        Button { variant: ButtonVariant::Destructive, id: "sign-stop", onclick: move |_| actions.stop(&stop_cancellation),
+                            {tr(spanish, "Detener", "Stop")}
+                        }
                     }
                 }
             }
@@ -333,62 +415,78 @@ pub fn LocalSigning(
                 if let Some(details) = details {
                     Review { details, spanish, external, busy: busy(), acknowledged,
                         on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
-                        on_cancel: move |_| actions.cancel(),
+                        on_cancel: on_cancel_review,
                     }
                 } else {
                     SigningForm { inputs, spanish, external, busy, browser_store, source,
                         on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
                         on_report_store_error: report_store_error,
-                        on_prepare: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                        on_continue: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
                         on_select_source: select_source,
                     }
                 }
             } else {
-                SigningLayout { step: current_step, es: spanish, finished: saved, document: document_summary, busy: busy(),
+                SigningLayout {
+                    step: current_step,
+                    es: spanish,
+                    finished: saved,
+                    document: document_summary,
+                    certificate_label: selected_certificate_label,
+                    busy: busy(),
                     on_back: move |_| {
                         if !busy() {
-                            if let Some(previous) = current_step.previous() { step.set(previous); }
+                            if let Some(previous) = current_step.previous() {
+                                step.set(previous);
+                            }
                         }
                     },
                     match current_step {
                         SigningStep::Document => rsx! {
                             Card { class: "document-entry",
                                 span { class: "entry-icon", ui::AppIcon { icon: ui::Icon::Document } }
-                                h2 { {tr(spanish, "Elige un documento", "Choose a document")} }
-                                p { class: "supporting-text", {tr(spanish, "PDF, XML y otros archivos de hasta 16 MiB.", "PDF, XML, and other files up to 16 MiB.")} }
+                                h2 { {tr(spanish, "Elige el archivo que quieres firmar", "Choose the file to sign")} }
+                                p { class: "supporting-text", {tr(spanish, "PDF, XML u otros documentos de hasta 16 MiB.", "PDF, XML or other documents up to 16 MiB.")} }
                                 label { class: "field-label",
                                     FileSelection { id: "sign-document", selected: selected_path, busy,
                                         certificate: false, spanish, on_select: choose_document,
                                     }
                                 }
-                                div { class: "actions",
-                                    if snapshot.is_some() {
-                                        ContinueSigning { es: spanish, disabled: busy(), onclick: move |_| step.set(SigningStep::Signature) }
+                                if snapshot.is_some() {
+                                    div { class: "actions",
+                                        ContinueSigning { es: spanish, disabled: busy(), onclick: move |_| enter_certificates.call(()) }
                                         Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: reset_document,
-                                            {tr(spanish, "Quitar documento", "Remove document")}
+                                            {tr(spanish, "Quitar", "Remove")}
                                         }
                                     }
                                 }
-                            }
-                        },
-                        SigningStep::Signature => rsx! {
-                            if let Some(document) = snapshot {
-                                SignatureStep { document, format, es: spanish, desktop: true, on_next: enter_certificates }
                             }
                         },
                         SigningStep::Certificate => rsx! {
                             SigningForm { inputs, spanish, external, busy, browser_store, source,
                                 on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
                                 on_report_store_error: report_store_error,
-                                on_prepare: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                                on_continue: move |_| step.set(SigningStep::Signature),
                                 on_select_source: select_source,
+                            }
+                        },
+                        SigningStep::Signature => rsx! {
+                            if let Some(document) = snapshot {
+                                SignatureStep {
+                                    document,
+                                    format,
+                                    certificate: selected_certificate_fields,
+                                    es: spanish,
+                                    desktop: true,
+                                    busy: busy(),
+                                    on_next: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                                }
                             }
                         },
                         SigningStep::Review => rsx! {
                             if let Some(details) = details {
                                 Review { details, spanish, external, busy: busy(), acknowledged,
                                     on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
-                                    on_cancel: move |_| actions.cancel(),
+                                    on_cancel: on_cancel_review,
                                 }
                             } else if let Some(output) = saved_output {
                                 result::SavedResult { es: spanish, path: output, on_reset: reset_document }

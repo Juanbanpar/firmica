@@ -36,6 +36,19 @@ fn hex(bytes: &[u8], digits: &[u8; 16]) -> String {
     output
 }
 
+/// Format a byte length into a concise human-readable label.
+pub fn format_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MIB {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{:.2} MB", bytes as f64 / MIB)
+    }
+}
+
 /// Suggest an output filename derived from the source basename and format extension.
 pub fn signed_filename(document: &str, extension: &str) -> String {
     let name = document.rsplit(['/', '\\']).next().unwrap_or_default();

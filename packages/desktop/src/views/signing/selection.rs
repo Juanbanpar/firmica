@@ -1,15 +1,19 @@
 use super::{
     messages::restriction_text,
     native::{source_label, source_value},
-    review::date,
+    review::{date, short_date},
     tr,
 };
 use crate::signing::{keystore::requested_format, native::NativeSource};
 use dioxus::prelude::*;
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{Authentication, Availability, CertificateCandidate};
-use firmica_validation::CertificateAssessment;
-use ui::{algorithm_name, hex_lower as hex};
+use firmica_signing::format::TemplateFields;
+use firmica_validation::{CertificateAssessment, Restriction};
+use ui::{
+    algorithm_name, hex_lower as hex, hex_upper, Badge, BadgeVariant, Button, ButtonSize,
+    ButtonVariant, Collapsible,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CertificateSource {
@@ -57,11 +61,19 @@ impl CertificateSource {
         }
     }
 
-    fn label(self, spanish: bool) -> &'static str {
+    pub(super) fn label(self, spanish: bool) -> &'static str {
         match self {
-            Self::Pkcs12 => "PKCS#12 / PFX",
-            Self::Java => tr(spanish, "Almacén Java", "Java keystore"),
-            Self::Pkcs8 => tr(spanish, "PKCS#8 cifrado", "Encrypted PKCS#8"),
+            Self::Pkcs12 => tr(
+                spanish,
+                "Archivo (.p12 / .pfx)",
+                "Certificate file (.p12 / .pfx)",
+            ),
+            Self::Java => tr(
+                spanish,
+                "Almacén Java (JKS / JCEKS)",
+                "Java keystore (JKS / JCEKS)",
+            ),
+            Self::Pkcs8 => tr(spanish, "Clave PKCS#8 cifrada", "Encrypted PKCS#8 key"),
             Self::ChooseNative => tr(
                 spanish,
                 "Selecciona un origen local",
@@ -69,6 +81,122 @@ impl CertificateSource {
             ),
             Self::Native(source) => source_label(source, spanish),
         }
+    }
+
+    pub(super) fn short_label(self, spanish: bool) -> &'static str {
+        match self {
+            Self::Pkcs12 => tr(spanish, "Archivo .p12", ".p12 file"),
+            Self::Java => tr(spanish, "Almacén Java", "Java keystore"),
+            Self::Pkcs8 => "PKCS#8",
+            Self::ChooseNative => tr(spanish, "Origen local", "Local source"),
+            Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / DNIe", "Smart card"),
+            Self::Native(NativeSource::Firefox) => "Firefox",
+            Self::Native(source) => source_label(source, spanish),
+        }
+    }
+}
+
+/// Extract display template fields from a locally assessed certificate.
+pub(super) fn template_fields_from_assessment(
+    assessment: &CertificateAssessment,
+) -> TemplateFields {
+    let cert_serial = hex_upper(assessment.serial());
+    TemplateFields {
+        subject_cn: assessment.subject_name().map(ToOwned::to_owned),
+        issuer_cn: assessment.issuer_name().map(ToOwned::to_owned),
+        subject_o: assessment.subject_organization().map(ToOwned::to_owned),
+        given_name: assessment.subject_given_name().map(ToOwned::to_owned),
+        surname: assessment.subject_surname().map(ToOwned::to_owned),
+        subject_serial: assessment.subject_serial_number().map(ToOwned::to_owned),
+        cert_serial: (!cert_serial.is_empty()).then_some(cert_serial),
+    }
+}
+
+/// Short human-readable holder name for certificate cards and summaries.
+pub(super) fn holder_display(assessment: Option<&CertificateAssessment>, fallback: &str) -> String {
+    assessment
+        .and_then(|a| {
+            a.subject_name()
+                .filter(|name| !name.is_empty())
+                .or_else(|| (!a.subject().is_empty()).then_some(a.subject()))
+        })
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Short human-readable status badge for a certificate candidate.
+pub(super) fn candidate_badge(
+    candidate: &CertificateCandidate,
+    assessment: Option<&CertificateAssessment>,
+    eligible: bool,
+    duplicate: bool,
+    spanish: bool,
+) -> (&'static str, BadgeVariant) {
+    if duplicate {
+        return (tr(spanish, "Duplicado", "Duplicate"), BadgeVariant::Warning);
+    }
+    if eligible {
+        return match candidate.authentication() {
+            Authentication::Pin => (
+                tr(spanish, "Requiere PIN", "PIN required"),
+                BadgeVariant::Secondary,
+            ),
+            Authentication::Password => (
+                tr(spanish, "Con contraseña", "Password required"),
+                BadgeVariant::Secondary,
+            ),
+            _ => (tr(spanish, "Disponible", "Ready"), BadgeVariant::Success),
+        };
+    }
+    if candidate.availability() == Availability::PublicOnly {
+        return (
+            tr(spanish, "Sin clave privada", "No private key"),
+            BadgeVariant::Outline,
+        );
+    }
+    if let Some(assessment) = assessment {
+        if assessment.restrictions().contains(&Restriction::Expired) {
+            return (
+                tr(spanish, "Caducado", "Expired"),
+                BadgeVariant::Destructive,
+            );
+        }
+        if assessment
+            .restrictions()
+            .contains(&Restriction::NotYetValid)
+        {
+            return (
+                tr(spanish, "Aún no válido", "Not yet valid"),
+                BadgeVariant::Warning,
+            );
+        }
+        if !assessment.restrictions().is_empty() {
+            return (
+                tr(spanish, "No apto para firmar", "Cannot sign"),
+                BadgeVariant::Warning,
+            );
+        }
+    }
+    (
+        tr(spanish, "No disponible", "Unavailable"),
+        BadgeVariant::Outline,
+    )
+}
+
+/// Concise validity string for certificate cards (e.g. `Válido hasta 04/12/2028`).
+pub(super) fn validity_summary(
+    assessment: Option<&CertificateAssessment>,
+    spanish: bool,
+) -> Option<String> {
+    let assessment = assessment?;
+    let until = short_date(assessment.not_after(), spanish);
+    if assessment.restrictions().contains(&Restriction::Expired) {
+        Some(format!("{} {until}", tr(spanish, "Caducó el", "Expired")))
+    } else {
+        Some(format!(
+            "{} {until}",
+            tr(spanish, "Válido hasta", "Valid until")
+        ))
     }
 }
 
@@ -81,23 +209,81 @@ pub(super) fn SourcePicker(
     spanish: bool,
     on_select: EventHandler<CertificateSource>,
 ) -> Element {
-    rsx! {
-        label { class: "field-label", {tr(spanish, "Origen del certificado", "Certificate source")}
-            select { id: "sign-certificate-source", class: "dx-input", disabled: busy || source_locked,
-                onchange: move |event| {
-                    if busy || source_locked {
-                        return;
+    let mut show_advanced =
+        use_signal(|| matches!(source, CertificateSource::Java | CertificateSource::Pkcs8));
+    if store.is_some() {
+        return rsx! {
+            label { class: "field-label", {tr(spanish, "Origen del certificado", "Certificate source")}
+                select { id: "sign-certificate-source", class: "dx-input", disabled: busy || source_locked,
+                    onchange: move |event| {
+                        if busy || source_locked {
+                            return;
+                        }
+                        let value = event.value();
+                        if let Some(choice) = CertificateSource::options(store).find(|source| source.value() == value) {
+                            on_select.call(choice);
+                        }
+                    },
+                    if source == CertificateSource::ChooseNative {
+                        option { value: source.value(), selected: true, disabled: true, {source.label(spanish)} }
                     }
-                    let value = event.value();
-                    if let Some(choice) = CertificateSource::options(store).find(|source| source.value() == value) {
-                        on_select.call(choice);
+                    for option in CertificateSource::options(store) {
+                        option { value: option.value(), selected: source == option, {option.label(spanish)} }
                     }
-                },
-                if source == CertificateSource::ChooseNative {
-                    option { value: source.value(), selected: true, disabled: true, {source.label(spanish)} }
                 }
-                for option in CertificateSource::options(store) {
-                    option { value: option.value(), selected: source == option, {option.label(spanish)} }
+            }
+        };
+    }
+
+    let mut primary: Vec<CertificateSource> = NativeSource::ALL
+        .iter()
+        .copied()
+        .map(CertificateSource::Native)
+        .collect();
+    primary.push(CertificateSource::Pkcs12);
+    let advanced = [CertificateSource::Java, CertificateSource::Pkcs8];
+
+    rsx! {
+        div { class: "source-selector",
+            div { class: "chip-row", role: "group", aria_label: tr(spanish, "Origen del certificado", "Certificate source"),
+                for option in primary {
+                    Button {
+                        key: "{option.value()}",
+                        variant: if source == option { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                        size: ButtonSize::Small,
+                        disabled: busy || source_locked,
+                        onclick: move |_| {
+                            if !busy && !source_locked {
+                                on_select.call(option);
+                            }
+                        },
+                        {option.short_label(spanish)}
+                    }
+                }
+                Button {
+                    variant: if show_advanced() || advanced.contains(&source) { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                    size: ButtonSize::Small,
+                    disabled: busy || source_locked,
+                    onclick: move |_| show_advanced.toggle(),
+                    {tr(spanish, "Otros formatos", "Other formats")}
+                }
+            }
+            if show_advanced() || advanced.contains(&source) {
+                div { class: "chip-row",
+                    for option in advanced {
+                        Button {
+                            key: "{option.value()}",
+                            variant: if source == option { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                            size: ButtonSize::Small,
+                            disabled: busy || source_locked,
+                            onclick: move |_| {
+                                if !busy && !source_locked {
+                                    on_select.call(option);
+                                }
+                            },
+                            {option.label(spanish)}
+                        }
+                    }
                 }
             }
         }
@@ -112,19 +298,17 @@ pub(super) fn certificate_details(
     spanish: bool,
 ) -> Element {
     let authentication = match candidate.authentication() {
-        Authentication::None => tr(spanish, "Ninguna indicada", "None indicated"),
+        Authentication::None => tr(spanish, "Ninguna", "None"),
         Authentication::Password => tr(spanish, "Contraseña", "Password"),
-        Authentication::Pin => tr(spanish, "PIN o lector protegido", "PIN or protected reader"),
-        Authentication::ProviderManaged => {
-            tr(spanish, "Autorización del sistema", "System authorization")
-        }
+        Authentication::Pin => tr(spanish, "PIN o lector", "PIN or reader"),
+        Authentication::ProviderManaged => tr(spanish, "Autorización del sistema", "System prompt"),
     };
     let availability = match candidate.availability() {
         Availability::Available => tr(spanish, "Disponible", "Available"),
         Availability::Locked => tr(
             spanish,
-            "Por confirmar tras la autenticación",
-            "Confirmed after authentication",
+            "Bloqueada hasta autenticar",
+            "Unlocked on authentication",
         ),
         Availability::PublicOnly => tr(
             spanish,
@@ -140,14 +324,9 @@ pub(super) fn certificate_details(
         .collect::<Vec<_>>()
         .join(", ");
     let restrictions = match assessment {
-        None => tr(
-            spanish,
-            "No se pudo evaluar el certificado",
-            "Certificate could not be assessed",
-        )
-        .to_owned(),
+        None => tr(spanish, "No evaluable", "Could not assess").to_owned(),
         Some(assessment) if assessment.restrictions().is_empty() => {
-            tr(spanish, "Ninguna detectada", "None found").to_owned()
+            tr(spanish, "Ninguna", "None").to_owned()
         }
         Some(assessment) => assessment
             .restrictions()
@@ -157,37 +336,79 @@ pub(super) fn certificate_details(
             .join(" · "),
     };
     rsx! {
-        dl { class: "details",
-            if let Some(assessment) = assessment {
-                dt { {tr(spanish, "Titular", "Subject")} }
-                dd { "{assessment.subject()}" }
-                dt { {tr(spanish, "Emisor declarado", "Claimed issuer")} }
-                dd { "{assessment.issuer()}" }
-                dt { {tr(spanish, "Número de serie", "Serial number")} }
-                dd { class: "technical-value", {hex(assessment.serial())} }
-                dt { {tr(spanish, "Validez", "Validity")} }
-                dd { "{date(assessment.not_before())} – {date(assessment.not_after())}" }
+        Collapsible { title: tr(spanish, "Detalles del certificado", "Certificate details").to_owned(),
+            dl { class: "details",
+                if let Some(assessment) = assessment {
+                    dt { {tr(spanish, "Titular (DN)", "Subject (DN)")} }
+                    dd { "{assessment.subject()}" }
+                    dt { {tr(spanish, "Emisor", "Issuer")} }
+                    dd { "{assessment.issuer()}" }
+                    dt { {tr(spanish, "Número de serie", "Serial number")} }
+                    dd { class: "technical-value", {hex(assessment.serial())} }
+                    dt { {tr(spanish, "Validez", "Validity")} }
+                    dd { "{date(assessment.not_before())} – {date(assessment.not_after())}" }
+                }
+                dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} }
+                dd { class: "technical-value", {hex(candidate.fingerprint())} }
+                dt { {tr(spanish, "Origen", "Source")} }
+                dd { "{source}" if let Some(location) = location.filter(|location| !location.is_empty()) { " · {location}" } }
+                dt { {tr(spanish, "Algoritmo", "Algorithm")} }
+                dd {
+                    if !algorithms.is_empty() {
+                        "{algorithms}"
+                    } else if candidate.availability() == Availability::Locked {
+                        {tr(spanish, "Pendiente de PIN", "Pending PIN")}
+                    } else {
+                        {tr(spanish, "No disponible", "Unavailable")}
+                    }
+                }
+                dt { {tr(spanish, "Acceso", "Access")} }
+                dd { "{authentication} · {availability}" }
+                dt { {tr(spanish, "Restricciones", "Restrictions")} }
+                dd { "{restrictions}" }
             }
-            dt { {tr(spanish, "Huella SHA-256", "SHA-256 fingerprint")} }
-            dd { class: "technical-value", {hex(candidate.fingerprint())} }
-            dt { {tr(spanish, "Origen", "Source")} }
-            dd { "{source}" if let Some(location) = location.filter(|location| !location.is_empty()) { " · {location}" } }
-            dt { {tr(spanish, "Algoritmos de firma", "Signing algorithms")} }
-            dd {
-                if !algorithms.is_empty() {
-                    "{algorithms}"
-                } else if candidate.availability() == Availability::Locked {
-                    {tr(spanish, "Sin confirmar", "Unconfirmed")}
-                } else {
-                    {tr(spanish, "Ninguno disponible", "None available")}
+        }
+    }
+}
+
+/// Render a selectable certificate card row shared by native stores and keystores.
+#[component]
+pub(super) fn CertificateCard(
+    holder: String,
+    issuer: Option<String>,
+    validity: Option<String>,
+    extra: Option<String>,
+    badge_text: &'static str,
+    badge_variant: BadgeVariant,
+    selected: bool,
+    selectable: bool,
+    disabled: bool,
+    onclick: EventHandler<MouseEvent>,
+) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "cert-card",
+            "data-selected": if selected { "true" } else { "false" },
+            "data-selectable": if selectable { "true" } else { "false" },
+            aria_pressed: if selected { "true" } else { "false" },
+            disabled: disabled || !selectable,
+            onclick: move |event| onclick.call(event),
+            div { class: "cert-card-main",
+                span { class: "cert-card-title", "{holder}" }
+                div { class: "cert-card-meta",
+                    if let Some(issuer) = issuer.filter(|s| !s.is_empty()) {
+                        span { "{issuer}" }
+                    }
+                    if let Some(validity) = validity {
+                        span { "{validity}" }
+                    }
+                    if let Some(extra) = extra.filter(|s| !s.is_empty()) {
+                        span { class: "cert-card-extra", "{extra}" }
+                    }
                 }
             }
-            dt { {tr(spanish, "Autenticación", "Authentication")} }
-            dd { "{authentication}" }
-            dt { {tr(spanish, "Clave privada", "Private key")} }
-            dd { "{availability}" }
-            dt { {tr(spanish, "Restricciones locales", "Local restrictions")} }
-            dd { "{restrictions}" }
+            Badge { variant: badge_variant, "{badge_text}" }
         }
     }
 }
