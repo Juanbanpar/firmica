@@ -270,6 +270,7 @@ pub fn SidebarTopbar(title: String, #[props(default)] class: String) -> Element 
     rsx! {
         header { class: "dx-sidebar-topbar {class}", "data-slot": "sidebar-topbar",
             SidebarTrigger {}
+            span { class: "dx-sidebar-topbar-divider", "aria-hidden": "true" }
             span { class: "dx-sidebar-topbar-title", "{title}" }
         }
     }
