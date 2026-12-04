@@ -1401,6 +1401,7 @@ dependencies = [
  "firmica-signing",
  "firmica-transport",
  "firmica-validation",
+ "gtk",
  "openssl",
  "pkcs11-client",
  "rfd",

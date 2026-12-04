@@ -24,6 +24,7 @@ pub type DocumentPicker =
 pub fn VerificationPage(
     on_pick: Callback<usize, DocumentPicker>,
     on_drop_file: Option<Callback<(std::path::PathBuf, usize), DocumentPicker>>,
+    native_drop: Option<Signal<Option<std::path::PathBuf>>>,
 ) -> Element {
     let es = use_spanish();
     let mut incoming = use_verification_input();
@@ -107,6 +108,40 @@ pub fn VerificationPage(
             busy.set(false);
         });
     };
+    let read_drop = EventHandler::new(move |path| {
+        let Some(drop_reader) = on_drop_file else {
+            return;
+        };
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        error.set(false);
+        spawn(async move {
+            match drop_reader
+                .call((path, verification::MAX_SIGNED_DOCUMENT_BYTES))
+                .await
+            {
+                Ok(Some(input)) => {
+                    start(input, None);
+                    return;
+                }
+                Ok(None) => (),
+                Err(()) => error.set(true),
+            }
+            busy.set(false);
+        });
+    });
+    use_effect(move || {
+        if let Some(mut slot) = native_drop {
+            if slot.read().is_some() {
+                let path = slot.write().take();
+                if let Some(path) = path {
+                    read_drop.call(path);
+                }
+            }
+        }
+    });
     let current = signed.read();
     let checked = result.read();
     let supports_drop = on_drop_file.is_some();
@@ -117,6 +152,7 @@ pub fn VerificationPage(
                 subtitle: tr(es, "Comprueba la integridad de firmas PDF, CAdES y XAdES sin salir del dispositivo.", "Check PDF, CAdES and XAdES signature integrity offline.").to_owned(),
             }
             Card {
+                id: "verify-drop-zone",
                 class: if supports_drop { "verification-entry drop-zone".to_owned() } else { "verification-entry".to_owned() },
                 "data-drop-active": if drop_active() { "true" } else { "false" },
                 ondragover: move |event: DragEvent| {
@@ -129,31 +165,13 @@ pub fn VerificationPage(
                 },
                 ondragleave: move |_| drop_active.set(false),
                 ondrop: move |event: DragEvent| {
-                    let Some(drop_reader) = on_drop_file else {
-                        return;
-                    };
-                    event.prevent_default();
-                    drop_active.set(false);
-                    if *busy.peek() {
-                        return;
-                    }
-                    let Some(file) = event.files().into_iter().next() else {
-                        return;
-                    };
-                    let path = file.path();
-                    busy.set(true);
-                    error.set(false);
-                    spawn(async move {
-                        match drop_reader.call((path, verification::MAX_SIGNED_DOCUMENT_BYTES)).await {
-                            Ok(Some(input)) => {
-                                start(input, None);
-                                return;
-                            }
-                            Ok(None) => (),
-                            Err(()) => error.set(true),
+                    if supports_drop {
+                        event.prevent_default();
+                        drop_active.set(false);
+                        if let Some(file) = event.files().into_iter().next() {
+                            read_drop.call(file.path());
                         }
-                        busy.set(false);
-                    });
+                    }
                 },
                 if let Some(file) = current.as_ref() {
                     Item { label: file.name().to_owned(), icon: Icon::Document, description: crate::format_bytes(file.bytes().len()) }

@@ -9,6 +9,8 @@ use ui::{
 use views::Home;
 
 mod invocation;
+#[cfg(target_os = "linux")]
+mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use desktop::{local_tls, module_config, nss_config, signing};
 mod views;
@@ -58,6 +60,8 @@ fn main() {
 fn App() -> Element {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     use_context_provider(views::SigningDrafts::new);
+    #[cfg(target_os = "linux")]
+    use_context_provider(linux_drop::install);
     let input = use_signal(|| None);
     use_context_provider(|| ui::VerificationInput(input));
     use_context_provider(invocation::inbox);
@@ -188,7 +192,24 @@ fn DesktopSidebarLayout() -> Element {
 
 #[component]
 fn Verify() -> Element {
-    rsx! { ui::VerificationPage { on_pick: verification_pick, on_drop_file: verification_read_path } }
+    #[cfg(target_os = "linux")]
+    let native_drop = {
+        let mut path = use_signal(|| None);
+        linux_drop::use_file_drop(
+            "verify-drop-zone",
+            EventHandler::new(move |paths: Vec<_>| {
+                path.set(paths.into_iter().next());
+            }),
+        );
+        Some(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let native_drop = None;
+    rsx! {
+        ui::VerificationPage {
+            on_pick: verification_pick, on_drop_file: verification_read_path, native_drop
+        }
+    }
 }
 
 fn verification_read_path((path, limit): (std::path::PathBuf, usize)) -> ui::DocumentPicker {

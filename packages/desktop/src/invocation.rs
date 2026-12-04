@@ -195,6 +195,8 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
                 .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1060, 760))
                 .with_min_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(520, 460)),
         )
+        .with_disable_drag_drop_handler(cfg!(target_os = "linux"))
+        .with_navigation_handler(|url| !url.starts_with("file:"))
         .with_custom_event_handler(move |event, _| {
             if let dioxus::desktop::tao::event::Event::Opened { urls } = event {
                 for url in urls {

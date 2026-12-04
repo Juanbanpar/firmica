@@ -504,6 +504,9 @@ pub fn LocalSigning(
         });
     });
 
+    #[cfg(target_os = "linux")]
+    crate::linux_drop::use_file_drop("sign-drop-zone", add_documents);
+
     let on_cancel_review = move |_| {
         let needs_reload =
             (java_mode || source == CertificateSource::Pkcs12) && keystore.peek().is_none();
@@ -576,6 +579,7 @@ pub fn LocalSigning(
                     match current_step {
                         SigningStep::Document => rsx! {
                             Card {
+                                id: "sign-drop-zone",
                                 class: "document-entry drop-zone".to_owned(),
                                 "data-drop-active": if drop_active() { "true" } else { "false" },
                                 ondragover: move |event: DragEvent| {

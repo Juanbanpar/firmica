@@ -55,6 +55,9 @@ security-framework-sys = "2.17.0"
 [target.'cfg(windows)'.dev-dependencies]
 tokio = { workspace = true, features = ["process"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18.2", optional = true }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pkcs11-client.workspace = true
 
@@ -63,4 +66,4 @@ base64 = "0.22"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:dioxus", "dioxus/desktop", "dep:rfd", "dep:ui"]
+desktop = ["dep:dioxus", "dioxus/desktop", "dep:rfd", "dep:ui", "dep:gtk"]
