@@ -38,6 +38,27 @@ use ui::{
     SigningLayout, SigningStep,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) struct SigningDrafts {
+    documents: Signal<Vec<QueuedDocument>>,
+    java: Signal<Vec<QueuedDocument>>,
+    pkcs8: Signal<Vec<QueuedDocument>>,
+}
+
+impl SigningDrafts {
+    pub(crate) fn new() -> Self {
+        Self {
+            documents: Signal::new(Vec::new()),
+            java: Signal::new(Vec::new()),
+            pkcs8: Signal::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn has_documents(self) -> bool {
+        !self.documents.peek().is_empty()
+    }
+}
+
 #[component]
 pub fn LocalSigning(
     browser: Option<Signal<Option<BrowserOperation>>>,
@@ -46,9 +67,29 @@ pub fn LocalSigning(
     #[props(default)] java_file: bool,
     #[props(default)] pkcs8_file: bool,
 ) -> Element {
-    let mut documents = use_signal(Vec::<QueuedDocument>::new);
+    let browser_documents = use_signal(Vec::<QueuedDocument>::new);
+    let drafts = use_context::<SigningDrafts>();
+    // Keep document snapshots and format choices in memory across routes.
+    // Credentials, provider sessions and approvals belong to this mount.
+    let mut documents = if browser.is_some() {
+        browser_documents
+    } else if java_file {
+        drafts.java
+    } else if pkcs8_file {
+        drafts.pkcs8
+    } else {
+        drafts.documents
+    };
     let mut active_doc_index = use_signal(|| 0_usize);
-    let mut next_doc_id = use_signal(|| 1_u64);
+    let mut next_doc_id = use_signal(|| {
+        documents
+            .peek()
+            .iter()
+            .map(|document| document.id)
+            .max()
+            .unwrap_or(0)
+            + 1
+    });
     let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
     let initial_source = if pkcs8_file {

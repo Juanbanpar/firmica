@@ -40,7 +40,8 @@ pub fn Home() -> Element {
     let mut browser = use_signal(|| None::<BrowserOperation>);
     let mut completion = use_signal(|| None::<BrowserCompletion>);
     let mut fallback_busy = use_signal(|| false);
-    let local_active = use_signal(|| false);
+    let drafts = use_context::<super::SigningDrafts>();
+    let local_active = use_signal(|| drafts.has_documents());
     use_future(move || {
         let incoming = incoming.clone();
         let fallback = fallback.clone();

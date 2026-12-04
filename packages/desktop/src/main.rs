@@ -56,6 +56,8 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use_context_provider(views::SigningDrafts::new);
     let input = use_signal(|| None);
     use_context_provider(|| ui::VerificationInput(input));
     use_context_provider(invocation::inbox);
