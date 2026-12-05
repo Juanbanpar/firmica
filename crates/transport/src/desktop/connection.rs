@@ -25,6 +25,7 @@ pub(super) async fn handle(
     stream: TcpStream,
     tls: Arc<rustls::ServerConfig>,
     origins: Arc<BTreeSet<String>>,
+    rejected_origins: Option<mpsc::Sender<String>>,
     session: Arc<Mutex<Session>>,
     requests: mpsc::Sender<PendingRequest>,
 ) -> Result<(), TransportError> {
@@ -44,18 +45,27 @@ pub(super) async fn handle(
     #[allow(clippy::result_large_err)]
     let callback = |request: &Request, response: Response| {
         let mut headers = request.headers().get_all("origin").iter();
-        let authorized = headers
+        let single_origin = headers
             .next()
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| origins.get(value));
+            .filter(|_| headers.next().is_none());
         let host_ok = request.headers().get("host").and_then(|v| v.to_str().ok())
             == Some(expected_host.as_str());
-        if let Some(authorized) = authorized
-            .filter(|_| headers.next().is_none() && host_ok && request.uri().path() == "/")
+        let valid_target = host_ok && request.uri().path() == "/";
+        if let Some(authorized) = single_origin
+            .filter(|_| valid_target)
+            .and_then(|value| origins.get(value))
         {
             origin = Some(authorized);
             Ok(response)
         } else {
+            if valid_target {
+                if let (Some(observer), Some(candidate)) = (&rejected_origins, single_origin) {
+                    if super::validate_origin(candidate).is_ok() {
+                        let _ = observer.try_send(candidate.to_owned());
+                    }
+                }
+            }
             Err(tungstenite::http::Response::builder()
                 .status(403)
                 .body(Some("Forbidden".into()))

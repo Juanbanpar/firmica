@@ -5,16 +5,46 @@ use firmica_core::{Inbox, IncomingReview, ReviewOutcome};
 use firmica_protocol::{Operation, ProtocolRequest, WebSocketBootstrap};
 use firmica_transport::{Decision, PendingRequest, Server, ServerConfig};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
 static INBOX: OnceLock<Inbox> = OnceLock::new();
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+static BROWSER_ALERTS: OnceLock<BrowserAlerts> = OnceLock::new();
 #[cfg(windows)]
 mod windows;
 pub fn inbox() -> Inbox {
     INBOX.get_or_init(Inbox::default).clone()
+}
+
+/// Non-signing browser connection notices surfaced to the desktop UI.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrowserAlert {
+    MissingTlsProfile,
+    BlockedOrigin(String),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone)]
+pub struct BrowserAlerts {
+    pub sender: async_channel::Sender<BrowserAlert>,
+    pub receiver: async_channel::Receiver<BrowserAlert>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl Default for BrowserAlerts {
+    fn default() -> Self {
+        let (sender, receiver) = async_channel::bounded(4);
+        Self { sender, receiver }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub fn browser_alerts() -> BrowserAlerts {
+    BROWSER_ALERTS.get_or_init(BrowserAlerts::default).clone()
 }
 
 #[derive(Parser)]
@@ -53,22 +83,30 @@ enum BrowserTls {
     Managed,
 }
 
+enum SnapshotError {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    MissingProfile,
+    Message(&'static str),
+}
+
 impl BrowserTls {
-    async fn snapshot(&self) -> Result<(Arc<ServerConfig>, BTreeSet<String>), &'static str> {
+    async fn snapshot(&self) -> Result<(Arc<ServerConfig>, BTreeSet<String>, bool), SnapshotError> {
         match self {
-            Self::Explicit(tls, origin) => Ok((tls.clone(), BTreeSet::from([origin.clone()]))),
+            Self::Explicit(tls, origin) => {
+                Ok((tls.clone(), BTreeSet::from([origin.clone()]), false))
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Managed => tokio::task::spawn_blocking(|| {
                 let profile = crate::local_tls::Profiles::system()
                     .and_then(|profiles| profiles.load())
-                    .map_err(|_| "invalid local TLS profile")?
-                    .ok_or("WSS requires TLS configuration")?;
+                    .map_err(|_| SnapshotError::Message("invalid local TLS profile"))?
+                    .ok_or(SnapshotError::MissingProfile)?;
                 let tls = firmica_transport::load_tls(&profile.certificate, &profile.key)
-                    .map_err(|_| "invalid local TLS identity")?;
-                Ok((tls, profile.origins))
+                    .map_err(|_| SnapshotError::Message("invalid local TLS identity"))?;
+                Ok((tls, profile.origins, true))
             })
             .await
-            .map_err(|_| "cannot load the local TLS profile")?,
+            .map_err(|_| SnapshotError::Message("cannot load the local TLS profile"))?,
         }
     }
 }
@@ -140,22 +178,54 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
                     eprintln!("Firmica: unsupported WSS bootstrap");
                     continue;
                 };
-                let (tls, origins) = match browser_tls.snapshot().await {
+                let (tls, origins, managed) = match browser_tls.snapshot().await {
                     Ok(snapshot) => snapshot,
-                    Err(error) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    Err(SnapshotError::MissingProfile) => {
+                        let _ = browser_alerts()
+                            .sender
+                            .try_send(BrowserAlert::MissingTlsProfile);
+                        eprintln!("Firmica: WSS requires TLS configuration");
+                        continue;
+                    }
+                    Err(SnapshotError::Message(error)) => {
                         eprintln!("Firmica: {error}");
                         continue;
                     }
                 };
-                if origins.is_empty() {
+                if !managed && origins.is_empty() {
                     eprintln!("Firmica: no browser origins authorized");
                     continue;
                 }
-                let server = match Server::bind_origins(bootstrap, tls, origins).await {
-                    Ok(server) => server,
-                    Err(_) => {
-                        eprintln!("Firmica: cannot bind WSS listener");
-                        continue;
+                let server = if managed {
+                    let (rejected_tx, mut rejected_rx) = tokio::sync::mpsc::channel::<String>(4);
+                    let server =
+                        match Server::bind_managed(bootstrap, tls, origins, rejected_tx).await {
+                            Ok(server) => server,
+                            Err(_) => {
+                                eprintln!("Firmica: cannot bind WSS listener");
+                                continue;
+                            }
+                        };
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    tokio::spawn(async move {
+                        let mut seen = HashSet::new();
+                        while let Some(origin) = rejected_rx.recv().await {
+                            if seen.insert(origin.clone()) {
+                                let _ = browser_alerts()
+                                    .sender
+                                    .try_send(BrowserAlert::BlockedOrigin(origin));
+                            }
+                        }
+                    });
+                    server
+                } else {
+                    match Server::bind_origins(bootstrap, tls, origins).await {
+                        Ok(server) => server,
+                        Err(_) => {
+                            eprintln!("Firmica: cannot bind WSS listener");
+                            continue;
+                        }
                     }
                 };
                 let (requests, mut pending) = tokio::sync::mpsc::channel::<PendingRequest>(1);
@@ -263,6 +333,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn provisioning_commands_are_separate_from_invocation_arguments() {
+        assert!(Arguments::try_parse_from(["firmica", "tls", "init"]).is_ok());
         assert!(Arguments::try_parse_from([
             "firmica",
             "tls",

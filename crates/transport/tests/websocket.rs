@@ -390,3 +390,39 @@ async fn oversized_metadata_and_frames_never_reach_the_application() {
         .unwrap()
         .is_some());
 }
+
+#[tokio::test]
+async fn managed_listener_reports_only_canonical_rejected_origins_with_403() {
+    let (mut peer, mut rejected_rx) = Peer::managed(&[]).await;
+
+    // Non-canonical, duplicate, and wrong-path origins get 403 and are not reported.
+    assert!(peer.connect_with_origins(&["null"]).await.is_err());
+    assert!(peer.connect_with_origins(&["file:///tmp"]).await.is_err());
+    assert!(peer
+        .connect_path("/other", &["https://sede.example.gob.es"])
+        .await
+        .is_err());
+    assert!(peer
+        .connect_with_origins(&["https://a.example.invalid", "https://b.example.invalid"])
+        .await
+        .is_err());
+    assert!(rejected_rx.try_recv().is_err());
+
+    // Canonical unauthorized origin gets 403 and is reported to the observer.
+    let err = peer
+        .connect_with_origins(&["https://sede.example.gob.es"])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(5), rejected_rx.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("https://sede.example.gob.es")
+    );
+    assert!(peer.requests.try_recv().is_err());
+}
