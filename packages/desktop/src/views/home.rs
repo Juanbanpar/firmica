@@ -10,6 +10,7 @@ pub fn Home() -> Element {
 #[derive(Clone, Copy, PartialEq)]
 pub enum BrowserCompletion {
     Sent,
+    CertificateSent,
     Rejected,
     Failed,
     Expired,
@@ -18,9 +19,15 @@ pub enum BrowserCompletion {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub enum BrowserRequest {
+    Sign(Box<firmica_protocol::signing::SignRequest>),
+    SelectCert(firmica_protocol::signing::SelectCertRequest),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub struct BrowserOperation {
     generation: u64,
-    pub request: firmica_protocol::signing::SignRequest,
+    pub request: BrowserRequest,
     pub version: firmica_protocol::ProtocolVersion,
     pub browser_origin: String,
     pub reply: async_channel::Sender<firmica_core::ReviewOutcome>,
@@ -33,7 +40,7 @@ pub fn Home() -> Element {
     use crate::local_tls::Profiles;
     use crate::Route;
     use firmica_core::{Inbox, ReviewOutcome};
-    use firmica_protocol::signing::{RequestError, SignRequest};
+    use firmica_protocol::signing::{RequestError, SelectCertRequest, SignRequest};
     use firmica_protocol::Operation;
     let es = ui::use_spanish();
     let incoming = use_context::<Inbox>();
@@ -77,10 +84,17 @@ pub fn Home() -> Element {
                     if reply.is_closed() {
                         continue;
                     }
-                    match SignRequest::decode(&incoming.request) {
-                        Ok(request) => {
+                    let decoded = match incoming.request.operation {
+                        Operation::Sign => SignRequest::decode(&incoming.request).map(|request| {
+                            (request.store(), BrowserRequest::Sign(Box::new(request)))
+                        }),
+                        Operation::SelectCert => SelectCertRequest::decode(&incoming.request)
+                            .map(|request| (request.store(), BrowserRequest::SelectCert(request))),
+                        _ => Err(RequestError::Unsupported),
+                    };
+                    match decoded {
+                        Ok((store, request)) => {
                             use crate::signing::native::{browser_allows_file, NativeSource};
-                            let store = request.store();
                             if !browser_allows_file(store)
                                 && NativeSource::for_browser(store).is_empty()
                             {
@@ -107,7 +121,10 @@ pub fn Home() -> Element {
                             continue;
                         }
                         Err(RequestError::Unsupported)
-                            if incoming.request.operation == Operation::Sign =>
+                            if matches!(
+                                incoming.request.operation,
+                                Operation::Sign | Operation::SelectCert
+                            ) =>
                         {
                             let _ = reply.try_send(ReviewOutcome::Unsupported);
                             continue;
@@ -125,18 +142,24 @@ pub fn Home() -> Element {
             }
         }
     });
-    let generation = browser
-        .read()
-        .as_ref()
-        .map(|operation| operation.generation);
+    let active_browser = browser.read().as_ref().map(|operation| {
+        (
+            operation.generation,
+            matches!(operation.request, BrowserRequest::SelectCert(_)),
+        )
+    });
     let active_alert = browser_alert.read().clone();
     let saved_origin = authorized_origin.read().clone();
     rsx! {
-        if let Some(generation) = generation {
+        if let Some((generation, is_select_cert)) = active_browser {
             // A new request must get fresh password, consent and cancellation
             // state even when the previous request ends within the same render.
             for generation in [generation] {
-                super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }
+                if is_select_cert {
+                    super::signing::BrowserSelectCert { key: "browser-select-{generation}", browser, completion }
+                } else {
+                    super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }
+                }
             }
         } else {
             if let Some(alert) = active_alert {
@@ -286,7 +309,7 @@ pub fn Home() -> Element {
                     id: "browser-status".to_owned(),
                     class: "page-banner".to_owned(),
                     variant: match result {
-                        BrowserCompletion::Sent => ui::AlertVariant::Success,
+                        BrowserCompletion::Sent | BrowserCompletion::CertificateSent => ui::AlertVariant::Success,
                         BrowserCompletion::Failed
                         | BrowserCompletion::StoreUnavailable
                         | BrowserCompletion::NoCertificates => ui::AlertVariant::Destructive,
@@ -294,11 +317,12 @@ pub fn Home() -> Element {
                     },
                     match result {
                         BrowserCompletion::Sent => ui::tr(es, "Firma enviada. Comprueba el resultado en el navegador.", "Signature sent. Check the result in your browser."),
+                        BrowserCompletion::CertificateSent => ui::tr(es, "Certificado enviado. Comprueba el resultado en el navegador.", "Certificate sent. Check the result in your browser."),
                         BrowserCompletion::Rejected => ui::tr(es, "Solicitud rechazada.", "Request rejected."),
-                        BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la firma.", "Signing failed. No result was sent."),
+                        BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la operación.", "The operation failed. No result was sent."),
                         BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva desde el navegador.", "The request expired. Start a new one from your browser."),
                         BrowserCompletion::StoreUnavailable => ui::tr(es, "El almacén de certificados solicitado no está disponible.", "The requested certificate store is unavailable."),
-                        BrowserCompletion::NoCertificates => ui::tr(es, "No hay certificados aptos para esta firma.", "No eligible certificates found for this signature."),
+                        BrowserCompletion::NoCertificates => ui::tr(es, "No hay certificados aptos disponibles.", "No eligible certificates found."),
                     }
                 }
             }

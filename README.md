@@ -8,9 +8,9 @@ It signs and verifies **CAdES**, **PAdES** (including multi-page visible PDF mar
 
 | Platform | Local signing | Offline verification | Browser AutoFirma (`afirma://`) | Key sources |
 | --- | --- | --- | --- | --- |
-| **Linux** (`.deb`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS | Shared NSS, Firefox, PKCS#11, PKCS#12, Java (JKS/JCEKS), PKCS#8 |
-| **Windows** (x64 ZIP) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS | Current User & Local Machine stores, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
-| **macOS** (15+ `.app`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS | Keychain, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
+| **Linux** (`.deb`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Shared NSS, Firefox, PKCS#11, PKCS#12, Java (JKS/JCEKS), PKCS#8 |
+| **Windows** (x64 ZIP) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Current User & Local Machine stores, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
+| **macOS** (15+ `.app`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Keychain, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
 | **Android** (API 28+) | Single document | PDF, CMS, XML | Protocol 4 HTTPS (AutoScript 1.10.1) | System KeyChain, app-imported PKCS#12 |
 | **iOS** (14+) | Single document | PDF, CMS, XML | Protocol 4 HTTPS (AutoScript 1.10.1) | App-imported PKCS#12 (Keychain) |
 | **Web** | Review & diagnostics only | — | — | — |

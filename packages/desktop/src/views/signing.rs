@@ -1,4 +1,4 @@
-use super::home::{BrowserCompletion, BrowserOperation};
+use super::home::{BrowserCompletion, BrowserOperation, BrowserRequest};
 use crate::signing::{
     keystore::{requested_format, FileType, KeyStoreSelection},
     native::{browser_allows_file, NativeSource},
@@ -23,7 +23,10 @@ mod operations;
 mod queue;
 mod result;
 pub(super) mod review;
+mod select_cert;
 mod selection;
+
+pub(super) use select_cert::BrowserSelectCert;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
 use form::{DocumentPickerButton, Inputs, SigningForm};
@@ -137,20 +140,23 @@ pub fn LocalSigning(
     let spanish = ui::use_spanish();
     let external = browser.is_some();
     let browser_request = browser.and_then(|browser| {
-        browser.read().as_ref().map(|operation| {
-            (
+        browser.read().as_ref().and_then(|operation| {
+            let BrowserRequest::Sign(request) = &operation.request else {
+                return None;
+            };
+            Some((
                 operation.version,
                 operation.browser_origin.clone(),
                 RequestSummary {
-                    size: operation.request.document().len(),
-                    algorithm: algorithm_name(operation.request.algorithm()),
-                    format: operation.request.format().label(),
+                    size: request.document().len(),
+                    algorithm: algorithm_name(request.algorithm()),
+                    format: request.format().label(),
                 },
                 native::BrowserStore {
-                    store: operation.request.store(),
-                    algorithm: operation.request.algorithm(),
+                    store: request.store(),
+                    algorithm: Some(request.algorithm()),
                 },
-            )
+            ))
         })
     });
     let browser_store = browser_request.as_ref().map(|(_, _, _, store)| *store);
@@ -503,7 +509,7 @@ pub fn LocalSigning(
         main { class: "page", lang: if spanish { "es" } else { "en" },
             PageHeading { title: page_title }
             if let Some((version, origin, summary, request)) = browser_request {
-                BrowserConsent { spanish, busy: busy(), version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
+                BrowserConsent { spanish, busy: busy(), operation: "sign", version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
             }
             if !text.is_empty() || can_stop {
                 div { class: "status-row",

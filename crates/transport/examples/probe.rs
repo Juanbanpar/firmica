@@ -1,10 +1,10 @@
 //! Headless conformance peer. Delayed cancellation exercises AutoScript result polling.
 use firmica_protocol::{
-    signing::{RequestError, SignRequest},
-    ProtocolRequest, WebSocketBootstrap,
+    signing::{RequestError, SelectCertRequest, SelectCertResponse, SignRequest},
+    Operation, ProtocolRequest, WebSocketBootstrap,
 };
 use firmica_transport::{load_tls, Decision, Server};
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,10 +19,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<firmica_transport::PendingRequest>(1);
     tokio::spawn(async move {
         while let Some(pending) = receiver.recv().await {
-            let decision = match SignRequest::decode(&pending.request) {
-                Ok(_) => Decision::Reject,
-                Err(RequestError::Unsupported) => Decision::Unsupported,
-                Err(RequestError::Invalid) => Decision::InvalidParameters,
+            let decision = match pending.request.operation {
+                Operation::Sign => match SignRequest::decode(&pending.request) {
+                    Ok(_) => Decision::Reject,
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                Operation::SelectCert => match SelectCertRequest::decode(&pending.request) {
+                    Ok(_) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
+                        Some(path) => match fs::read(path)
+                            .ok()
+                            .and_then(|der| SelectCertResponse::new(&der).ok())
+                        {
+                            Some(response) => Decision::SelectedCertificate(response),
+                            None => Decision::Failed,
+                        },
+                        None => Decision::Reject,
+                    },
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                _ => Decision::Unsupported,
             };
             // Hold the operation long enough to require at least one getresult query.
             tokio::time::sleep(Duration::from_millis(2500)).await;

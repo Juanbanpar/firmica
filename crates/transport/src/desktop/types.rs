@@ -20,6 +20,8 @@ pub enum Decision {
     Failed,
     /// A verified signature, released only after explicit approval and key cleanup.
     Signed(firmica_protocol::signing::SignResponse),
+    /// A public leaf certificate, released only after explicit user selection and consent.
+    SelectedCertificate(firmica_protocol::signing::SelectCertResponse),
 }
 
 /// A bounded handoff to the application. Dropping the reply cancels the request.

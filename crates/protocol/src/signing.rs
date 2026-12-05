@@ -15,7 +15,9 @@ use firmica_signing::{format::Format, limits::MAX_CONTENT_BYTES, SignatureAlgori
 use properties::{decode_format, properties};
 use thiserror::Error;
 
-pub use response::{SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES};
+pub use response::{
+    SelectCertResponse, SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
+};
 
 /// A certificate store family requested by AutoScript. The application selects
 /// any concrete local source and must obtain separate signing consent.
@@ -179,6 +181,63 @@ impl SignRequest {
     /// Consumes the request, moving its document into the frozen approval workflow.
     pub fn into_document(self) -> Vec<u8> {
         self.document
+    }
+}
+
+/// A decoded certificate-selection request. Carries only the requested store
+/// family; no paths, URLs, document bytes, or credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectCertRequest {
+    store: CertificateStore,
+}
+
+impl SelectCertRequest {
+    /// Accepts protocol 4.x `selectcert` with an optional store family (`ksb64`)
+    /// and empty or comment-only `properties`. Unknown fields, filter properties,
+    /// sticky certificates, keystore arguments, and other operations are rejected,
+    /// never ignored. Session authentication remains the transport's responsibility.
+    pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
+        if request.operation != Operation::SelectCert || request.version.major != 4 {
+            return Err(RequestError::Unsupported);
+        }
+        for key in request.parameters.keys() {
+            if !matches!(
+                key.as_str(),
+                "op" | "idsession"
+                    | "ver"
+                    | "properties"
+                    | "ksb64"
+                    | "sticky"
+                    | "resetsticky"
+                    | "appname"
+            ) {
+                return Err(RequestError::Unsupported);
+            }
+        }
+        if request
+            .parameter("op")
+            .is_some_and(|value| value != "selectcert")
+            || request
+                .parameter("resetsticky")
+                .is_some_and(|value| !matches!(value, "true" | "false"))
+        {
+            return Err(RequestError::Invalid);
+        }
+        match request.parameter("sticky") {
+            None | Some("false") => {}
+            Some("true") => return Err(RequestError::Unsupported),
+            Some(_) => return Err(RequestError::Invalid),
+        }
+        let store = CertificateStore::decode(request.parameter("ksb64"))?;
+        if !properties(request.parameter("properties"))?.is_empty() {
+            return Err(RequestError::Unsupported);
+        }
+        Ok(Self { store })
+    }
+
+    /// Browser-requested store family. No local selector or credentials are carried.
+    pub fn store(&self) -> CertificateStore {
+        self.store
     }
 }
 

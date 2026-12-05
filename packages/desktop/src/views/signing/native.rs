@@ -99,6 +99,29 @@ impl Picker {
             .then(|| (source, entry.candidate.clone()))
     }
 
+    pub(super) fn selected_public_certificate(
+        &self,
+        spanish: bool,
+    ) -> Option<(Vec<u8>, &'static str, Option<String>)> {
+        let fallback = self.source?;
+        let entry = self.entries.get(self.selected?)?;
+        if !entry.selectable() {
+            return None;
+        }
+        let source = source_label(entry.source(fallback), spanish);
+        let token = Pkcs11Provider::selection_label(&entry.candidate);
+        let location = [entry.location_label(), token.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some((
+            entry.candidate.identity().certificate_der.clone(),
+            source,
+            (!location.is_empty()).then_some(location),
+        ))
+    }
+
     pub(super) fn selected_template_fields(&self) -> Option<TemplateFields> {
         let entry = self.entries.get(self.selected?)?;
         entry
@@ -196,7 +219,7 @@ pub(super) fn source_value(source: NativeSource) -> &'static str {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct BrowserStore {
     pub store: CertificateStore,
-    pub algorithm: SignatureAlgorithm,
+    pub algorithm: Option<SignatureAlgorithm>,
 }
 
 #[component]
@@ -484,7 +507,9 @@ pub(super) fn load(
     spawn(async move {
         let worker_cancellation = cancellation.clone();
         let reply = browser.as_ref().map(|browser| browser.reply.clone());
-        let algorithm = browser.as_ref().map(|browser| browser.requested.algorithm);
+        let algorithm = browser
+            .as_ref()
+            .and_then(|browser| browser.requested.algorithm);
         let is_browser = browser.is_some();
         let entries = tokio::task::spawn_blocking(move || {
             discover_if_active(source, &|| {

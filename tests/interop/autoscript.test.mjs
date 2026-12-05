@@ -139,3 +139,78 @@ test('unmodified AutoScript: URI → TLS WebSocket → headless peer → async p
     await rm(dir, { recursive:true, force:true });
   }
 });
+
+test('unmodified AutoScript: selectCertificate → TLS WebSocket → headless peer → certificate DER', { timeout: 60000 }, async () => {
+  const script = await autoscript();
+  const dir = await mkdtemp(path.join(tmpdir(), 'firmica-selectcert-'));
+  const cert = path.join(dir, 'cert.pem');
+  const key = path.join(dir, 'key.pem');
+  const leafDer = path.join(dir, 'leaf.der');
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+  execFileSync('openssl', ['x509','-in',cert,'-outform','DER','-out',leafDer], { stdio: 'ignore' });
+  const expectedB64 = (await readFile(leafDer)).toString('base64');
+  const pin = createHash('sha256').update(execFileSync('openssl',
+    ['pkey','-pubin','-outform','DER'], {input:execFileSync('openssl',['x509','-in',cert,'-pubkey','-noout'])})).digest('base64');
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>AutoScript selectCertificate test</title>
+    <button id="select">Select certificate</button>
+    <output id="result"></output><script src="/autoscript.js"></script><script>
+    AutoScript.enableProgressDialog(false);
+    AutoScript.setPortRange(49155, 49157);
+    AutoScript.cargarAppAfirma();
+    AutoScript.setKeyStore(AutoScript.KEYSTORE_PKCS11);
+    document.querySelector('#select').onclick = () => AutoScript.selectCertificate('',
+      (certificateB64) => { window.operationResult = { ok: true, certificateB64 }; document.querySelector('#result').textContent = 'ok'; },
+      (type, message, code) => { window.operationResult = { ok: false, type, message, code }; document.querySelector('#result').textContent = type; });
+    </script></html>`;
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/autoscript.js' ? 'text/javascript' : 'text/html');
+    res.end(req.url === '/autoscript.js' ? script : html);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let browser, probe;
+  try {
+    browser = await chromium.launch({ args: [`--ignore-certificate-errors-spki-list=${pin}`] });
+    const page = await browser.newPage();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Page.enable');
+    const frames = [];
+    page.on('websocket', ws => {
+      ws.on('framesent', frame => frames.push({ direction: 'sent', data: frame.payload }));
+      ws.on('framereceived', frame => frames.push({ direction: 'received', data: frame.payload }));
+    });
+    const invoked = new Promise((resolve, reject) => {
+      const launchProbe = async event => {
+        if (!event.url.startsWith('afirma://')) return;
+        cdp.off('Page.frameRequestedNavigation', launchProbe);
+        try {
+          const binary = process.env.FIRMICA_PROBE || path.join(root, 'target/debug/examples/probe');
+          probe = spawn(binary, [cert, key, origin, event.url], {
+            stdio: ['ignore', 'pipe', 'inherit'],
+            env: { ...process.env, FIRMICA_PROBE_CERT_DER: leafDer },
+          });
+          probe.once('error', reject);
+          await waitReady(probe);
+          resolve();
+        } catch (error) { reject(error); }
+      };
+      cdp.on('Page.frameRequestedNavigation', launchProbe);
+    });
+    await page.goto(origin);
+    await Promise.all([page.locator('#select').click(), invoked]);
+    await page.waitForFunction(() => window.operationResult, undefined, { timeout: 20000 });
+    const result = await page.evaluate(() => window.operationResult);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.certificateB64, expectedB64);
+    const selectFrame = frames.find(f => f.direction === 'sent' && f.data.startsWith('afirma://selectcert?'));
+    assert.ok(selectFrame);
+    const request = new URL(selectFrame.data.split('@EOF', 1)[0]);
+    assert.equal(Buffer.from(request.searchParams.get('ksb64'), 'base64url').toString(), 'PKCS11');
+    assert.ok(frames.some(f => f.direction === 'received' && f.data === '#wait'));
+  } finally {
+    probe?.kill('SIGTERM');
+    await browser?.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
