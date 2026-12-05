@@ -101,7 +101,7 @@ impl Provider for KeyStoreProvider {
             .map(|certificate| {
                 let capabilities = certificate
                     .algorithm
-                    .map(|algorithm| SigningCapability::both_inputs(algorithm).to_vec())
+                    .map(SigningCapability::for_key)
                     .unwrap_or_default();
                 CertificateCandidate::new(
                     IdentityReference::new(self.id.clone(), vec![certificate.index]),

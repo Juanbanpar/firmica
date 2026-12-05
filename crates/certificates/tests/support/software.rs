@@ -1,4 +1,4 @@
-use firmica_signing::{Signature, SignatureAlgorithm};
+use firmica_signing::{DigestAlgorithm, Signature, SignatureAlgorithm};
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
     bn::BigNum,
@@ -15,11 +15,17 @@ pub(super) const MESSAGE: &[u8] = b"Firmica synthetic signing fixture\x00\xff";
 
 pub(super) fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
     match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => {
+        SignatureAlgorithm::RsaPkcs1v15Sha256
+        | SignatureAlgorithm::RsaPkcs1v15Sha384
+        | SignatureAlgorithm::RsaPkcs1v15Sha512 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
         }
         SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
         )
         .unwrap(),
     }
@@ -68,8 +74,13 @@ pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message
     .unwrap();
     fs::write(&value, &signature.value).unwrap();
     fs::write(&document, message).unwrap();
+    let digest_flag = match signature.algorithm.digest() {
+        DigestAlgorithm::Sha256 => "-sha256",
+        DigestAlgorithm::Sha384 => "-sha384",
+        DigestAlgorithm::Sha512 => "-sha512",
+    };
     let output = Command::new("openssl")
-        .args(["dgst", "-sha256", "-verify"])
+        .args(["dgst", digest_flag, "-verify"])
         .arg(public)
         .arg("-signature")
         .arg(value)

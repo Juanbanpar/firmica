@@ -19,11 +19,17 @@ use std::{fs, process::Command, time::SystemTime};
 
 fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => {
+        SignatureAlgorithm::RsaPkcs1v15Sha256
+        | SignatureAlgorithm::RsaPkcs1v15Sha384
+        | SignatureAlgorithm::RsaPkcs1v15Sha512 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
         }
-        _ => PKey::from_ec_key(
+        SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
         )
         .unwrap(),
     };
@@ -134,7 +140,10 @@ fn verify(bytes: &[u8]) -> bool {
 fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl() {
     for algorithm in [
         SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512,
         SignatureAlgorithm::EcdsaP256Sha256,
+        SignatureAlgorithm::EcdsaP384Sha384,
     ] {
         let mut key = key(algorithm);
         let original = pdf();
@@ -342,7 +351,10 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
 fn poppler_independently_verifies_both_revisions_and_renders_appearance() {
     for algorithm in [
         SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512,
         SignatureAlgorithm::EcdsaP256Sha256,
+        SignatureAlgorithm::EcdsaP384Sha384,
     ] {
         let temp = tempfile::tempdir().unwrap();
         let mut key = key(algorithm);

@@ -2,7 +2,7 @@
 
 Firmica is a cross-platform Rust electronic-signature client built with [Dioxus](https://dioxuslabs.com/) (`0.7.10`), targeting existing Spanish [AutoFirma](https://firmaelectronica.gob.es/) browser integrations and everyday local document signing.
 
-It signs and verifies **CAdES**, **PAdES** (including multi-page visible PDF marks), and **XAdES** documents offline using RSA PKCS#1 v1.5 / SHA-256 (≥ 2048-bit) and ECDSA P-256 / SHA-256 keys. Local checks cover cryptographic integrity and leaf-certificate constraints; **issuer trust chains, revocation, trusted timestamps, and legal qualification are not verified**.
+It signs and verifies **CAdES**, **PAdES** (including multi-page visible PDF marks), and **XAdES** documents offline using RSA PKCS#1 v1.5 (≥ 2048-bit) with SHA-256/384/512 and ECDSA P-256/SHA-256 or P-384/SHA-384 keys. Local checks cover cryptographic integrity and leaf-certificate constraints; **issuer trust chains, revocation, trusted timestamps, and legal qualification are not verified**.
 
 ## Capabilities
 

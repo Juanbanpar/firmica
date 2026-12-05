@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use firmica_key_worker::{discover_nss, WorkerError, WorkerKey};
-use firmica_signing::{SignatureAlgorithm, SigningInput, SigningKey};
+use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningInput, SigningKey};
 use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
@@ -58,13 +58,14 @@ fn setup_database(profile: &Path, password: &str) {
         command.arg("-f").arg(&secret);
     }
     run(&mut command);
-    for (name, elliptic, private) in [
-        ("rsa", false, true),
-        ("ec", true, true),
-        ("public", false, false),
+    for (name, curve, private) in [
+        ("rsa", None, true),
+        ("ec", Some(Nid::X9_62_PRIME256V1), true),
+        ("ec384", Some(Nid::SECP384R1), true),
+        ("public", None, false),
     ] {
-        let key = if elliptic {
-            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = if let Some(curve) = curve {
+            let group = EcGroup::from_curve_name(curve).unwrap();
             PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
         } else {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
@@ -158,10 +159,10 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
         let second = scope.spawn(|| discover_nss(worker(), &locked, &|| false).unwrap());
         (first.join().unwrap(), second.join().unwrap())
     });
-    assert_eq!(unlocked_certs.len(), 3);
-    assert_eq!(unlocked_certs.iter().filter(|cert| cert.has_key).count(), 2);
+    assert_eq!(unlocked_certs.len(), 4);
+    assert_eq!(unlocked_certs.iter().filter(|cert| cert.has_key).count(), 3);
     assert!(unlocked_certs.iter().all(|cert| !cert.locked));
-    assert_eq!(locked_certs.len(), 3);
+    assert_eq!(locked_certs.len(), 4);
     assert!(locked_certs.iter().all(|cert| cert.locked && !cert.has_key));
 
     let open = |path: &Path, locator: &[u8; 48], password: &str| {
@@ -195,22 +196,30 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
             }
             let mut key = open(path, &cert.locator, password).unwrap();
             assert_eq!(key.identity().certificate_der, cert.der);
-            let digest = openssl::sha::sha256(document);
-            let input = if cert.algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
-                SigningInput::Sha256Digest(&digest)
-            } else {
-                SigningInput::Message(document)
-            };
-            let signature = key.sign(cert.algorithm, input).unwrap();
-            key.close().unwrap();
             let public = parsed.public_key().unwrap();
-            let mut verify = Verifier::new(MessageDigest::sha256(), &public).unwrap();
-            verify.update(document).unwrap();
-            assert!(verify.verify(&signature.value).unwrap());
+            for &sign_algorithm in cert.algorithm.supported_for_key() {
+                let digest = sign_algorithm.digest().digest(document);
+                let md = match sign_algorithm.digest() {
+                    DigestAlgorithm::Sha256 => MessageDigest::sha256(),
+                    DigestAlgorithm::Sha384 => MessageDigest::sha384(),
+                    DigestAlgorithm::Sha512 => MessageDigest::sha512(),
+                };
+                for input in [
+                    SigningInput::Message(document),
+                    SigningInput::from_digest(sign_algorithm, &digest).unwrap(),
+                ] {
+                    let signature = key.sign(sign_algorithm, input).unwrap();
+                    let mut verify = Verifier::new(md, &public).unwrap();
+                    verify.update(document).unwrap();
+                    assert!(verify.verify(&signature.value).unwrap());
+                }
+            }
+            key.close().unwrap();
             algorithms.push(cert.algorithm);
         }
         assert!(algorithms.contains(&SignatureAlgorithm::RsaPkcs1v15Sha256));
         assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP256Sha256));
+        assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP384Sha384));
     }
     assert!(matches!(
         open(&locked, &locked_certs[0].locator, "incorrect"),

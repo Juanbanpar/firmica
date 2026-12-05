@@ -283,7 +283,7 @@ pub(crate) struct AndroidKey {
     managed: bool,
     authorized: bool,
     identity: CertificateIdentity,
-    capability: [SigningCapability; 1],
+    capabilities: Vec<SigningCapability>,
     cancelled: Arc<AtomicBool>,
     deadline: Option<Instant>,
 }
@@ -320,7 +320,7 @@ impl AndroidKey {
     }
 
     pub(crate) fn algorithm(&self) -> SignatureAlgorithm {
-        self.capability[0].algorithm
+        self.capabilities[0].algorithm
     }
 
     pub(crate) fn begin_signing(&mut self, cancelled: Arc<AtomicBool>) {
@@ -341,7 +341,7 @@ impl SigningKey for AndroidKey {
     }
 
     fn capabilities(&self) -> &[SigningCapability] {
-        &self.capability
+        &self.capabilities
     }
 
     fn sign(
@@ -352,7 +352,10 @@ impl SigningKey for AndroidKey {
         let SigningInput::Message(message) = input else {
             return Err(SigningError::UnsupportedOperation);
         };
-        if self.algorithm() != algorithm {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: InputKind::Message,
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
         if self.managed && !std::mem::take(&mut self.authorized) {
@@ -374,7 +377,10 @@ impl SigningKey for AndroidKey {
             let alias = env.new_string(&self.alias)?;
             let kind = env.new_string(match algorithm {
                 SignatureAlgorithm::RsaPkcs1v15Sha256 => "SHA256withRSA",
+                SignatureAlgorithm::RsaPkcs1v15Sha384 => "SHA384withRSA",
+                SignatureAlgorithm::RsaPkcs1v15Sha512 => "SHA512withRSA",
                 SignatureAlgorithm::EcdsaP256Sha256 => "SHA256withECDSA",
+                SignatureAlgorithm::EcdsaP384Sha384 => "SHA384withECDSA",
             })?;
             let certificate = env.byte_array_from_slice(&self.identity.certificate_der)?;
             let message = env.byte_array_from_slice(message)?;
@@ -508,11 +514,17 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
         })()
         .ok_or(Failure::Unavailable),
         4 => Ok(Reply::Exported(bounded_string(&mut env, &label))),
-        5..=10 => {
-            let algorithm = if outcome % 2 == 1 {
-                SignatureAlgorithm::RsaPkcs1v15Sha256
-            } else {
-                SignatureAlgorithm::EcdsaP256Sha256
+        5..=10 | 16..=18 => {
+            let (algorithm, managed, imported) = match outcome {
+                5 => (SignatureAlgorithm::RsaPkcs1v15Sha256, false, false),
+                6 => (SignatureAlgorithm::EcdsaP256Sha256, false, false),
+                7 => (SignatureAlgorithm::RsaPkcs1v15Sha256, true, false),
+                8 => (SignatureAlgorithm::EcdsaP256Sha256, true, false),
+                9 => (SignatureAlgorithm::RsaPkcs1v15Sha256, true, true),
+                10 => (SignatureAlgorithm::EcdsaP256Sha256, true, true),
+                16 => (SignatureAlgorithm::EcdsaP384Sha384, false, false),
+                17 => (SignatureAlgorithm::EcdsaP384Sha384, true, false),
+                _ => (SignatureAlgorithm::EcdsaP384Sha384, true, true),
             };
             decode_identity(
                 &mut env,
@@ -520,10 +532,10 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
                 &chain,
                 activity.clone(),
                 algorithm,
-                outcome >= 7,
+                managed,
             )
             .map(|key| {
-                if outcome >= 9 {
+                if imported {
                     Reply::Imported(key)
                 } else {
                     Reply::Identity(key)
@@ -589,10 +601,7 @@ fn decode_identity<'a>(
             certificate_der,
             additional_certificates: certificates.collect(),
         },
-        capability: [SigningCapability {
-            algorithm,
-            input: InputKind::Message,
-        }],
+        capabilities: SigningCapability::message_only_for_key(algorithm),
         cancelled: Arc::new(AtomicBool::new(false)),
         deadline: None,
     })

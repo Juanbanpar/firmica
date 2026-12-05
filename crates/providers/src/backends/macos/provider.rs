@@ -133,7 +133,7 @@ mod tests {
             1,
         );
         let (p256, p256_identity) = import(&keychain, ec(Nid::X9_62_PRIME256V1), 2);
-        let (p384, unsupported_identity) = import(&keychain, ec(Nid::SECP384R1), 3);
+        let (p521, unsupported_identity) = import(&keychain, ec(Nid::SECP521R1), 3);
 
         let provider = KeychainProvider {
             keychains: vec![keychain.clone()],
@@ -149,7 +149,7 @@ mod tests {
                 .find(|candidate| candidate.identity().certificate_der == der)
                 .expect("temporary Keychain identity must be discovered")
         };
-        let unsupported = by_der(&p384);
+        let unsupported = by_der(&p521);
         assert_eq!(unsupported.availability(), Availability::Unavailable);
         assert!(matches!(
             registry.open(Selection::Candidate(unsupported), Credentials::None),

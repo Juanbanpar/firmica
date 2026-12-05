@@ -1,8 +1,8 @@
 use super::native::{self, certificate_der};
 use crate::{CertificateCandidate, Error, IdentityReference, ProviderKey};
-use firmica_certificates::{signature_algorithm, verify_sha256_signature};
+use firmica_certificates::{signature_algorithm, verify_digest_signature};
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
+    CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
 use openssl::{bn::BigNumContext, ec::PointConversionForm, x509::X509};
@@ -22,9 +22,7 @@ pub(super) fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
 }
 
 pub(super) fn capabilities(algorithm: SignatureAlgorithm) -> Vec<SigningCapability> {
-    [InputKind::Message, InputKind::Sha256Digest]
-        .map(|input| SigningCapability { algorithm, input })
-        .into()
+    SigningCapability::for_key(algorithm)
 }
 
 pub(super) struct KeychainKey {
@@ -73,17 +71,16 @@ impl KeychainKey {
             .ok_or(SigningError::BackendFailure)?;
         let expected = (|| {
             let key = self.certificate.public_key()?;
-            match self.algorithm {
-                SignatureAlgorithm::RsaPkcs1v15Sha256 => key.rsa()?.public_key_to_der_pkcs1(),
-                SignatureAlgorithm::EcdsaP256Sha256 => {
-                    let key = key.ec_key()?;
-                    let mut context = BigNumContext::new()?;
-                    key.public_key().to_bytes(
-                        key.group(),
-                        PointConversionForm::UNCOMPRESSED,
-                        &mut context,
-                    )
-                }
+            if self.algorithm.is_rsa() {
+                key.rsa()?.public_key_to_der_pkcs1()
+            } else {
+                let key = key.ec_key()?;
+                let mut context = BigNumContext::new()?;
+                key.public_key().to_bytes(
+                    key.group(),
+                    PointConversionForm::UNCOMPRESSED,
+                    &mut context,
+                )
             }
         })()
         .map_err(|_| SigningError::BackendFailure)?;
@@ -123,13 +120,16 @@ impl ProviderKey for KeychainKey {
         input: SigningInput<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Signature, SigningError> {
-        if algorithm != self.algorithm {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: input.kind(),
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
         if cancelled() {
             return Err(SigningError::BackendFailure);
         }
-        let digest = input.sha256_digest();
+        let digest = input.digest_for(algorithm)?;
         let identity = self.resolve().map_err(|_| SigningError::BackendFailure)?;
         if cancelled() {
             return Err(SigningError::BackendFailure);
@@ -139,7 +139,10 @@ impl ProviderKey for KeychainKey {
             .map_err(|_| SigningError::BackendFailure)?;
         let native_algorithm = match algorithm {
             SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureDigestPKCS1v15SHA256,
+            SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureDigestPKCS1v15SHA384,
+            SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureDigestPKCS1v15SHA512,
             SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
+            SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
         };
         if !native::supports_signing(&key, native_algorithm) {
             return Err(SigningError::UnsupportedOperation);
@@ -152,7 +155,7 @@ impl ProviderKey for KeychainKey {
             .map_err(|_| SigningError::BackendFailure)?;
         drop(key);
         drop(identity);
-        verify_sha256_signature(&self.certificate, algorithm, &digest, &value)?;
+        verify_digest_signature(&self.certificate, algorithm, &digest, &value)?;
         Ok(Signature { algorithm, value })
     }
 

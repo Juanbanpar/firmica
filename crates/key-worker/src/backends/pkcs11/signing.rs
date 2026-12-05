@@ -1,8 +1,8 @@
 use crate::WorkerError;
-use firmica_certificates::ecdsa_p256_fixed_to_der;
+use firmica_certificates::ecdsa_fixed_to_der;
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
-    SigningInput, SigningKey,
+    CertificateIdentity, DigestAlgorithm as FirmicaDigest, InputKind, Signature,
+    SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
 };
 use pkcs11_client::{
     object_reference, token_uri, Authentication, Certificate, DigestAlgorithm, ErrorKind,
@@ -115,20 +115,38 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             return Err(WorkerError::TokenUnsupported);
         }
         let certificate = Certificate::from_der(der).map_err(|_| WorkerError::TokenUnsupported)?;
-        let (algorithm, mechanism) = match certificate.key_kind() {
-            KeyKind::Rsa { bits } if bits >= 2048 => {
-                (SignatureAlgorithm::RsaPkcs1v15Sha256, Mechanism::RsaPkcs1)
-            }
-            KeyKind::Ec(NamedCurve::P256) => {
-                (SignatureAlgorithm::EcdsaP256Sha256, Mechanism::Ecdsa)
-            }
+        let (default_algorithm, mechanism, curves) = match certificate.key_kind() {
+            KeyKind::Rsa { bits } if bits >= 2048 => (
+                SignatureAlgorithm::RsaPkcs1v15Sha256,
+                Mechanism::RsaPkcs1,
+                Vec::new(),
+            ),
+            KeyKind::Ec(NamedCurve::P256) => (
+                SignatureAlgorithm::EcdsaP256Sha256,
+                Mechanism::Ecdsa,
+                vec![NamedCurve::P256],
+            ),
+            KeyKind::Ec(NamedCurve::P384) => (
+                SignatureAlgorithm::EcdsaP384Sha384,
+                Mechanism::Ecdsa,
+                vec![NamedCurve::P384],
+            ),
             _ => return Err(WorkerError::TokenUnsupported),
+        };
+        let to_pkcs11_digest = |digest: FirmicaDigest| match digest {
+            FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
+            FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
+            FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
         };
         let mut policy = SigningPolicy {
             hashing: HashingPolicy::AllowSoftware,
             algorithms: vec![mechanism],
-            curves: vec![NamedCurve::P256],
-            digests: vec![DigestAlgorithm::Sha256],
+            curves,
+            digests: default_algorithm
+                .supported_for_key()
+                .iter()
+                .map(|alg| to_pkcs11_digest(alg.digest()))
+                .collect(),
             ..SigningPolicy::default()
         };
         let options = session
@@ -142,37 +160,54 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             return Err(WorkerError::TokenAuthentication);
         }
         let context = context.filter(|_| options.always_authenticate);
-        let mut capabilities = vec![SigningCapability {
-            algorithm,
-            input: InputKind::Message,
-        }];
-        if options.always_authenticate {
-            // The client interleaves context login with its multipart signing API.
-            // Raw RSA and ECDSA mechanisms require single-part signing.
-            policy.hashing = HashingPolicy::TokenOnly;
+        let mut capabilities = Vec::new();
+        for &algorithm in default_algorithm.supported_for_key() {
+            let mut single = SigningPolicy {
+                hashing: if options.always_authenticate {
+                    // The client interleaves context login with its multipart signing API.
+                    // Raw RSA and ECDSA mechanisms require single-part signing.
+                    HashingPolicy::TokenOnly
+                } else {
+                    HashingPolicy::AllowSoftware
+                },
+                algorithms: vec![mechanism],
+                curves: policy.curves.clone(),
+                digests: vec![to_pkcs11_digest(algorithm.digest())],
+                ..SigningPolicy::default()
+            };
             if session
-                .signing_options(&key, &policy)
+                .signing_options(&key, &single)
                 .map_err(metadata_error)?
                 .choices
                 .is_empty()
             {
-                return Err(WorkerError::TokenUnsupported);
+                continue;
             }
-        } else {
-            // A software-only message plan selects the same raw mechanism as an explicit digest.
-            policy.hashing = HashingPolicy::SoftwareOnly;
-            if !session
-                .signing_options(&key, &policy)
-                .map_err(metadata_error)?
-                .choices
-                .is_empty()
-            {
-                capabilities.push(SigningCapability {
-                    algorithm,
-                    input: InputKind::Sha256Digest,
-                });
+            capabilities.push(SigningCapability {
+                algorithm,
+                input: InputKind::Message,
+            });
+            if !options.always_authenticate {
+                // A software-only message plan selects the same raw mechanism as an explicit digest.
+                single.hashing = HashingPolicy::SoftwareOnly;
+                if !session
+                    .signing_options(&key, &single)
+                    .map_err(metadata_error)?
+                    .choices
+                    .is_empty()
+                {
+                    capabilities.push(SigningCapability {
+                        algorithm,
+                        input: algorithm.digest_input_kind(),
+                    });
+                }
             }
-            policy.hashing = HashingPolicy::AllowSoftware;
+        }
+        if capabilities.is_empty() {
+            return Err(WorkerError::TokenUnsupported);
+        }
+        if options.always_authenticate {
+            policy.hashing = HashingPolicy::TokenOnly;
         }
         let identity = CertificateIdentity {
             certificate_der: certificate.der().to_vec(),
@@ -221,10 +256,16 @@ impl SigningKey for TokenKey<'_, '_> {
         }
         let request = SignRequest {
             algorithm: self.policy.algorithms[0],
-            digest: DigestAlgorithm::Sha256,
+            digest: match algorithm.digest() {
+                FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
+                FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
+                FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+            },
             input: match input {
                 SigningInput::Message(bytes) => SignInput::Message(bytes),
                 SigningInput::Sha256Digest(bytes) => SignInput::Digest(bytes),
+                SigningInput::Sha384Digest(bytes) => SignInput::Digest(bytes),
+                SigningInput::Sha512Digest(bytes) => SignInput::Digest(bytes),
             },
             pss: None,
         };
@@ -238,8 +279,8 @@ impl SigningKey for TokenKey<'_, '_> {
         self.certificate
             .verify_signature(&request, &value)
             .map_err(|_| SigningError::InvalidSignature)?;
-        if algorithm == SignatureAlgorithm::EcdsaP256Sha256 {
-            value = ecdsa_p256_fixed_to_der(&value)?;
+        if let Some(coord_len) = algorithm.ecdsa_coord_len() {
+            value = ecdsa_fixed_to_der(&value, coord_len)?;
         }
         Ok(Signature { algorithm, value })
     }

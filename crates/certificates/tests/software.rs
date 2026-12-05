@@ -4,7 +4,7 @@ mod common;
 use common::{certificate, key, verify_with_cli, MESSAGE};
 use firmica_certificates::{CertificateError, SoftwareKey};
 use firmica_signing::{
-    CertificateIdentity, InputKind, SignatureAlgorithm, SigningError, SigningInput, SigningKey,
+    CertificateIdentity, SignatureAlgorithm, SigningError, SigningInput, SigningKey,
 };
 use openssl::{
     ec::{EcGroup, EcKey},
@@ -12,14 +12,16 @@ use openssl::{
     nid::Nid,
     pkey::PKey,
     rsa::Rsa,
-    sha::sha256,
 };
 
 #[test]
 fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
     for algorithm in [
         SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512,
         SignatureAlgorithm::EcdsaP256Sha256,
+        SignatureAlgorithm::EcdsaP384Sha384,
     ] {
         let private = key(algorithm);
         let issuer = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
@@ -31,16 +33,17 @@ fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
         };
         let mut provider = SoftwareKey::with_certificate(private, identity.clone()).unwrap();
         assert!(provider.identity() == &identity);
-        let digest = sha256(MESSAGE);
+        let digest = algorithm.digest().digest(MESSAGE);
         let signing_key: &mut dyn SigningKey = &mut provider;
-        assert_eq!(signing_key.capabilities().len(), 2);
+        let expected_capabilities = if algorithm.is_rsa() { 6 } else { 2 };
+        assert_eq!(signing_key.capabilities().len(), expected_capabilities);
         assert!(signing_key
             .capabilities()
             .iter()
-            .any(|c| c.input == InputKind::Sha256Digest));
+            .any(|c| c.algorithm == algorithm && c.input == algorithm.digest_input_kind()));
         for input in [
             SigningInput::Message(MESSAGE),
-            SigningInput::Sha256Digest(&digest),
+            SigningInput::from_digest(algorithm, &digest).unwrap(),
         ] {
             let signature = signing_key.sign(algorithm, input).unwrap();
             assert_eq!(signature.algorithm, algorithm);
@@ -50,16 +53,19 @@ fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
                 &signature,
                 b"different document"
             ));
-            if algorithm == SignatureAlgorithm::EcdsaP256Sha256 {
+            if algorithm.is_rsa() {
+                assert_eq!(signature.value.len(), 256);
+            } else {
                 let parsed = EcdsaSig::from_der(&signature.value).unwrap();
                 assert_eq!(parsed.to_der().unwrap(), signature.value);
-            } else {
-                assert_eq!(signature.value.len(), 256);
             }
         }
         let other = match algorithm {
-            SignatureAlgorithm::RsaPkcs1v15Sha256 => SignatureAlgorithm::EcdsaP256Sha256,
-            _ => SignatureAlgorithm::RsaPkcs1v15Sha256,
+            SignatureAlgorithm::RsaPkcs1v15Sha256
+            | SignatureAlgorithm::RsaPkcs1v15Sha384
+            | SignatureAlgorithm::RsaPkcs1v15Sha512 => SignatureAlgorithm::EcdsaP256Sha256,
+            SignatureAlgorithm::EcdsaP256Sha256 => SignatureAlgorithm::EcdsaP384Sha384,
+            SignatureAlgorithm::EcdsaP384Sha384 => SignatureAlgorithm::EcdsaP256Sha256,
         };
         assert_eq!(
             signing_key
@@ -90,7 +96,7 @@ fn rejects_mismatched_and_unsupported_private_keys() {
     for unsupported in [
         PKey::from_rsa(Rsa::generate(1024).unwrap()).unwrap(),
         PKey::from_ec_key(
-            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
     ] {

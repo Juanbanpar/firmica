@@ -5,15 +5,16 @@ use std::ptr;
 use windows_sys::Win32::Security::Cryptography::{
     CryptAcquireCertificatePrivateKey, CryptCreateHash, CryptDestroyHash, CryptReleaseContext,
     CryptSetHashParam, CryptSignHashW, NCryptFreeObject, NCryptSignHash, AT_KEYEXCHANGE,
-    AT_SIGNATURE, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, CALG_SHA_256,
-    CERT_NCRYPT_KEY_SPEC, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
-    CRYPT_ACQUIRE_NO_HEALING, HP_HASHVAL, NCRYPT_PAD_PKCS1_FLAG,
+    AT_SIGNATURE, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA384_ALGORITHM,
+    BCRYPT_SHA512_ALGORITHM, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512, CERT_NCRYPT_KEY_SPEC,
+    CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_COMPARE_KEY_FLAG, CRYPT_ACQUIRE_NO_HEALING,
+    HP_HASHVAL, NCRYPT_PAD_PKCS1_FLAG,
 };
 
 pub(super) fn sign(
     context: &Context,
     algorithm: SignatureAlgorithm,
-    digest: &[u8; 32],
+    digest: &[u8],
     width: usize,
     cng: bool,
     cancelled: &dyn Fn() -> bool,
@@ -25,10 +26,8 @@ pub(super) fn sign(
     let result = match (key.spec, cng) {
         _ if cancelled() => Err(Error::Backend),
         (CERT_NCRYPT_KEY_SPEC, true) => key.sign_cng(algorithm, digest, width),
-        (AT_SIGNATURE | AT_KEYEXCHANGE, false)
-            if algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 =>
-        {
-            key.sign_csp(digest, width, cancelled)
+        (AT_SIGNATURE | AT_KEYEXCHANGE, false) if algorithm.is_rsa() => {
+            key.sign_csp(algorithm, digest, width, cancelled)
         }
         _ => Err(Error::StaleIdentity),
     };
@@ -72,17 +71,23 @@ impl Key {
     fn sign_cng(
         &self,
         algorithm: SignatureAlgorithm,
-        digest: &[u8; 32],
+        digest: &[u8],
         width: usize,
     ) -> Result<Vec<u8>, Error> {
         let padding = BCRYPT_PKCS1_PADDING_INFO {
-            pszAlgId: BCRYPT_SHA256_ALGORITHM,
+            pszAlgId: match algorithm {
+                SignatureAlgorithm::RsaPkcs1v15Sha256 => BCRYPT_SHA256_ALGORITHM,
+                SignatureAlgorithm::RsaPkcs1v15Sha384 => BCRYPT_SHA384_ALGORITHM,
+                SignatureAlgorithm::RsaPkcs1v15Sha512 => BCRYPT_SHA512_ALGORITHM,
+                SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaP384Sha384 => {
+                    ptr::null()
+                }
+            },
         };
-        let (parameters, flags) = match algorithm {
-            SignatureAlgorithm::RsaPkcs1v15Sha256 => {
-                (ptr::from_ref(&padding).cast(), NCRYPT_PAD_PKCS1_FLAG)
-            }
-            SignatureAlgorithm::EcdsaP256Sha256 => (ptr::null(), 0),
+        let (parameters, flags) = if algorithm.is_rsa() {
+            (ptr::from_ref(&padding).cast(), NCRYPT_PAD_PKCS1_FLAG)
+        } else {
+            (ptr::null(), 0)
         };
         let mut bytes = vec![0; width];
         let mut length = 0;
@@ -103,27 +108,35 @@ impl Key {
         if status != 0 || length as usize != width {
             return Err(Error::Backend);
         }
-        if algorithm == SignatureAlgorithm::EcdsaP256Sha256 {
-            return p256_der(&bytes);
+        if let Some(coord_len) = algorithm.ecdsa_coord_len() {
+            return firmica_certificates::ecdsa_fixed_to_der(&bytes, coord_len)
+                .map_err(|_| Error::Backend);
         }
         Ok(bytes)
     }
 
     fn sign_csp(
         &self,
-        digest: &[u8; 32],
+        algorithm: SignatureAlgorithm,
+        digest: &[u8],
         width: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, Error> {
+        let hash_alg = match algorithm {
+            SignatureAlgorithm::RsaPkcs1v15Sha256 => CALG_SHA_256,
+            SignatureAlgorithm::RsaPkcs1v15Sha384 => CALG_SHA_384,
+            SignatureAlgorithm::RsaPkcs1v15Sha512 => CALG_SHA_512,
+            _ => return Err(Error::Backend),
+        };
         let mut hash = 0;
         // SAFETY: this is the live legacy provider handle returned by CryptoAPI.
-        if unsafe { CryptCreateHash(self.handle, CALG_SHA_256, 0, 0, &mut hash) } == 0 {
+        if unsafe { CryptCreateHash(self.handle, hash_alg, 0, 0, &mut hash) } == 0 {
             return Err(Error::Backend);
         }
         let hash = Hash(hash);
         let mut bytes = vec![0; width];
         let mut length = bytes.len() as u32;
-        // SAFETY: HP_HASHVAL expects exactly 32 bytes for the SHA-256 hash. The
+        // SAFETY: HP_HASHVAL expects the exact digest length matching hash_alg. The
         // signing output and length remain writable for the duration of the call.
         let signed = unsafe {
             CryptSetHashParam(hash.0, HP_HASHVAL, digest.as_ptr(), 0) != 0
@@ -195,8 +208,4 @@ impl Drop for Hash {
             unsafe { CryptDestroyHash(self.0) };
         }
     }
-}
-
-fn p256_der(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    firmica_certificates::ecdsa_p256_fixed_to_der(bytes).map_err(|_| Error::Backend)
 }

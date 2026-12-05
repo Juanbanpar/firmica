@@ -1,10 +1,9 @@
-use crate::{signature_algorithm, verify_sha256_signature, CertificateError};
+use crate::{openssl_md, signature_algorithm, verify_digest_signature, CertificateError};
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
 use openssl::{
-    md::Md,
     pkey::{PKey, Private},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
@@ -16,7 +15,7 @@ pub struct SoftwareKey {
     key: PKey<Private>,
     certificate: X509,
     identity: CertificateIdentity,
-    capabilities: [SigningCapability; 2],
+    capabilities: Vec<SigningCapability>,
 }
 
 impl SoftwareKey {
@@ -63,7 +62,7 @@ impl SoftwareKey {
             key,
             certificate,
             identity,
-            capabilities: SigningCapability::both_inputs(algorithm),
+            capabilities: SigningCapability::for_key(algorithm),
         })
     }
 }
@@ -88,12 +87,12 @@ impl SigningKey for SoftwareKey {
         }) {
             return Err(SigningError::UnsupportedOperation);
         }
-        let digest = input.sha256_digest();
+        let digest = input.digest_for(algorithm)?;
         let produce = || {
             let mut context = PkeyCtx::new(&self.key)?;
             context.sign_init()?;
-            context.set_signature_md(Md::sha256())?;
-            if algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
+            context.set_signature_md(openssl_md(algorithm.digest()))?;
+            if algorithm.is_rsa() {
                 context.set_rsa_padding(Padding::PKCS1)?;
             }
             let mut signature = Vec::new();
@@ -101,7 +100,7 @@ impl SigningKey for SoftwareKey {
             Ok::<_, openssl::error::ErrorStack>(signature)
         };
         let value = produce().map_err(|_| SigningError::BackendFailure)?;
-        verify_sha256_signature(&self.certificate, algorithm, &digest, &value)?;
+        verify_digest_signature(&self.certificate, algorithm, &digest, &value)?;
         Ok(Signature { algorithm, value })
     }
 }

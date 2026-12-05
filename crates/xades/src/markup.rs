@@ -1,5 +1,16 @@
-use crate::{canonical::digest, preflight::parse, XadesError, XmlMode, SHA256, XADES_TYPE};
+use crate::{
+    canonical::digest, preflight::parse, XadesError, XmlMode, SHA256, SHA384, SHA512, XADES_TYPE,
+};
+use firmica_signing::DigestAlgorithm;
 use std::time::SystemTime;
+
+pub(super) fn digest_uri(algorithm: DigestAlgorithm) -> &'static str {
+    match algorithm {
+        DigestAlgorithm::Sha256 => SHA256,
+        DigestAlgorithm::Sha384 => SHA384,
+        DigestAlgorithm::Sha512 => SHA512,
+    }
+}
 
 pub(super) struct EnvelopeSplit<'a> {
     prefix: &'a str,
@@ -62,21 +73,30 @@ impl<'a> EnvelopeSplit<'a> {
 
 pub(super) fn signed_properties(
     certificate: &[u8],
+    digest_alg: DigestAlgorithm,
     mode: XmlMode,
     signing_time: SystemTime,
 ) -> Result<String, XadesError> {
     let time =
         der::DateTime::from_system_time(signing_time).map_err(|_| XadesError::InvalidTime)?;
-    Ok(format!("<xades:SignedProperties Id=\"Firmica-Properties\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2></xades:SignedSignatureProperties><xades:SignedDataObjectProperties><xades:DataObjectFormat ObjectReference=\"#Firmica-Reference\"><xades:MimeType>{}</xades:MimeType></xades:DataObjectFormat></xades:SignedDataObjectProperties></xades:SignedProperties>", digest(certificate), if mode==XmlMode::Enveloped {"text/xml"} else {"application/octet-stream"}))
+    let digest_method = digest_uri(digest_alg);
+    Ok(format!("<xades:SignedProperties Id=\"Firmica-Properties\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2></xades:SignedSignatureProperties><xades:SignedDataObjectProperties><xades:DataObjectFormat ObjectReference=\"#Firmica-Reference\"><xades:MimeType>{}</xades:MimeType></xades:DataObjectFormat></xades:SignedDataObjectProperties></xades:SignedProperties>", digest(digest_alg, certificate), if mode==XmlMode::Enveloped {"text/xml"} else {"application/octet-stream"}))
 }
 
-pub(super) fn reference(uri: &str, transforms: &str, hash: &str, properties: bool) -> String {
+pub(super) fn reference(
+    uri: &str,
+    transforms: &str,
+    digest_alg: DigestAlgorithm,
+    hash: &str,
+    properties: bool,
+) -> String {
     let kind = if properties {
         format!(" Type=\"{XADES_TYPE}\"")
     } else {
         " Id=\"Firmica-Reference\"".to_owned()
     };
-    format!("<ds:Reference URI=\"{uri}\"{kind}><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
+    let digest_method = digest_uri(digest_alg);
+    format!("<ds:Reference URI=\"{uri}\"{kind}><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
 }
 
 pub(super) fn transform(uri: &str) -> String {

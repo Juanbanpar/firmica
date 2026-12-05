@@ -2,10 +2,10 @@
 
 use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
-use firmica_certificates::ecdsa_p256_fixed_to_der;
+use firmica_certificates::ecdsa_fixed_to_der;
 use firmica_signing::{
-    certificate_fingerprint, CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability,
-    SigningError, SigningInput, SigningKey,
+    certificate_fingerprint, CertificateIdentity, DigestAlgorithm as FirmicaDigest, Signature,
+    SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
 };
 use pkcs11_client::{
     Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
@@ -24,6 +24,14 @@ const CKM_ECDSA: c_ulong = 0x1041;
 const SHA256_DIGEST_INFO: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
+];
+const SHA384_DIGEST_INFO: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+const SHA512_DIGEST_INFO: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
 ];
 
 #[repr(C)]
@@ -288,7 +296,7 @@ impl Database<'_> {
                 key,
                 mechanism,
                 native_mechanism,
-                capabilities: SigningCapability::both_inputs(algorithm),
+                capabilities: SigningCapability::for_key(algorithm),
             }))
         });
         drop(password);
@@ -303,6 +311,9 @@ fn profile(certificate: &Certificate) -> Option<(SignatureAlgorithm, Mechanism)>
         }
         KeyKind::Ec(NamedCurve::P256) => {
             Some((SignatureAlgorithm::EcdsaP256Sha256, Mechanism::Ecdsa))
+        }
+        KeyKind::Ec(NamedCurve::P384) => {
+            Some((SignatureAlgorithm::EcdsaP384Sha384, Mechanism::Ecdsa))
         }
         _ => None,
     }
@@ -326,7 +337,7 @@ pub(crate) struct NssKey<'a> {
     key: PrivateKey<'a>,
     mechanism: Mechanism,
     native_mechanism: c_ulong,
-    capabilities: [SigningCapability; 2],
+    capabilities: Vec<SigningCapability>,
 }
 
 impl SigningKey for NssKey<'_> {
@@ -352,17 +363,20 @@ impl SigningKey for NssKey<'_> {
         self.profile
             .check()
             .map_err(|_| SigningError::BackendFailure)?;
-        let digest = input.sha256_digest();
-        let mut signing_input = [0; 51];
-        let signing_input = if self.native_mechanism == CKM_RSA_PKCS {
-            // CKM_RSA_PKCS adds the PKCS#1 v1.5 padding to this SHA-256 DigestInfo.
-            signing_input[..19].copy_from_slice(&SHA256_DIGEST_INFO);
-            signing_input[19..].copy_from_slice(&digest);
-            &mut signing_input[..]
+        let digest = input.digest_for(algorithm)?;
+        let mut signing_input = Vec::with_capacity(19 + digest.len());
+        if self.native_mechanism == CKM_RSA_PKCS {
+            // CKM_RSA_PKCS adds the PKCS#1 v1.5 padding to this DigestInfo.
+            let prefix = match algorithm.digest() {
+                FirmicaDigest::Sha256 => &SHA256_DIGEST_INFO,
+                FirmicaDigest::Sha384 => &SHA384_DIGEST_INFO,
+                FirmicaDigest::Sha512 => &SHA512_DIGEST_INFO,
+            };
+            signing_input.extend_from_slice(prefix);
+            signing_input.extend_from_slice(&digest);
         } else {
-            signing_input[..32].copy_from_slice(&digest);
-            &mut signing_input[..32]
-        };
+            signing_input.extend_from_slice(&digest);
+        }
         let input = Item {
             kind: 0,
             data: signing_input.as_mut_ptr(),
@@ -391,11 +405,16 @@ impl SigningKey for NssKey<'_> {
         {
             return Err(SigningError::BackendFailure);
         }
+        let client_digest = match algorithm.digest() {
+            FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
+            FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
+            FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+        };
         self.cert
             .verify_signature(
                 &SignRequest {
                     algorithm: self.mechanism,
-                    digest: DigestAlgorithm::Sha256,
+                    digest: client_digest,
                     input: SignInput::Digest(&digest),
                     pss: None,
                 },
@@ -403,8 +422,8 @@ impl SigningKey for NssKey<'_> {
             )
             .map_err(|_| SigningError::InvalidSignature)?;
 
-        let value = if self.native_mechanism == CKM_ECDSA {
-            ecdsa_p256_fixed_to_der(&raw)?
+        let value = if let Some(coord_len) = algorithm.ecdsa_coord_len() {
+            ecdsa_fixed_to_der(&raw, coord_len)?
         } else {
             raw
         };

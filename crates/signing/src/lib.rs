@@ -15,15 +15,75 @@ pub mod limits;
 #[cfg(feature = "verification")]
 pub mod verification;
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+
+/// Hash algorithm paired with a [`SignatureAlgorithm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DigestAlgorithm {
+    /// SHA-256 (32 bytes).
+    Sha256,
+    /// SHA-384 (48 bytes).
+    Sha384,
+    /// SHA-512 (64 bytes).
+    Sha512,
+}
+
+impl DigestAlgorithm {
+    /// Output length in bytes.
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    /// Hash `data` with this digest algorithm.
+    pub fn digest(self, data: &[u8]) -> Vec<u8> {
+        self.digest_slices(&[data])
+    }
+
+    /// Hash a sequence of slices without copying them into one buffer.
+    pub fn digest_slices(self, slices: &[&[u8]]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => {
+                let mut h = Sha256::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha384 => {
+                let mut h = Sha384::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha512 => {
+                let mut h = Sha512::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+        }
+    }
+}
 
 /// Supported signature algorithms; no implicit hash or RSA padding selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureAlgorithm {
     /// RSASSA-PKCS1-v1_5 with SHA-256 and a modulus of at least 2048 bits.
     RsaPkcs1v15Sha256,
+    /// RSASSA-PKCS1-v1_5 with SHA-384 and a modulus of at least 2048 bits.
+    RsaPkcs1v15Sha384,
+    /// RSASSA-PKCS1-v1_5 with SHA-512 and a modulus of at least 2048 bits.
+    RsaPkcs1v15Sha512,
     /// ECDSA on NIST P-256 with SHA-256.
     EcdsaP256Sha256,
+    /// ECDSA on NIST P-384 with SHA-384.
+    EcdsaP384Sha384,
 }
 
 /// Wire representation of the cryptographic signature, before a format embeds it.
@@ -36,22 +96,81 @@ pub enum SignatureEncoding {
 }
 
 impl SignatureAlgorithm {
+    /// Digest algorithm paired with this signature algorithm.
+    pub const fn digest(self) -> DigestAlgorithm {
+        match self {
+            Self::RsaPkcs1v15Sha256 | Self::EcdsaP256Sha256 => DigestAlgorithm::Sha256,
+            Self::RsaPkcs1v15Sha384 | Self::EcdsaP384Sha384 => DigestAlgorithm::Sha384,
+            Self::RsaPkcs1v15Sha512 => DigestAlgorithm::Sha512,
+        }
+    }
+
     /// Required output encoding for this algorithm.
     pub const fn encoding(self) -> SignatureEncoding {
         match self {
-            Self::RsaPkcs1v15Sha256 => SignatureEncoding::RsaBigEndian,
-            Self::EcdsaP256Sha256 => SignatureEncoding::EcdsaDer,
+            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => {
+                SignatureEncoding::RsaBigEndian
+            }
+            Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 => SignatureEncoding::EcdsaDer,
         }
+    }
+
+    /// Whether this algorithm uses RSASSA-PKCS1-v1_5.
+    pub const fn is_rsa(self) -> bool {
+        matches!(self.encoding(), SignatureEncoding::RsaBigEndian)
+    }
+
+    /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA.
+    pub const fn ecdsa_coord_len(self) -> Option<usize> {
+        match self {
+            Self::EcdsaP256Sha256 => Some(32),
+            Self::EcdsaP384Sha384 => Some(48),
+            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => None,
+        }
+    }
+
+    /// Precomputed digest input kind matching this algorithm's hash.
+    pub const fn digest_input_kind(self) -> InputKind {
+        match self.digest() {
+            DigestAlgorithm::Sha256 => InputKind::Sha256Digest,
+            DigestAlgorithm::Sha384 => InputKind::Sha384Digest,
+            DigestAlgorithm::Sha512 => InputKind::Sha512Digest,
+        }
+    }
+
+    /// All signature algorithms usable with a key whose default profile is `self`.
+    ///
+    /// RSA keys (≥ 2048 bits) support SHA-256, SHA-384, and SHA-512; ECDSA keys
+    /// are paired with their curve's matching digest.
+    pub const fn supported_for_key(self) -> &'static [Self] {
+        match self {
+            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => &[
+                Self::RsaPkcs1v15Sha256,
+                Self::RsaPkcs1v15Sha384,
+                Self::RsaPkcs1v15Sha512,
+            ],
+            Self::EcdsaP256Sha256 => &[Self::EcdsaP256Sha256],
+            Self::EcdsaP384Sha384 => &[Self::EcdsaP384Sha384],
+        }
+    }
+
+    /// Whether a key with default profile `self` can perform `other`.
+    pub fn compatible_with(self, other: Self) -> bool {
+        self.supported_for_key().contains(&other)
     }
 }
 
 /// Distinguishes hashing by the provider from signing an already computed hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputKind {
-    /// Hash the supplied message exactly once with SHA-256.
+    /// Hash the supplied message exactly once with the algorithm's digest.
     Message,
     /// Sign an existing 32-byte SHA-256 digest without hashing it again.
     Sha256Digest,
+    /// Sign an existing 48-byte SHA-384 digest without hashing it again.
+    Sha384Digest,
+    /// Sign an existing 64-byte SHA-512 digest without hashing it again.
+    Sha512Digest,
 }
 
 impl InputKind {
@@ -59,7 +178,8 @@ impl InputKind {
     /// message here. Message mode leaves hashing to the provider.
     ///
     /// # Errors
-    /// Propagates the provider's error, including an unsupported operation.
+    /// Returns [`SigningError::UnsupportedOperation`] if a digest input kind does
+    /// not match `algorithm`, or propagates the provider's error.
     pub fn sign_message(
         self,
         key: &mut dyn SigningKey,
@@ -68,10 +188,19 @@ impl InputKind {
     ) -> Result<Signature, SigningError> {
         match self {
             Self::Message => key.sign(algorithm, SigningInput::Message(message)),
-            Self::Sha256Digest => {
-                let digest = SigningInput::Message(message).sha256_digest();
+            Self::Sha256Digest if algorithm.digest() == DigestAlgorithm::Sha256 => {
+                let digest: [u8; 32] = Sha256::digest(message).into();
                 key.sign(algorithm, SigningInput::Sha256Digest(&digest))
             }
+            Self::Sha384Digest if algorithm.digest() == DigestAlgorithm::Sha384 => {
+                let digest: [u8; 48] = Sha384::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha384Digest(&digest))
+            }
+            Self::Sha512Digest if algorithm.digest() == DigestAlgorithm::Sha512 => {
+                let digest: [u8; 64] = Sha512::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha512Digest(&digest))
+            }
+            _ => Err(SigningError::UnsupportedOperation),
         }
     }
 }
@@ -79,26 +208,56 @@ impl InputKind {
 /// Borrowed signing input. Deliberately has no `Debug` implementation.
 #[derive(Clone, Copy)]
 pub enum SigningInput<'a> {
-    /// Message bytes; the provider computes SHA-256.
+    /// Message bytes; the provider computes the algorithm's digest.
     Message(&'a [u8]),
     /// A SHA-256 digest, with its size enforced by the type system.
     Sha256Digest(&'a [u8; 32]),
+    /// A SHA-384 digest, with its size enforced by the type system.
+    Sha384Digest(&'a [u8; 48]),
+    /// A SHA-512 digest, with its size enforced by the type system.
+    Sha512Digest(&'a [u8; 64]),
 }
 
-impl SigningInput<'_> {
+impl<'a> SigningInput<'a> {
+    /// Build a typed digest input matching `algorithm` from raw digest bytes.
+    ///
+    /// # Errors
+    /// Returns [`SigningError::UnsupportedOperation`] when `digest` does not
+    /// have the byte length required by `algorithm`.
+    pub fn from_digest(
+        algorithm: SignatureAlgorithm,
+        digest: &'a [u8],
+    ) -> Result<Self, SigningError> {
+        match algorithm.digest() {
+            DigestAlgorithm::Sha256 => digest.try_into().map(Self::Sha256Digest),
+            DigestAlgorithm::Sha384 => digest.try_into().map(Self::Sha384Digest),
+            DigestAlgorithm::Sha512 => digest.try_into().map(Self::Sha512Digest),
+        }
+        .map_err(|_| SigningError::UnsupportedOperation)
+    }
+
     /// Whether the provider must hash this input.
     pub const fn kind(self) -> InputKind {
         match self {
             Self::Message(_) => InputKind::Message,
             Self::Sha256Digest(_) => InputKind::Sha256Digest,
+            Self::Sha384Digest(_) => InputKind::Sha384Digest,
+            Self::Sha512Digest(_) => InputKind::Sha512Digest,
         }
     }
 
-    /// Hash a message with SHA-256 or return the supplied digest as-is.
-    pub fn sha256_digest(self) -> [u8; 32] {
-        match self {
-            Self::Message(message) => Sha256::digest(message).into(),
-            Self::Sha256Digest(digest) => *digest,
+    /// Hash a message with `algorithm`'s digest or return the matching precomputed digest.
+    ///
+    /// # Errors
+    /// Returns [`SigningError::UnsupportedOperation`] when a precomputed digest
+    /// does not match `algorithm`.
+    pub fn digest_for(self, algorithm: SignatureAlgorithm) -> Result<Vec<u8>, SigningError> {
+        match (self, algorithm.digest()) {
+            (Self::Message(message), digest) => Ok(digest.digest(message)),
+            (Self::Sha256Digest(digest), DigestAlgorithm::Sha256) => Ok(digest.to_vec()),
+            (Self::Sha384Digest(digest), DigestAlgorithm::Sha384) => Ok(digest.to_vec()),
+            (Self::Sha512Digest(digest), DigestAlgorithm::Sha512) => Ok(digest.to_vec()),
+            _ => Err(SigningError::UnsupportedOperation),
         }
     }
 }
@@ -113,7 +272,7 @@ pub struct SigningCapability {
 }
 
 impl SigningCapability {
-    /// Both message and precomputed SHA-256 digest capabilities for `algorithm`.
+    /// Both message and precomputed digest capabilities for `algorithm`.
     pub const fn both_inputs(algorithm: SignatureAlgorithm) -> [Self; 2] {
         [
             Self {
@@ -122,9 +281,30 @@ impl SigningCapability {
             },
             Self {
                 algorithm,
-                input: InputKind::Sha256Digest,
+                input: algorithm.digest_input_kind(),
             },
         ]
+    }
+
+    /// All message and digest capabilities for a key whose default profile is `default`.
+    pub fn for_key(default: SignatureAlgorithm) -> Vec<Self> {
+        default
+            .supported_for_key()
+            .iter()
+            .flat_map(|&algorithm| Self::both_inputs(algorithm))
+            .collect()
+    }
+
+    /// Message-only capabilities for a key whose default profile is `default`.
+    pub fn message_only_for_key(default: SignatureAlgorithm) -> Vec<Self> {
+        default
+            .supported_for_key()
+            .iter()
+            .map(|&algorithm| Self {
+                algorithm,
+                input: InputKind::Message,
+            })
+            .collect()
     }
 
     /// Select an advertised input for a message, preferring provider-side hashing.
@@ -132,7 +312,7 @@ impl SigningCapability {
         capabilities: &[Self],
         algorithm: SignatureAlgorithm,
     ) -> Option<InputKind> {
-        [InputKind::Message, InputKind::Sha256Digest]
+        [InputKind::Message, algorithm.digest_input_kind()]
             .into_iter()
             .find(|&input| capabilities.contains(&Self { algorithm, input }))
     }

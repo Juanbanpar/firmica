@@ -1,6 +1,5 @@
 use crate::PadesError;
 use firmica_signing::{SignatureAlgorithm, SigningKey};
-use sha2::{Digest, Sha256};
 
 const RANGE: &[u8] = b"[0 9999999999 9999999999 9999999999]";
 
@@ -44,10 +43,10 @@ pub(super) fn embed(
     }
     output[range_start..range_start + RANGE.len()].fill(b' ');
     output[range_start..range_start + range.len()].copy_from_slice(range.as_bytes());
-    let mut hash = Sha256::new();
-    hash.update(&output[..start]);
-    hash.update(&output[end..]);
-    let cms = firmica_cades::sign_pdf_digest(key, hash.finalize().into(), algorithm)?;
+    let digest = algorithm
+        .digest()
+        .digest_slices(&[&output[..start], &output[end..]]);
+    let cms = firmica_cades::sign_pdf_digest(key, &digest, algorithm)?;
     if cms.len() > reserve {
         return Err(PadesError::Encoding);
     }

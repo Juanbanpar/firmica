@@ -4,7 +4,6 @@ use firmica_signing::{
     verification::{Integrity, SignatureCheck},
 };
 use lopdf::{xref::XrefEntry, Dictionary, Document, LoadOptions, Object};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const MAX_REVISIONS: usize = 32;
@@ -301,12 +300,9 @@ fn check_pdf(
     {
         return Err(Integrity::Invalid);
     }
-    let mut hash = Sha256::new();
-    hash.update(&revision[..start]);
-    hash.update(&revision[end..]);
-    let checks = firmica_cades::verify_pdf_digest(
+    let checks = firmica_cades::verify_pdf_slices(
         contents,
-        hash.finalize().into(),
+        &[&revision[..start], &revision[end..]],
         subfilter == b"ETSI.CAdES.detached",
     )
     .map_err(|error| match error {

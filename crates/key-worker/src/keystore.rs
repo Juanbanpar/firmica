@@ -141,9 +141,11 @@ impl KeyStore {
             let reply = self.process.receive(deadline)?;
             let (identity, capabilities) = wire::decode_identity(reply.expose_secret())?;
             if selected.identity != identity
-                || capabilities
-                    .iter()
-                    .any(|capability| Some(capability.algorithm) != selected.algorithm)
+                || capabilities.iter().any(|capability| {
+                    !selected
+                        .algorithm
+                        .is_some_and(|algorithm| algorithm.compatible_with(capability.algorithm))
+                })
             {
                 return Err(WorkerError::Protocol);
             }

@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use firmica_certificates::SoftwareKey;
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
+    CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
 use firmica_xades::{preflight, sign, XadesError, XmlMode};
@@ -33,7 +33,7 @@ impl SigningKey for DigestOnly {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        assert_eq!(input.kind(), InputKind::Sha256Digest);
+        assert_eq!(input.kind(), algorithm.digest_input_kind());
         self.key.sign(algorithm, input)
     }
 }
@@ -192,8 +192,14 @@ fn xmlsec_independently_verifies_all_placements_rsa_ec_and_rejects_tampering() {
     for (algorithm, digest_only) in [
         (SignatureAlgorithm::RsaPkcs1v15Sha256, false),
         (SignatureAlgorithm::RsaPkcs1v15Sha256, true),
+        (SignatureAlgorithm::RsaPkcs1v15Sha384, false),
+        (SignatureAlgorithm::RsaPkcs1v15Sha384, true),
+        (SignatureAlgorithm::RsaPkcs1v15Sha512, false),
+        (SignatureAlgorithm::RsaPkcs1v15Sha512, true),
         (SignatureAlgorithm::EcdsaP256Sha256, false),
         (SignatureAlgorithm::EcdsaP256Sha256, true),
+        (SignatureAlgorithm::EcdsaP384Sha384, false),
+        (SignatureAlgorithm::EcdsaP384Sha384, true),
     ] {
         let provider = key(algorithm);
         let mut key: Box<dyn SigningKey> = if digest_only {
@@ -201,7 +207,7 @@ fn xmlsec_independently_verifies_all_placements_rsa_ec_and_rejects_tampering() {
                 .capabilities()
                 .iter()
                 .copied()
-                .filter(|c| c.input == InputKind::Sha256Digest)
+                .filter(|c| c.algorithm == algorithm && c.input == algorithm.digest_input_kind())
                 .collect();
             Box::new(DigestOnly {
                 key: provider,
@@ -248,7 +254,10 @@ fn offline_verifier_checks_all_local_xades_placements() {
     use firmica_signing::verification::Integrity;
     for algorithm in [
         SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512,
         SignatureAlgorithm::EcdsaP256Sha256,
+        SignatureAlgorithm::EcdsaP384Sha384,
     ] {
         let mut key = key(algorithm);
         for mode in [XmlMode::Enveloped, XmlMode::Enveloping, XmlMode::Detached] {
@@ -280,11 +289,17 @@ fn offline_verifier_checks_all_local_xades_placements() {
 
 fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => {
+        SignatureAlgorithm::RsaPkcs1v15Sha256
+        | SignatureAlgorithm::RsaPkcs1v15Sha384
+        | SignatureAlgorithm::RsaPkcs1v15Sha512 => {
             PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
         }
-        _ => PKey::from_ec_key(
+        SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
         )
         .unwrap(),
     };

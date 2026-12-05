@@ -23,7 +23,7 @@ struct SigningCertificateV2 {
 
 pub(super) fn signed_attributes(
     certificate: &[u8],
-    content_digest: [u8; 32],
+    content_digest: &[u8],
     signing_time: Option<SystemTime>,
 ) -> Result<SignedAttributes, CadesError> {
     let time = signing_time

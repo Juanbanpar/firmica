@@ -49,25 +49,42 @@ pub fn check_signature(
     let Some(key) = spki.subject_public_key.as_bytes() else {
         return Integrity::Invalid.into();
     };
+    const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+    const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+    const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    let curve_oid = || {
+        spki.algorithm
+            .parameters
+            .as_ref()
+            .and_then(|value| value.decode_as::<ObjectIdentifier>().ok())
+    };
     let verifier: &dyn signature::VerificationAlgorithm = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256
-            if spki.algorithm.oid == ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1") =>
-        {
+        SignatureAlgorithm::RsaPkcs1v15Sha256 if spki.algorithm.oid == RSA_OID => {
             &signature::RSA_PKCS1_2048_8192_SHA256
         }
+        SignatureAlgorithm::RsaPkcs1v15Sha384 if spki.algorithm.oid == RSA_OID => {
+            &signature::RSA_PKCS1_2048_8192_SHA384
+        }
+        SignatureAlgorithm::RsaPkcs1v15Sha512 if spki.algorithm.oid == RSA_OID => {
+            &signature::RSA_PKCS1_2048_8192_SHA512
+        }
         SignatureAlgorithm::EcdsaP256Sha256
-            if spki.algorithm.oid == ObjectIdentifier::new_unwrap("1.2.840.10045.2.1")
-                && spki
-                    .algorithm
-                    .parameters
-                    .as_ref()
-                    .and_then(|value| value.decode_as().ok())
-                    == Some(ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")) =>
+            if spki.algorithm.oid == EC_OID && curve_oid() == Some(P256_OID) =>
         {
             if fixed_ecdsa {
                 &signature::ECDSA_P256_SHA256_FIXED
             } else {
                 &signature::ECDSA_P256_SHA256_ASN1
+            }
+        }
+        SignatureAlgorithm::EcdsaP384Sha384
+            if spki.algorithm.oid == EC_OID && curve_oid() == Some(P384_OID) =>
+        {
+            if fixed_ecdsa {
+                &signature::ECDSA_P384_SHA384_FIXED
+            } else {
+                &signature::ECDSA_P384_SHA384_ASN1
             }
         }
         _ => return Integrity::Unsupported.into(),

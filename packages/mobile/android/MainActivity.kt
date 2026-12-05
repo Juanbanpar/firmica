@@ -523,6 +523,7 @@ class MainActivity : WryActivity() {
         val outcome = when (signingKeys.algorithm(entry.chain[0])) {
             RSA_SIGNATURE -> if (imported) IMPORTED_RSA else if (managed) MANAGED_RSA else IDENTITY_RSA
             EC_SIGNATURE -> if (imported) IMPORTED_EC else if (managed) MANAGED_EC else IDENTITY_EC
+            EC384_SIGNATURE -> if (imported) IMPORTED_EC384 else if (managed) MANAGED_EC384 else IDENTITY_EC384
             else -> return reportSigningResult(request, FAILED, null, null, null)
         }
         check(entry.chain.size in 1..32)
@@ -621,6 +622,9 @@ class MainActivity : WryActivity() {
         const val IMPORT_FAILED = 13
         const val NO_MANAGED_IDENTITIES = 14
         const val SCREEN_LOCK_REQUIRED = 15
+        const val IDENTITY_EC384 = 16
+        const val MANAGED_EC384 = 17
+        const val IMPORTED_EC384 = 18
     }
 
     private external fun attachSigningActivity(): Long
@@ -652,6 +656,7 @@ private const val MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 private const val MANAGED_PREFIX = "firmica.pkcs12."
 private const val RSA_SIGNATURE = "SHA256withRSA"
 private const val EC_SIGNATURE = "SHA256withECDSA"
+private const val EC384_SIGNATURE = "SHA384withECDSA"
 private val managedLock = Any()
 private class DocumentTooLarge : Exception()
 
@@ -725,13 +730,26 @@ private class AndroidSigningKeys(
 
     fun algorithm(certificate: X509Certificate): String? = when (val key = certificate.publicKey) {
         is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() >= 2048 }
-        is ECPublicKey -> EC_SIGNATURE.takeIf { isP256(key.params) }
+        is ECPublicKey -> when {
+            isCurve(key.params, "secp256r1") -> EC_SIGNATURE
+            isCurve(key.params, "secp384r1") -> EC384_SIGNATURE
+            else -> null
+        }
         else -> null
     }
 
-    private fun isP256(parameters: ECParameterSpec): Boolean {
+    private fun supports(certificate: X509Certificate, requested: String): Boolean {
+        val default = algorithm(certificate) ?: return false
+        return if (default == RSA_SIGNATURE) {
+            requested in setOf("SHA256withRSA", "SHA384withRSA", "SHA512withRSA")
+        } else {
+            default == requested
+        }
+    }
+
+    private fun isCurve(parameters: ECParameterSpec, name: String): Boolean {
         val standard = AlgorithmParameters.getInstance("EC")
-        standard.init(ECGenParameterSpec("secp256r1"))
+        standard.init(ECGenParameterSpec(name))
         val expected = standard.getParameterSpec(ECParameterSpec::class.java)
         return parameters.curve == expected.curve &&
             parameters.generator == expected.generator &&
@@ -772,7 +790,7 @@ private class AndroidSigningKeys(
             store.getCertificate(alias) as? X509Certificate ?: error("Certificate unavailable")
         }
         val leaf = leafCertificate()
-        check(leaf.encoded.contentEquals(expectedLeaf) && this.algorithm(leaf) == algorithm)
+        check(leaf.encoded.contentEquals(expectedLeaf) && this.supports(leaf, algorithm))
         val key = if (store == null) KeyChain.getPrivateKey(context, alias) else store.getKey(alias, null) as? PrivateKey
         checkNotNull(key)
         val signing = Signature.getInstance(algorithm)
@@ -835,7 +853,11 @@ internal object ManagedSigningKeys {
     fun install(store: KeyStore, alias: String, entry: KeyStore.PrivateKeyEntry, algorithm: String) {
         check(!store.containsAlias(alias))
         val protection = KeyProtection.Builder(KeyProperties.PURPOSE_SIGN)
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setDigests(
+                KeyProperties.DIGEST_SHA256,
+                KeyProperties.DIGEST_SHA384,
+                KeyProperties.DIGEST_SHA512,
+            )
             .setUserAuthenticationRequired(true)
         if (Build.VERSION.SDK_INT >= 30) {
             protection.setUserAuthenticationParameters(AUTH_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL)

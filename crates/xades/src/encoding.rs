@@ -1,8 +1,8 @@
 use crate::{
     canonical::{self, digest, subtree},
     markup::{reference, signed_properties, transform, EnvelopeSplit},
-    preflight, XadesError, XmlMode, BASE64, DS, ECDSA_SHA256, ENVELOPED, EXC, MAX_SIGNATURE_BYTES,
-    RSA_SHA256, XADES,
+    preflight, XadesError, XmlMode, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ENVELOPED, EXC,
+    MAX_SIGNATURE_BYTES, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::UintRef, Decode, Encode, Sequence};
@@ -62,21 +62,29 @@ pub fn sign(
             B64.encode(cert)
         ));
     }
-    let properties = signed_properties(&identity.certificate_der, mode, signing_time)?;
+    let digest_alg = algorithm.digest();
+    let properties = signed_properties(&identity.certificate_der, digest_alg, mode, signing_time)?;
     let (uri, transforms, content_hash) = if mode == XmlMode::Enveloped {
         let text = std::str::from_utf8(content).map_err(|_| XadesError::InvalidXml)?;
         let canonical = canonical::document(text)?;
         (
             "",
             format!("{}{}", transform(ENVELOPED), transform(EXC)),
-            digest(&canonical),
+            digest(digest_alg, &canonical),
         )
     } else {
-        ("#Firmica-Content", transform(BASE64), digest(content))
+        (
+            "#Firmica-Content",
+            transform(BASE64),
+            digest(digest_alg, content),
+        )
     };
     let method = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
         SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
+        SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
     };
     let data = if mode == XmlMode::Enveloped {
         String::new()
@@ -84,7 +92,7 @@ pub fn sign(
         format!("<ds:Object Id=\"Firmica-Content\" MimeType=\"application/octet-stream\" Encoding=\"{BASE64}\">{}</ds:Object>",B64.encode(content))
     };
     let build = |property_hash: &str, value: &str| -> String {
-        let info = format!("<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}</ds:SignedInfo>", reference(uri,&transforms,&content_hash,false),reference("#Firmica-Properties",&transform(EXC),property_hash,true));
+        let info = format!("<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}</ds:SignedInfo>", reference(uri,&transforms,digest_alg,&content_hash,false),reference("#Firmica-Properties",&transform(EXC),digest_alg,property_hash,true));
         let sig = format!("<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"Firmica-Signature\">{info}<ds:SignatureValue>{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo>{}<ds:Object><xades:QualifyingProperties Target=\"#Firmica-Signature\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature>",if mode==XmlMode::Enveloping {data.as_str()} else {""});
         match mode {
             XmlMode::Enveloped => envelope
@@ -95,7 +103,10 @@ pub fn sign(
             XmlMode::Detached => format!("<AFIRMA xmlns:ds=\"{DS}\">{data}{sig}</AFIRMA>"),
         }
     };
-    let properties_hash = digest(&subtree(&build("", ""), XADES, "SignedProperties")?);
+    let properties_hash = digest(
+        digest_alg,
+        &subtree(&build("", ""), XADES, "SignedProperties")?,
+    );
     let template = build(&properties_hash, "");
     if template.len() + 128 * 1024 > MAX_SIGNATURE_BYTES {
         return Err(XadesError::InputTooLarge);
@@ -119,17 +130,18 @@ struct EcSignature<'a> {
 }
 
 fn xml_signature(algorithm: SignatureAlgorithm, bytes: &[u8]) -> Result<Vec<u8>, XadesError> {
-    if algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
+    let Some(coord_len) = algorithm.ecdsa_coord_len() else {
         return Ok(bytes.to_vec());
-    }
+    };
     let sig = EcSignature::from_der(bytes).map_err(|_| SigningError::InvalidSignature)?;
-    let mut raw = vec![0; 64];
-    for (integer, half) in [sig.r, sig.s].into_iter().zip(raw.as_chunks_mut::<32>().0) {
+    let mut raw = vec![0; coord_len * 2];
+    let (left, right) = raw.split_at_mut(coord_len);
+    for (integer, half) in [sig.r, sig.s].into_iter().zip([left, right]) {
         let b = integer.as_bytes();
-        if b.len() > 32 || b.iter().all(|b| *b == 0) {
+        if b.len() > coord_len || b.iter().all(|b| *b == 0) {
             return Err(SigningError::InvalidSignature.into());
         }
-        half[32 - b.len()..].copy_from_slice(b);
+        half[coord_len - b.len()..].copy_from_slice(b);
     }
     Ok(raw)
 }
