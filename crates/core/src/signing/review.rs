@@ -87,7 +87,7 @@ impl SigningReview {
                         )?;
                     }
                 }
-                firmica_pades::resolve_last_page(&document, options)?;
+                firmica_pades::resolve_pages(&document, options)?;
                 firmica_pades::preview(&document, options)?.map(Arc::from)
             }
             Format::Xades(mode) => {

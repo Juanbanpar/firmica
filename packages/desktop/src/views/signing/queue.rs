@@ -83,6 +83,17 @@ pub(super) fn apply_to_all_pdfs(
     blueprint: Option<PdfPlacementBlueprint>,
     spanish: bool,
 ) -> String {
+    let (shared_reason, shared_location, shared_contact) = queue
+        .get(active_index)
+        .and_then(|item| match &item.format {
+            Format::Pades(options) => Some((
+                options.reason.clone(),
+                options.location.clone(),
+                options.contact_info.clone(),
+            )),
+            _ => None,
+        })
+        .unwrap_or((None, None, None));
     let mut total = 0_usize;
     let mut updated = 0_usize;
     for (index, item) in queue.iter_mut().enumerate() {
@@ -90,12 +101,31 @@ pub(super) fn apply_to_all_pdfs(
             continue;
         }
         total += 1;
+        let (reason, location, contact_info) = match &item.format {
+            Format::Pades(existing) => (
+                shared_reason.clone().or_else(|| existing.reason.clone()),
+                shared_location
+                    .clone()
+                    .or_else(|| existing.location.clone()),
+                shared_contact
+                    .clone()
+                    .or_else(|| existing.contact_info.clone()),
+            ),
+            _ => (
+                shared_reason.clone(),
+                shared_location.clone(),
+                shared_contact.clone(),
+            ),
+        };
         match &blueprint {
             Some(bp) => {
                 if let Some(appearance) = bp.apply_to_pdf(item.document.bytes()) {
                     item.format = Format::Pades(PdfOptions {
                         appearance: Some(appearance),
-                        ..Default::default()
+                        deferred_pages: Vec::new(),
+                        reason,
+                        location,
+                        contact_info,
                     });
                     item.visible_incomplete = false;
                     if index != active_index {
@@ -105,7 +135,13 @@ pub(super) fn apply_to_all_pdfs(
                 }
             }
             None => {
-                item.format = Format::Pades(PdfOptions::default());
+                item.format = Format::Pades(PdfOptions {
+                    appearance: None,
+                    deferred_pages: Vec::new(),
+                    reason,
+                    location,
+                    contact_info,
+                });
                 item.visible_incomplete = false;
                 if index != active_index {
                     item.revision += 1;

@@ -1,9 +1,12 @@
 use crate::{
-    preflight::{parse, resolve_box, resolve_rotate},
-    Appearance, AppearanceStyle, DrawingPosition, PadesError, PdfOptions,
+    preflight::{parse, resolve_box, resolve_placements, resolve_rotate},
+    Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition, PadesError,
+    PdfOptions,
 };
 use encoding_rs::WINDOWS_1252;
-use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
+use firmica_signing::format::{
+    MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MIN_APPEARANCE_FONT_SIZE,
+};
 use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -26,6 +29,9 @@ pub(super) fn valid(appearance: &Appearance) -> bool {
         && appearance.placements.len() <= MAX_PLACEMENTS
         && (!appearance.text.trim().is_empty() || count > 0)
         && supports_appearance_text(&appearance.text)
+        && appearance.style.font_size.is_none_or(|size| {
+            (MIN_APPEARANCE_FONT_SIZE..=MAX_APPEARANCE_FONT_SIZE).contains(&size)
+        })
         && count <= MAX_DRAWING_POINTS
         && appearance
             .drawing
@@ -83,12 +89,11 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
         return Ok(None);
     };
     let page_map = parsed.get_pages();
-    let last_page = *page_map.keys().last().ok_or(PadesError::InvalidPdf)?;
-    let page_number = |page: u32| if options.last_page { last_page } else { page };
+    let placements = resolve_placements(&page_map, appearance, &options.deferred_pages)?;
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
-    for placement in &appearance.placements {
+    for placement in &placements {
         let page_id = *page_map
-            .get(&page_number(placement.page))
+            .get(&placement.page)
             .ok_or(PadesError::InvalidAppearance)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
             let page = parsed.get_dictionary(page_id)?.clone();
@@ -98,10 +103,16 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     }
     let mut copy = IncrementalDocument::create_from(pdf.to_vec(), parsed);
     let doc = &mut copy.new_document;
-    let font = (!appearance.text.trim().is_empty()).then(|| add_font(doc));
-    for placement in &appearance.placements {
+    let font = (!appearance.text.trim().is_empty()).then(|| {
+        add_font(
+            doc,
+            appearance.style.font_family,
+            appearance.style.font_style,
+        )
+    });
+    for placement in &placements {
         let page_id = *page_map
-            .get(&page_number(placement.page))
+            .get(&placement.page)
             .ok_or(PadesError::InvalidAppearance)?;
         let stream = add(
             doc,
@@ -135,9 +146,13 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     Ok(Some(output))
 }
 
-pub(super) fn add_font(document: &mut Document) -> ObjectId {
+pub(super) fn add_font(
+    document: &mut Document,
+    family: AppearanceFont,
+    style: AppearanceFontStyle,
+) -> ObjectId {
     document.add_object(dictionary! {
-        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => family.base_font(style),
         "Encoding" => "WinAnsiEncoding",
     })
 }
@@ -213,11 +228,12 @@ pub(super) fn add(
             .map(|line| WINDOWS_1252.encode(line).0)
             .collect();
         let longest = lines.iter().map(|line| line.len()).max().unwrap_or(1) as f32;
-        // A conservative Helvetica advance bound leaves room for wide glyphs.
+        // A conservative glyph advance bound leaves room for wide glyphs; clamp explicit size to box.
         let margin = 2.0_f32.min(text_w * 0.05).min(text_h * 0.05);
+        let max_size = style.font_size.map(f32::from).unwrap_or(12.0);
         let size = ((text_w - 2.0 * margin) / (longest * 1.05))
             .min((text_h - 2.0 * margin) / (lines.len() as f32 * 1.22))
-            .min(12.0);
+            .min(max_size);
         let _ = write!(graphics, "BT /F1 {size:.4} Tf ");
         let total_text_h = size * (1.0 + (lines.len().saturating_sub(1)) as f32 * 1.22);
         let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_drawing {

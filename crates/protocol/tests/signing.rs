@@ -275,7 +275,10 @@ fn distinguishes_malformed_sign_requests_from_unsupported_options() {
 
 #[test]
 fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() {
-    use firmica_signing::format::{AppearanceStyle, SignaturePlacement, SignatureTemplate};
+    use firmica_signing::format::{
+        AppearanceFont, AppearanceFontStyle, AppearanceStyle, PageTarget, SignaturePlacement,
+        SignatureTemplate,
+    };
 
     let props = concat!(
         "signaturePage=-1\n",
@@ -333,12 +336,83 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
                 drawing: Vec::new(),
                 style: AppearanceStyle::default(),
             }),
-            last_page: true,
+            deferred_pages: vec![PageTarget::FromEnd(1)],
             reason: Some("Aprobación de resolución".into()),
             location: Some("A Coruña".into()),
             contact_info: Some("soporte@ejemplo.es".into()),
         })
     );
+
+    // Multi-page signaturePages + AutoFirma font family/style/size.
+    let multi_props = concat!(
+        "signaturePages=1,3-5,-1\n",
+        "signaturePositionOnPageLowerLeftX=40\n",
+        "signaturePositionOnPageLowerLeftY=30\n",
+        "signaturePositionOnPageUpperRightX=400\n",
+        "signaturePositionOnPageUpperRightY=110\n",
+        "layer2FontFamily=2\n",
+        "layer2FontStyle=3\n",
+        "layer2FontSize=10\n",
+        "layer2Text=Firmado en varias páginas\n",
+    );
+    let encoded_multi = URL_SAFE.encode(multi_props);
+    let decoded_multi = SignRequest::decode(&request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&encoded_multi)),
+    ]))
+    .unwrap();
+    assert_eq!(
+        decoded_multi.format(),
+        &Format::Pades(PdfOptions {
+            appearance: Some(Appearance {
+                placements: vec![SignaturePlacement {
+                    page: 1,
+                    rectangle: [40., 30., 400., 110.],
+                }],
+                text: "Firmado en varias páginas".into(),
+                template: None,
+                drawing: Vec::new(),
+                style: AppearanceStyle {
+                    font_family: AppearanceFont::Times,
+                    font_style: AppearanceFontStyle::BoldItalic,
+                    font_size: Some(10),
+                    ..AppearanceStyle::default()
+                },
+            }),
+            deferred_pages: vec![
+                PageTarget::Page(1),
+                PageTarget::Range(3, 5),
+                PageTarget::FromEnd(1),
+            ],
+            reason: None,
+            location: None,
+            contact_info: None,
+        })
+    );
+
+    // signaturePages=all and legacy signaturePage=-666.
+    for (page_line, expected_target) in [
+        ("signaturePages=all", PageTarget::All),
+        ("signaturePage=-666", PageTarget::FromEnd(1)),
+    ] {
+        let p = format!(
+            "{page_line}\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontFamily=courier\nlayer2Text=Firmado"
+        );
+        let encoded = URL_SAFE.encode(&p);
+        let decoded = SignRequest::decode(&request_with(&[
+            ("format", Some("PAdES")),
+            ("properties", Some(&encoded)),
+        ]))
+        .unwrap();
+        let Format::Pades(options) = decoded.format() else {
+            panic!("expected PAdES");
+        };
+        assert_eq!(options.deferred_pages, vec![expected_target]);
+        assert_eq!(
+            options.appearance.as_ref().unwrap().style.font_family,
+            AppearanceFont::Courier
+        );
+    }
 
     // Invisible PAdES with metadata only (no visible appearance).
     let invisible = URL_SAFE.encode("signatureReason=Trámite electrónico\n");
@@ -351,20 +425,27 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
         decoded.format(),
         &Format::Pades(PdfOptions {
             appearance: None,
-            last_page: false,
+            deferred_pages: Vec::new(),
             reason: Some("Trámite electrónico".into()),
             location: None,
             contact_info: None,
         })
     );
 
-    // Malformed unicode escapes, surrogates, NUL, and non-WinAnsi text fail closed.
+    // Malformed escapes, conflicting page keys, unsupported styles/sizes, and non-WinAnsi fail closed.
     for bad_props in [
         "signatureReason=\\u00",
         "signatureReason=\\uZZZZ",
         "signatureReason=\\uD800",
         "signatureReason=\\u0000",
         "signatureReason=line1\\nline2",
+        "layer2FontSize=10",
+        "signaturePage=1\nsignaturePages=all\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
+        "signaturePages=append\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
+        "signaturePages=5-2\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
+        "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontFamily=9\nlayer2Text=Firmado",
+        "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontStyle=4\nlayer2Text=Firmado",
+        "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontSize=2\nlayer2Text=Firmado",
         "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado ✓",
         "signaturePage=-2\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
     ] {

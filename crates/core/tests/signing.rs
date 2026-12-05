@@ -294,7 +294,7 @@ fn malformed_additional_certificate_is_rejected_before_the_private_key() {
 #[test]
 fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
     use firmica_signing::format::{
-        Appearance, AppearanceStyle, PdfOptions, SignaturePlacement, SignatureTemplate,
+        Appearance, AppearanceStyle, PageTarget, PdfOptions, SignaturePlacement, SignatureTemplate,
     };
 
     let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf").to_vec();
@@ -313,7 +313,7 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
             drawing: Vec::new(),
             style: AppearanceStyle::default(),
         }),
-        last_page: true,
+        deferred_pages: vec![PageTarget::FromEnd(1)],
         reason: Some("Aprobación".into()),
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
@@ -330,7 +330,7 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
     let Format::Pades(resolved) = prepared.format() else {
         panic!("expected PAdES format");
     };
-    assert!(!resolved.last_page);
+    assert!(resolved.deferred_pages.is_empty());
     let appearance = resolved.appearance.as_ref().unwrap();
     assert!(appearance.template.is_none());
     assert_eq!(appearance.primary_page(), Some(1));

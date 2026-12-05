@@ -491,6 +491,7 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
+                ..AppearanceStyle::default()
             },
         }),
         ..Default::default()
@@ -572,12 +573,13 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
+                ..AppearanceStyle::default()
             },
         }),
         reason: Some("Aprobación de resolución".into()),
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
-        last_page: false,
+        deferred_pages: Vec::new(),
     };
     let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
     fs::write(temp.path().join("multi.pdf"), &signed).unwrap();
@@ -605,7 +607,7 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
 
 #[test]
 fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
-    use firmica_pades::resolve_last_page;
+    use firmica_pades::{resolve_pages, AppearanceFont, AppearanceFontStyle, PageTarget};
 
     let original = two_page_pdf();
     let mut options = PdfOptions {
@@ -614,13 +616,13 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
             [50., 50., 250., 110.],
             "Firmado en última página".into(),
         )),
-        last_page: true,
+        deferred_pages: vec![PageTarget::FromEnd(1)],
         reason: Some("Aprobación de resolución".into()),
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
     };
-    resolve_last_page(&original, &mut options).unwrap();
-    assert!(!options.last_page);
+    resolve_pages(&original, &mut options).unwrap();
+    assert!(options.deferred_pages.is_empty());
     assert_eq!(options.appearance.as_ref().unwrap().primary_page(), Some(2));
 
     let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
@@ -657,12 +659,88 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
         "soporte@ejemplo.es"
     );
 
-    // Invalid metadata or last_page without appearance fails closed.
+    // Deferred all-pages selection and custom Type 1 font family/style/size.
+    let mut all_pages = PdfOptions {
+        appearance: Some(Appearance {
+            placements: vec![SignaturePlacement {
+                page: 1,
+                rectangle: [40., 40., 260., 100.],
+            }],
+            text: "Firmado con Courier Bold".into(),
+            template: None,
+            drawing: Vec::new(),
+            style: AppearanceStyle {
+                font_family: AppearanceFont::Courier,
+                font_style: AppearanceFontStyle::Bold,
+                font_size: Some(9),
+                ..AppearanceStyle::default()
+            },
+        }),
+        deferred_pages: vec![PageTarget::All],
+        ..Default::default()
+    };
+    resolve_pages(&original, &mut all_pages).unwrap();
+    assert_eq!(
+        all_pages.appearance.as_ref().unwrap().page_numbers(),
+        vec![1, 2]
+    );
+    let signed_all = sign(
+        &mut key,
+        &original,
+        algorithm,
+        &all_pages,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert!(verify(&signed_all));
+    let doc_all = Document::load_mem(&signed_all).unwrap();
+    assert!(doc_all.objects.values().any(|obj| {
+        obj.as_dict()
+            .ok()
+            .and_then(|d| d.get(b"BaseFont").ok())
+            .and_then(|v| v.as_name().ok())
+            == Some(b"Courier-Bold")
+    }));
+
+    // Invalid metadata, out-of-range page target, bad font size, or deferred_pages without appearance fails closed.
     assert_eq!(
         preflight(
             &original,
             &PdfOptions {
-                last_page: true,
+                deferred_pages: vec![PageTarget::FromEnd(1)],
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::InvalidAppearance)
+    );
+    assert_eq!(
+        preflight(
+            &original,
+            &PdfOptions {
+                appearance: Some(Appearance::single(1, [40., 40., 200., 90.], "ok".into())),
+                deferred_pages: vec![PageTarget::FromEnd(3)],
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::InvalidAppearance)
+    );
+    assert_eq!(
+        preflight(
+            &original,
+            &PdfOptions {
+                appearance: Some(Appearance {
+                    placements: vec![SignaturePlacement {
+                        page: 1,
+                        rectangle: [40., 40., 200., 90.],
+                    }],
+                    text: "ok".into(),
+                    template: None,
+                    drawing: Vec::new(),
+                    style: AppearanceStyle {
+                        font_size: Some(2),
+                        ..AppearanceStyle::default()
+                    },
+                }),
                 ..Default::default()
             }
         ),

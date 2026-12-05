@@ -1,9 +1,11 @@
 use crate::{
-    format_bytes, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item,
-    PdfPlacementBlueprint, Switch,
+    format_bytes, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Input,
+    Item, PdfPlacementBlueprint, Switch,
 };
 use dioxus::prelude::*;
-use firmica_signing::format::{ContentMode, Format, PdfOptions, TemplateFields, XmlMode};
+use firmica_signing::format::{
+    ContentMode, Format, PdfOptions, TemplateFields, XmlMode, MAX_PDF_METADATA_BYTES,
+};
 use std::sync::Arc;
 
 /// One immutable selection shared by the preview and the signing review.
@@ -256,9 +258,39 @@ pub fn SignatureStep(
     });
     let mut blueprint = use_signal(|| None::<PdfPlacementBlueprint>);
     let is_pades = matches!(current, Format::Pades(_));
-    let appearance = match &current {
-        Format::Pades(options) => options.appearance.clone(),
-        _ => None,
+    let (appearance, pdf_reason, pdf_location, pdf_contact) = match &current {
+        Format::Pades(options) => (
+            options.appearance.clone(),
+            options.reason.clone().unwrap_or_default(),
+            options.location.clone().unwrap_or_default(),
+            options.contact_info.clone().unwrap_or_default(),
+        ),
+        _ => (None, String::new(), String::new(), String::new()),
+    };
+    let effective_certificate = certificate.map(|mut fields| {
+        if !pdf_reason.is_empty() {
+            fields.reason = Some(pdf_reason.clone());
+        }
+        if !pdf_location.is_empty() {
+            fields.location = Some(pdf_location.clone());
+        }
+        if !pdf_contact.is_empty() {
+            fields.contact_info = Some(pdf_contact.clone());
+        }
+        fields
+    });
+    let update_pdf_metadata = move |field: PdfMetadataField, raw: String| {
+        let mut options = match format.peek().clone() {
+            Format::Pades(options) => options,
+            _ => return,
+        };
+        let sanitized = sanitize_pdf_metadata(&raw);
+        match field {
+            PdfMetadataField::Reason => options.reason = sanitized,
+            PdfMetadataField::Location => options.location = sanitized,
+            PdfMetadataField::ContactInfo => options.contact_info = sanitized,
+        }
+        emit_format(format, on_format_change, Format::Pades(options), visible());
     };
     let choose = move |event: FormEvent| {
         let next = match event.value().as_str() {
@@ -311,12 +343,13 @@ pub fn SignatureStep(
                         visible.set(checked);
                         if !checked {
                             blueprint.set(None);
-                            emit_format(
-                                format,
-                                on_format_change,
-                                Format::Pades(PdfOptions::default()),
-                                false,
-                            );
+                            let mut options = match format.peek().clone() {
+                                Format::Pades(options) => options,
+                                _ => PdfOptions::default(),
+                            };
+                            options.appearance = None;
+                            options.deferred_pages.clear();
+                            emit_format(format, on_format_change, Format::Pades(options), false);
                         } else {
                             let current = format.peek().clone();
                             emit_format(format, on_format_change, current, true);
@@ -359,20 +392,51 @@ pub fn SignatureStep(
                     crate::pdf_placement::PdfPlacement {
                         document: document.clone(),
                         initial: appearance.clone(),
-                        certificate: certificate.clone(),
+                        certificate: effective_certificate.clone(),
                         es,
                         on_change: move |appearance| {
-                            emit_format(
-                                format,
-                                on_format_change,
-                                Format::Pades(PdfOptions {
-                                    appearance,
-                                    ..Default::default()
-                                }),
-                                true,
-                            );
+                            let mut options = match format.peek().clone() {
+                                Format::Pades(options) => options,
+                                _ => PdfOptions::default(),
+                            };
+                            options.appearance = appearance;
+                            options.deferred_pages.clear();
+                            emit_format(format, on_format_change, Format::Pades(options), true);
                         },
                         on_blueprint: move |next| blueprint.set(next),
+                    }
+                }
+                Collapsible {
+                    title: tr(es, "Datos de la firma (opcional)", "Signature details (optional)").to_owned(),
+                    label { class: "field-label", {tr(es, "Motivo", "Reason")}
+                        Input {
+                            id: "sign-pdf-reason",
+                            value: "{pdf_reason}",
+                            placeholder: tr(es, "Ej.: Aprobación del documento", "E.g. Document approval"),
+                            maxlength: "{MAX_PDF_METADATA_BYTES}",
+                            disabled: busy,
+                            oninput: move |event: FormEvent| update_pdf_metadata(PdfMetadataField::Reason, event.value()),
+                        }
+                    }
+                    label { class: "field-label", {tr(es, "Ubicación", "Location")}
+                        Input {
+                            id: "sign-pdf-location",
+                            value: "{pdf_location}",
+                            placeholder: tr(es, "Ej.: Madrid, España", "E.g. Madrid, Spain"),
+                            maxlength: "{MAX_PDF_METADATA_BYTES}",
+                            disabled: busy,
+                            oninput: move |event: FormEvent| update_pdf_metadata(PdfMetadataField::Location, event.value()),
+                        }
+                    }
+                    label { class: "field-label", {tr(es, "Contacto", "Contact")}
+                        Input {
+                            id: "sign-pdf-contact",
+                            value: "{pdf_contact}",
+                            placeholder: tr(es, "Ej.: nombre@ejemplo.es", "E.g. name@example.org"),
+                            maxlength: "{MAX_PDF_METADATA_BYTES}",
+                            disabled: busy,
+                            oninput: move |event: FormEvent| update_pdf_metadata(PdfMetadataField::ContactInfo, event.value()),
+                        }
                     }
                 }
             } else {
@@ -436,6 +500,32 @@ pub fn appearance_summary(format: &Format, es: bool) -> Option<String> {
     } else {
         tr(es, "Invisible", "Invisible").to_owned()
     })
+}
+
+#[derive(Clone, Copy)]
+enum PdfMetadataField {
+    Reason,
+    Location,
+    ContactInfo,
+}
+
+fn sanitize_pdf_metadata(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut bounded = String::new();
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > MAX_PDF_METADATA_BYTES {
+            break;
+        }
+        bounded.push(ch);
+    }
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 fn emit_format(
