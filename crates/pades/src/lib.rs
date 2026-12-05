@@ -31,7 +31,7 @@ pub use firmica_signing::format::{
     Appearance, AppearanceStyle, DrawingPosition, PdfOptions, SignaturePlacement,
 };
 use firmica_signing::limits::MAX_CONTENT_BYTES;
-pub use preflight::preflight;
+pub use preflight::{preflight, resolve_last_page};
 pub use revision::sign;
 pub use verification::{verify, PdfSignatureCheck, VerificationError};
 

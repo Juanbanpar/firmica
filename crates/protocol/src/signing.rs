@@ -91,10 +91,12 @@ impl SignRequest {
     /// Accepts protocol 4.x `sign`, inline Base64, SHA-256 RSA/P-256 and the
     /// documented CAdES/PAdES/XAdES format choices. CAdES defaults to detached;
     /// XAdES defaults to enveloping, matching the pinned upstream signer.
-    /// UTF-8 properties accept comments and standard Java property separators.
-    /// Escapes, continuations and duplicate keys are rejected.
-    /// Unknown fields/properties, sticky certificates, keystore arguments, prehashes,
-    /// policies, remote data and other operations are rejected, never ignored.
+    /// UTF-8 properties accept comments, standard Java property separators,
+    /// line continuations, and bounded Java escapes (`\n`, `\r`, `\t`, `\f`,
+    /// `\\`, `\=`, `\:`, `\ `, `\#`, `\!`, `\uXXXX`). Duplicate keys, malformed
+    /// escapes, unknown fields/properties, sticky certificates, keystore
+    /// arguments, prehashes, policies, remote data and other operations are
+    /// rejected, never ignored.
     /// Session authentication remains the transport's responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
         if request.operation != Operation::Sign || request.version.major != 4 {

@@ -69,6 +69,20 @@ pub(super) fn ReviewSummary(
                     {review.format.label()}
                 }
             }
+            if let Format::Pades(options) = &review.format {
+                if let Some(reason) = &options.reason {
+                    dt { {tr(es, "Motivo", "Reason")} }
+                    dd { class: "wrap-value", "{reason}" }
+                }
+                if let Some(location) = &options.location {
+                    dt { {tr(es, "Ubicación", "Location")} }
+                    dd { class: "wrap-value", "{location}" }
+                }
+                if let Some(contact_info) = &options.contact_info {
+                    dt { {tr(es, "Contacto", "Contact")} }
+                    dd { class: "wrap-value", "{contact_info}" }
+                }
+            }
         }
         if let Format::Pades(options) = &review.format {
             if let (Some(bytes), Some(appearance)) = (review.pdf_preview, &options.appearance) {

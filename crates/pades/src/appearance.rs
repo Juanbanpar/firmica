@@ -16,10 +16,7 @@ pub const MAX_PLACEMENTS: usize = MAX_APPEARANCE_PLACEMENTS;
 /// Whether a label fits the PDF appearance's text and character limits.
 /// The built-in font supports Western European text, including Spanish accents.
 pub fn supports_appearance_text(text: &str) -> bool {
-    text.len() <= 2048
-        && text.lines().count() <= 8
-        && text.chars().all(|c| c == '\n' || !c.is_control())
-        && !WINDOWS_1252.encode(text).2
+    firmica_signing::format::supports_appearance_text(text)
 }
 
 pub(super) fn valid(appearance: &Appearance) -> bool {
@@ -86,10 +83,12 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
         return Ok(None);
     };
     let page_map = parsed.get_pages();
+    let last_page = *page_map.keys().last().ok_or(PadesError::InvalidPdf)?;
+    let page_number = |page: u32| if options.last_page { last_page } else { page };
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
     for placement in &appearance.placements {
         let page_id = *page_map
-            .get(&placement.page)
+            .get(&page_number(placement.page))
             .ok_or(PadesError::InvalidAppearance)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
             let page = parsed.get_dictionary(page_id)?.clone();
@@ -102,7 +101,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     let font = (!appearance.text.trim().is_empty()).then(|| add_font(doc));
     for placement in &appearance.placements {
         let page_id = *page_map
-            .get(&placement.page)
+            .get(&page_number(placement.page))
             .ok_or(PadesError::InvalidAppearance)?;
         let stream = add(
             doc,

@@ -54,10 +54,13 @@ pub fn sign(
     let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
     let mut fields = array_value(&doc, &acroform, b"Fields")?;
     let page_map = doc.get_pages();
+    let last_page = *page_map.keys().last().ok_or(PadesError::InvalidPdf)?;
+    let page_number = |page: u32| if options.last_page { last_page } else { page };
     let primary_page = options
         .appearance
         .as_ref()
         .and_then(|a| a.primary_page())
+        .map(page_number)
         .unwrap_or(1);
     let primary_page_id = *page_map.get(&primary_page).ok_or(PadesError::InvalidPdf)?;
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
@@ -73,19 +76,29 @@ pub fn sign(
     if let Some(appearance) = &options.appearance {
         for placement in &appearance.placements {
             let page_id = *page_map
-                .get(&placement.page)
+                .get(&page_number(placement.page))
                 .ok_or(PadesError::InvalidAppearance)?;
             register_page(page_id)?;
         }
     }
     let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
     let new = &mut update.new_document;
-    let sig = new.add_object(dictionary! {
+    let mut sig_dict = dictionary! {
         "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => "ETSI.CAdES.detached",
         "M" => Object::string_literal(date),
         "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
         "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
-    });
+    };
+    if let Some(reason) = &options.reason {
+        sig_dict.set("Reason", pdf_text_string(reason));
+    }
+    if let Some(location) = &options.location {
+        sig_dict.set("Location", pdf_text_string(location));
+    }
+    if let Some(contact_info) = &options.contact_info {
+        sig_dict.set("ContactInfo", pdf_text_string(contact_info));
+    }
+    let sig = new.add_object(sig_dict);
     let primary_rectangle = options
         .appearance
         .as_ref()
@@ -128,7 +141,7 @@ pub fn sign(
     if let Some(appearance) = &options.appearance {
         for placement in appearance.placements.iter().skip(1) {
             let page_id = *page_map
-                .get(&placement.page)
+                .get(&page_number(placement.page))
                 .ok_or(PadesError::InvalidAppearance)?;
             let stream = appearance::add(
                 new,
@@ -201,4 +214,17 @@ pub(super) fn array_value(
         return Ok(Vec::new());
     }
     Ok(doc.dereference(dict.get(key)?)?.1.as_array()?.clone())
+}
+
+fn pdf_text_string(value: &str) -> Object {
+    if value.is_ascii() {
+        Object::string_literal(value)
+    } else {
+        let mut bytes = Vec::with_capacity(2 + value.len() * 2);
+        bytes.extend_from_slice(&[0xFE, 0xFF]);
+        for unit in value.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        Object::String(bytes, StringFormat::Literal)
+    }
 }

@@ -290,3 +290,52 @@ fn malformed_additional_certificate_is_rejected_before_the_private_key() {
     );
     assert_eq!(key.calls, 0);
 }
+
+#[test]
+fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
+    use firmica_signing::format::{
+        Appearance, AppearanceStyle, PdfOptions, SignaturePlacement, SignatureTemplate,
+    };
+
+    let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf").to_vec();
+    let key = CountingKey::new();
+    let options = PdfOptions {
+        appearance: Some(Appearance {
+            placements: vec![SignaturePlacement {
+                page: 1,
+                rectangle: [20.0, 20.0, 240.0, 90.0],
+            }],
+            text: String::new(),
+            template: Some(SignatureTemplate {
+                body: "Firmado por $$SUBJECTCN$$\nMotivo: $$REASON$$\nLugar: $$LOCATION$$".into(),
+                spanish: true,
+            }),
+            drawing: Vec::new(),
+            style: AppearanceStyle::default(),
+        }),
+        last_page: true,
+        reason: Some("Aprobación".into()),
+        location: Some("A Coruña".into()),
+        contact_info: Some("soporte@ejemplo.es".into()),
+    };
+    let prepared = SigningReview::prepare(
+        "doc.pdf".into(),
+        pdf,
+        key.identity(),
+        key.capabilities(),
+        EC,
+        Format::Pades(options),
+    )
+    .unwrap();
+    let Format::Pades(resolved) = prepared.format() else {
+        panic!("expected PAdES format");
+    };
+    assert!(!resolved.last_page);
+    let appearance = resolved.appearance.as_ref().unwrap();
+    assert!(appearance.template.is_none());
+    assert_eq!(appearance.primary_page(), Some(1));
+    assert!(appearance.text.contains("Motivo: Aprobación"));
+    assert!(appearance.text.contains("Lugar: A Coruña"));
+    assert!(prepared.pdf_preview().is_some());
+    assert_eq!(key.calls, 0);
+}
