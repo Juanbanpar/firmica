@@ -20,6 +20,7 @@ pub struct Server {
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     origins: Arc<BTreeSet<String>>,
+    rejected_origins: Option<mpsc::Sender<String>>,
     session: Arc<Mutex<Session>>,
 }
 
@@ -44,13 +45,46 @@ impl Server {
         if origins.is_empty() {
             return Err(TransportError::Origin);
         }
+        Self::bind_checked(bootstrap, tls, origins, None).await
+    }
+
+    /// Binds a listener with an immutable authorization snapshot and an observer
+    /// channel that receives canonical HTTP(S) origins rejected with HTTP 403 at
+    /// the WebSocket upgrade boundary.
+    ///
+    /// Permits an empty allowlist so the caller can surface blocked origins for
+    /// explicit user authorization before the next browser session; unauthorized
+    /// connections are never upgraded.
+    pub async fn bind_managed(
+        bootstrap: WebSocketBootstrap,
+        tls: Arc<rustls::ServerConfig>,
+        origins: BTreeSet<String>,
+        rejected_origins: mpsc::Sender<String>,
+    ) -> Result<Self, TransportError> {
+        Self::bind_checked(bootstrap, tls, origins, Some(rejected_origins)).await
+    }
+
+    async fn bind_checked(
+        bootstrap: WebSocketBootstrap,
+        tls: Arc<rustls::ServerConfig>,
+        origins: BTreeSet<String>,
+        rejected_origins: Option<mpsc::Sender<String>>,
+    ) -> Result<Self, TransportError> {
         for origin in &origins {
             validate_origin(origin)?;
         }
         let mut last_error = None;
         for port in &bootstrap.ports {
             match TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).await {
-                Ok(listener) => return Ok(Self::with_listener(listener, bootstrap, tls, origins)),
+                Ok(listener) => {
+                    return Ok(Self::with_listener(
+                        listener,
+                        bootstrap,
+                        tls,
+                        origins,
+                        rejected_origins,
+                    ))
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -64,11 +98,13 @@ impl Server {
         bootstrap: WebSocketBootstrap,
         tls: Arc<rustls::ServerConfig>,
         origins: BTreeSet<String>,
+        rejected_origins: Option<mpsc::Sender<String>>,
     ) -> Self {
         Self {
             listener,
             tls,
             origins: Arc::new(origins),
+            rejected_origins,
             session: Arc::new(Mutex::new(Session::new(bootstrap))),
         }
     }
@@ -94,12 +130,17 @@ impl Server {
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                     let tls = self.tls.clone();
                     let origins = self.origins.clone();
+                    let rejected_origins = self.rejected_origins.clone();
                     let session = self.session.clone();
                     let requests = requests.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         // Errors contain library-provided untrusted details; do not log them.
-                        let _ = timeout(Duration::from_secs(90), connection::handle(stream, tls, origins, session, requests)).await;
+                        let _ = timeout(
+                            Duration::from_secs(90),
+                            connection::handle(stream, tls, origins, rejected_origins, session, requests),
+                        )
+                        .await;
                     });
                 }
             }

@@ -910,6 +910,14 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   font-size: 0.89rem;
 }
 
+.setup-steps {
+  margin: 0;
+  padding-inline-start: 1.35rem;
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.92rem;
+}
+
 /* Legacy status/alert paragraphs in setup views */
 .page p[role="alert"], .page p[role="status"]:not(:empty) {
   padding: 0.6rem 0.8rem;

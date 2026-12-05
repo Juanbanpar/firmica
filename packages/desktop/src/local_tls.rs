@@ -27,8 +27,9 @@ use openssl::{
 use secrecy::{ExposeSecret, SecretBox};
 use std::{
     collections::BTreeSet,
-    fs, io,
-    net::{IpAddr, Ipv4Addr},
+    fs,
+    io::{self, Write},
+    net::{IpAddr, Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -64,9 +65,9 @@ const LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
 pub enum Command {
     /// Create a unique local TLS identity. Existing profiles are never replaced.
     Init {
-        /// Exact browser origin, such as `https://example.org` (without a trailing slash).
+        /// Optional initial browser origin, such as `https://example.org` (without a trailing slash).
         #[arg(long)]
-        origin: String,
+        origin: Option<String>,
     },
     /// Validate the configured identity and show its trust certificate fingerprint.
     Status,
@@ -107,7 +108,9 @@ pub enum Error {
     OriginLimit,
     #[error("local TLS profile already exists; it was not replaced")]
     Exists,
-    #[error("local TLS is not configured; use firmica tls init --origin <origin>")]
+    #[error("destination file already exists")]
+    DestinationExists,
+    #[error("local TLS is not configured; use firmica tls init")]
     Missing,
     #[error("local TLS identity is invalid or expired; re-provision it and update browser trust")]
     Invalid,
@@ -148,7 +151,7 @@ impl Profile {
 pub fn execute(command: Command) -> Result<(), Error> {
     let profiles = Profiles::system()?;
     let profile = match command {
-        Command::Init { origin } => profiles.initialize(&origin)?,
+        Command::Init { origin } => profiles.initialize_profile(origin.as_deref())?,
         Command::Status => profiles.load()?.ok_or(Error::Missing)?,
         Command::Origins { command } => {
             let directory = profile_directory(&profiles.base)?.ok_or(Error::Missing)?;
@@ -208,7 +211,43 @@ impl Profiles {
 
     /// Create a TLS identity and authorize the first browser origin.
     pub fn initialize(&self, origin: &str) -> Result<Profile, Error> {
+        initialize(&self.base, Some(origin))
+    }
+
+    /// Create a TLS identity with an optional initial browser origin.
+    pub fn initialize_profile(&self, origin: Option<&str>) -> Result<Profile, Error> {
         initialize(&self.base, origin)
+    }
+
+    /// Export a copy of the public trust certificate (`ca.pem`) without overwriting
+    /// existing files or symlinks.
+    pub fn export_trust_certificate(&self, destination: &Path) -> Result<(), Error> {
+        let profile = self.load()?.ok_or(Error::Missing)?;
+        let pem = profile.authority.to_pem()?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    Error::DestinationExists
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+        file.write_all(&pem)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Verify the saved TLS profile, rustls server identity, and IPv4 loopback binding.
+    pub fn self_test(&self) -> Result<ProfileStatus, Error> {
+        let profile = self.load()?.ok_or(Error::Missing)?;
+        firmica_transport::load_tls(&profile.certificate, &profile.key)
+            .map_err(|_| Error::Invalid)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        drop(listener);
+        profile.status()
     }
 
     /// Update the authorized origins while keeping the existing TLS identity.
@@ -220,8 +259,10 @@ impl Profiles {
     }
 }
 
-fn initialize(base: &Path, origin: &str) -> Result<Profile, Error> {
-    firmica_transport::validate_origin(origin).map_err(|_| Error::Origin)?;
+fn initialize(base: &Path, origin: Option<&str>) -> Result<Profile, Error> {
+    if let Some(origin) = origin {
+        firmica_transport::validate_origin(origin).map_err(|_| Error::Origin)?;
+    }
     let parent = storage::prepare(base)?;
     let destination = parent.join("browser-tls");
     if fs::symlink_metadata(&destination).is_ok() {
@@ -239,10 +280,8 @@ fn initialize(base: &Path, origin: &str) -> Result<Profile, Error> {
         &staging.path().join("private-key.pem"),
         server_key.expose_secret(),
     )?;
-    write_private(
-        &staging.path().join("origin"),
-        format!("{origin}\n").as_bytes(),
-    )?;
+    let origin_bytes = origin.map(|value| format!("{value}\n")).unwrap_or_default();
+    write_private(&staging.path().join("origin"), origin_bytes.as_bytes())?;
     // Publish only a complete, validated identity; concurrent initialization never overwrites it.
     read_profile(staging.path())?;
     storage::publish(staging.path(), &destination)?;
