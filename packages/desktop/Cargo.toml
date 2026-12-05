@@ -1,12 +1,12 @@
 [package]
 name = "desktop"
 description = "Firmica desktop electronic-signature client"
+homepage = "https://github.com/Juanbanpar/firmica"
 publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-repository.workspace = true
 
 [[bin]]
 name = "firmica"
