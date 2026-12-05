@@ -1,12 +1,12 @@
 use crate::{
-    canonical, BASE64, DS, ECDSA_SHA256, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_SHA256, SHA256,
-    XADES, XADES_TYPE,
+    canonical, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ENVELOPED, EXC, MAX_SIGNATURE_BYTES,
+    RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_TYPE,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::Decode;
 use firmica_signing::{
     verification::{check_signature, Integrity, SignatureCheck},
-    SignatureAlgorithm,
+    DigestAlgorithm, SignatureAlgorithm,
 };
 use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
@@ -85,7 +85,10 @@ fn check<'a, 'i>(
     }
     let algorithm = match method.attribute("Algorithm") {
         Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
+        Some(RSA_SHA384) => SignatureAlgorithm::RsaPkcs1v15Sha384,
+        Some(RSA_SHA512) => SignatureAlgorithm::RsaPkcs1v15Sha512,
         Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
+        Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
         _ => return Err(Integrity::Unsupported),
     };
     let references: Vec<_> = info
@@ -219,12 +222,17 @@ fn decode_text(node: Node<'_, '_>) -> Result<Vec<u8>, Integrity> {
 
 fn verify_digest(node: Node<'_, '_>, bytes: &[u8]) -> Result<(), Integrity> {
     let method = child(node, DS, "DigestMethod")?;
-    if method.attribute("Algorithm") != Some(SHA256) || method.children().any(|n| n.is_element()) {
+    if method.children().any(|n| n.is_element()) {
         return Err(Integrity::Unsupported);
     }
-    use sha2::{Digest, Sha256};
+    let digest_alg = match method.attribute("Algorithm") {
+        Some(SHA256) => DigestAlgorithm::Sha256,
+        Some(SHA384) => DigestAlgorithm::Sha384,
+        Some(SHA512) => DigestAlgorithm::Sha512,
+        _ => return Err(Integrity::Unsupported),
+    };
     let claimed = decode_text(child(node, DS, "DigestValue")?)?;
-    if claimed != Sha256::digest(bytes).as_slice() {
+    if claimed != digest_alg.digest(bytes).as_slice() {
         return Err(Integrity::Invalid);
     }
     Ok(())

@@ -11,7 +11,9 @@ mod native {
         KeyStore, KeyStoreFormat, WorkerError, WorkerKey, MAX_PASSWORD_BYTES, MAX_PKCS12_BYTES,
         MAX_SIGNING_INPUT_BYTES,
     };
-    use firmica_signing::{SignatureAlgorithm, SigningError, SigningInput, SigningKey};
+    use firmica_signing::{
+        DigestAlgorithm, SignatureAlgorithm, SigningError, SigningInput, SigningKey,
+    };
     use openssl::{
         asn1::{Asn1Integer, Asn1Time},
         bn::BigNum,
@@ -40,7 +42,10 @@ mod native {
     };
 
     const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    const RSA384: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha384;
+    const RSA512: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha512;
     const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    const EC384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
     const MESSAGE: &[u8] = b"Synthetic worker document\x00\xff\r\n";
     const PASSWORD: &str = "synthetic-only ü";
 
@@ -65,7 +70,11 @@ mod native {
         let index = store
             .certificates()
             .iter()
-            .find(|entry| entry.algorithm == Some(algorithm))
+            .find(|entry| {
+                entry
+                    .algorithm
+                    .is_some_and(|key_alg| algorithm.compatible_with(key_alg))
+            })
             .unwrap()
             .index;
         store.unlock(index, "".into(), &|| false).unwrap()
@@ -73,9 +82,13 @@ mod native {
 
     fn identity(algorithm: SignatureAlgorithm) -> (PKey<openssl::pkey::Private>, X509) {
         let key = match algorithm {
-            RSA => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
+            RSA | RSA384 | RSA512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
             EC => PKey::from_ec_key(
                 EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+            )
+            .unwrap(),
+            EC384 => PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
             )
             .unwrap(),
         };
@@ -150,16 +163,19 @@ mod native {
 
     #[test]
     fn imported_keys_sign_cades_and_digests_before_confirmed_close() {
-        for algorithm in [RSA, EC] {
+        for algorithm in [RSA, RSA384, RSA512, EC, EC384] {
             let (container, certificate) = fixture(algorithm);
             let mut worker = unlock(load(executable(), container, PASSWORD).unwrap(), algorithm);
             assert_eq!(
                 worker.identity().certificate_der,
                 certificate.to_der().unwrap()
             );
-            assert_eq!(worker.capabilities().len(), 2);
+            assert_eq!(
+                worker.capabilities().len(),
+                if algorithm.is_rsa() { 6 } else { 2 }
+            );
             assert!(worker.identity().additional_certificates.is_empty());
-            let other = if algorithm == RSA { EC } else { RSA };
+            let other = if algorithm.is_rsa() { EC } else { RSA };
             assert_eq!(
                 worker.sign(other, SigningInput::Message(MESSAGE)).err(),
                 Some(SigningError::UnsupportedOperation)
@@ -173,9 +189,12 @@ mod native {
                     .err(),
                 Some(SigningError::UnsupportedOperation)
             );
-            let digest = sha256(MESSAGE);
+            let digest = algorithm.digest().digest(MESSAGE);
             let primitive = worker
-                .sign(algorithm, SigningInput::Sha256Digest(&digest))
+                .sign(
+                    algorithm,
+                    SigningInput::from_digest(algorithm, &digest).unwrap(),
+                )
                 .unwrap();
             let mut produced = Vec::new();
             for mode in [ContentMode::Attached, ContentMode::Detached] {
@@ -210,11 +229,16 @@ mod native {
             .unwrap();
             fs::write(temp.path().join("signature.bin"), primitive.value).unwrap();
             fs::write(temp.path().join("document.bin"), MESSAGE).unwrap();
+            let digest_flag = match algorithm.digest() {
+                DigestAlgorithm::Sha256 => "-sha256",
+                DigestAlgorithm::Sha384 => "-sha384",
+                DigestAlgorithm::Sha512 => "-sha512",
+            };
             let verified = Command::new("openssl")
                 .current_dir(temp.path())
                 .args([
                     "dgst",
-                    "-sha256",
+                    digest_flag,
                     "-verify",
                     "public.pem",
                     "-signature",

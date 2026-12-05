@@ -14,8 +14,8 @@ use firmica_cades::{
 };
 use firmica_certificates::SoftwareKey;
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
-    SigningInput, SigningKey,
+    CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
+    SigningCapability, SigningError, SigningInput, SigningKey,
 };
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
@@ -37,7 +37,11 @@ use std::{
 
 const MESSAGE: &[u8] = b"Binary document\0\xff\r\nDo not normalize\n";
 const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+const RSA384: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha384;
+const RSA512: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha512;
 const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
+const EC384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
+const ALL_ALGORITHMS: [SignatureAlgorithm; 5] = [RSA, RSA384, RSA512, EC, EC384];
 
 fn oid(value: &str) -> ObjectIdentifier {
     ObjectIdentifier::new(value).unwrap()
@@ -60,9 +64,13 @@ struct Fixture {
 
 fn fixture(algorithm: SignatureAlgorithm) -> Fixture {
     let private = match algorithm {
-        RSA => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
+        RSA | RSA384 | RSA512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
         EC => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        EC384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
         )
         .unwrap(),
     };
@@ -182,11 +190,11 @@ fn attribute(data: &SignedData, id: &str) -> Any {
 
 #[test]
 fn pdf_cms_omits_signing_time_and_retains_ess_binding() {
-    for algorithm in [RSA, EC] {
+    for algorithm in ALL_ALGORITHMS {
         let mut fixture = fixture(algorithm);
+        let digest = algorithm.digest().digest(MESSAGE);
         let encoded =
-            firmica_cades::sign_pdf_digest(&mut fixture.provider, sha256(MESSAGE), algorithm)
-                .unwrap();
+            firmica_cades::sign_pdf_digest(&mut fixture.provider, &digest, algorithm).unwrap();
         let data = parse(&encoded);
         assert!(data.encap_content_info.econtent.is_none());
         let attrs = data
@@ -211,8 +219,13 @@ fn pdf_cms_omits_signing_time_and_retains_ess_binding() {
 
 #[test]
 fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
-    for algorithm in [RSA, EC] {
+    for algorithm in ALL_ALGORITHMS {
         let mut fixture = fixture(algorithm);
+        let expected_digest_oid = match algorithm.digest() {
+            DigestAlgorithm::Sha256 => oid("2.16.840.1.101.3.4.2.1"),
+            DigestAlgorithm::Sha384 => oid("2.16.840.1.101.3.4.2.2"),
+            DigestAlgorithm::Sha512 => oid("2.16.840.1.101.3.4.2.3"),
+        };
         for content in [MESSAGE, b"".as_slice()] {
             for mode in [ContentMode::Attached, ContentMode::Detached] {
                 let encoded =
@@ -222,7 +235,7 @@ fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
                 assert_eq!(data.digest_algorithms.len(), 1);
                 assert_eq!(
                     data.digest_algorithms.get(0).unwrap().oid,
-                    oid("2.16.840.1.101.3.4.2.1")
+                    expected_digest_oid
                 );
                 assert!(data.digest_algorithms.get(0).unwrap().parameters.is_none());
                 assert!(data.crls.is_none());
@@ -246,7 +259,7 @@ fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
                         .decode_as::<OctetString>()
                         .unwrap()
                         .as_bytes(),
-                    sha256(content)
+                    algorithm.digest().digest(content).as_slice()
                 );
                 // Default SHA-256 omitted; one ESSCertIDv2; no issuerSerial/policies.
                 let mut expected = vec![0x30, 0x26, 0x30, 0x24, 0x30, 0x22, 0x04, 0x20];
@@ -293,10 +306,7 @@ fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
 fn offline_verification_requires_exact_detached_content() {
     use firmica_cades::Verification;
     use firmica_signing::verification::Integrity;
-    for algorithm in [
-        SignatureAlgorithm::RsaPkcs1v15Sha256,
-        SignatureAlgorithm::EcdsaP256Sha256,
-    ] {
+    for algorithm in ALL_ALGORITHMS {
         let mut fixture = fixture(algorithm);
         let detached = sign(
             &mut fixture.provider,

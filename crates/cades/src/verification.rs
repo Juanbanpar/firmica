@@ -1,6 +1,7 @@
 use crate::{
-    CONTENT_TYPE, DATA, ECDSA_SHA256, MAX_CONTENT_BYTES, MESSAGE_DIGEST, RSA_ENCRYPTION,
-    RSA_SHA256, SHA256, SIGNED_DATA, SIGNING_CERTIFICATE_V2,
+    CONTENT_TYPE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES, MESSAGE_DIGEST,
+    RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, SIGNED_DATA,
+    SIGNING_CERTIFICATE_V2,
 };
 use cms::{
     cert::CertificateChoices,
@@ -13,10 +14,9 @@ use der::{
 };
 use firmica_signing::{
     verification::{check_signature, Integrity, SignatureCheck},
-    SignatureAlgorithm,
+    DigestAlgorithm, SignatureAlgorithm,
 };
-use sha2::{Digest, Sha256};
-use x509_cert::{ext::pkix::SubjectKeyIdentifier, Certificate};
+use x509_cert::{ext::pkix::SubjectKeyIdentifier, spki::AlgorithmIdentifierOwned, Certificate};
 
 /// Result of inspecting a CMS SignedData container.
 #[derive(Debug)]
@@ -39,15 +39,18 @@ pub enum VerificationError {
 }
 
 /// Verify attached or detached CMS locally. Detached content must be the exact original bytes.
-/// The checks cover SHA-256, RSA PKCS#1 v1.5 and ECDSA P-256. No certificate trust is inferred.
+/// Supports SHA-256/384/512 with RSA PKCS#1 v1.5 and ECDSA P-256/P-384. No certificate trust is inferred.
 pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, VerificationError> {
     let data = decode(encoded, false)?;
-    let digest = match &data.encap_content_info.econtent {
+    let attached;
+    let content = match &data.encap_content_info.econtent {
         Some(content) => {
-            let bytes = content
+            attached = content
                 .decode_as::<der::asn1::OctetStringRef<'_>>()
-                .map_err(|_| VerificationError::Invalid)?;
-            Sha256::digest(bytes.as_bytes())
+                .map_err(|_| VerificationError::Invalid)?
+                .as_bytes()
+                .to_vec();
+            attached.as_slice()
         }
         None => {
             let Some(original) = original else {
@@ -56,13 +59,17 @@ pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, V
             if original.len() > MAX_CONTENT_BYTES {
                 return Err(VerificationError::Unsupported);
             }
-            Sha256::digest(original)
+            original
         }
     };
-    Ok(Verification::Signatures(check(&data, digest.into(), false)))
+    Ok(Verification::Signatures(check(
+        &data,
+        &|alg| Ok(alg.digest(content)),
+        false,
+    )))
 }
 
-/// Verify detached CMS from a PDF's hexadecimal Contents slot against its ByteRange digest.
+/// Verify detached CMS from a PDF's hexadecimal Contents slot against a precomputed SHA-256 digest.
 /// Zero padding after the DER value is permitted. ETSI signatures require a certificate binding.
 pub fn verify_pdf_digest(
     contents: &[u8],
@@ -73,7 +80,28 @@ pub fn verify_pdf_digest(
     if data.encap_content_info.econtent.is_some() || data.signer_infos.0.len() != 1 {
         return Err(VerificationError::Invalid);
     }
-    Ok(check(&data, digest, etsi))
+    Ok(check(
+        &data,
+        &|alg| match alg {
+            DigestAlgorithm::Sha256 => Ok(digest.to_vec()),
+            _ => Err(Integrity::Unsupported),
+        },
+        etsi,
+    ))
+}
+
+/// Verify detached CMS from a PDF's hexadecimal Contents slot against its ByteRange slices.
+/// Supports SHA-256, SHA-384, and SHA-512 as declared by the CMS `SignerInfo`.
+pub fn verify_pdf_slices(
+    contents: &[u8],
+    slices: &[&[u8]],
+    etsi: bool,
+) -> Result<Vec<SignatureCheck>, VerificationError> {
+    let data = decode(contents, true)?;
+    if data.encap_content_info.econtent.is_some() || data.signer_infos.0.len() != 1 {
+        return Err(VerificationError::Invalid);
+    }
+    Ok(check(&data, &|alg| Ok(alg.digest_slices(slices)), etsi))
 }
 
 fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError> {
@@ -103,25 +131,38 @@ fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError>
     Ok(data)
 }
 
-fn check(data: &SignedData, digest: [u8; 32], etsi: bool) -> Vec<SignatureCheck> {
+fn digest_algorithm(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
+    match oid {
+        SHA256 => Some(DigestAlgorithm::Sha256),
+        SHA384 => Some(DigestAlgorithm::Sha384),
+        SHA512 => Some(DigestAlgorithm::Sha512),
+        _ => None,
+    }
+}
+
+fn check(
+    data: &SignedData,
+    content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
+    etsi: bool,
+) -> Vec<SignatureCheck> {
     data.signer_infos
         .0
         .iter()
-        .map(|signer| check_signer(data, signer, digest, etsi).unwrap_or_else(Into::into))
+        .map(|signer| check_signer(data, signer, content_digest, etsi).unwrap_or_else(Into::into))
         .collect()
 }
 
 fn check_signer(
     data: &SignedData,
     signer: &SignerInfo,
-    digest: [u8; 32],
+    content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
 ) -> Result<SignatureCheck, Integrity> {
-    if signer.digest_alg.oid != SHA256
-        || !data
-            .digest_algorithms
-            .iter()
-            .any(|algorithm| algorithm.oid == SHA256)
+    let digest_alg = digest_algorithm(signer.digest_alg.oid).ok_or(Integrity::Unsupported)?;
+    if !data
+        .digest_algorithms
+        .iter()
+        .any(|algorithm| algorithm.oid == signer.digest_alg.oid)
         || signer
             .digest_alg
             .parameters
@@ -130,18 +171,30 @@ fn check_signer(
     {
         return Err(Integrity::Unsupported);
     }
-    let algorithm = match signer.signature_algorithm.oid {
-        RSA_ENCRYPTION | RSA_SHA256
-            if signer
-                .signature_algorithm
-                .parameters
-                .as_ref()
-                .is_none_or(|p| p.is_null()) =>
-        {
+    let rsa_params_ok = signer
+        .signature_algorithm
+        .parameters
+        .as_ref()
+        .is_none_or(|p| p.is_null());
+    let algorithm = match (digest_alg, signer.signature_algorithm.oid) {
+        (DigestAlgorithm::Sha256, RSA_ENCRYPTION | RSA_SHA256) if rsa_params_ok => {
             SignatureAlgorithm::RsaPkcs1v15Sha256
         }
-        ECDSA_SHA256 if signer.signature_algorithm.parameters.is_none() => {
+        (DigestAlgorithm::Sha384, RSA_ENCRYPTION | RSA_SHA384) if rsa_params_ok => {
+            SignatureAlgorithm::RsaPkcs1v15Sha384
+        }
+        (DigestAlgorithm::Sha512, RSA_ENCRYPTION | RSA_SHA512) if rsa_params_ok => {
+            SignatureAlgorithm::RsaPkcs1v15Sha512
+        }
+        (DigestAlgorithm::Sha256, ECDSA_SHA256)
+            if signer.signature_algorithm.parameters.is_none() =>
+        {
             SignatureAlgorithm::EcdsaP256Sha256
+        }
+        (DigestAlgorithm::Sha384, ECDSA_SHA384)
+            if signer.signature_algorithm.parameters.is_none() =>
+        {
+            SignatureAlgorithm::EcdsaP384Sha384
         }
         _ => return Err(Integrity::Unsupported),
     };
@@ -157,8 +210,9 @@ fn check_signer(
     let content_type =
         attribute(CONTENT_TYPE)?.and_then(|v| v.decode_as::<ObjectIdentifier>().ok());
     let message_digest = attribute(MESSAGE_DIGEST)?.and_then(|v| v.decode_as::<OctetString>().ok());
+    let expected_digest = content_digest(digest_alg)?;
     if content_type != Some(DATA)
-        || message_digest.as_ref().map(OctetString::as_bytes) != Some(&digest)
+        || message_digest.as_ref().map(OctetString::as_bytes) != Some(expected_digest.as_slice())
     {
         return Err(Integrity::Invalid);
     }
@@ -183,8 +237,15 @@ fn check_signer(
                 .decode_as::<CertificateBinding>()
                 .map_err(|_| Integrity::Unsupported)?;
             let first = binding.certs.first().ok_or(Integrity::Invalid)?;
+            let cert_digest_alg = match &first.hash_algorithm {
+                None => DigestAlgorithm::Sha256,
+                Some(alg) if alg.parameters.as_ref().is_none_or(|p| p.is_null()) => {
+                    digest_algorithm(alg.oid).ok_or(Integrity::Unsupported)?
+                }
+                Some(_) => return Err(Integrity::Unsupported),
+            };
             let encoded = certificate.to_der().map_err(|_| Integrity::Invalid)?;
-            if first.hash.as_bytes() != Sha256::digest(encoded).as_slice() {
+            if first.hash.as_bytes() != cert_digest_alg.digest(&encoded).as_slice() {
                 return Err(Integrity::Invalid);
             }
         }
@@ -215,9 +276,10 @@ fn matches_certificate(sid: &SignerIdentifier, cert: &Certificate) -> bool {
     }
 }
 
-// SHA-256 is the default. Other ESS hash algorithms are outside the supported profile.
+// RFC 5035 §4: hashAlgorithm defaults to SHA-256 when omitted.
 #[derive(Sequence)]
 struct CertificateReference {
+    hash_algorithm: Option<AlgorithmIdentifierOwned>,
     hash: OctetString,
     issuer_serial: Option<der::Any>,
 }

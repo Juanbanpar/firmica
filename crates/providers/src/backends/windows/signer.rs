@@ -4,9 +4,9 @@ use super::{
     store::{Context, KeyInfo, Source},
 };
 use crate::{CertificateCandidate, Error, IdentityReference, ProviderKey};
-use firmica_certificates::{signature_algorithm, verify_sha256_signature};
+use firmica_certificates::{signature_algorithm, verify_digest_signature};
 use firmica_signing::{
-    CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
+    CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
 use openssl::x509::X509;
@@ -24,20 +24,18 @@ impl Profile {
             .map_err(|_| Error::NotSigningIdentity)?;
         let algorithm = signature_algorithm(&public_key).map_err(|_| Error::NotSigningIdentity)?;
         let width = match algorithm {
-            SignatureAlgorithm::RsaPkcs1v15Sha256 => public_key.size(),
+            SignatureAlgorithm::RsaPkcs1v15Sha256
+            | SignatureAlgorithm::RsaPkcs1v15Sha384
+            | SignatureAlgorithm::RsaPkcs1v15Sha512 => public_key.size(),
             SignatureAlgorithm::EcdsaP256Sha256 if cng => 64,
+            SignatureAlgorithm::EcdsaP384Sha384 if cng => 96,
             _ => return Err(Error::NotSigningIdentity),
         };
         Ok((certificate, Self { algorithm, width }))
     }
 
     pub(super) fn capabilities(&self) -> Vec<SigningCapability> {
-        [InputKind::Message, InputKind::Sha256Digest]
-            .map(|input| SigningCapability {
-                algorithm: self.algorithm,
-                input,
-            })
-            .into()
+        SigningCapability::for_key(self.algorithm)
     }
 }
 
@@ -134,13 +132,16 @@ impl ProviderKey for WindowsKey {
         input: SigningInput<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Signature, SigningError> {
-        if algorithm != self.profile.algorithm {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: input.kind(),
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
         if self.cleanup_failed || cancelled() {
             return Err(SigningError::BackendFailure);
         }
-        let digest = input.sha256_digest();
+        let digest = input.digest_for(algorithm)?;
         let signature = with_selected(&self.source, &self.selection, |context, info| {
             key::sign(
                 context,
@@ -153,7 +154,7 @@ impl ProviderKey for WindowsKey {
         });
         self.cleanup_failed |= matches!(&signature, Err(Error::Cleanup));
         let value = signature.map_err(|_| SigningError::BackendFailure)?;
-        verify_sha256_signature(&self.certificate, algorithm, &digest, &value)?;
+        verify_digest_signature(&self.certificate, algorithm, &digest, &value)?;
         Ok(Signature { algorithm, value })
     }
 

@@ -152,7 +152,7 @@ impl Keychain {
         }
         Ok(existing.unwrap_or(StoredSigningIdentity {
             certificate,
-            capability: imported.capability,
+            capabilities: imported.capabilities,
             fingerprint,
         }))
     }
@@ -172,7 +172,7 @@ impl Keychain {
 #[derive(Clone)]
 pub struct StoredSigningIdentity {
     certificate: CertificateIdentity,
-    capability: [SigningCapability; 1],
+    capabilities: Vec<SigningCapability>,
     fingerprint: [u8; 32],
 }
 
@@ -182,9 +182,9 @@ impl StoredSigningIdentity {
         &self.certificate
     }
 
-    /// The operation available after native authorization.
+    /// The operations available after native authorization.
     pub fn capabilities(&self) -> &[SigningCapability] {
-        &self.capability
+        &self.capabilities
     }
 
     /// SHA-256 fingerprint of the DER leaf certificate.
@@ -192,9 +192,9 @@ impl StoredSigningIdentity {
         &self.fingerprint
     }
 
-    /// Signature algorithm corresponding to the certificate's public key.
+    /// Default signature algorithm corresponding to the certificate's public key.
     pub fn algorithm(&self) -> SignatureAlgorithm {
-        self.capability[0].algorithm
+        self.capabilities[0].algorithm
     }
 
     /// Bind signing to a fresh native authorization context owned by the caller.
@@ -234,7 +234,11 @@ impl SigningKey for AuthorizedIdentity<'_> {
         let SigningInput::Message(message) = input else {
             return Err(SigningError::UnsupportedOperation);
         };
-        if algorithm != self.identity.algorithm() || message.len() > MAX_CONTENT_BYTES {
+        if !self.identity.capabilities().contains(&SigningCapability {
+            algorithm,
+            input: InputKind::Message,
+        }) || message.len() > MAX_CONTENT_BYTES
+        {
             return Err(SigningError::UnsupportedOperation);
         }
         let context = self
@@ -386,10 +390,7 @@ fn decode(mut data: &[u8]) -> Result<StoredSigningIdentity, KeychainError> {
             certificate_der,
             additional_certificates: chain.collect(),
         },
-        capability: [SigningCapability {
-            algorithm,
-            input: InputKind::Message,
-        }],
+        capabilities: SigningCapability::message_only_for_key(algorithm),
     })
 }
 

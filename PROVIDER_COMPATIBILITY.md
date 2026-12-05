@@ -6,7 +6,7 @@ The AutoFirma comparison follows [the pinned desktop source][revision], includin
 
 The [AutoFirma 1.9 installation manual][manual], sections 2 and 9.3, lists Windows 7 through 11 (including 8.1), macOS Big Sur through Ventura, and testing on Ubuntu, Fedora and openSUSE. These are published application-level requirements for 1.9.0. Provider-specific coverage at the pinned source revision depends on the runtime and middleware. The manual also documents missing Windows elliptic-curve identities with older Java builds.
 
-In the algorithm column, **RSA** means RSA PKCS#1 v1.5 with SHA-256 and a modulus of at least 2048 bits. **P-256** means ECDSA P-256 with SHA-256. These are Firmica’s software-signing profiles. AutoFirma delegates to the selected JCA provider and key. Hardware compatibility depends on the device, middleware and operating system.
+In the algorithm column, **RSA** means RSA PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512 and a modulus of at least 2048 bits. **P-256** and **P-384** mean ECDSA P-256 with SHA-256 and ECDSA P-384 with SHA-384. These are Firmica’s software-signing profiles. AutoFirma delegates to the selected JCA provider and key. Hardware compatibility depends on the device, middleware and operating system.
 
 | AutoFirma identifier or target | Classification and discovery | Private-key access, authentication and algorithms | Platform and prerequisites | Firmica evidence and required verification |
 | --- | --- | --- | --- | --- |

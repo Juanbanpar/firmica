@@ -12,11 +12,11 @@ mod software;
 
 pub use software::SoftwareKey;
 
-use firmica_signing::{SignatureAlgorithm, SigningError};
+use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningError};
 use openssl::{
     bn::BigNum,
     ecdsa::EcdsaSig,
-    md::Md,
+    md::{Md, MdRef},
     nid::Nid,
     pkey::{Id, PKeyRef, Public},
     pkey_ctx::PkeyCtx,
@@ -44,57 +44,71 @@ pub enum CertificateError {
     BackendFailure,
 }
 
-/// Classify a public key under the supported document-signing profiles.
+/// Classify a public key under its default supported document-signing profile.
+///
+/// RSA keys (≥ 2048 bits) return [`SignatureAlgorithm::RsaPkcs1v15Sha256`] and
+/// also support SHA-384 and SHA-512 via [`SignatureAlgorithm::supported_for_key`].
 ///
 /// # Errors
 /// Returns [`CertificateError::UnsupportedKey`] for other key types, sizes or curves.
 pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, CertificateError> {
     match key.id() {
         Id::RSA if key.bits() >= 2048 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
-        Id::EC
-            if key
-                .ec_key()
-                .map_err(|_| CertificateError::UnsupportedKey)?
-                .group()
-                .curve_name()
-                == Some(Nid::X9_62_PRIME256V1) =>
+        Id::EC => match key
+            .ec_key()
+            .map_err(|_| CertificateError::UnsupportedKey)?
+            .group()
+            .curve_name()
         {
-            Ok(SignatureAlgorithm::EcdsaP256Sha256)
-        }
+            Some(Nid::X9_62_PRIME256V1) => Ok(SignatureAlgorithm::EcdsaP256Sha256),
+            Some(Nid::SECP384R1) => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+            _ => Err(CertificateError::UnsupportedKey),
+        },
         _ => Err(CertificateError::UnsupportedKey),
     }
 }
 
-/// Convert a 64-byte raw P-256 `r || s` ECDSA signature to ASN.1 DER.
+/// Convert a raw fixed-width ECDSA `r || s` signature (`2 * coord_len` bytes) to ASN.1 DER.
 ///
 /// # Errors
-/// Returns [`SigningError::InvalidSignature`] if `bytes` is not 64 bytes or cannot be DER-encoded.
-pub fn ecdsa_p256_fixed_to_der(bytes: &[u8]) -> Result<Vec<u8>, SigningError> {
-    let fixed: &[u8; 64] = bytes
-        .try_into()
-        .map_err(|_| SigningError::InvalidSignature)?;
-    let (r, s) = fixed.split_at(32);
+/// Returns [`SigningError::InvalidSignature`] if `bytes` has the wrong length or cannot be DER-encoded.
+pub fn ecdsa_fixed_to_der(bytes: &[u8], coord_len: usize) -> Result<Vec<u8>, SigningError> {
+    if bytes.len() != coord_len * 2 {
+        return Err(SigningError::InvalidSignature);
+    }
+    let (r, s) = bytes.split_at(coord_len);
     (|| EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?.to_der())()
         .map_err(|_| SigningError::InvalidSignature)
 }
 
-/// Verify a provider's normalized signature over a SHA-256 digest using the
+pub(crate) fn openssl_md(digest: DigestAlgorithm) -> &'static MdRef {
+    match digest {
+        DigestAlgorithm::Sha256 => Md::sha256(),
+        DigestAlgorithm::Sha384 => Md::sha384(),
+        DigestAlgorithm::Sha512 => Md::sha512(),
+    }
+}
+
+/// Verify a provider's normalized signature over a precomputed digest using the
 /// certificate's public key. This verifies the signature, without evaluating trust.
 ///
 /// # Errors
-/// Returns [`SigningError::InvalidSignature`] when verification fails.
-pub fn verify_sha256_signature(
+/// Returns [`SigningError::InvalidSignature`] when digest length or verification fails.
+pub fn verify_digest_signature(
     certificate: &X509,
     algorithm: SignatureAlgorithm,
-    digest: &[u8; 32],
+    digest: &[u8],
     signature: &[u8],
 ) -> Result<(), SigningError> {
+    if digest.len() != algorithm.digest().digest_len() {
+        return Err(SigningError::InvalidSignature);
+    }
     let check = || {
         let key = certificate.public_key()?;
         let mut context = PkeyCtx::new(&key)?;
         context.verify_init()?;
-        context.set_signature_md(Md::sha256())?;
-        if algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
+        context.set_signature_md(openssl_md(algorithm.digest()))?;
+        if algorithm.is_rsa() {
             context.set_rsa_padding(Padding::PKCS1)?;
         }
         context.verify(digest, signature)

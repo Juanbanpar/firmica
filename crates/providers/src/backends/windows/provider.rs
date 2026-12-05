@@ -231,7 +231,10 @@ mod tests {
         let candidate = &candidates[0];
         assert_eq!(candidate.authentication(), Authentication::ProviderManaged);
         assert_eq!(candidate.availability(), Availability::Locked);
-        assert_eq!(candidate.capabilities().len(), 2);
+        assert_eq!(
+            candidate.capabilities().len(),
+            if algorithm.is_rsa() { 6 } else { 2 }
+        );
 
         let mut public_source = store.source.clone();
         public_source.public_only = true;
@@ -333,7 +336,10 @@ mod tests {
             let signature = CRYPT_ALGORITHM_IDENTIFIER {
                 pszObjId: match algorithm {
                     SignatureAlgorithm::RsaPkcs1v15Sha256 => szOID_RSA_SHA256RSA,
+                    SignatureAlgorithm::RsaPkcs1v15Sha384 => szOID_RSA_SHA384RSA,
+                    SignatureAlgorithm::RsaPkcs1v15Sha512 => szOID_RSA_SHA512RSA,
                     SignatureAlgorithm::EcdsaP256Sha256 => szOID_ECDSA_SHA256,
+                    SignatureAlgorithm::EcdsaP384Sha384 => szOID_ECDSA_SHA384,
                 }
                 .cast_mut(),
                 ..Default::default()
@@ -412,8 +418,11 @@ mod tests {
                         0
                     );
                     let native_algorithm = match algorithm {
-                        SignatureAlgorithm::RsaPkcs1v15Sha256 => BCRYPT_RSA_ALGORITHM,
+                        SignatureAlgorithm::RsaPkcs1v15Sha256
+                        | SignatureAlgorithm::RsaPkcs1v15Sha384
+                        | SignatureAlgorithm::RsaPkcs1v15Sha512 => BCRYPT_RSA_ALGORITHM,
                         SignatureAlgorithm::EcdsaP256Sha256 => BCRYPT_ECDSA_P256_ALGORITHM,
+                        SignatureAlgorithm::EcdsaP384Sha384 => BCRYPT_ECDSA_P384_ALGORITHM,
                     };
                     assert_eq!(
                         NCryptCreatePersistedKey(
@@ -426,7 +435,7 @@ mod tests {
                         ),
                         0
                     );
-                    if algorithm == SignatureAlgorithm::RsaPkcs1v15Sha256 {
+                    if algorithm.is_rsa() {
                         assert_eq!(
                             NCryptSetProperty(
                                 key.handle,

@@ -59,7 +59,7 @@ pub enum ImportError {
 pub struct ImportedSigningIdentity {
     native: SecIdentity,
     certificate: CertificateIdentity,
-    capability: [SigningCapability; 1],
+    capabilities: Vec<SigningCapability>,
 }
 
 /// Read signing identities from a PKCS#12 container selected by the user.
@@ -126,10 +126,7 @@ fn signing_identity(imported: ImportedIdentity) -> Option<ImportedSigningIdentit
             certificate_der,
             additional_certificates,
         },
-        capability: [SigningCapability {
-            algorithm,
-            input: InputKind::Message,
-        }],
+        capabilities: SigningCapability::message_only_for_key(algorithm),
     })
 }
 
@@ -158,15 +155,21 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
 
     if key_type == rsa && bits >= 2048 {
         Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
-    } else if key_type == ec && bits == 256 {
+    } else if key_type == ec && matches!(bits, 256 | 384) {
         const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
         const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+        const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
         let certificate = Certificate::from_der(certificate).ok()?;
         let public_key = certificate.tbs_certificate.subject_public_key_info;
         let parameters = public_key.algorithm.parameters?;
-        (public_key.algorithm.oid == EC_PUBLIC_KEY
-            && parameters.decode_as::<ObjectIdentifier>().ok()? == P256)
-            .then_some(SignatureAlgorithm::EcdsaP256Sha256)
+        if public_key.algorithm.oid != EC_PUBLIC_KEY {
+            return None;
+        }
+        match (bits, parameters.decode_as::<ObjectIdentifier>().ok()?) {
+            (256, P256) => Some(SignatureAlgorithm::EcdsaP256Sha256),
+            (384, P384) => Some(SignatureAlgorithm::EcdsaP384Sha384),
+            _ => None,
+        }
     } else {
         None
     }
@@ -175,7 +178,10 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
 fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureMessagePKCS1v15SHA256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureMessagePKCS1v15SHA384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureMessagePKCS1v15SHA512,
         SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureMessageX962SHA256,
+        SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureMessageX962SHA384,
     }
 }
 
@@ -185,7 +191,7 @@ impl SigningKey for ImportedSigningIdentity {
     }
 
     fn capabilities(&self) -> &[SigningCapability] {
-        &self.capability
+        &self.capabilities
     }
 
     fn sign(
@@ -196,7 +202,11 @@ impl SigningKey for ImportedSigningIdentity {
         let SigningInput::Message(message) = input else {
             return Err(SigningError::UnsupportedOperation);
         };
-        if algorithm != self.capability[0].algorithm || message.len() > MAX_CONTENT_BYTES {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: InputKind::Message,
+        }) || message.len() > MAX_CONTENT_BYTES
+        {
             return Err(SigningError::UnsupportedOperation);
         }
 

@@ -72,7 +72,7 @@ impl Provider for NssProvider {
                         certificate_der: certificate.der,
                         additional_certificates: Vec::new(),
                     },
-                    SigningCapability::both_inputs(certificate.algorithm).to_vec(),
+                    SigningCapability::for_key(certificate.algorithm),
                     authentication,
                     availability,
                 )

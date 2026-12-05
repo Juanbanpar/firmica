@@ -134,7 +134,10 @@ impl SignRequest {
         let store = CertificateStore::decode(request.parameter("ksb64"))?;
         let algorithm = match request.parameter("algorithm") {
             Some("SHA256withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha256,
+            Some("SHA384withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha384,
+            Some("SHA512withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha512,
             Some("SHA256withECDSA") => SignatureAlgorithm::EcdsaP256Sha256,
+            Some("SHA384withECDSA") => SignatureAlgorithm::EcdsaP384Sha384,
             None | Some("") => return Err(RequestError::Invalid),
             Some(_) => return Err(RequestError::Unsupported),
         };

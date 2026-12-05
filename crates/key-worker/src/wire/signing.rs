@@ -25,6 +25,8 @@ pub(crate) fn sign_request(
     let payload = match input {
         SigningInput::Message(bytes) => bytes,
         SigningInput::Sha256Digest(bytes) => bytes,
+        SigningInput::Sha384Digest(bytes) => bytes,
+        SigningInput::Sha512Digest(bytes) => bytes,
     };
     let mut bytes = Vec::with_capacity(7 + payload.len());
     bytes.extend([SIGN, algorithm_code(algorithm), input_code(input.kind())]);
@@ -37,12 +39,18 @@ pub(super) fn algorithm_code(algorithm: SignatureAlgorithm) -> u8 {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => 1,
         SignatureAlgorithm::EcdsaP256Sha256 => 2,
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => 3,
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => 4,
+        SignatureAlgorithm::EcdsaP384Sha384 => 5,
     }
 }
 pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerError> {
     match code {
         1 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
         2 => Ok(SignatureAlgorithm::EcdsaP256Sha256),
+        3 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha384),
+        4 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha512),
+        5 => Ok(SignatureAlgorithm::EcdsaP384Sha384),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -50,12 +58,16 @@ fn input_code(input: InputKind) -> u8 {
     match input {
         InputKind::Message => 1,
         InputKind::Sha256Digest => 2,
+        InputKind::Sha384Digest => 3,
+        InputKind::Sha512Digest => 4,
     }
 }
 fn decode_input(code: u8) -> Result<InputKind, WorkerError> {
     match code {
         1 => Ok(InputKind::Message),
         2 => Ok(InputKind::Sha256Digest),
+        3 => Ok(InputKind::Sha384Digest),
+        4 => Ok(InputKind::Sha512Digest),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -104,7 +116,7 @@ pub(crate) fn decode_identity(
     }
     let identity = decode_certificate_identity(&mut decoder)?;
     let count = decoder.byte()?;
-    if count == 0 || count > 4 {
+    if count == 0 || count > 8 {
         return Err(WorkerError::Protocol);
     }
     let mut capabilities = Vec::with_capacity(count.into());
@@ -210,6 +222,12 @@ pub(crate) fn decode_sign_request(
         InputKind::Message => SigningInput::Message(message),
         InputKind::Sha256Digest => {
             SigningInput::Sha256Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
+        InputKind::Sha384Digest => {
+            SigningInput::Sha384Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
+        InputKind::Sha512Digest => {
+            SigningInput::Sha512Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
         }
     };
     Ok((algorithm, input))

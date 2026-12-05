@@ -1,6 +1,6 @@
 use crate::{
-    attributes::signed_attributes, CadesError, ContentMode, DATA, MAX_CONTENT_BYTES, SHA256,
-    SIGNED_DATA,
+    attributes::signed_attributes, CadesError, ContentMode, DATA, ECDSA_SHA256, ECDSA_SHA384,
+    MAX_CONTENT_BYTES, RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
 };
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
@@ -11,11 +11,12 @@ use cms::{
     },
 };
 use der::{
-    asn1::{ObjectIdentifier, OctetString, SetOfVec},
+    asn1::{OctetString, SetOfVec},
     Any, Decode, Encode,
 };
-use firmica_signing::{SignatureAlgorithm, SigningCapability, SigningError, SigningKey};
-use sha2::{Digest, Sha256};
+use firmica_signing::{
+    DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
+};
 use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
 
@@ -36,8 +37,8 @@ pub struct SigningOptions {
 /// Encode a CAdES signature, invoking the key exactly once after validating inputs.
 ///
 /// Signs the DER **SET OF** attributes (RFC 5652 §5.4), never the context-specific
-/// field encoding. Prefers the provider's message operation; otherwise supplies its
-/// SHA-256 digest. No document normalization, file access or network access occurs.
+/// field encoding. Prefers the provider's message operation; otherwise supplies the
+/// matching digest. No document normalization, file access or network access occurs.
 /// Includes the leaf and all distinct supplied additional certificates, without
 /// claiming that they form a trusted chain. The leaf is bound by its full DER hash.
 ///
@@ -54,17 +55,18 @@ pub fn sign(
     if content.len() > MAX_CONTENT_BYTES {
         return Err(CadesError::InputTooLarge);
     }
+    let digest = options.algorithm.digest().digest(content);
     encode(
         key,
         content,
-        Sha256::digest(content).into(),
+        &digest,
         options.algorithm,
         options.mode,
         Some(options.signing_time),
     )
 }
 
-/// Encode the detached CMS value for a PDF signature's SHA-256 ByteRange digest.
+/// Encode the detached CMS value for a PDF signature's ByteRange digest.
 ///
 /// Omits the CMS signing-time attribute, as required by ETSI EN 319 142-1 §6.3;
 /// the PDF signature dictionary must supply `/M` instead. This is a format-layer
@@ -73,16 +75,19 @@ pub fn sign(
 /// Certificate limits, provider verification and errors are the same as [`sign`].
 pub fn sign_pdf_digest(
     key: &mut dyn SigningKey,
-    digest: [u8; 32],
+    digest: &[u8],
     algorithm: SignatureAlgorithm,
 ) -> Result<Vec<u8>, CadesError> {
+    if digest.len() != algorithm.digest().digest_len() {
+        return Err(SigningError::UnsupportedOperation.into());
+    }
     encode(key, &[], digest, algorithm, ContentMode::Detached, None)
 }
 
 fn encode(
     key: &mut dyn SigningKey,
     content: &[u8],
-    content_digest: [u8; 32],
+    content_digest: &[u8],
     algorithm: SignatureAlgorithm,
     mode: ContentMode,
     signing_time: Option<SystemTime>,
@@ -121,16 +126,26 @@ fn encode(
         return Err(SigningError::InvalidSignature.into());
     }
     let digest_algorithm = AlgorithmIdentifierOwned {
-        oid: SHA256,
+        oid: match algorithm.digest() {
+            DigestAlgorithm::Sha256 => SHA256,
+            DigestAlgorithm::Sha384 => SHA384,
+            DigestAlgorithm::Sha512 => SHA512,
+        },
         parameters: None,
     };
     let signature_algorithm = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+        SignatureAlgorithm::RsaPkcs1v15Sha256
+        | SignatureAlgorithm::RsaPkcs1v15Sha384
+        | SignatureAlgorithm::RsaPkcs1v15Sha512 => AlgorithmIdentifierOwned {
+            oid: RSA_ENCRYPTION,
             parameters: Some(Any::null()),
         },
         SignatureAlgorithm::EcdsaP256Sha256 => AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
+            oid: ECDSA_SHA256,
+            parameters: None,
+        },
+        SignatureAlgorithm::EcdsaP384Sha384 => AlgorithmIdentifierOwned {
+            oid: ECDSA_SHA384,
             parameters: None,
         },
     };

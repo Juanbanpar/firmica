@@ -13,6 +13,9 @@ fn windows_selection_reviews_and_saves_with_native_keys() {
             (RSA, true) => "capi-rsa",
             (RSA, false) => "cng-rsa",
             (EC, _) => "cng-p256",
+            (SignatureAlgorithm::EcdsaP384Sha384, _) => "cng-p384",
+            (_, true) => "capi-rsa",
+            (_, false) => "cng-rsa",
         };
         let discovery = desktop::signing::native::discover_if_active(STORE, &|| false).unwrap();
         let candidate = discovery
@@ -73,8 +76,10 @@ $cert = New-SelfSignedCertificate @params
             )
             .env(
                 "FIRMICA_TEST_ALGORITHM",
-                if algorithm == RSA {
+                if algorithm.is_rsa() {
                     "RSA"
+                } else if algorithm == SignatureAlgorithm::EcdsaP384Sha384 {
+                    "ECDSA_nistP384"
                 } else {
                     "ECDSA_nistP256"
                 },
