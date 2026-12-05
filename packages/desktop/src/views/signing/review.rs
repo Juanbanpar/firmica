@@ -75,6 +75,7 @@ pub(super) fn Review(
     details: Details,
     spanish: bool,
     external: bool,
+    #[props(default)] save_browser_copy: bool,
     busy: bool,
     mut acknowledged: Signal<bool>,
     on_sign: EventHandler<MouseEvent>,
@@ -315,7 +316,9 @@ pub(super) fn Review(
             div { class: "actions",
                 Button { variant: ButtonVariant::Primary, id: "sign-save", disabled: busy || !preview_ready() || !acknowledged(),
                     onclick: move |event| on_sign.call(event),
-                    if external {
+                    if external && save_browser_copy {
+                        {tr(spanish, "Elegir destino, firmar y enviar…", "Choose file, sign and send…")}
+                    } else if external {
                         {tr(spanish, "Firmar y enviar", "Sign and send")}
                     } else if is_batch {
                         {tr(spanish, "Elegir carpeta y firmar…", "Choose folder and sign…")}

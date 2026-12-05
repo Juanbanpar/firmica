@@ -124,10 +124,16 @@ impl SignRequest {
                 return Err(RequestError::Unsupported);
             }
         }
-        if request.parameter("op").is_some_and(|value| value != "sign")
-            || request
-                .parameter("resetsticky")
-                .is_some_and(|value| !matches!(value, "true" | "false"))
+        if request.parameter("op").is_some_and(|value| value != "sign") {
+            return Err(RequestError::Invalid);
+        }
+        Self::decode_shared(request)
+    }
+
+    fn decode_shared(request: &ProtocolRequest) -> Result<Self, RequestError> {
+        if request
+            .parameter("resetsticky")
+            .is_some_and(|value| !matches!(value, "true" | "false"))
         {
             return Err(RequestError::Invalid);
         }
@@ -258,6 +264,198 @@ impl SelectCertRequest {
     pub fn filters(&self) -> &CertificateFilters {
         &self.filters
     }
+}
+
+/// A decoded browser `afirma://signandsave` request (`cop=sign`).
+/// No `Debug` implementation: document contents must not enter diagnostics.
+pub struct SignAndSaveRequest {
+    sign: SignRequest,
+    filename: Option<String>,
+}
+
+impl SignAndSaveRequest {
+    /// Accepts protocol 4.x `signandsave` with `cop=sign`, inline Base64 document,
+    /// an optional safe leaf `filename`, and the same algorithms, formats, and
+    /// properties supported by [`SignRequest::decode`]. `cosign`, `countersign`,
+    /// path separators in `filename`, and unknown parameters fail closed.
+    pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
+        if request.operation != Operation::SignAndSave || request.version.major != 4 {
+            return Err(RequestError::Unsupported);
+        }
+        for key in request.parameters.keys() {
+            if !matches!(
+                key.as_str(),
+                "op" | "cop"
+                    | "idsession"
+                    | "ver"
+                    | "format"
+                    | "algorithm"
+                    | "dat"
+                    | "properties"
+                    | "filename"
+                    | "ksb64"
+                    | "sticky"
+                    | "resetsticky"
+                    | "appname"
+            ) {
+                return Err(RequestError::Unsupported);
+            }
+        }
+        if request
+            .parameter("op")
+            .is_some_and(|value| value != "signandsave")
+        {
+            return Err(RequestError::Invalid);
+        }
+        match request.parameter("cop") {
+            Some("sign") => {}
+            None | Some("") => return Err(RequestError::Invalid),
+            Some(_) => return Err(RequestError::Unsupported),
+        }
+        let filename = parse_leaf_filename(request.parameter("filename"))?;
+        let sign = SignRequest::decode_shared(request)?;
+        Ok(Self { sign, filename })
+    }
+
+    /// Underlying signing parameters and document bytes.
+    pub fn sign(&self) -> &SignRequest {
+        &self.sign
+    }
+
+    /// Optional sanitized leaf filename suggested by the browser for the Save dialog.
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+}
+
+/// A decoded browser `afirma://save` request carrying inline bytes to save locally.
+/// No `Debug` implementation: file contents must not enter diagnostics.
+pub struct SaveRequest {
+    data: Vec<u8>,
+    title: Option<String>,
+    filename: Option<String>,
+    extensions: Vec<String>,
+    description: Option<String>,
+}
+
+impl SaveRequest {
+    /// Accepts protocol 4.x `save` with inline Base64 `dat` (up to 16 MiB) and
+    /// optional safe display metadata (`title`, leaf `filename`, `exts`, `desc`).
+    /// Path separators in `filename`, unsafe extensions, control characters, and
+    /// unknown parameters fail closed. Decoding is not consent to write to disk.
+    pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
+        if request.operation != Operation::Save || request.version.major != 4 {
+            return Err(RequestError::Unsupported);
+        }
+        for key in request.parameters.keys() {
+            if !matches!(
+                key.as_str(),
+                "op" | "idsession" | "ver" | "dat" | "title" | "filename" | "exts" | "desc"
+            ) {
+                return Err(RequestError::Unsupported);
+            }
+        }
+        if request.parameter("op").is_some_and(|value| value != "save") {
+            return Err(RequestError::Invalid);
+        }
+        let title = parse_display_text(request.parameter("title"))?;
+        let filename = parse_leaf_filename(request.parameter("filename"))?;
+        let extensions = parse_extensions(request.parameter("exts"))?;
+        let description = parse_display_text(request.parameter("desc"))?;
+        let data = decode(request.parameter("dat").ok_or(RequestError::Invalid)?)?;
+        if data.len() > MAX_CONTENT_BYTES {
+            return Err(RequestError::Invalid);
+        }
+        Ok(Self {
+            data,
+            title,
+            filename,
+            extensions,
+            description,
+        })
+    }
+
+    /// Exact inline bytes to review and save after explicit user approval.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Optional untrusted dialog title supplied by the browser.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Optional sanitized leaf filename suggested by the browser.
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Optional ASCII alphanumeric file extensions (without leading dots).
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    /// Optional untrusted file-filter description supplied by the browser.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+}
+
+fn parse_display_text(raw: Option<&str>) -> Result<Option<String>, RequestError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(RequestError::Invalid);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_leaf_filename(raw: Option<&str>) -> Result<Option<String>, RequestError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 255
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return Err(RequestError::Invalid);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_extensions(raw: Option<&str>) -> Result<Vec<String>, RequestError> {
+    let Some(value) = raw else {
+        return Ok(Vec::new());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut extensions = Vec::new();
+    for token in trimmed.split(',') {
+        let ext = token.trim().trim_start_matches('.');
+        if ext.is_empty()
+            || ext.len() > 16
+            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            || extensions.len() >= 8
+        {
+            return Err(RequestError::Invalid);
+        }
+        extensions.push(ext.to_ascii_lowercase());
+    }
+    Ok(extensions)
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, RequestError> {

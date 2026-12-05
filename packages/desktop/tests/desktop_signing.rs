@@ -5,7 +5,7 @@ mod support;
 use desktop::signing::{
     keystore::{FileType, KeyStoreSelection},
     native::NativeSource,
-    read_bounded, read_document, DocumentInput, Error, Prepared,
+    read_bounded, read_document, save_private_file, DocumentInput, Error, Prepared,
 };
 use firmica_core::signing::ApprovalError;
 use firmica_providers::{Credentials, Registry, Selection};
@@ -598,5 +598,128 @@ fn batch_signing_signs_multiple_formats_and_closes_worker_before_publication() {
         Err(Error::DestinationExists)
     ));
     assert!(!output_dir.join("fresh-signed.csig").exists());
+    assert_eq!(children(), before);
+}
+
+#[test]
+fn save_private_file_writes_privately_and_never_overwrites() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("saved.bin");
+    save_private_file(&target, DOCUMENT, &AtomicBool::new(false)).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), DOCUMENT);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // Existing file must never be overwritten.
+    assert!(matches!(
+        save_private_file(&target, b"replacement", &AtomicBool::new(false)),
+        Err(Error::DestinationExists)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), DOCUMENT);
+    // Cancelled save must not create the destination.
+    let cancelled = temp.path().join("cancelled.bin");
+    assert!(matches!(
+        save_private_file(&cancelled, DOCUMENT, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    ));
+    assert!(!cancelled.exists());
+    // Symlink at destination must never be overwritten or followed.
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("link.bin");
+        std::os::unix::fs::symlink(temp.path().join("missing-target.bin"), &link).unwrap();
+        assert!(matches!(
+            save_private_file(&link, DOCUMENT, &AtomicBool::new(false)),
+            Err(Error::DestinationExists)
+        ));
+        assert!(!temp.path().join("missing-target.bin").exists());
+    }
+}
+
+#[test]
+#[ignore = "requires FIRMICA_TEST_WORKER; run serially against the built companion"]
+fn sign_and_save_for_browser_saves_privately_and_closes_worker_before_returning() {
+    use base64::Engine;
+
+    let temp = tempfile::tempdir().unwrap();
+    let expected_cert = fixture(temp.path(), EC, false);
+    let output = temp.path().join("browser-signed.csig");
+    let before = children();
+
+    let pending = prepare_pkcs12(
+        ("document".into(), DOCUMENT.to_vec()),
+        &temp.path().join("identity.p12"),
+        SecretString::from(PASSWORD),
+        EC,
+        Format::Cades(ContentMode::Attached),
+    )
+    .unwrap();
+    let response = pending
+        .sign_and_save_for_browser_if_active(&output, &AtomicBool::new(false), &|| false)
+        .unwrap()
+        .into_wire();
+    assert_eq!(
+        children(),
+        before,
+        "worker cleanup must complete before returning or publishing"
+    );
+    let (cert_b64, sig_b64) = response.split_once('|').unwrap();
+    let cert = base64::engine::general_purpose::URL_SAFE
+        .decode(cert_b64)
+        .unwrap();
+    let sig = base64::engine::general_purpose::URL_SAFE
+        .decode(sig_b64)
+        .unwrap();
+    assert_eq!(cert, expected_cert.to_der().unwrap());
+    assert_eq!(fs::read(&output).unwrap(), sig);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Existing destination must fail before signing and leave no worker running.
+    let pending = prepare_pkcs12(
+        ("document".into(), DOCUMENT.to_vec()),
+        &temp.path().join("identity.p12"),
+        SecretString::from(PASSWORD),
+        EC,
+        Format::Cades(ContentMode::Attached),
+    )
+    .unwrap();
+    assert!(matches!(
+        pending.sign_and_save_for_browser_if_active(&output, &AtomicBool::new(false), &|| false),
+        Err(Error::DestinationExists)
+    ));
+    assert_eq!(fs::read(&output).unwrap(), sig);
+    assert_eq!(children(), before);
+
+    // Expired browser reply must discard the signature and write nothing.
+    let expired_output = temp.path().join("expired.csig");
+    let pending = prepare_pkcs12(
+        ("document".into(), DOCUMENT.to_vec()),
+        &temp.path().join("identity.p12"),
+        SecretString::from(PASSWORD),
+        EC,
+        Format::Cades(ContentMode::Attached),
+    )
+    .unwrap();
+    assert!(matches!(
+        pending.sign_and_save_for_browser_if_active(
+            &expired_output,
+            &AtomicBool::new(false),
+            &|| true,
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert!(!expired_output.exists());
     assert_eq!(children(), before);
 }

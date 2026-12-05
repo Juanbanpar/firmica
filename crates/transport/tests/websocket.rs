@@ -6,7 +6,9 @@ mod browser;
 mod support;
 
 use firmica_protocol::{
-    signing::{SelectCertRequest, SelectCertResponse, SignResponse},
+    signing::{
+        SaveRequest, SelectCertRequest, SelectCertResponse, SignAndSaveRequest, SignResponse,
+    },
     Operation, MAX_URI_BYTES, MAX_WEBSOCKET_REQUEST_BYTES,
 };
 use firmica_transport::Decision;
@@ -475,6 +477,96 @@ async fn select_cert_delivers_certificate_and_rejects_replay() {
         "err-00:=AF600002 - Operation not supported"
     );
     socket.send(Message::Text(uri.into())).await.unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
+    );
+    assert!(peer.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
+    // 1. afirma://save -> Decision::Saved -> "OK", replay rejected.
+    let mut peer = Peer::start().await;
+    let mut socket = peer.connect().await;
+    let save_uri =
+        format!("afirma://save?op=save&idsession={SESSION}&filename=receipt.bin&dat=AA==");
+    socket
+        .send(Message::Text(save_uri.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
+    let pending = timeout(Duration::from_secs(5), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.request.operation, Operation::Save);
+    assert_eq!(
+        SaveRequest::decode(&pending.request).unwrap().filename(),
+        Some("receipt.bin")
+    );
+    pending.reply.send(Decision::Saved).unwrap();
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "OK");
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
+    );
+    socket.send(Message::Text(save_uri.into())).await.unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
+    );
+    assert!(peer.requests.try_recv().is_err());
+
+    // 2. afirma://signandsave -> Decision::Signed -> "<cert>|<sig>", replay rejected.
+    let mut peer = Peer::start().await;
+    let mut socket = peer.connect().await;
+    let sign_and_save_uri = format!(
+        "afirma://signandsave?op=signandsave&cop=sign&idsession={SESSION}&format=CAdES&algorithm=SHA256withRSA&filename=signed.csig&dat=AA=="
+    );
+    socket
+        .send(Message::Text(sign_and_save_uri.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
+    let pending = timeout(Duration::from_secs(5), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.request.operation, Operation::SignAndSave);
+    assert_eq!(
+        SignAndSaveRequest::decode(&pending.request)
+            .unwrap()
+            .filename(),
+        Some("signed.csig")
+    );
+    pending
+        .reply
+        .send(Decision::Signed(SignResponse::new(b"A", b"B").unwrap()))
+        .unwrap();
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "QQ==|Qg==");
+    socket
+        .send(Message::Text(sign_and_save_uri.into()))
+        .await
+        .unwrap();
     assert_eq!(
         received(&mut socket).await.to_text().unwrap(),
         "err-00:=AF600002 - Operation not supported"

@@ -181,7 +181,12 @@ impl Operations {
                         request.algorithm(),
                         request.format().clone(),
                     )),
-                    BrowserRequest::SelectCert(_) => None,
+                    BrowserRequest::SignAndSave(request) => Some((
+                        request.sign().document().to_vec(),
+                        request.sign().algorithm(),
+                        request.sign().format().clone(),
+                    )),
+                    BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => None,
                 })
         });
         if external && inline.is_none() {

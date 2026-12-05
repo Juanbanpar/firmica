@@ -1,8 +1,9 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine};
 use firmica_protocol::{
     signing::{
-        CertificateStore, RequestError, SelectCertRequest, SelectCertResponse, SignRequest,
-        SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
+        CertificateStore, RequestError, SaveRequest, SelectCertRequest, SelectCertResponse,
+        SignAndSaveRequest, SignRequest, SignResponse, MAX_SIGNATURE_BYTES,
+        MAX_SIGN_RESPONSE_BYTES,
     },
     ProtocolRequest, MAX_INLINE_BASE64_BYTES,
 };
@@ -638,6 +639,170 @@ fn decodes_certificate_filters_for_sign_and_select_cert_and_rejects_unknown() {
             SelectCertRequest::decode(&parsed).err(),
             Some(expected),
             "{bad_props}"
+        );
+    }
+}
+
+#[test]
+fn decodes_save_and_sign_and_save_requests_and_rejects_unsafe_inputs() {
+    use firmica_protocol::signing::CertificateFilter;
+
+    let save_uri = format!(
+        "afirma://save?ver=4&op=save&title=Save%20receipt&filename=receipt.pdf&exts=.PDF,csig&desc=Signed%20receipt&dat={}",
+        URL_SAFE.encode(b"synthetic receipt")
+    );
+    let save_parsed = ProtocolRequest::parse(&save_uri).unwrap();
+    let save = SaveRequest::decode(&save_parsed).unwrap();
+    assert_eq!(save.data(), b"synthetic receipt");
+    assert_eq!(save.title(), Some("Save receipt"));
+    assert_eq!(save.filename(), Some("receipt.pdf"));
+    assert_eq!(save.extensions(), ["pdf", "csig"]);
+    assert_eq!(save.description(), Some("Signed receipt"));
+
+    // Blank optional metadata normalizes cleanly to None/empty.
+    let minimal_save =
+        ProtocolRequest::parse("afirma://save?ver=4&dat=AP8%3D&filename=%20&exts=").unwrap();
+    let minimal = SaveRequest::decode(&minimal_save).unwrap();
+    assert_eq!(minimal.data(), [0, 255]);
+    assert_eq!(minimal.title(), None);
+    assert_eq!(minimal.filename(), None);
+    assert!(minimal.extensions().is_empty());
+    assert_eq!(minimal.description(), None);
+
+    for (uri, expected) in [
+        ("afirma://save?ver=3&dat=AA==", RequestError::Unsupported),
+        ("afirma://sign?ver=4&dat=AA==", RequestError::Unsupported),
+        (
+            "afirma://save?ver=4&dat=AA==&unknown=1",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://save?ver=4&op=load&dat=AA==",
+            RequestError::Invalid,
+        ),
+        ("afirma://save?ver=4", RequestError::Invalid),
+        (
+            "afirma://save?ver=4&dat=AA==&filename=../secret.pdf",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&filename=dir%2Ffile.pdf",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&filename=dir%5Cfile.pdf",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&filename=C%3Afile.pdf",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&filename=..",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&exts=pdf%2C*.exe",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&exts=a,b,c,d,e,f,g,h,i",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://save?ver=4&dat=AA==&title=line1%0Aline2",
+            RequestError::Invalid,
+        ),
+    ] {
+        let parsed = ProtocolRequest::parse(uri).unwrap();
+        assert_eq!(SaveRequest::decode(&parsed).err(), Some(expected), "{uri}");
+    }
+
+    // Oversized save payload (MAX_CONTENT_BYTES + 1) must fail closed.
+    let oversized_dat = URL_SAFE.encode(vec![0; MAX_CONTENT_BYTES + 1]);
+    let oversized_save =
+        ProtocolRequest::parse_websocket(&format!("afirma://save?ver=4&dat={oversized_dat}"))
+            .unwrap();
+    assert_eq!(
+        SaveRequest::decode(&oversized_save).err(),
+        Some(RequestError::Invalid)
+    );
+
+    // Valid signandsave with cop=sign, safe leaf filename, and certificate filters.
+    let sign_and_save_uri = format!(
+        "afirma://signandsave?ver=4&op=signandsave&cop=sign&format=PAdES&algorithm=SHA256withRSA&filename=signed.pdf&sticky=false&ksb64={}&properties={}&dat={}",
+        URL_SAFE.encode("PKCS11"),
+        URL_SAFE.encode("filters=nonexpired:;signingcert:"),
+        URL_SAFE.encode(b"%PDF-1.4\n")
+    );
+    let parsed = ProtocolRequest::parse(&sign_and_save_uri).unwrap();
+    let decoded = SignAndSaveRequest::decode(&parsed).unwrap();
+    assert_eq!(decoded.filename(), Some("signed.pdf"));
+    assert_eq!(decoded.sign().store(), CertificateStore::Pkcs11);
+    assert_eq!(
+        decoded.sign().filters().clauses(),
+        &[vec![
+            CertificateFilter::NonExpired,
+            CertificateFilter::SigningCert,
+        ]]
+    );
+    assert_eq!(
+        decoded.sign().algorithm(),
+        SignatureAlgorithm::RsaPkcs1v15Sha256
+    );
+    assert_eq!(
+        decoded.sign().format(),
+        &Format::Pades(PdfOptions::default())
+    );
+    assert_eq!(decoded.sign().document(), b"%PDF-1.4\n");
+
+    for (uri, expected) in [
+        (
+            "afirma://signandsave?ver=3&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://sign?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=cosign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=countersign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&sticky=true",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&unknown=1",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://signandsave?ver=4&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://signandsave?ver=4&op=sign&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&filename=../escape.csig",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&filename=a/b.csig",
+            RequestError::Invalid,
+        ),
+    ] {
+        let parsed = ProtocolRequest::parse(uri).unwrap();
+        assert_eq!(
+            SignAndSaveRequest::decode(&parsed).err(),
+            Some(expected),
+            "{uri}"
         );
     }
 }

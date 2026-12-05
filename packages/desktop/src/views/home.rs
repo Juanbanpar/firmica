@@ -10,7 +10,9 @@ pub fn Home() -> Element {
 #[derive(Clone, Copy, PartialEq)]
 pub enum BrowserCompletion {
     Sent,
+    SignedAndSaved,
     CertificateSent,
+    FileSaved,
     Rejected,
     Failed,
     Expired,
@@ -21,7 +23,9 @@ pub enum BrowserCompletion {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub enum BrowserRequest {
     Sign(Box<firmica_protocol::signing::SignRequest>),
+    SignAndSave(Box<firmica_protocol::signing::SignAndSaveRequest>),
     SelectCert(firmica_protocol::signing::SelectCertRequest),
+    Save(Box<firmica_protocol::signing::SaveRequest>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -40,7 +44,9 @@ pub fn Home() -> Element {
     use crate::local_tls::Profiles;
     use crate::Route;
     use firmica_core::{Inbox, ReviewOutcome};
-    use firmica_protocol::signing::{RequestError, SelectCertRequest, SignRequest};
+    use firmica_protocol::signing::{
+        RequestError, SaveRequest, SelectCertRequest, SignAndSaveRequest, SignRequest,
+    };
     use firmica_protocol::Operation;
     let es = ui::use_spanish();
     let incoming = use_context::<Inbox>();
@@ -86,21 +92,38 @@ pub fn Home() -> Element {
                     }
                     let decoded = match incoming.request.operation {
                         Operation::Sign => SignRequest::decode(&incoming.request).map(|request| {
-                            (request.store(), BrowserRequest::Sign(Box::new(request)))
+                            (
+                                Some(request.store()),
+                                BrowserRequest::Sign(Box::new(request)),
+                            )
                         }),
-                        Operation::SelectCert => SelectCertRequest::decode(&incoming.request)
-                            .map(|request| (request.store(), BrowserRequest::SelectCert(request))),
+                        Operation::SignAndSave => SignAndSaveRequest::decode(&incoming.request)
+                            .map(|request| {
+                                (
+                                    Some(request.sign().store()),
+                                    BrowserRequest::SignAndSave(Box::new(request)),
+                                )
+                            }),
+                        Operation::SelectCert => {
+                            SelectCertRequest::decode(&incoming.request).map(|request| {
+                                (Some(request.store()), BrowserRequest::SelectCert(request))
+                            })
+                        }
+                        Operation::Save => SaveRequest::decode(&incoming.request)
+                            .map(|request| (None, BrowserRequest::Save(Box::new(request)))),
                         _ => Err(RequestError::Unsupported),
                     };
                     match decoded {
                         Ok((store, request)) => {
                             use crate::signing::native::{browser_allows_file, NativeSource};
-                            if !browser_allows_file(store)
-                                && NativeSource::for_browser(store).is_empty()
-                            {
-                                let _ = reply.try_send(ReviewOutcome::StoreUnavailable);
-                                completion.set(Some(BrowserCompletion::StoreUnavailable));
-                                continue;
+                            if let Some(store) = store {
+                                if !browser_allows_file(store)
+                                    && NativeSource::for_browser(store).is_empty()
+                                {
+                                    let _ = reply.try_send(ReviewOutcome::StoreUnavailable);
+                                    completion.set(Some(BrowserCompletion::StoreUnavailable));
+                                    continue;
+                                }
                             }
                             generation = generation.wrapping_add(1);
                             completion.set(None);
@@ -123,7 +146,10 @@ pub fn Home() -> Element {
                         Err(RequestError::Unsupported)
                             if matches!(
                                 incoming.request.operation,
-                                Operation::Sign | Operation::SelectCert
+                                Operation::Sign
+                                    | Operation::SignAndSave
+                                    | Operation::SelectCert
+                                    | Operation::Save
                             ) =>
                         {
                             let _ = reply.try_send(ReviewOutcome::Unsupported);
@@ -142,23 +168,37 @@ pub fn Home() -> Element {
             }
         }
     });
+    #[derive(Clone, Copy, PartialEq)]
+    enum ActiveBrowserKind {
+        Sign,
+        SelectCert,
+        Save,
+    }
     let active_browser = browser.read().as_ref().map(|operation| {
-        (
-            operation.generation,
-            matches!(operation.request, BrowserRequest::SelectCert(_)),
-        )
+        let kind = match operation.request {
+            BrowserRequest::Sign(_) | BrowserRequest::SignAndSave(_) => ActiveBrowserKind::Sign,
+            BrowserRequest::SelectCert(_) => ActiveBrowserKind::SelectCert,
+            BrowserRequest::Save(_) => ActiveBrowserKind::Save,
+        };
+        (operation.generation, kind)
     });
     let active_alert = browser_alert.read().clone();
     let saved_origin = authorized_origin.read().clone();
     rsx! {
-        if let Some((generation, is_select_cert)) = active_browser {
+        if let Some((generation, kind)) = active_browser {
             // A new request must get fresh password, consent and cancellation
             // state even when the previous request ends within the same render.
             for generation in [generation] {
-                if is_select_cert {
-                    super::signing::BrowserSelectCert { key: "browser-select-{generation}", browser, completion }
-                } else {
-                    super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }
+                match kind {
+                    ActiveBrowserKind::SelectCert => rsx! {
+                        super::signing::BrowserSelectCert { key: "browser-select-{generation}", browser, completion }
+                    },
+                    ActiveBrowserKind::Save => rsx! {
+                        super::signing::BrowserSave { key: "browser-save-{generation}", browser, completion }
+                    },
+                    ActiveBrowserKind::Sign => rsx! {
+                        super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }
+                    },
                 }
             }
         } else {
@@ -309,7 +349,10 @@ pub fn Home() -> Element {
                     id: "browser-status".to_owned(),
                     class: "page-banner".to_owned(),
                     variant: match result {
-                        BrowserCompletion::Sent | BrowserCompletion::CertificateSent => ui::AlertVariant::Success,
+                        BrowserCompletion::Sent
+                        | BrowserCompletion::SignedAndSaved
+                        | BrowserCompletion::CertificateSent
+                        | BrowserCompletion::FileSaved => ui::AlertVariant::Success,
                         BrowserCompletion::Failed
                         | BrowserCompletion::StoreUnavailable
                         | BrowserCompletion::NoCertificates => ui::AlertVariant::Destructive,
@@ -317,7 +360,9 @@ pub fn Home() -> Element {
                     },
                     match result {
                         BrowserCompletion::Sent => ui::tr(es, "Firma enviada. Comprueba el resultado en el navegador.", "Signature sent. Check the result in your browser."),
+                        BrowserCompletion::SignedAndSaved => ui::tr(es, "Documento firmado y guardado. Comprueba el resultado en el navegador.", "Document signed and saved. Check the result in your browser."),
                         BrowserCompletion::CertificateSent => ui::tr(es, "Certificado enviado. Comprueba el resultado en el navegador.", "Certificate sent. Check the result in your browser."),
+                        BrowserCompletion::FileSaved => ui::tr(es, "Archivo guardado. Comprueba el resultado en el navegador.", "File saved. Check the result in your browser."),
                         BrowserCompletion::Rejected => ui::tr(es, "Solicitud rechazada.", "Request rejected."),
                         BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la operación.", "The operation failed. No result was sent."),
                         BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva desde el navegador.", "The request expired. Start a new one from your browser."),

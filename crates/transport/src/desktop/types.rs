@@ -22,6 +22,8 @@ pub enum Decision {
     Signed(firmica_protocol::signing::SignResponse),
     /// A public leaf certificate, released only after explicit user selection and consent.
     SelectedCertificate(firmica_protocol::signing::SelectCertResponse),
+    /// Browser-supplied file saved locally after explicit review and destination choice.
+    Saved,
 }
 
 /// A bounded handoff to the application. Dropping the reply cancels the request.

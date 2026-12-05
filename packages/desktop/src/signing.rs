@@ -250,6 +250,39 @@ impl Prepared {
         SignResponse::new(&certificate, &signature).map_err(|_| Error::Response)
     }
 
+    /// Sign a reviewed browser document, confirm provider cleanup, save the output
+    /// privately to `path` without overwriting existing files or symlinks, and
+    /// return the bounded protocol response for `afirma://signandsave`.
+    pub fn sign_and_save_for_browser_if_active(
+        self,
+        path: &Path,
+        cancelled: &AtomicBool,
+        reply_closed: &dyn Fn() -> bool,
+    ) -> Result<SignResponse, Error> {
+        if self.reviews.len() != 1 {
+            self.cancel()?;
+            return Err(Error::Response);
+        }
+        let destination = match path.try_exists() {
+            Ok(true) => Err(Error::DestinationExists),
+            Err(_) => Err(Error::Save),
+            Ok(false) => Ok(()),
+        };
+        if let Err(error) = destination {
+            self.cancel()?;
+            return Err(error);
+        }
+        let (certificate, mut signatures) =
+            self.sign_all_bytes(&|| cancelled.load(Ordering::Acquire) || reply_closed())?;
+        let signature = signatures.pop().ok_or(Error::Response)?;
+        let response = SignResponse::new(&certificate, &signature).map_err(|_| Error::Response)?;
+        if reply_closed() {
+            return Err(Error::Cancelled);
+        }
+        save_new(path, &signature, cancelled)?;
+        Ok(response)
+    }
+
     fn sign_all_bytes(
         mut self,
         cancelled: &dyn Fn() -> bool,
@@ -456,6 +489,17 @@ fn save_all_new(
         })?;
     }
     Ok(())
+}
+
+/// Publish reviewed bytes to a new private file (`0600` on Unix) without
+/// overwriting existing files or symlinks.
+pub fn save_private_file(path: &Path, bytes: &[u8], cancelled: &AtomicBool) -> Result<(), Error> {
+    match path.try_exists() {
+        Ok(true) => return Err(Error::DestinationExists),
+        Err(_) => return Err(Error::Save),
+        Ok(false) => {}
+    }
+    save_new(path, bytes, cancelled)
 }
 
 fn save_new(path: &Path, signature: &[u8], cancelled: &AtomicBool) -> Result<(), Error> {

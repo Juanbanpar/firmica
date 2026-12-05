@@ -49,6 +49,7 @@ pub(super) fn decision_wire(decision: Decision, version: ProtocolVersion) -> Str
         Decision::NoCertificates => ProtocolError::NoCertificates.wire(version),
         Decision::Signed(result) => result.into_wire(),
         Decision::SelectedCertificate(result) => result.into_wire(),
+        Decision::Saved => "OK".into(),
     }
 }
 
@@ -115,5 +116,7 @@ mod tests {
             ),
             "-_8="
         );
+        assert_eq!(decision_wire(Decision::Saved, v4), "OK");
+        assert_eq!(decision_wire(Decision::Saved, v41), "OK");
     }
 }
