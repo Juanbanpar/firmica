@@ -8,6 +8,12 @@ pub const MAX_APPEARANCE_PLACEMENTS: usize = 512;
 /// `/Location`, or `/ContactInfo`).
 pub const MAX_PDF_METADATA_BYTES: usize = 256;
 
+/// Minimum allowed explicit PDF appearance font size in points (`layer2FontSize`).
+pub const MIN_APPEARANCE_FONT_SIZE: u8 = 4;
+
+/// Maximum allowed explicit PDF appearance font size in points (`layer2FontSize`).
+pub const MAX_APPEARANCE_FONT_SIZE: u8 = 72;
+
 /// Check whether a PDF signature metadata string (`/Reason`, `/Location`, or
 /// `/ContactInfo`) is nonempty, bounded, and free of control characters.
 pub fn is_valid_pdf_metadata(value: &str) -> bool {
@@ -87,6 +93,52 @@ pub enum DrawingPosition {
     BesideText,
 }
 
+/// Built-in PDF Type 1 font family for visible signature text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppearanceFont {
+    /// PDF standard `Courier` family (`layer2FontFamily=0`).
+    Courier,
+    /// PDF standard `Helvetica` family (`layer2FontFamily=1`, Firmica default).
+    #[default]
+    Helvetica,
+    /// PDF standard `Times-Roman` family (`layer2FontFamily=2`).
+    Times,
+}
+
+/// Built-in PDF Type 1 font style (`layer2FontStyle` 0..=3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppearanceFontStyle {
+    /// Regular weight and upright posture (`layer2FontStyle=0`).
+    #[default]
+    Normal,
+    /// Bold weight (`layer2FontStyle=1`).
+    Bold,
+    /// Italic / oblique posture (`layer2FontStyle=2`).
+    Italic,
+    /// Bold weight and italic / oblique posture (`layer2FontStyle=3`).
+    BoldItalic,
+}
+
+impl AppearanceFont {
+    /// Exact PDF Standard 14 Type 1 `/BaseFont` name for this family and style.
+    pub const fn base_font(self, style: AppearanceFontStyle) -> &'static str {
+        match (self, style) {
+            (Self::Courier, AppearanceFontStyle::Normal) => "Courier",
+            (Self::Courier, AppearanceFontStyle::Bold) => "Courier-Bold",
+            (Self::Courier, AppearanceFontStyle::Italic) => "Courier-Oblique",
+            (Self::Courier, AppearanceFontStyle::BoldItalic) => "Courier-BoldOblique",
+            (Self::Helvetica, AppearanceFontStyle::Normal) => "Helvetica",
+            (Self::Helvetica, AppearanceFontStyle::Bold) => "Helvetica-Bold",
+            (Self::Helvetica, AppearanceFontStyle::Italic) => "Helvetica-Oblique",
+            (Self::Helvetica, AppearanceFontStyle::BoldItalic) => "Helvetica-BoldOblique",
+            (Self::Times, AppearanceFontStyle::Normal) => "Times-Roman",
+            (Self::Times, AppearanceFontStyle::Bold) => "Times-Bold",
+            (Self::Times, AppearanceFontStyle::Italic) => "Times-Italic",
+            (Self::Times, AppearanceFontStyle::BoldItalic) => "Times-BoldItalic",
+        }
+    }
+}
+
 /// Visual layout styling for a PDF signature appearance box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppearanceStyle {
@@ -94,6 +146,26 @@ pub struct AppearanceStyle {
     pub drawing_position: DrawingPosition,
     /// Draw a thin border around the signature box.
     pub border: bool,
+    /// PDF Standard 14 font family for visible signature text.
+    pub font_family: AppearanceFont,
+    /// PDF Standard 14 font style for visible signature text.
+    pub font_style: AppearanceFontStyle,
+    /// Optional maximum font size in points (`4..=72`); still clamped to fit the box.
+    pub font_size: Option<u8>,
+}
+
+/// Deferred page selection for browser PAdES `signaturePage` / `signaturePages`
+/// before the PDF's total page count is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTarget {
+    /// One explicit 1-based page number.
+    Page(u32),
+    /// Page counted from the end (`1` = last page / `-1`, `2` = second-to-last / `-2`).
+    FromEnd(u32),
+    /// Inclusive range of 1-based page numbers (`start..=end`).
+    Range(u32, u32),
+    /// Every page in the document (`signaturePages=all`).
+    All,
 }
 
 /// Optional PDF signature appearance in page user-space coordinates.
@@ -358,9 +430,10 @@ pub fn render_signature_template(
 pub struct PdfOptions {
     /// `None` creates an invisible widget on the first page.
     pub appearance: Option<Appearance>,
-    /// Target the PDF's last page (AutoFirma `signaturePage=-1`) when resolving
-    /// a visible appearance. Cleared to `false` once resolved to a concrete page.
-    pub last_page: bool,
+    /// Deferred page targets (such as AutoFirma `signaturePage=-1` or
+    /// `signaturePages=all`) resolved against the PDF's page count during review
+    /// preparation or signing. Empty once resolved to concrete placements.
+    pub deferred_pages: Vec<PageTarget>,
     /// Optional `/Reason` entry in the PDF signature dictionary.
     pub reason: Option<String>,
     /// Optional `/Location` entry in the PDF signature dictionary.
@@ -382,6 +455,8 @@ pub enum XmlMode {
 }
 
 /// Complete format choices bound to an immutable document review.
+// Held once per document; keeping PdfOptions unboxed avoids indirection at call sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
     /// CMS/CAdES content placement.

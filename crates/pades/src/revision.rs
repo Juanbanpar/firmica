@@ -1,7 +1,7 @@
 use crate::{
     appearance,
     byte_range::embed,
-    preflight::{dictionary_value, has_field_name, parse},
+    preflight::{dictionary_value, has_field_name, parse, resolve_placements},
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
 use firmica_signing::{SignatureAlgorithm, SigningKey};
@@ -54,14 +54,11 @@ pub fn sign(
     let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
     let mut fields = array_value(&doc, &acroform, b"Fields")?;
     let page_map = doc.get_pages();
-    let last_page = *page_map.keys().last().ok_or(PadesError::InvalidPdf)?;
-    let page_number = |page: u32| if options.last_page { last_page } else { page };
-    let primary_page = options
-        .appearance
-        .as_ref()
-        .and_then(|a| a.primary_page())
-        .map(page_number)
-        .unwrap_or(1);
+    let placements = match &options.appearance {
+        Some(appearance) => resolve_placements(&page_map, appearance, &options.deferred_pages)?,
+        None => Vec::new(),
+    };
+    let primary_page = placements.first().map_or(1, |placement| placement.page);
     let primary_page_id = *page_map.get(&primary_page).ok_or(PadesError::InvalidPdf)?;
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
     let mut register_page = |page_id: ObjectId| -> Result<(), PadesError> {
@@ -73,13 +70,11 @@ pub fn sign(
         Ok(())
     };
     register_page(primary_page_id)?;
-    if let Some(appearance) = &options.appearance {
-        for placement in &appearance.placements {
-            let page_id = *page_map
-                .get(&page_number(placement.page))
-                .ok_or(PadesError::InvalidAppearance)?;
-            register_page(page_id)?;
-        }
+    for placement in &placements {
+        let page_id = *page_map
+            .get(&placement.page)
+            .ok_or(PadesError::InvalidAppearance)?;
+        register_page(page_id)?;
     }
     let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
     let new = &mut update.new_document;
@@ -99,11 +94,7 @@ pub fn sign(
         sig_dict.set("ContactInfo", pdf_text_string(contact_info));
     }
     let sig = new.add_object(sig_dict);
-    let primary_rectangle = options
-        .appearance
-        .as_ref()
-        .and_then(|a| a.placements.first())
-        .map_or([0.0; 4], |p| p.rectangle);
+    let primary_rectangle = placements.first().map_or([0.0; 4], |p| p.rectangle);
     // Object numbers are unique across all revisions; the name avoids earlier field names.
     let field_name = format!("FirmicaSignature{}", sig.0);
     if has_field_name(update.get_prev_documents(), &field_name)? {
@@ -114,14 +105,14 @@ pub fn sign(
         .appearance
         .as_ref()
         .filter(|a| !a.text.trim().is_empty())
-        .map(|_| appearance::add_font(new));
+        .map(|a| appearance::add_font(new, a.style.font_family, a.style.font_style));
     let mut widget = dictionary! {
         "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig", "F" => 132,
         "T" => Object::string_literal(field_name), "V" => sig, "P" => primary_page_id,
         "Rect" => primary_rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
     };
     if let Some(appearance) = &options.appearance {
-        if let Some(first) = appearance.placements.first() {
+        if let Some(first) = placements.first() {
             let stream = appearance::add(
                 new,
                 first.rectangle,
@@ -139,9 +130,9 @@ pub fn sign(
         annotations.push(widget_id.into());
     }
     if let Some(appearance) = &options.appearance {
-        for placement in appearance.placements.iter().skip(1) {
+        for placement in placements.iter().skip(1) {
             let page_id = *page_map
-                .get(&page_number(placement.page))
+                .get(&placement.page)
                 .ok_or(PadesError::InvalidAppearance)?;
             let stream = appearance::add(
                 new,

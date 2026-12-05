@@ -231,6 +231,7 @@ fn PlacementEditor(
             style: AppearanceStyle {
                 drawing_position: drawing_position(),
                 border: show_border(),
+                ..AppearanceStyle::default()
             },
         };
         let all_transforms = transforms();

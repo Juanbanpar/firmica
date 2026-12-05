@@ -1,6 +1,7 @@
-use crate::{PadesError, PdfOptions, MAX_CONTENT_BYTES};
+use crate::{PadesError, PageTarget, PdfOptions, SignaturePlacement, MAX_CONTENT_BYTES};
+use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Validate the PDF and appearance without accessing a private key.
 ///
@@ -11,27 +12,97 @@ pub fn preflight(pdf: &[u8], options: &PdfOptions) -> Result<(), PadesError> {
     parse(pdf, options).map(|_| ())
 }
 
-/// Resolve `options.last_page` (AutoFirma `signaturePage=-1`) into concrete
-/// 1-based page numbers using the PDF's page count.
-pub fn resolve_last_page(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesError> {
-    if !options.last_page {
+/// Resolve `options.deferred_pages` (AutoFirma `signaturePage=-1` / `signaturePages`)
+/// into concrete 1-based page placements using the PDF's page count.
+pub fn resolve_pages(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesError> {
+    if options.deferred_pages.is_empty() {
         return Ok(());
     }
     let doc = parse(pdf, options)?;
-    let last_page = *doc
-        .get_pages()
-        .keys()
-        .last()
-        .ok_or(PadesError::InvalidPdf)?;
+    let pages = doc.get_pages();
     let appearance = options
         .appearance
         .as_mut()
         .ok_or(PadesError::InvalidAppearance)?;
-    for placement in &mut appearance.placements {
-        placement.page = last_page;
-    }
-    options.last_page = false;
+    appearance.placements = resolve_placements(&pages, appearance, &options.deferred_pages)?;
+    options.deferred_pages.clear();
     Ok(())
+}
+
+pub(super) fn resolve_placements(
+    pages: &BTreeMap<u32, ObjectId>,
+    appearance: &crate::Appearance,
+    deferred: &[PageTarget],
+) -> Result<Vec<SignaturePlacement>, PadesError> {
+    if deferred.is_empty() {
+        return Ok(appearance.placements.clone());
+    }
+    let [template] = appearance.placements.as_slice() else {
+        return Err(PadesError::InvalidAppearance);
+    };
+    let page_numbers: Vec<u32> = pages.keys().copied().collect();
+    if page_numbers.is_empty() {
+        return Err(PadesError::InvalidPdf);
+    }
+    let count = page_numbers.len();
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    let mut push_page = |page: u32| -> Result<(), PadesError> {
+        if !pages.contains_key(&page) {
+            return Err(PadesError::InvalidAppearance);
+        }
+        if seen.insert(page) {
+            if resolved.len() >= MAX_APPEARANCE_PLACEMENTS {
+                return Err(PadesError::InvalidAppearance);
+            }
+            resolved.push(SignaturePlacement {
+                page,
+                rectangle: template.rectangle,
+            });
+        }
+        Ok(())
+    };
+    for &target in deferred {
+        match target {
+            PageTarget::Page(page) => push_page(page)?,
+            PageTarget::FromEnd(offset) => {
+                if offset == 0 {
+                    return Err(PadesError::InvalidAppearance);
+                }
+                let index = count
+                    .checked_sub(offset as usize)
+                    .ok_or(PadesError::InvalidAppearance)?;
+                push_page(page_numbers[index])?;
+            }
+            PageTarget::Range(start, end) => {
+                if start == 0 || start > end {
+                    return Err(PadesError::InvalidAppearance);
+                }
+                let total = usize::try_from(end - start)
+                    .ok()
+                    .and_then(|diff| diff.checked_add(1))
+                    .ok_or(PadesError::InvalidAppearance)?;
+                if total > MAX_APPEARANCE_PLACEMENTS {
+                    return Err(PadesError::InvalidAppearance);
+                }
+                for page in start..=end {
+                    push_page(page)?;
+                }
+            }
+            PageTarget::All => {
+                if count > MAX_APPEARANCE_PLACEMENTS {
+                    return Err(PadesError::InvalidAppearance);
+                }
+                for &page in &page_numbers {
+                    push_page(page)?;
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err(PadesError::InvalidAppearance);
+    }
+    Ok(resolved)
 }
 
 pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
@@ -81,23 +152,18 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
             return Err(PadesError::InvalidAppearance);
         }
     }
-    if options.last_page && options.appearance.is_none() {
+    if !options.deferred_pages.is_empty() && options.appearance.is_none() {
         return Err(PadesError::InvalidAppearance);
     }
-    let last_page = *pages.keys().last().ok_or(PadesError::InvalidPdf)?;
     if let Some(appearance) = &options.appearance {
         if !crate::appearance::valid(appearance) {
             return Err(PadesError::InvalidAppearance);
         }
+        let placements = resolve_placements(&pages, appearance, &options.deferred_pages)?;
         let mut media_boxes = BTreeMap::new();
-        for placement in &appearance.placements {
-            let target_page = if options.last_page {
-                last_page
-            } else {
-                placement.page
-            };
+        for placement in &placements {
             let page = *pages
-                .get(&target_page)
+                .get(&placement.page)
                 .ok_or(PadesError::InvalidAppearance)?;
             let [x0, y0, x1, y1] = placement.rectangle;
             if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())

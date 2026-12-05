@@ -320,6 +320,7 @@ mod tests {
         let style = AppearanceStyle {
             drawing_position: DrawingPosition::BesideText,
             border: true,
+            ..AppearanceStyle::default()
         };
         let template = Some(SignatureTemplate {
             body: "Firmado por $$SUBJECTCN$$".into(),

@@ -1,7 +1,9 @@
 use super::{decode, RequestError};
 use firmica_signing::format::{
-    is_valid_pdf_metadata, supports_appearance_text, Appearance, AppearanceStyle, ContentMode,
-    Format, PdfOptions, SignaturePlacement, SignatureTemplate, XmlMode,
+    is_valid_pdf_metadata, supports_appearance_text, Appearance, AppearanceFont,
+    AppearanceFontStyle, AppearanceStyle, ContentMode, Format, PageTarget, PdfOptions,
+    SignaturePlacement, SignatureTemplate, XmlMode, MAX_APPEARANCE_FONT_SIZE,
+    MAX_APPEARANCE_PLACEMENTS, MIN_APPEARANCE_FONT_SIZE,
 };
 use std::collections::BTreeMap;
 
@@ -185,15 +187,16 @@ pub(super) fn decode_format(
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;
-            let (appearance, last_page) = if let Some(raw_page) = properties.remove("signaturePage")
-            {
-                let parsed_page = raw_page.parse::<i64>().map_err(|_| RequestError::Invalid)?;
-                let (page, last_page) = if parsed_page == -1 {
-                    (1, true)
-                } else if parsed_page >= 1 && parsed_page <= i64::from(u32::MAX) {
-                    (parsed_page as u32, false)
+            let raw_page = properties.remove("signaturePage");
+            let raw_pages = properties.remove("signaturePages");
+            if raw_page.is_some() && raw_pages.is_some() {
+                return Err(RequestError::Invalid);
+            }
+            let (appearance, deferred_pages) = if raw_page.is_some() || raw_pages.is_some() {
+                let (page, deferred_pages) = if let Some(raw) = raw_page {
+                    parse_signature_page(&raw)?
                 } else {
-                    return Err(RequestError::Unsupported);
+                    (1, parse_signature_pages(raw_pages.as_deref().unwrap())?)
                 };
                 let mut rectangle = [0.; 4];
                 for (coordinate, name) in rectangle.iter_mut().zip([
@@ -211,6 +214,24 @@ pub(super) fn decode_format(
                         return Err(RequestError::Invalid);
                     }
                 }
+                let font_family = match properties.remove("layer2FontFamily") {
+                    Some(raw) => parse_font_family(&raw)?,
+                    None => AppearanceFont::default(),
+                };
+                let font_style = match properties.remove("layer2FontStyle") {
+                    Some(raw) => parse_font_style(&raw)?,
+                    None => AppearanceFontStyle::default(),
+                };
+                let font_size = match properties.remove("layer2FontSize") {
+                    Some(raw) => Some(parse_font_size(&raw)?),
+                    None => None,
+                };
+                let style = AppearanceStyle {
+                    font_family,
+                    font_style,
+                    font_size,
+                    ..AppearanceStyle::default()
+                };
                 let raw_text = properties
                     .remove("layer2Text")
                     .ok_or(RequestError::Unsupported)?;
@@ -231,18 +252,24 @@ pub(super) fn decode_format(
                             spanish: true,
                         }),
                         drawing: Vec::new(),
-                        style: AppearanceStyle::default(),
+                        style,
                     }
                 } else {
-                    Appearance::single(page, rectangle, text)
+                    Appearance {
+                        placements: vec![SignaturePlacement { page, rectangle }],
+                        text,
+                        template: None,
+                        drawing: Vec::new(),
+                        style,
+                    }
                 };
-                (Some(appearance), last_page)
+                (Some(appearance), deferred_pages)
             } else {
-                (None, false)
+                (None, Vec::new())
             };
             Format::Pades(PdfOptions {
                 appearance,
-                last_page,
+                deferred_pages,
                 reason,
                 location,
                 contact_info,
@@ -279,4 +306,107 @@ pub(super) fn decode_format(
         return Err(RequestError::Unsupported);
     }
     Ok(format)
+}
+
+fn parse_signature_page(raw: &str) -> Result<(u32, Vec<PageTarget>), RequestError> {
+    let parsed = raw
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| RequestError::Invalid)?;
+    if parsed == -1 || parsed == -666 {
+        Ok((1, vec![PageTarget::FromEnd(1)]))
+    } else if parsed >= 1 && parsed <= i64::from(u32::MAX) {
+        Ok((parsed as u32, Vec::new()))
+    } else {
+        Err(RequestError::Unsupported)
+    }
+}
+
+fn parse_signature_pages(raw: &str) -> Result<Vec<PageTarget>, RequestError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RequestError::Invalid);
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(vec![PageTarget::All]);
+    }
+    if trimmed.eq_ignore_ascii_case("append") {
+        return Err(RequestError::Unsupported);
+    }
+    let mut targets = Vec::new();
+    for token in trimmed.split(',') {
+        let token = token.trim();
+        if token.is_empty() || targets.len() >= 64 {
+            return Err(RequestError::Invalid);
+        }
+        if token.starts_with('-') {
+            let offset = token.parse::<i64>().map_err(|_| RequestError::Invalid)?;
+            if offset == -666 {
+                targets.push(PageTarget::FromEnd(1));
+            } else if offset <= -1 && offset >= -i64::from(u32::MAX) {
+                targets.push(PageTarget::FromEnd((-offset) as u32));
+            } else {
+                return Err(RequestError::Unsupported);
+            }
+        } else if let Some((left, right)) = token.split_once('-') {
+            let start = left
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| RequestError::Invalid)?;
+            let end = right
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| RequestError::Invalid)?;
+            if start == 0 || start > end {
+                return Err(RequestError::Invalid);
+            }
+            if end - start >= MAX_APPEARANCE_PLACEMENTS as u32 {
+                return Err(RequestError::Unsupported);
+            }
+            targets.push(PageTarget::Range(start, end));
+        } else {
+            let page = token.parse::<u32>().map_err(|_| RequestError::Invalid)?;
+            if page == 0 {
+                return Err(RequestError::Unsupported);
+            }
+            targets.push(PageTarget::Page(page));
+        }
+    }
+    if targets.is_empty() {
+        return Err(RequestError::Invalid);
+    }
+    Ok(targets)
+}
+
+fn parse_font_family(raw: &str) -> Result<AppearanceFont, RequestError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "courier" => Ok(AppearanceFont::Courier),
+        "1" | "helvetica" => Ok(AppearanceFont::Helvetica),
+        "2" | "times" | "times-roman" => Ok(AppearanceFont::Times),
+        _ => Err(RequestError::Unsupported),
+    }
+}
+
+fn parse_font_style(raw: &str) -> Result<AppearanceFontStyle, RequestError> {
+    match raw.trim() {
+        "0" => Ok(AppearanceFontStyle::Normal),
+        "1" => Ok(AppearanceFontStyle::Bold),
+        "2" => Ok(AppearanceFontStyle::Italic),
+        "3" => Ok(AppearanceFontStyle::BoldItalic),
+        _ => Err(RequestError::Unsupported),
+    }
+}
+
+fn parse_font_size(raw: &str) -> Result<u8, RequestError> {
+    let parsed = raw
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| RequestError::Invalid)?;
+    if parsed >= i64::from(MIN_APPEARANCE_FONT_SIZE)
+        && parsed <= i64::from(MAX_APPEARANCE_FONT_SIZE)
+    {
+        Ok(parsed as u8)
+    } else {
+        Err(RequestError::Unsupported)
+    }
 }

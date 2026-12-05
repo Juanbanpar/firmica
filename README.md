@@ -95,7 +95,7 @@ firmica tls origins remove https://example.org
 | Request format | Supported browser properties |
 | --- | --- |
 | `CAdES` | `mode=explicit` (detached, default) or `mode=implicit` (attached) |
-| `PAdES` | Invisible by default. Optional `/Reason` (`signatureReason`), `/Location` (`signatureProductionCity`), and `/ContactInfo` (`contactInfo`). Visible marks accept `signaturePage` (1-based or `-1` for last page), all four `signaturePositionOnPage*` coordinates within page bounds, and `layer2Text` (multiline Western European / Spanish text and `$$...$$` templates). |
+| `PAdES` | Invisible by default. Optional `/Reason` (`signatureReason`), `/Location` (`signatureProductionCity`), and `/ContactInfo` (`contactInfo`). Visible marks accept `signaturePage` (1-based, `-1`, or `-666` for last page) or `signaturePages` (`all`, comma-separated pages/ranges/negative offsets), all four `signaturePositionOnPage*` coordinates within page bounds, optional `layer2FontFamily` (`0`/`1`/`2`), `layer2FontStyle` (`0`–`3`), `layer2FontSize` (`4`–`72`), and `layer2Text` (multiline Western European / Spanish text and `$$...$$` templates). |
 | `XAdES` | `XAdES Enveloped`, `XAdES Enveloping` (default), or `XAdES Detached`; optional `mode=implicit`. |
 
 Bare `afirma://sign` desktop invocations without a live browser reply support review and cancellation only. Mobile browser signing uses AutoScript 1.10.1 HTTPS servlets with explicit endpoint authorization and AES-256-CBC (DES-only requests, remote document URLs, and sticky certificates are rejected).
