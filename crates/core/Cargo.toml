@@ -1,8 +1,12 @@
 [package]
 name = "firmica-core"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Invocation review, signing consent binding, and offline signature verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 signing = [
@@ -18,12 +22,12 @@ signing = [
 
 [dependencies]
 firmica-protocol.workspace = true
-async-channel = "2"
+async-channel.workspace = true
 firmica-signing = { workspace = true, optional = true }
 firmica-cades = { workspace = true, optional = true }
 firmica-pades = { workspace = true, optional = true }
 firmica-xades = { workspace = true, optional = true }
 firmica-validation = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-der = { version = "0.7", features = ["std"], optional = true }
+der = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

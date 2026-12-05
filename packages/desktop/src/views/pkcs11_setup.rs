@@ -101,9 +101,7 @@ pub fn Pkcs11Setup() -> Element {
                     onclick: move |_| {
                         busy.set(true);
                         spawn(async move {
-                            let dialog = rfd::AsyncFileDialog::new();
-                            #[cfg(any(windows, target_os = "macos"))]
-                            let dialog = dialog.set_parent(dioxus::desktop::window().window.as_ref());
+                            let dialog = super::signing::form::file_dialog();
                             if let Some(file) = dialog.pick_file().await {
                                 path.set(Some(file.path().to_owned()));
                                 authorized.set(false);

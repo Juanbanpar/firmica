@@ -34,7 +34,17 @@ pub enum Error {
     /// A public certificate file could not be decoded.
     #[error(transparent)]
     Certificate(#[from] CertificateError),
-    /// The isolated file-import worker failed.
+    /// The isolated key worker failed.
     #[error(transparent)]
-    Worker(#[from] WorkerError),
+    Worker(WorkerError),
+}
+
+impl From<WorkerError> for Error {
+    fn from(error: WorkerError) -> Self {
+        match error {
+            WorkerError::Cancelled => Self::Cancelled,
+            WorkerError::CleanupFailed => Self::Cleanup,
+            other => Self::Worker(other),
+        }
+    }
 }

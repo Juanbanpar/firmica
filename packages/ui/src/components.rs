@@ -1,4 +1,4 @@
-//! Adapted from Dioxus Components (v0.7, https://dioxuslabs.com/components/).
+//! Adapted from Dioxus Components (v0.7, <https://dioxuslabs.com/components/>).
 //! The bundled stylesheet carries the upstream MIT notice.
 
 use crate::{AppIcon, Icon};
@@ -155,7 +155,7 @@ pub fn CheckField(
     }
 }
 
-/// Accessible toggle switch adapted from Dioxus Components Switch.
+/// Accessible toggle switch.
 #[component]
 pub fn Switch(
     id: Option<String>,
@@ -203,7 +203,7 @@ pub fn Switch(
     }
 }
 
-/// Status or category pill adapted from Dioxus Components Badge.
+/// Visual variant for a [`Badge`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum BadgeVariant {
     #[default]
@@ -269,13 +269,12 @@ impl AlertVariant {
     }
 }
 
-/// Concise status, warning or error callout with semantic ARIA role.
+/// Status, warning or error callout with semantic ARIA role.
 #[component]
 pub fn Alert(
     id: Option<String>,
     #[props(default)] variant: AlertVariant,
     #[props(default)] class: String,
-    title: Option<String>,
     children: Element,
 ) -> Element {
     let role = match variant {
@@ -291,30 +290,16 @@ pub fn Alert(
             "data-style": variant.style(),
             AppIcon { icon: variant.icon() }
             div { class: "dx-alert-body",
-                if let Some(title) = title {
-                    p { class: "dx-alert-title", "{title}" }
-                }
                 div { class: "dx-alert-content", {children} }
             }
         }
     }
 }
 
-/// Visual horizontal divider adapted from Dioxus Components Separator.
+/// Expandable disclosure section.
 #[component]
-pub fn Separator(#[props(default)] class: String) -> Element {
-    rsx! { hr { class: "dx-separator {class}", "data-slot": "separator" } }
-}
-
-/// Expandable disclosure section adapted from Dioxus Components Collapsible.
-#[component]
-pub fn Collapsible(
-    title: String,
-    #[props(default)] default_open: bool,
-    #[props(default)] class: String,
-    children: Element,
-) -> Element {
-    let mut open = use_signal(|| default_open);
+pub fn Collapsible(title: String, #[props(default)] class: String, children: Element) -> Element {
+    let mut open = use_signal(|| false);
     let state = if open() { "open" } else { "closed" };
     rsx! {
         div { class: "dx-collapsible {class}", "data-slot": "collapsible", "data-state": state,
@@ -339,28 +324,13 @@ pub fn Collapsible(
 #[derive(Clone, Copy)]
 struct TabsState {
     active: Signal<String>,
-    on_change: Option<EventHandler<String>>,
 }
 
-/// Tabbed section container adapted from Dioxus Components Tabs.
+/// Tabbed section container.
 #[component]
-pub fn Tabs(
-    default_value: String,
-    value: Option<String>,
-    on_value_change: Option<EventHandler<String>>,
-    #[props(default)] class: String,
-    children: Element,
-) -> Element {
-    let mut active = use_signal(|| value.clone().unwrap_or(default_value));
-    if let Some(controlled) = value {
-        if *active.peek() != controlled {
-            active.set(controlled);
-        }
-    }
-    use_context_provider(|| TabsState {
-        active,
-        on_change: on_value_change,
-    });
+pub fn Tabs(default_value: String, #[props(default)] class: String, children: Element) -> Element {
+    let active = use_signal(|| default_value);
+    use_context_provider(|| TabsState { active });
     rsx! {
         div { class: "dx-tabs {class}", "data-slot": "tabs", {children} }
     }
@@ -376,12 +346,7 @@ pub fn TabList(#[props(default)] class: String, children: Element) -> Element {
 
 /// Selectable trigger inside [`TabList`].
 #[component]
-pub fn TabTrigger(
-    value: String,
-    #[props(default)] disabled: bool,
-    #[props(default)] class: String,
-    children: Element,
-) -> Element {
+pub fn TabTrigger(value: String, #[props(default)] class: String, children: Element) -> Element {
     let mut state = use_context::<TabsState>();
     let selected = state.active.read().as_str() == value.as_str();
     let target = value.clone();
@@ -393,15 +358,7 @@ pub fn TabTrigger(
             "data-slot": "tabs-trigger",
             "data-state": if selected { "active" } else { "inactive" },
             "aria-selected": if selected { "true" } else { "false" },
-            disabled,
-            onclick: move |_| {
-                if !disabled {
-                    state.active.set(target.clone());
-                    if let Some(handler) = state.on_change {
-                        handler.call(target.clone());
-                    }
-                }
-            },
+            onclick: move |_| state.active.set(target.clone()),
             {children}
         }
     }

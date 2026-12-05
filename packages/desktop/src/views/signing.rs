@@ -41,21 +41,19 @@ use ui::{
 #[derive(Clone, Copy)]
 pub(crate) struct SigningDrafts {
     documents: Signal<Vec<QueuedDocument>>,
-    java: Signal<Vec<QueuedDocument>>,
-    pkcs8: Signal<Vec<QueuedDocument>>,
+    reading: Signal<bool>,
 }
 
 impl SigningDrafts {
     pub(crate) fn new() -> Self {
         Self {
             documents: Signal::new(Vec::new()),
-            java: Signal::new(Vec::new()),
-            pkcs8: Signal::new(Vec::new()),
+            reading: Signal::new(false),
         }
     }
 
-    pub(super) fn has_documents(self) -> bool {
-        !self.documents.peek().is_empty()
+    pub(super) fn is_active(self) -> bool {
+        !self.documents.peek().is_empty() || *self.reading.peek()
     }
 }
 
@@ -63,20 +61,13 @@ impl SigningDrafts {
 pub fn LocalSigning(
     browser: Option<Signal<Option<BrowserOperation>>>,
     completion: Option<Signal<Option<BrowserCompletion>>>,
-    local_active: Option<Signal<bool>>,
-    #[props(default)] java_file: bool,
-    #[props(default)] pkcs8_file: bool,
 ) -> Element {
     let browser_documents = use_signal(Vec::<QueuedDocument>::new);
-    let drafts = use_context::<SigningDrafts>();
+    let mut drafts = use_context::<SigningDrafts>();
     // Keep document snapshots and format choices in memory across routes.
     // Credentials, provider sessions and approvals belong to this mount.
     let mut documents = if browser.is_some() {
         browser_documents
-    } else if java_file {
-        drafts.java
-    } else if pkcs8_file {
-        drafts.pkcs8
     } else {
         drafts.documents
     };
@@ -92,11 +83,7 @@ pub fn LocalSigning(
     });
     let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
-    let initial_source = if pkcs8_file {
-        CertificateSource::Pkcs8
-    } else if java_file {
-        CertificateSource::Java
-    } else if browser.is_none() {
+    let initial_source = if browser.is_none() {
         CertificateSource::Native(NativeSource::ALL[0])
     } else {
         CertificateSource::Pkcs12
@@ -365,14 +352,6 @@ pub fn LocalSigning(
         }
     });
 
-    use_effect(move || {
-        if matches!(&*status.read(), Status::Saved(_)) {
-            if let Some(mut active) = local_active {
-                active.set(false);
-            }
-        }
-    });
-
     let reset_documents = move |_| {
         documents.write().clear();
         active_doc_index.set(0);
@@ -382,9 +361,6 @@ pub fn LocalSigning(
         *password_generation.write() += 1;
         status.set(Status::Idle);
         step.set(SigningStep::Document);
-        if let Some(mut active) = local_active {
-            active.set(false);
-        }
     };
 
     let remove_document = EventHandler::new(move |index: usize| {
@@ -400,9 +376,6 @@ pub fn LocalSigning(
         if len == 0 {
             active_doc_index.set(0);
             step.set(SigningStep::Document);
-            if let Some(mut active) = local_active {
-                active.set(false);
-            }
         } else if active_doc_index() >= len {
             active_doc_index.set(len - 1);
         }
@@ -433,9 +406,7 @@ pub fn LocalSigning(
             .iter()
             .map(|item| item.document.bytes().len())
             .sum();
-        if let Some(mut active) = local_active {
-            active.set(true);
-        }
+        drafts.reading.set(true);
         busy.set(true);
         status.set(Status::ReadingDocument);
         spawn(async move {
@@ -491,11 +462,7 @@ pub fn LocalSigning(
                     ));
                 }
             }
-            if documents.peek().is_empty() {
-                if let Some(mut active) = local_active {
-                    active.set(false);
-                }
-            }
+            drafts.reading.set(false);
             match first_error {
                 Some(error) => status.set(Status::Failed(error)),
                 None => status.set(Status::Idle),
@@ -505,7 +472,14 @@ pub fn LocalSigning(
     });
 
     #[cfg(target_os = "linux")]
-    crate::linux_drop::use_file_drop("sign-drop-zone", add_documents);
+    crate::linux_drop::use_file_drop(
+        "sign-drop-zone",
+        EventHandler::new(move |paths| {
+            if !external {
+                add_documents.call(paths);
+            }
+        }),
+    );
 
     let on_cancel_review = move |_| {
         let needs_reload =

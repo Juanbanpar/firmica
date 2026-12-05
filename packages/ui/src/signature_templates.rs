@@ -1,8 +1,8 @@
 //! Saved visible-signature text templates and editor, inspired by AutoFirma's `layer2Text`.
 
 use crate::{
-    tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize,
-    ButtonVariant, Card, Icon, Input,
+    storage, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button,
+    ButtonSize, ButtonVariant, Card, Icon, Input,
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
@@ -16,12 +16,11 @@ const MAX_TEMPLATES: usize = 20;
 const MAX_NAME_LEN: usize = 60;
 const MAX_BODY_LEN: usize = 1024;
 
-/// A user-saved visible signature text template stored locally in WebView storage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedTemplate {
-    pub id: String,
-    pub name: String,
-    pub body: String,
+struct SavedTemplate {
+    id: String,
+    name: String,
+    body: String,
 }
 
 impl SavedTemplate {
@@ -35,8 +34,7 @@ impl SavedTemplate {
     }
 }
 
-/// Built-in templates offered alongside user-saved templates.
-pub fn builtin_templates(es: bool) -> [(&'static str, &'static str); 3] {
+fn builtin_templates(es: bool) -> [(&'static str, &'static str); 3] {
     if es {
         [
             ("Estándar", SignatureTemplate::default_body(true)),
@@ -78,18 +76,8 @@ fn placeholders(es: bool) -> [(&'static str, &'static str); 7] {
 }
 
 async fn load_templates() -> Vec<SavedTemplate> {
-    #[derive(Deserialize)]
-    struct Stored {
-        items: Option<Vec<SavedTemplate>>,
-    }
-    let mut eval = document::eval(&format!(
-        "try {{ dioxus.send({{ items: JSON.parse(localStorage.getItem('{STORAGE_KEY}') || '[]') }}); }} catch {{ dioxus.send({{ items: [] }}); }} await dioxus.recv();"
-    ));
-    let stored = eval.recv::<Stored>().await;
-    let _ = eval.send(true);
-    stored
-        .ok()
-        .and_then(|s| s.items)
+    storage::get_json::<Vec<SavedTemplate>>(STORAGE_KEY)
+        .await
         .unwrap_or_default()
         .into_iter()
         .filter(SavedTemplate::valid)
@@ -98,32 +86,11 @@ async fn load_templates() -> Vec<SavedTemplate> {
 }
 
 async fn load_default_id() -> Option<String> {
-    document::eval(&format!(
-        "try {{ return localStorage.getItem('{DEFAULT_STORAGE_KEY}'); }} catch {{ return null; }}"
-    ))
-    .join::<Option<String>>()
-    .await
-    .ok()
-    .flatten()
-    .filter(|id| !id.is_empty())
+    storage::get_string(DEFAULT_STORAGE_KEY).await
 }
 
 async fn save_default_id(id: Option<&str>) -> bool {
-    let eval = match id {
-        Some(value) => {
-            let e = document::eval(&format!(
-                "try {{ localStorage.setItem('{DEFAULT_STORAGE_KEY}', await dioxus.recv()); return true; }} catch {{ return false; }}"
-            ));
-            if e.send(value).is_err() {
-                return false;
-            }
-            e
-        }
-        None => document::eval(&format!(
-            "try {{ localStorage.removeItem('{DEFAULT_STORAGE_KEY}'); return true; }} catch {{ return false; }}"
-        )),
-    };
-    eval.join::<bool>().await.unwrap_or(false)
+    storage::set_or_remove_string(DEFAULT_STORAGE_KEY, id).await
 }
 
 /// Load the body of the user's default saved signature template, when one is configured.
@@ -137,10 +104,22 @@ pub(crate) async fn load_default_template() -> Option<String> {
 }
 
 async fn save_templates(items: &[SavedTemplate]) -> bool {
-    let eval = document::eval(&format!(
-        "try {{ localStorage.setItem('{STORAGE_KEY}', JSON.stringify(await dioxus.recv())); return true; }} catch {{ return false; }}"
-    ));
-    eval.send(items).is_ok() && eval.join::<bool>().await.unwrap_or(false)
+    storage::set_json(STORAGE_KEY, items).await
+}
+
+fn upsert_template(items: &mut Vec<SavedTemplate>, name: String, body: String) {
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|item| item.name.eq_ignore_ascii_case(&name))
+    {
+        existing.body = body;
+    } else {
+        items.push(SavedTemplate {
+            id: storage::timestamp_id("tpl"),
+            name,
+            body,
+        });
+    }
 }
 
 fn preview_date() -> TemplateDate {
@@ -375,14 +354,10 @@ pub(crate) fn TemplateEditor(
                         let text = body();
                         async move {
                             let mut next = saved();
-                            if let Some(existing) = next.iter_mut().find(|item| item.name.eq_ignore_ascii_case(&name)) {
-                                existing.body = text;
-                            } else if next.len() < MAX_TEMPLATES {
-                                let id = format!("tpl-{}", std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0));
-                                next.push(SavedTemplate { id, name, body: text });
+                            if next.len() < MAX_TEMPLATES
+                                || next.iter().any(|item| item.name.eq_ignore_ascii_case(&name))
+                            {
+                                upsert_template(&mut next, name, text);
                             }
                             if save_templates(&next).await {
                                 saved.set(next);
@@ -495,11 +470,7 @@ pub fn SavedTemplatesSettings() -> Element {
                                 let text = body();
                                 async move {
                                     let mut next = items();
-                                    let id = format!("tpl-{}", std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis())
-                                        .unwrap_or(0));
-                                    next.push(SavedTemplate { id, name: label, body: text });
+                                    upsert_template(&mut next, label, text);
                                     if save_templates(&next).await {
                                         items.set(next);
                                         name.set(String::new());

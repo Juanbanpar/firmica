@@ -185,6 +185,7 @@ pub fn render_signature_template(
     let cert_serial = bounded(fields.cert_serial.as_deref(), "");
 
     let format_date = |pattern: &str| -> String {
+        use std::fmt::Write;
         let Some(date) = date else {
             return String::new();
         };
@@ -194,22 +195,22 @@ pub fn render_signature_template(
         while i < bytes.len() {
             let rest = &pattern[i..];
             if rest.starts_with("yyyy") {
-                result.push_str(&format!("{:04}", date.year));
+                let _ = write!(result, "{:04}", date.year);
                 i += 4;
             } else if rest.starts_with("MM") {
-                result.push_str(&format!("{:02}", date.month));
+                let _ = write!(result, "{:02}", date.month);
                 i += 2;
             } else if rest.starts_with("dd") {
-                result.push_str(&format!("{:02}", date.day));
+                let _ = write!(result, "{:02}", date.day);
                 i += 2;
             } else if rest.starts_with("HH") {
-                result.push_str(&format!("{:02}", date.hour));
+                let _ = write!(result, "{:02}", date.hour);
                 i += 2;
             } else if rest.starts_with("mm") {
-                result.push_str(&format!("{:02}", date.minute));
+                let _ = write!(result, "{:02}", date.minute);
                 i += 2;
             } else if rest.starts_with("ss") {
-                result.push_str(&format!("{:02}", date.second));
+                let _ = write!(result, "{:02}", date.second);
                 i += 2;
             } else {
                 let ch = rest.chars().next().unwrap();
@@ -225,7 +226,9 @@ pub fn render_signature_template(
     } else {
         format_date("yyyy-MM-dd")
     };
-    let default_datetime = if template.spanish {
+    let default_datetime = if date.is_none() {
+        String::new()
+    } else if template.spanish {
         format!("{} UTC", format_date("dd/MM/yyyy HH:mm"))
     } else {
         format!("{} UTC", format_date("yyyy-MM-dd HH:mm"))
@@ -307,7 +310,7 @@ pub enum XmlMode {
 pub enum Format {
     /// CMS/CAdES content placement.
     Cades(ContentMode),
-    /// Incremental PDF signature and optional visible widget.
+    /// Incremental PDF signature with optional visible placements.
     Pades(PdfOptions),
     /// XML signature with fixed local references and transforms.
     Xades(XmlMode),
@@ -320,7 +323,7 @@ impl From<ContentMode> for Format {
 }
 
 impl Format {
-    /// User-visible format and content placement, without a trust/profile claim.
+    /// Display label for the format and content placement.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Cades(ContentMode::Attached) => "CAdES (attached)",
@@ -382,7 +385,7 @@ mod tests {
     #[test]
     fn preserves_unknown_tokens_and_deduplicates_page_numbers() {
         let template = SignatureTemplate {
-            body: "Signed by $$SUBJECTCN$$\n$$UNKNOWN$$".into(),
+            body: "Signed by $$SUBJECTCN$$\n$$SIGNDATETIME$$\n$$UNKNOWN$$".into(),
             spanish: false,
         };
         assert_eq!(

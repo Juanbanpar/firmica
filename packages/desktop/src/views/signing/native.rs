@@ -155,15 +155,6 @@ impl Picker {
             self.selected = Some(index);
         }
     }
-
-    #[cfg(test)]
-    fn select(&mut self, value: &str) {
-        self.selected = value
-            .split_once(':')
-            .filter(|(generation, _)| generation.parse::<u64>() == Ok(self.generation))
-            .and_then(|(_, index)| index.parse::<usize>().ok())
-            .filter(|&index| self.entries.get(index).is_some());
-    }
 }
 
 pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str {
@@ -531,12 +522,7 @@ pub(super) fn load(
         state.loaded = true;
         let mut outcome = None;
         match entries {
-            Err(
-                error @ Error::Provider(
-                    ProviderError::Cleanup
-                    | ProviderError::Worker(firmica_providers::WorkerError::CleanupFailed),
-                ),
-            ) => {
+            Err(error @ Error::Provider(ProviderError::Cleanup)) => {
                 status.set(Status::Failed(error));
                 outcome = Some(ReviewOutcome::Failed);
             }
@@ -665,13 +651,13 @@ mod tests {
             ),
             ..Default::default()
         };
-        picker.select("1:0");
+        picker.select_index(1, 0);
         assert!(picker.selected().is_none());
-        picker.select("2:1");
+        picker.select_index(2, 1);
         assert_eq!(picker.selected, Some(1));
         assert!(picker.selected().is_none());
         assert!(!picker.has_selection());
-        picker.select("2:0");
+        picker.select_index(2, 0);
         let (store, selected) = picker.selected().unwrap();
         assert_eq!(store, NativeSource::ALL[0]);
         assert_eq!(selected.reference().key(), &[1]);
@@ -690,11 +676,11 @@ mod tests {
             ),
             ..Default::default()
         };
-        picker.select("0:0");
+        picker.select_index(0, 0);
         assert!(picker.selected().is_none());
-        picker.select("0:1");
+        picker.select_index(0, 1);
         assert_eq!(picker.selected().unwrap().1.reference().key(), &[2]);
-        picker.select("0:2");
+        picker.select_index(0, 2);
         assert!(picker.selected().is_none());
     }
 
@@ -724,7 +710,7 @@ mod tests {
             entries: entries(candidates, &HashMap::new(), time),
             ..Default::default()
         };
-        picker.select("0:1");
+        picker.select_index(0, 1);
         assert!(picker.has_selection());
         assert_eq!(picker.algorithm(), None);
         let (_, selected) = picker.selected().unwrap();

@@ -1,37 +1,12 @@
 //! Collapsible Sidebar layout adapted from Dioxus Components (v0.7).
 
-use crate::{tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
+use crate::{storage, tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
 use dioxus::prelude::*;
 
 const SIDEBAR_STORAGE_KEY: &str = "org.firmica.sidebar-open";
 
 fn persist_sidebar(open: bool) {
-    let value = if open { "1" } else { "0" };
-    let _ = document::eval(&format!(
-        "try {{ localStorage.setItem('{SIDEBAR_STORAGE_KEY}', '{value}'); }} catch {{}}"
-    ));
-}
-
-/// How the desktop sidebar collapses when toggled.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum SidebarCollapsible {
-    /// Shrinks to an icon-only rail on wide viewports.
-    #[default]
-    Icon,
-    /// Hides completely off-canvas when collapsed.
-    Offcanvas,
-    /// Always expanded on wide viewports.
-    None,
-}
-
-impl SidebarCollapsible {
-    fn attr(self) -> &'static str {
-        match self {
-            Self::Icon => "icon",
-            Self::Offcanvas => "offcanvas",
-            Self::None => "none",
-        }
-    }
+    storage::set_string_fire_and_forget(SIDEBAR_STORAGE_KEY, if open { "1" } else { "0" });
 }
 
 /// Reactive state shared across the [`SidebarProvider`] subtree.
@@ -42,12 +17,7 @@ pub struct SidebarContext {
 }
 
 impl SidebarContext {
-    /// Whether the desktop sidebar is currently expanded.
-    pub fn is_open(self) -> bool {
-        (self.open)()
-    }
-
-    /// Toggle desktop expansion or narrow-viewport drawer visibility.
+    /// Toggle desktop sidebar expansion.
     pub fn toggle(mut self) {
         let next = !*self.open.peek();
         self.open.set(next);
@@ -59,7 +29,7 @@ impl SidebarContext {
         self.mobile_open.toggle();
     }
 
-    /// Close the narrow-viewport drawer (for example, after navigating).
+    /// Close the narrow-viewport drawer.
     pub fn close_mobile(mut self) {
         if *self.mobile_open.peek() {
             self.mobile_open.set(false);
@@ -74,22 +44,13 @@ pub fn use_sidebar() -> SidebarContext {
 
 /// Root provider managing sidebar expansion, mobile drawer state and Ctrl/Cmd+B shortcut.
 #[component]
-pub fn SidebarProvider(
-    #[props(default = true)] default_open: bool,
-    #[props(default)] class: String,
-    children: Element,
-) -> Element {
-    let mut open = use_signal(|| default_open);
+pub fn SidebarProvider(#[props(default)] class: String, children: Element) -> Element {
+    let mut open = use_signal(|| true);
     let mut mobile_open = use_signal(|| false);
     let ctx = SidebarContext { open, mobile_open };
     use_context_provider(|| ctx);
     use_future(move || async move {
-        let stored = document::eval(&format!(
-            "try {{ return localStorage.getItem('{SIDEBAR_STORAGE_KEY}'); }} catch {{ return null; }}"
-        ))
-        .join::<Option<String>>()
-        .await;
-        if let Ok(Some(value)) = stored {
+        if let Some(value) = storage::get_string(SIDEBAR_STORAGE_KEY).await {
             match value.as_str() {
                 "0" => open.set(false),
                 "1" => open.set(true),
@@ -120,13 +81,9 @@ pub fn SidebarProvider(
     }
 }
 
-/// Vertical navigation sidebar with collapsible rail and narrow-screen slide-over drawer.
+/// Vertical navigation sidebar with collapsible icon rail and narrow-screen drawer.
 #[component]
-pub fn Sidebar(
-    #[props(default)] collapsible: SidebarCollapsible,
-    #[props(default)] class: String,
-    children: Element,
-) -> Element {
+pub fn Sidebar(#[props(default)] class: String, children: Element) -> Element {
     let ctx = use_sidebar();
     let es = use_spanish();
     let state = if (ctx.open)() {
@@ -147,7 +104,7 @@ pub fn Sidebar(
             class: "dx-sidebar {class}",
             "data-slot": "sidebar",
             "data-state": state,
-            "data-collapsible": collapsible.attr(),
+            "data-collapsible": "icon",
             "data-mobile-open": if mobile_open { "true" } else { "false" },
             aria_label: tr(es, "Navegación principal", "Main navigation"),
             {children}
@@ -230,9 +187,8 @@ pub fn SidebarMenuLabel(icon: Icon, label: String) -> Element {
     }
 }
 
-/// Button to collapse/expand the desktop sidebar or open the narrow-screen drawer.
 #[component]
-pub fn SidebarTrigger(#[props(default)] class: String) -> Element {
+fn SidebarTrigger(#[props(default)] class: String) -> Element {
     let ctx = use_sidebar();
     let es = use_spanish();
     rsx! {
@@ -264,7 +220,7 @@ pub fn SidebarInset(#[props(default)] class: String, children: Element) -> Eleme
     }
 }
 
-/// Compact top bar inside [`SidebarInset`] with the [`SidebarTrigger`] and current section name.
+/// Top bar inside [`SidebarInset`] with the sidebar toggle and current section name.
 #[component]
 pub fn SidebarTopbar(title: String, #[props(default)] class: String) -> Element {
     rsx! {

@@ -1,7 +1,7 @@
 use crate::{Operation, ParseError, ProtocolRequest, ProtocolVersion};
 use std::fmt;
 
-/// Validated channel bootstrap for the restricted protocol-4.x WSS prototype.
+/// Validated channel bootstrap for protocol 4.x local WebSocket sessions.
 /// Debug output never includes the session identifier.
 #[derive(Clone)]
 pub struct WebSocketBootstrap {

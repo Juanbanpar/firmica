@@ -1,19 +1,23 @@
 [package]
 name = "firmica-cades"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "CAdES-B-B CMS signature encoding and offline verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }
 cms = { version = "0.2.3", features = ["std"] }
-der = { version = "0.7", features = ["std", "derive"] }
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+der = { workspace = true, features = ["derive"] }
+x509-cert.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 firmica-certificates.workspace = true
 openssl.workspace = true
-tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tempfile.workspace = true
+reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }

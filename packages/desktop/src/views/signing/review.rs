@@ -6,8 +6,8 @@ use firmica_signing::{
     SignatureAlgorithm,
 };
 use ui::{
-    algorithm_name, format_bytes, hex_lower as hex, Alert, AlertVariant, AppIcon, Badge,
-    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon,
+    algorithm_name, appearance_summary, format_bytes, hex_lower as hex, Alert, AlertVariant,
+    AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon,
 };
 
 #[derive(Clone, PartialEq)]
@@ -70,35 +70,6 @@ impl Details {
     }
 }
 
-fn appearance_summary(format: &Format, spanish: bool) -> Option<String> {
-    let Format::Pades(options) = format else {
-        return None;
-    };
-    Some(if let Some(appearance) = &options.appearance {
-        let pages = appearance.page_numbers();
-        let count = appearance.placements.len();
-        if pages.len() == 1 && count == 1 {
-            format!("{} {}", tr(spanish, "Página", "Page"), pages[0])
-        } else if pages.len() == 1 {
-            format!(
-                "{} {} ({count} {})",
-                tr(spanish, "Página", "Page"),
-                pages[0],
-                tr(spanish, "marcas", "marks")
-            )
-        } else {
-            format!(
-                "{} {} ({count} {})",
-                pages.len(),
-                tr(spanish, "páginas", "pages"),
-                tr(spanish, "marcas", "marks")
-            )
-        }
-    } else {
-        tr(spanish, "Invisible", "Invisible").to_owned()
-    })
-}
-
 #[component]
 pub(super) fn Review(
     details: Details,
@@ -138,14 +109,26 @@ pub(super) fn Review(
     let active = &documents[active_index];
     let active_has_preview = active.pdf_preview.is_some();
     let mut preview_ready = use_signal(move || !active_has_preview);
-    let prev_has_preview = active_index
+    let select_doc = EventHandler::new(move |(idx, has_preview): (usize, bool)| {
+        if idx != active_index {
+            selected_index.set(idx);
+            preview_ready.set(!has_preview);
+        }
+    });
+    let prev_target = active_index
         .checked_sub(1)
-        .and_then(|idx| has_previews.get(idx).copied())
-        .unwrap_or(false);
-    let next_has_preview = has_previews
-        .get((active_index + 1).min(count.saturating_sub(1)))
-        .copied()
-        .unwrap_or(false);
+        .map(|idx| (idx, has_previews.get(idx).copied().unwrap_or(false)));
+    let next_target = (active_index + 1 < count).then(|| {
+        let idx = active_index + 1;
+        (idx, has_previews.get(idx).copied().unwrap_or(false))
+    });
+    let active_preview = match &active.format {
+        Format::Pades(options) => active
+            .pdf_preview
+            .clone()
+            .zip(options.appearance.as_ref().map(|a| a.page_numbers())),
+        _ => None,
+    };
 
     rsx! {
         Card { aria_label: tr(spanish, "Revisión de firma", "Signing review"),
@@ -183,12 +166,12 @@ pub(super) fn Review(
                             Button {
                                 variant: ButtonVariant::Outline,
                                 size: ButtonSize::Icon,
-                                disabled: busy || active_index == 0,
+                                disabled: busy || prev_target.is_none(),
                                 aria_label: tr(spanish, "Documento anterior", "Previous document"),
                                 onclick: move |_| {
-                                    let next = active_index.saturating_sub(1);
-                                    selected_index.set(next);
-                                    preview_ready.set(!prev_has_preview);
+                                    if let Some(target) = prev_target {
+                                        select_doc.call(target);
+                                    }
                                 },
                                 AppIcon { icon: Icon::Back }
                             }
@@ -196,12 +179,12 @@ pub(super) fn Review(
                             Button {
                                 variant: ButtonVariant::Outline,
                                 size: ButtonSize::Icon,
-                                disabled: busy || active_index + 1 >= count,
+                                disabled: busy || next_target.is_none(),
                                 aria_label: tr(spanish, "Siguiente documento", "Next document"),
                                 onclick: move |_| {
-                                    let next = (active_index + 1).min(count - 1);
-                                    selected_index.set(next);
-                                    preview_ready.set(!next_has_preview);
+                                    if let Some(target) = next_target {
+                                        select_doc.call(target);
+                                    }
                                 },
                                 AppIcon { icon: Icon::Next }
                             }
@@ -231,12 +214,7 @@ pub(super) fn Review(
                                             class: "doc-queue-select",
                                             disabled: busy,
                                             aria_current: (idx == active_index).then_some("true"),
-                                            onclick: move |_| {
-                                                if idx != active_index {
-                                                    selected_index.set(idx);
-                                                    preview_ready.set(!has_preview);
-                                                }
-                                            },
+                                            onclick: move |_| select_doc.call((idx, has_preview)),
                                             span { class: "doc-queue-index", "{idx + 1}" }
                                             span { class: "doc-queue-meta",
                                                 span { class: "doc-queue-name", title: "{doc.name}", "{doc.name}" }
@@ -259,32 +237,24 @@ pub(super) fn Review(
                             "{format_bytes(active.size)} · {active.format.label()}"
                         }
                     }
-                    if let Format::Pades(options) = &active.format {
-                        if let (Some(bytes), Some(appearance)) =
-                            (active.pdf_preview.clone(), &options.appearance)
-                        {
-                            for preview_key in [active_index] {
-                                ui::ReviewAppearance {
-                                    key: "rev-preview-{preview_key}",
-                                    bytes: bytes.clone(),
-                                    pages: appearance.page_numbers(),
-                                    es: spanish,
-                                    on_ready: move |ready| preview_ready.set(ready),
-                                }
+                    if let Some((bytes, pages)) = active_preview.clone() {
+                        for preview_key in [active_index] {
+                            ui::ReviewAppearance {
+                                key: "rev-preview-{preview_key}",
+                                bytes: bytes.clone(),
+                                pages: pages.clone(),
+                                es: spanish,
+                                on_ready: move |ready| preview_ready.set(ready),
                             }
                         }
                     }
                 }
-            } else if let Format::Pades(options) = &active.format {
-                if let (Some(bytes), Some(appearance)) =
-                    (active.pdf_preview.clone(), &options.appearance)
-                {
-                    ui::ReviewAppearance {
-                        bytes,
-                        pages: appearance.page_numbers(),
-                        es: spanish,
-                        on_ready: move |ready| preview_ready.set(ready),
-                    }
+            } else if let Some((bytes, pages)) = active_preview {
+                ui::ReviewAppearance {
+                    bytes,
+                    pages,
+                    es: spanish,
+                    on_ready: move |ready| preview_ready.set(ready),
                 }
             }
             Collapsible { title: tr(spanish, "Detalles técnicos", "Technical details").to_owned(), class: "review-technical".to_owned(),

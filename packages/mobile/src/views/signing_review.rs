@@ -1,63 +1,11 @@
 use dioxus::prelude::*;
+pub(super) use firmica_core::signing::template_fields_from_der;
 use firmica_core::signing::SigningReview;
-use firmica_signing::{
-    format::{Format, TemplateFields},
-    SignatureAlgorithm,
+use firmica_signing::{format::Format, SignatureAlgorithm};
+use ui::{
+    algorithm_name, appearance_summary, format_bytes, hex_upper as hex, tr, Alert, AlertVariant,
+    Collapsible,
 };
-use ui::{algorithm_name, format_bytes, hex_upper as hex, tr, Alert, AlertVariant, Collapsible};
-
-/// Extract template display fields from a DER-encoded X.509 certificate for live placement preview.
-pub(super) fn template_fields_from_der(der: &[u8]) -> Option<TemplateFields> {
-    use x509_cert::der::{
-        asn1::{ObjectIdentifier, PrintableStringRef, UintRef, Utf8StringRef},
-        Decode, Encode,
-    };
-    let cert = x509_cert::Certificate::from_der(der).ok()?;
-    let tbs = &cert.tbs_certificate;
-    let rdn = |name: &x509_cert::name::Name, oid: &str| -> Option<String> {
-        let target = ObjectIdentifier::new_unwrap(oid);
-        for field in name
-            .0
-            .iter()
-            .flat_map(|rdn| rdn.0.iter())
-            .filter(|field| field.oid == target)
-        {
-            let value = field
-                .value
-                .decode_as::<Utf8StringRef<'_>>()
-                .map(|t| t.as_str())
-                .or_else(|_| {
-                    field
-                        .value
-                        .decode_as::<PrintableStringRef<'_>>()
-                        .map(|t| t.as_str())
-                });
-            if let Ok(text) = value {
-                let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !cleaned.is_empty() {
-                    return Some(cleaned);
-                }
-            }
-        }
-        None
-    };
-    let display =
-        |name: &x509_cert::name::Name| rdn(name, "2.5.4.3").or_else(|| rdn(name, "2.5.4.10"));
-    let cert_serial = tbs
-        .serial_number
-        .to_der()
-        .ok()
-        .and_then(|bytes| UintRef::from_der(&bytes).ok().map(|u| hex(u.as_bytes())));
-    Some(TemplateFields {
-        subject_cn: display(&tbs.subject),
-        issuer_cn: display(&tbs.issuer),
-        subject_o: rdn(&tbs.subject, "2.5.4.10"),
-        given_name: rdn(&tbs.subject, "2.5.4.42"),
-        surname: rdn(&tbs.subject, "2.5.4.4"),
-        subject_serial: rdn(&tbs.subject, "2.5.4.5"),
-        cert_serial: cert_serial.filter(|s| !s.is_empty()),
-    })
-}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ReviewDetails {
@@ -115,32 +63,8 @@ pub(super) fn ReviewSummary(
             }
             dt { {tr(es, "Firma", "Signature")} }
             dd {
-                if let Format::Pades(options) = &review.format {
-                    if let Some(appearance) = &options.appearance {
-                        {
-                            let pages = appearance.page_numbers();
-                            let count = appearance.placements.len();
-                            if pages.len() == 1 && count == 1 {
-                                format!("{} {}", tr(es, "Página", "Page"), pages[0])
-                            } else if pages.len() == 1 {
-                                format!(
-                                    "{} {} ({count} {})",
-                                    tr(es, "Página", "Page"),
-                                    pages[0],
-                                    tr(es, "marcas", "marks")
-                                )
-                            } else {
-                                format!(
-                                    "{} {} ({count} {})",
-                                    pages.len(),
-                                    tr(es, "páginas", "pages"),
-                                    tr(es, "marcas", "marks")
-                                )
-                            }
-                        }
-                    } else {
-                        {tr(es, "Invisible en el PDF", "Invisible on the PDF")}
-                    }
+                if let Some(summary) = appearance_summary(&review.format, es) {
+                    "{summary}"
                 } else {
                     {review.format.label()}
                 }

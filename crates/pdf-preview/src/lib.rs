@@ -1,4 +1,8 @@
-//! Read-only PDF page rendering in a dedicated WebView worker.
+//! Read-only PDF page renderer compiled to `wasm32` for a dedicated WebView worker.
+//!
+//! Renders bounded PDFs (up to 21 MiB) via `hayro` and returns RGBA pixel data
+//! alongside normalized top-left page coordinate transforms for visible
+//! signature placement.
 
 #![cfg(target_arch = "wasm32")]
 

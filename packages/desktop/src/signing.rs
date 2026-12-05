@@ -1,5 +1,5 @@
-//! Blocking local workflow. All calls that read files, import, sign or close a key
-//! run outside the UI loop. Browser data must first pass operation-specific decoding.
+//! Blocking local workflow. Calls that read files, import, sign, or close a key
+//! run off the main thread. Browser data must first pass operation-specific decoding.
 
 use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_protocol::signing::SignResponse;
@@ -53,11 +53,8 @@ pub enum Error {
 
 impl From<firmica_providers::Error> for Error {
     fn from(error: firmica_providers::Error) -> Self {
-        use firmica_providers::{Error as ProviderError, WorkerError};
         match error {
-            ProviderError::Cancelled | ProviderError::Worker(WorkerError::Cancelled) => {
-                Self::Cancelled
-            }
+            firmica_providers::Error::Cancelled => Self::Cancelled,
             error => Self::Provider(error),
         }
     }
@@ -117,7 +114,8 @@ fn worker_beside(application: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// Opaque, single-use signing session and frozen review(s). No Clone/Debug implementation.
+/// Opaque, single-use signing session with one or more frozen document reviews.
+/// Has no `Clone` or `Debug` implementation.
 pub struct Prepared {
     session: Option<SigningSession>,
     reviews: Vec<SigningReview>,

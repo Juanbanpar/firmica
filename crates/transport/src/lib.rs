@@ -1,5 +1,9 @@
-//! Firmica browser transports. Enable `desktop` for local WebSocket sessions
-//! or `mobile` for intermediate-server HTTPS exchanges.
+//! Browser transports for AutoFirma integrations.
+//!
+//! - `desktop` feature: loopback TLS WebSocket server (`127.0.0.1`) with
+//!   explicit origin allowlisting, session verification, and request deadlines.
+//! - `mobile` feature: HTTPS retrieval and delivery against user-approved
+//!   intermediate storage/retrieval servlets.
 
 #[cfg(feature = "desktop")]
 mod desktop;

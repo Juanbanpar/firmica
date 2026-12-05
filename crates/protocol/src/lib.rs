@@ -1,6 +1,9 @@
-//! Bounded AutoFirma URI envelopes. Parsing does not authorize or execute an operation.
+//! Bounded AutoFirma `afirma://` URI parsing and protocol encoding.
 //!
-//! Behaviour is source-derived, not a declaration of AutoFirma interoperability.
+//! Covers URI envelopes, protocol 4.x WebSocket bootstrap parameters, signing
+//! request/response payloads (`signing`), and mobile intermediate-servlet
+//! envelopes (`mobile` feature). Parsing validates size and structural bounds
+//! without authorizing or executing any operation.
 
 mod bootstrap;
 mod envelope;

@@ -1,8 +1,8 @@
-use crate::run;
+use crate::{cargo, output, run};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -21,17 +21,14 @@ struct Metadata {
 }
 
 pub(crate) fn target_directory(root: &Path) -> Result<PathBuf> {
-    let output = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(serde_json::from_slice::<Metadata>(&output.stdout)?.target_directory)
+    let stdout = output(cargo().current_dir(root).args([
+        "metadata",
+        "--locked",
+        "--no-deps",
+        "--format-version",
+        "1",
+    ]))?;
+    Ok(serde_json::from_str::<Metadata>(&stdout)?.target_directory)
 }
 
 pub(crate) fn build(root: &Path, target: &Path) -> Result<()> {
@@ -44,21 +41,17 @@ pub(crate) fn build(root: &Path, target: &Path) -> Result<()> {
     {
         bail!("PDF preview requires wasm-bindgen-cli 0.2.129");
     }
-    run(
-        Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .current_dir(root)
-            .args([
-                "rustc",
-                "--locked",
-                "-p",
-                "firmica-pdf-preview",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--",
-                "-Clink-arg=--max-memory=268435456",
-            ]),
-    )?;
+    run(cargo().current_dir(root).args([
+        "rustc",
+        "--locked",
+        "-p",
+        "firmica-pdf-preview",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--release",
+        "--",
+        "-Clink-arg=--max-memory=268435456",
+    ]))?;
     let staging = tempfile::tempdir_in(target)?;
     run(Command::new("wasm-bindgen")
         .args([

@@ -1,12 +1,16 @@
 [package]
 name = "web"
-version = "0.1.0"
-edition = "2021"
+description = "Firmica web review and diagnostics shell"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 dioxus = { workspace = true, features = ["router"] }
-ui = { workspace = true }
-
+ui.workspace = true
 firmica-core.workspace = true
 
 [features]

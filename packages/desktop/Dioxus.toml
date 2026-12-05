@@ -4,6 +4,7 @@ name = "Firmica"
 [bundle]
 identifier = "org.firmica.client"
 publisher = "Firmica contributors"
+short_description = "Firmica electronic-signature client"
 icon = ["assets/firmica.png"]
 external_bin = ["../../target/sidecars/firmica-key-worker"]
 

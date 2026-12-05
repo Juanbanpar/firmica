@@ -1,4 +1,4 @@
-//! Native invocation adapter for the generated Dioxus desktop entry point.
+//! Native invocation adapter for the Dioxus desktop entry point.
 use clap::Parser;
 use dioxus::prelude::*;
 use firmica_core::{Inbox, IncomingReview, ReviewOutcome};

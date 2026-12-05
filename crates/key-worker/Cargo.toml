@@ -1,8 +1,12 @@
 [package]
 name = "firmica-key-worker"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Resource-controlled companion process for keystore, NSS, and PKCS#11 private keys"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 fuzzing = []
@@ -12,18 +16,17 @@ firmica-certificates.workspace = true
 firmica-signing.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
-
 openssl.workspace = true
 openssl-sys = "0.9"
 foreign-types = "0.3"
 cesu8.workspace = true
-der = { version = "0.7", features = ["std", "derive", "oid"] }
-pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+der = { workspace = true, features = ["derive", "oid"] }
+pem-rfc7468.workspace = true
 pkcs11-client.workspace = true
 libloading = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1", features = ["process", "fs", "event"] }
+rustix = { workspace = true, features = ["process", "fs", "event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -34,7 +37,5 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 firmica-core = { workspace = true, features = ["signing"] }
 firmica-cades.workspace = true
-openssl.workspace = true
-tempfile = "3"
-der = { version = "0.7", features = ["std", "derive"] }
-serde_json = "1"
+tempfile.workspace = true
+serde_json.workspace = true

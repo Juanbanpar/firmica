@@ -59,7 +59,9 @@ pub fn NssSetup() -> Element {
                         onclick: move |_| {
                             busy.set(true);
                             spawn(async move {
-                                if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
+                                if let Some(folder) =
+                                    super::signing::form::file_dialog().pick_folder().await
+                                {
                                     candidate.set(Some(folder.path().to_owned()));
                                 }
                                 busy.set(false);

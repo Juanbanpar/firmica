@@ -6,7 +6,7 @@ use crate::{
     Provider, ProviderId, ProviderKey, Selection,
 };
 use firmica_key_worker::{KeyStore, WorkerError};
-use firmica_signing::{InputKind, SigningCapability};
+use firmica_signing::SigningCapability;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -21,9 +21,9 @@ pub struct KeyStoreProvider {
 
 impl KeyStoreProvider {
     /// Load a keystore snapshot in the worker and return public entry metadata.
-    /// The Java variants use the detected file type. Compare [Self::format] if
-    /// the caller requires a specific Java format. Entry passwords are supplied
-    /// separately to [Provider::open].
+    /// Java requests detect the concrete format; compare [`Self::format`] if a
+    /// specific variant is required. Entry passwords are supplied separately to
+    /// [`Provider::open`].
     ///
     /// # Errors
     /// Reports invalid inputs, authentication failures and worker failures.
@@ -101,11 +101,7 @@ impl Provider for KeyStoreProvider {
             .map(|certificate| {
                 let capabilities = certificate
                     .algorithm
-                    .map(|algorithm| {
-                        [InputKind::Message, InputKind::Sha256Digest]
-                            .map(|input| SigningCapability { algorithm, input })
-                            .to_vec()
-                    })
+                    .map(|algorithm| SigningCapability::both_inputs(algorithm).to_vec())
                     .unwrap_or_default();
                 CertificateCandidate::new(
                     IdentityReference::new(self.id.clone(), vec![certificate.index]),
@@ -169,12 +165,7 @@ impl Provider for KeyStoreProvider {
         };
         let index = entry.index;
         let store = self.store.take().ok_or(Error::Unavailable)?;
-        let key = store
-            .unlock(index, password, cancelled)
-            .map_err(|error| match error {
-                WorkerError::Cancelled => Error::Cancelled,
-                _ => error.into(),
-            })?;
+        let key = store.unlock(index, password, cancelled)?;
         Ok(Box::new(WorkerProviderKey::new(key, reference.clone())))
     }
 }

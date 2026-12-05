@@ -63,7 +63,7 @@ impl Cipher {
     }
 
     pub(super) fn decrypt(&self, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, MobileError> {
-        if body.len() > MAX_RETRIEVAL_BYTES {
+        if body.len() > MAX_RETRIEVAL_BYTES + 2 {
             return Err(MobileError::Invalid);
         }
         let encoded = std::str::from_utf8(body).map_err(|_| MobileError::Cipher)?;
@@ -71,6 +71,9 @@ impl Cipher {
             .strip_suffix("\r\n")
             .or_else(|| encoded.strip_suffix('\n'))
             .unwrap_or(encoded);
+        if encoded.len() > MAX_RETRIEVAL_BYTES {
+            return Err(MobileError::Invalid);
+        }
         let mut bytes = Zeroizing::new(decode(encoded)?);
         let length = cbc::Decryptor::<Aes256>::new((&*self.key).into(), (&self.iv).into())
             .decrypt_padded::<Pkcs7>(&mut bytes)

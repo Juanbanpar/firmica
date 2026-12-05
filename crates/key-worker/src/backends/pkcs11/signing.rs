@@ -1,9 +1,9 @@
 use crate::WorkerError;
+use firmica_certificates::ecdsa_p256_fixed_to_der;
 use firmica_signing::{
     CertificateIdentity, InputKind, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use pkcs11_client::{
     object_reference, token_uri, Authentication, Certificate, DigestAlgorithm, ErrorKind,
     HashingPolicy, KeyKind, ManagementSession, NamedCurve, ObjectRef, Pin, Pkcs11Uri,
@@ -100,7 +100,6 @@ pub(crate) struct TokenKey<'a, 'module> {
     context: Option<SecretText>,
     context_path: bool,
     policy: SigningPolicy,
-    remaining_signs: usize,
 }
 
 impl<'a, 'module> TokenKey<'a, 'module> {
@@ -189,7 +188,6 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             context,
             context_path,
             policy,
-            remaining_signs: crate::limits::MAX_SESSION_SIGNS,
         })
     }
 }
@@ -208,15 +206,12 @@ impl SigningKey for TokenKey<'_, '_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        if self.remaining_signs == 0
-            || !self.capabilities.contains(&SigningCapability {
-                algorithm,
-                input: input.kind(),
-            })
-        {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: input.kind(),
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
-        self.remaining_signs -= 1;
         let current = self
             .session
             .export_public(&self.reference)
@@ -244,16 +239,7 @@ impl SigningKey for TokenKey<'_, '_> {
             .verify_signature(&request, &value)
             .map_err(|_| SigningError::InvalidSignature)?;
         if algorithm == SignatureAlgorithm::EcdsaP256Sha256 {
-            let fixed: &[u8; 64] = value
-                .as_slice()
-                .try_into()
-                .map_err(|_| SigningError::InvalidSignature)?;
-            let (r, s) = fixed.split_at(32);
-            value = (|| {
-                EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?
-                    .to_der()
-            })()
-            .map_err(|_| SigningError::InvalidSignature)?;
+            value = ecdsa_p256_fixed_to_der(&value)?;
         }
         Ok(Signature { algorithm, value })
     }

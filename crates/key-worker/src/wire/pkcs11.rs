@@ -7,7 +7,7 @@ use crate::{
     MAX_PASSWORD_BYTES,
 };
 use pkcs11_client::SecretText;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, ExposeSecretMut};
 use std::path::{Path, PathBuf};
 
 pub(crate) const DISCOVER: u8 = 9;
@@ -97,12 +97,13 @@ pub(crate) fn open_request(
         context.as_bytes(),
     ];
     let capacity = 1 + fields.iter().map(|value| 4 + value.len()).sum::<usize>();
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut output = frame(Vec::with_capacity(capacity));
+    let bytes = output.expose_secret_mut();
     bytes.push(OPEN);
     for field in fields {
-        put(&mut bytes, field)?;
+        put(bytes, field)?;
     }
-    Ok(frame(bytes))
+    Ok(output)
 }
 
 pub(crate) struct OpenRequest {

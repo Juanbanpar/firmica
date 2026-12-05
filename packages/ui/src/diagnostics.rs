@@ -11,7 +11,7 @@ pub enum Capabilities {
     Web,
 }
 
-/// Show the capabilities of the running application in Spanish and English.
+/// Show the capabilities of the running application in the active locale.
 #[component]
 pub fn Diagnostics(capabilities: Capabilities) -> Element {
     let es = use_spanish();

@@ -1,4 +1,7 @@
-use crate::{canonical, DS, MAX_SIGNATURE_BYTES};
+use crate::{
+    canonical, BASE64, DS, ECDSA_SHA256, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_SHA256, SHA256,
+    XADES, XADES_TYPE,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::Decode;
 use firmica_signing::{
@@ -8,13 +11,6 @@ use firmica_signing::{
 use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
 use x509_cert::Certificate;
-
-const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
-const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
-const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
-const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
-const BASE64: &str = "http://www.w3.org/2000/09/xmldsig#base64";
-const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 
 /// Failure to read an XML signature document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -88,12 +84,8 @@ fn check<'a, 'i>(
         return Err(Integrity::Unsupported);
     }
     let algorithm = match method.attribute("Algorithm") {
-        Some("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256") => {
-            SignatureAlgorithm::RsaPkcs1v15Sha256
-        }
-        Some("http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256") => {
-            SignatureAlgorithm::EcdsaP256Sha256
-        }
+        Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
+        Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
         _ => return Err(Integrity::Unsupported),
     };
     let references: Vec<_> = info

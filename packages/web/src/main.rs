@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 
 use ui::{
     tr, use_sidebar, AppIcon, Icon, Item, PageHeading, PreferencesPanel, PreferencesRoot, Sidebar,
-    SidebarCollapsible, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent,
-    SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel,
-    SidebarProvider, SidebarTopbar,
+    SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel,
+    SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuItem, SidebarMenuLabel, SidebarProvider,
+    SidebarTopbar,
 };
 use views::Home;
 
@@ -71,7 +71,7 @@ fn WebSidebarLayout() -> Element {
     };
 
     rsx! {
-        Sidebar { collapsible: SidebarCollapsible::Icon,
+        Sidebar {
             SidebarHeader {
                 div { class: "app-brand",
                     span { class: "brand-mark", AppIcon { icon: Icon::Sign } }

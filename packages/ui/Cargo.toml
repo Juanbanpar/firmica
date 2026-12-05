@@ -1,17 +1,21 @@
 [package]
 name = "ui"
-version = "0.1.0"
-edition = "2021"
+description = "Shared Dioxus UI components, signing flow, PDF placement studio, and verification views"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
-dioxus = { workspace = true }
-
+dioxus.workspace = true
 firmica-core.workspace = true
 firmica-pades = { workspace = true, optional = true }
 firmica-signing.workspace = true
-async-channel = "2"
-base64 = { version = "0.22", optional = true }
-serde = { version = "1", features = ["derive"] }
+async-channel.workspace = true
+base64 = { workspace = true, optional = true }
+serde.workspace = true
 
 [features]
 local-signing = ["dep:base64", "firmica-core/signing", "dep:firmica-pades"]

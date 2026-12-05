@@ -20,12 +20,18 @@ members = [
     "crates/validation",
 ]
 
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Firmica contributors"]
+repository = "https://github.com/Juanbanpar/firmica"
+
 [workspace.dependencies]
 dioxus = { version = "=0.7.10" }
 
-# workspace
+# Workspace crates
 ui = { path = "packages/ui" }
-
 firmica-protocol = { path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
 firmica-transport = { path = "crates/transport" }
@@ -37,13 +43,32 @@ firmica-pades = { path = "crates/pades" }
 firmica-xades = { path = "crates/xades" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { path = "crates/validation" }
-openssl = "0.10.82"
-sha2 = "0.10"
-secrecy = "0.10.3"
-thiserror = "2"
-percent-encoding = "2.3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
-jni = "0.21"
+
+# Shared dependencies
+async-channel = "2"
+base64 = "0.22"
 cesu8 = "1.1"
+clap = { version = "4", features = ["derive"] }
+core-foundation = "0.10.1"
+der = { version = "0.7", features = ["std"] }
+jni = "0.21"
+openssl = "0.10.82"
+pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+percent-encoding = "2.3"
 pkcs11-client = "0.1.1"
+reqwest = { version = "0.12", default-features = false }
+roxmltree = "0.20"
+rustix = "1"
+secrecy = "0.10.3"
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+url = "2"
 windows-sys = "0.61"
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+zeroize = "1"

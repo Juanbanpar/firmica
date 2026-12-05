@@ -14,6 +14,8 @@ pub use software::SoftwareKey;
 
 use firmica_signing::{SignatureAlgorithm, SigningError};
 use openssl::{
+    bn::BigNum,
+    ecdsa::EcdsaSig,
     md::Md,
     nid::Nid,
     pkey::{Id, PKeyRef, Public},
@@ -61,6 +63,19 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
         }
         _ => Err(CertificateError::UnsupportedKey),
     }
+}
+
+/// Convert a 64-byte raw P-256 `r || s` ECDSA signature to ASN.1 DER.
+///
+/// # Errors
+/// Returns [`SigningError::InvalidSignature`] if `bytes` is not 64 bytes or cannot be DER-encoded.
+pub fn ecdsa_p256_fixed_to_der(bytes: &[u8]) -> Result<Vec<u8>, SigningError> {
+    let fixed: &[u8; 64] = bytes
+        .try_into()
+        .map_err(|_| SigningError::InvalidSignature)?;
+    let (r, s) = fixed.split_at(32);
+    (|| EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?.to_der())()
+        .map_err(|_| SigningError::InvalidSignature)
 }
 
 /// Verify a provider's normalized signature over a SHA-256 digest using the

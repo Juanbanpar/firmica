@@ -97,11 +97,16 @@ fn signing_requests(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<SigningEnd, WorkerError> {
+    let mut remaining_signs = crate::limits::MAX_SESSION_SIGNS;
     while let Some(bytes) = read_frame(input, MAX_REQUEST_BYTES)? {
         let payload = bytes.expose_secret();
         match payload.as_slice() {
             [CLOSE] => return Ok(SigningEnd::Closed),
             [SIGN, ..] => {
+                if remaining_signs == 0 {
+                    return Ok(SigningEnd::Failed);
+                }
+                remaining_signs -= 1;
                 let (algorithm, input) = decode_sign_request(payload)?;
                 match key.sign(algorithm, input) {
                     Ok(signature) => {

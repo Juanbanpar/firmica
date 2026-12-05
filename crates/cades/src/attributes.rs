@@ -1,4 +1,4 @@
-use crate::{CadesError, DATA};
+use crate::{CadesError, CONTENT_TYPE, DATA, MESSAGE_DIGEST, SIGNING_CERTIFICATE_V2, SIGNING_TIME};
 use cms::signed_data::SignedAttributes;
 use der::{
     asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec, UtcTime},
@@ -7,12 +7,6 @@ use der::{
 use firmica_signing::certificate_fingerprint;
 use std::time::SystemTime;
 use x509_cert::{attr::Attribute, time::Time};
-
-const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
-const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
-const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
-const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
 
 // RFC 5035 §4: SHA-256 is the DEFAULT and must be omitted in DER. issuerSerial
 // is optional because SignerInfo identifies issuer/serial; ETSI §6.3(g) recommends

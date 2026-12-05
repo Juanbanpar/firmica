@@ -11,17 +11,18 @@ pub struct Pkcs11Pins {
 }
 
 impl crate::WorkerKey {
-    /// Open metadata and usable capabilities for an explicitly selected token certificate.
+    /// Open metadata and signing capabilities for an explicitly selected token certificate.
     ///
-    /// Only the packaged worker loads the explicitly trusted module. The certificate URI
-    /// must have a nonempty binary object ID. The worker resolves a unique private key
-    /// with that ID and performs no signing probe. If provided, the worker verifies
-    /// the approved module fingerprint before loading. Call `close` after signing or
-    /// cancellation and check its result before publishing any signature.
+    /// Loads the trusted module inside the worker, verifying `fingerprint` when
+    /// provided. `certificate` must include a nonempty binary object ID; the
+    /// worker resolves a unique matching private key without performing a
+    /// signing probe. Call [`Self::close`] and check its result before
+    /// publishing any signature.
     ///
     /// # Errors
-    /// Fails for invalid paths or locators, unavailable or ambiguous objects, authentication
-    /// or policy failures, module replacement, cancellation, or worker IPC and cleanup errors.
+    /// Fails for invalid paths or locators, unavailable or ambiguous objects,
+    /// authentication or policy failures, module replacement, cancellation, or
+    /// worker IPC/cleanup errors.
     pub fn open_pkcs11(
         executable: &Path,
         module: &Path,
@@ -65,21 +66,18 @@ pub struct Pkcs11Token {
     pub certificates: Vec<Pkcs11Certificate>,
 }
 
-/// Inspect an explicitly trusted local PKCS#11 module in a controlled child.
+/// Inspect an explicitly trusted local PKCS#11 module in a controlled worker.
 ///
-/// Both paths must be absolute, and the module path must be UTF-8. Use the
-/// packaged worker from the same build and a trusted module from local
-/// configuration. Never derive the module path from an invocation or an object URI.
-/// If provided, the worker verifies the approved fingerprint before loading.
-/// Enumeration uses read-only sessions and public certificates. Access to the
-/// private key and certificate trust require separate checks.
-/// Discovery with no initialized tokens succeeds with an empty list.
+/// Both paths must be absolute (`module` must be UTF-8) and must come from
+/// local configuration, never from an invocation or object URI. Verifies
+/// `fingerprint` before loading when provided. Enumeration uses read-only
+/// sessions and public certificates only; returns an empty list when no
+/// initialized tokens are present.
 ///
 /// # Errors
 /// Fails on unsupported platforms, invalid paths, module or token errors,
-/// ambiguous selectors, module replacement, oversized replies, cancellation or
-/// worker failure. The child must close its sessions, finalize the module and
-/// exit successfully before discovery results are returned.
+/// ambiguous selectors, module replacement, oversized replies, cancellation, or
+/// unconfirmed worker shutdown.
 pub fn discover_pkcs11(
     executable: &Path,
     module: &Path,

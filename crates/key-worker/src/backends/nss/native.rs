@@ -2,11 +2,11 @@
 
 use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
+use firmica_certificates::ecdsa_p256_fixed_to_der;
 use firmica_signing::{
-    certificate_fingerprint, CertificateIdentity, InputKind, Signature, SignatureAlgorithm,
-    SigningCapability, SigningError, SigningInput, SigningKey,
+    certificate_fingerprint, CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability,
+    SigningError, SigningInput, SigningKey,
 };
-use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use pkcs11_client::{
     Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism,
@@ -288,9 +288,7 @@ impl Database<'_> {
                 key,
                 mechanism,
                 native_mechanism,
-                capabilities: [InputKind::Message, InputKind::Sha256Digest]
-                    .map(|input| SigningCapability { algorithm, input }),
-                remaining_signs: crate::limits::MAX_SESSION_SIGNS,
+                capabilities: SigningCapability::both_inputs(algorithm),
             }))
         });
         drop(password);
@@ -329,7 +327,6 @@ pub(crate) struct NssKey<'a> {
     mechanism: Mechanism,
     native_mechanism: c_ulong,
     capabilities: [SigningCapability; 2],
-    remaining_signs: usize,
 }
 
 impl SigningKey for NssKey<'_> {
@@ -346,18 +343,15 @@ impl SigningKey for NssKey<'_> {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError> {
-        if self.remaining_signs == 0
-            || !self.capabilities.contains(&SigningCapability {
-                algorithm,
-                input: input.kind(),
-            })
-        {
+        if !self.capabilities.contains(&SigningCapability {
+            algorithm,
+            input: input.kind(),
+        }) {
             return Err(SigningError::UnsupportedOperation);
         }
         self.profile
             .check()
             .map_err(|_| SigningError::BackendFailure)?;
-        self.remaining_signs -= 1;
         let digest = input.sha256_digest();
         let mut signing_input = [0; 51];
         let signing_input = if self.native_mechanism == CKM_RSA_PKCS {
@@ -410,15 +404,7 @@ impl SigningKey for NssKey<'_> {
             .map_err(|_| SigningError::InvalidSignature)?;
 
         let value = if self.native_mechanism == CKM_ECDSA {
-            if raw.len() != 64 {
-                return Err(SigningError::InvalidSignature);
-            }
-            let (r, s) = raw.split_at(32);
-            (|| {
-                EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?
-                    .to_der()
-            })()
-            .map_err(|_| SigningError::InvalidSignature)?
+            ecdsa_p256_fixed_to_der(&raw)?
         } else {
             raw
         };

@@ -1,6 +1,6 @@
 //! Read-only NSS software certificate provider backed by the controlled key worker.
 //!
-//! Supported on Linux, Windows and macOS with NSS 3.98 or later for the worker’s
+//! Supported on Linux, Windows and macOS with NSS 3.98 or later for the worker's
 //! architecture. The directory must contain `cert9.db` and `key4.db`. The worker
 //! uses the software slot. Configure external modules with the PKCS#11 provider.
 
@@ -10,7 +10,7 @@ use crate::{
     Provider, ProviderId, ProviderKey, Selection,
 };
 use firmica_key_worker::{discover_nss, WorkerError, WorkerKey};
-use firmica_signing::{CertificateIdentity, InputKind, SigningCapability};
+use firmica_signing::{CertificateIdentity, SigningCapability};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -72,12 +72,7 @@ impl Provider for NssProvider {
                         certificate_der: certificate.der,
                         additional_certificates: Vec::new(),
                     },
-                    [InputKind::Message, InputKind::Sha256Digest]
-                        .map(|input| SigningCapability {
-                            algorithm: certificate.algorithm,
-                            input,
-                        })
-                        .to_vec(),
+                    SigningCapability::both_inputs(certificate.algorithm).to_vec(),
                     authentication,
                     availability,
                 )

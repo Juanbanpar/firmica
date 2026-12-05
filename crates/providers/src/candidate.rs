@@ -107,7 +107,7 @@ impl CertificateCandidate {
         &self.reference
     }
 
-    /// Leaf DER and any additional certificates, without a trust decision.
+    /// Leaf DER and any additional certificates.
     pub fn identity(&self) -> &CertificateIdentity {
         &self.identity
     }

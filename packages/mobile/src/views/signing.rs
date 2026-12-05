@@ -117,15 +117,17 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         let task = spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let (name, bytes) = input.into_signing_input();
-                SigningReview::prepare(
+                match SigningReview::prepare(
                     name,
                     bytes,
                     selected.identity(),
                     selected.capabilities(),
                     selected.algorithm(),
                     mode,
-                )
-                .map(|review| (review, selected))
+                ) {
+                    Ok(review) => Ok((review, selected)),
+                    Err(error) => Err((error, selected)),
+                }
             })
             .await;
             match result {
@@ -135,8 +137,18 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     acknowledged.set(false);
                     status.set(Status::Idle);
                 }
-                _ => {
-                    step.set(SigningStep::Certificate);
+                Ok(Err((error, selected))) => {
+                    key.set(Some(selected));
+                    if matches!(
+                        error,
+                        firmica_core::signing::ApprovalError::CertificateRestricted(_)
+                            | firmica_core::signing::ApprovalError::UnsupportedAlgorithm
+                    ) {
+                        step.set(SigningStep::Certificate);
+                    }
+                    status.set(Status::ReviewFailed);
+                }
+                Err(_) => {
                     status.set(Status::ReviewFailed);
                 }
             }

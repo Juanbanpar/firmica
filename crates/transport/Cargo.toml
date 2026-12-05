@@ -1,8 +1,12 @@
 [package]
 name = "firmica-transport"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+description = "Loopback WSS desktop and HTTPS mobile transports for AutoFirma browser flows"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 desktop = [
@@ -35,14 +39,14 @@ tokio = { workspace = true, optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 tokio-tungstenite = { version = "0.30", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
-url = { version = "2", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
-tokio-util = { version = "0.7", features = ["rt"], optional = true }
+url = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"], optional = true }
+tokio-util = { version = "0.7", default-features = false, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tempfile = "3"
-base64 = "0.22"
-serde_json = "1"
+tempfile.workspace = true
+base64.workspace = true
+serde_json.workspace = true
 sha2.workspace = true

@@ -14,4 +14,4 @@ mod review;
 
 pub use approval::ApprovedSignature;
 pub use error::ApprovalError;
-pub use review::SigningReview;
+pub use review::{template_fields_from_assessment, template_fields_from_der, SigningReview};

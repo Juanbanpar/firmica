@@ -79,12 +79,13 @@ pub(super) fn format_badge(
 
 pub(super) fn apply_to_all_pdfs(
     queue: &mut [QueuedDocument],
+    active_index: usize,
     blueprint: Option<PdfPlacementBlueprint>,
     spanish: bool,
 ) -> String {
     let mut total = 0_usize;
     let mut updated = 0_usize;
-    for item in queue.iter_mut() {
+    for (index, item) in queue.iter_mut().enumerate() {
         if !item.is_pdf_target() {
             continue;
         }
@@ -96,14 +97,18 @@ pub(super) fn apply_to_all_pdfs(
                         appearance: Some(appearance),
                     });
                     item.visible_incomplete = false;
-                    item.revision += 1;
+                    if index != active_index {
+                        item.revision += 1;
+                    }
                     updated += 1;
                 }
             }
             None => {
                 item.format = Format::Pades(PdfOptions::default());
                 item.visible_incomplete = false;
-                item.revision += 1;
+                if index != active_index {
+                    item.revision += 1;
+                }
                 updated += 1;
             }
         }
@@ -256,6 +261,7 @@ pub(super) fn QueueSignatureWorkspace(
                 key: "{editor_key}",
                 document: active.document.clone(),
                 initial_format: active.format.clone(),
+                initial_visible: active.visible_incomplete,
                 certificate: certificate.clone(),
                 es,
                 busy,
@@ -271,7 +277,8 @@ pub(super) fn QueueSignatureWorkspace(
                     }
                 },
                 on_apply_all_pdfs: move |blueprint| {
-                    let notice = apply_to_all_pdfs(&mut documents.write(), blueprint, es);
+                    let notice =
+                        apply_to_all_pdfs(&mut documents.write(), current_index, blueprint, es);
                     apply_notice.set(Some(notice));
                 },
                 on_next,
@@ -284,6 +291,7 @@ pub(super) fn QueueSignatureWorkspace(
 fn ActiveDocumentEditor(
     document: SelectedDocument,
     initial_format: Format,
+    initial_visible: bool,
     certificate: Option<TemplateFields>,
     es: bool,
     busy: bool,
@@ -304,6 +312,7 @@ fn ActiveDocumentEditor(
             es,
             desktop: true,
             busy,
+            initial_visible,
             pdf_count,
             on_format_change,
             on_apply_all_pdfs,

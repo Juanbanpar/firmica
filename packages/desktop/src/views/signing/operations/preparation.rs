@@ -273,20 +273,20 @@ impl Operations {
                         &invalidated,
                     ),
                     CertificateInput::KeyStore(keystore, secret) => {
-                        if let Some((document, algorithm, format)) = inline {
-                            keystore.prepare(
+                        let (documents, algorithm) =
+                            if let Some((document, algorithm, format)) = inline {
                                 (
-                                    "Browser document / Documento del navegador".into(),
-                                    document,
-                                ),
-                                secret,
-                                format,
-                                Some(algorithm),
-                                &invalidated,
-                            )
-                        } else {
-                            keystore.prepare_batch(local_batch()?, secret, None, &invalidated)
-                        }
+                                    vec![DocumentInput {
+                                        name: "Browser document / Documento del navegador".into(),
+                                        bytes: document,
+                                        format,
+                                    }],
+                                    Some(algorithm),
+                                )
+                            } else {
+                                (local_batch()?, None)
+                            };
+                        keystore.prepare_batch(documents, secret, algorithm, &invalidated)
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
                         let (documents, algorithm) =

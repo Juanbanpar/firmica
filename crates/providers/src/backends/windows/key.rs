@@ -1,7 +1,6 @@
 use super::store::Context;
 use crate::Error;
 use firmica_signing::SignatureAlgorithm;
-use openssl::{bn::BigNum, ecdsa::EcdsaSig};
 use std::ptr;
 use windows_sys::Win32::Security::Cryptography::{
     CryptAcquireCertificatePrivateKey, CryptCreateHash, CryptDestroyHash, CryptReleaseContext,
@@ -199,11 +198,5 @@ impl Drop for Hash {
 }
 
 fn p256_der(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let bytes: &[u8; 64] = bytes.try_into().map_err(|_| Error::Backend)?;
-    let to_der = || {
-        let r = BigNum::from_slice(&bytes[..32])?;
-        let s = BigNum::from_slice(&bytes[32..])?;
-        EcdsaSig::from_private_components(r, s)?.to_der()
-    };
-    to_der().map_err(|_| Error::Backend)
+    firmica_certificates::ecdsa_p256_fixed_to_der(bytes).map_err(|_| Error::Backend)
 }

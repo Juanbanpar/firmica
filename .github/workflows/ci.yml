@@ -234,7 +234,7 @@ jobs:
           if-no-files-found: error
       - name: Lint application packages
         if: runner.os == 'Linux'
-        run: cargo +stable clippy --locked -p ui -p desktop -p mobile --all-targets -- -D warnings
+        run: cargo +stable clippy --locked -p ui -p desktop -p mobile -p web --all-targets -- -D warnings
 
   audit:
     runs-on: ubuntu-latest

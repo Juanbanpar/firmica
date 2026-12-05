@@ -1,7 +1,7 @@
 use super::Decision;
 use firmica_protocol::ProtocolVersion;
 
-/// Protocol-level errors used by the prototype. Codes come from the pinned upstream.
+/// Protocol-level errors encoded with AutoFirma wire error codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProtocolError {
     Cancelled,
