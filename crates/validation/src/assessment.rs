@@ -57,6 +57,29 @@ pub enum AssessmentError {
     InvalidCertificate,
 }
 
+/// Parsed X.509 `KeyUsage` extension bits reported by [`CertificateAssessment`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyUsageFlags {
+    /// `digitalSignature` (bit 0).
+    pub digital_signature: bool,
+    /// `nonRepudiation` / `contentCommitment` (bit 1).
+    pub non_repudiation: bool,
+    /// `keyEncipherment` (bit 2).
+    pub key_encipherment: bool,
+    /// `dataEncipherment` (bit 3).
+    pub data_encipherment: bool,
+    /// `keyAgreement` (bit 4).
+    pub key_agreement: bool,
+    /// `keyCertSign` (bit 5).
+    pub key_cert_sign: bool,
+    /// `cRLSign` (bit 6).
+    pub crl_sign: bool,
+    /// `encipherOnly` (bit 7).
+    pub encipher_only: bool,
+    /// `decipherOnly` (bit 8).
+    pub decipher_only: bool,
+}
+
 /// Immutable certificate claims and local restrictions at one instant.
 ///
 /// Deliberately has no `Debug` implementation to avoid logging personal names.
@@ -74,6 +97,8 @@ pub struct CertificateAssessment {
     not_before: SystemTime,
     not_after: SystemTime,
     assessed_at: SystemTime,
+    key_usage: Option<KeyUsageFlags>,
+    policy_oids: Vec<String>,
     restrictions: Vec<Restriction>,
 }
 
@@ -143,6 +168,16 @@ impl CertificateAssessment {
         self.assessed_at
     }
 
+    /// Parsed X.509 `KeyUsage` extension bits, when the extension is present.
+    pub fn key_usage(&self) -> Option<KeyUsageFlags> {
+        self.key_usage
+    }
+
+    /// Dotted OIDs declared in the non-critical `CertificatePolicies` extension.
+    pub fn policy_oids(&self) -> &[String] {
+        &self.policy_oids
+    }
+
     /// All detected local restrictions, without duplicates.
     pub fn restrictions(&self) -> &[Restriction] {
         &self.restrictions
@@ -199,6 +234,7 @@ pub fn assess_document_signing(
     if not_before > not_after {
         return Err(InvalidCertificate);
     }
+    let report = restrictions(tbs, not_before, not_after, now)?;
     Ok(CertificateAssessment {
         subject: tbs.subject.to_string(),
         issuer: tbs.issuer.to_string(),
@@ -213,7 +249,9 @@ pub fn assess_document_signing(
         not_before,
         not_after,
         assessed_at: now,
-        restrictions: restrictions(tbs, not_before, not_after, now)?,
+        key_usage: report.key_usage,
+        policy_oids: report.policy_oids,
+        restrictions: report.restrictions,
     })
 }
 

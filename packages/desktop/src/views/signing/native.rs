@@ -10,8 +10,8 @@ use crate::signing::{
     Error,
 };
 use dioxus::prelude::*;
-use firmica_core::ReviewOutcome;
-use firmica_protocol::signing::CertificateStore;
+use firmica_core::{signing::matches_certificate_filters, ReviewOutcome};
+use firmica_protocol::signing::{CertificateFilters, CertificateStore};
 use firmica_providers::{
     pkcs11::Pkcs11Provider, Authentication, Availability, CertificateCandidate,
     Error as ProviderError,
@@ -36,12 +36,14 @@ struct Entry {
     candidate: CertificateCandidate,
     assessment: Option<CertificateAssessment>,
     duplicate: bool,
+    filtered_out: bool,
     location: Option<ProviderLocation>,
 }
 
 impl Entry {
     fn selectable(&self) -> bool {
         !self.duplicate
+            && !self.filtered_out
             && matches!(
                 self.candidate.availability(),
                 Availability::Available | Availability::Locked
@@ -216,10 +218,11 @@ pub(super) fn source_value(source: NativeSource) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct BrowserStore {
     pub store: CertificateStore,
     pub algorithm: Option<SignatureAlgorithm>,
+    pub filters: CertificateFilters,
 }
 
 #[component]
@@ -350,6 +353,7 @@ pub(super) fn CertificatePicker(
                                     entry.assessment.as_ref(),
                                     true,
                                     entry.duplicate,
+                                    entry.filtered_out,
                                     spanish,
                                 );
                                 rsx! {
@@ -408,6 +412,7 @@ pub(super) fn CertificatePicker(
                                         entry.assessment.as_ref(),
                                         false,
                                         entry.duplicate,
+                                        entry.filtered_out,
                                         spanish,
                                     );
                                     rsx! {
@@ -510,6 +515,10 @@ pub(super) fn load(
         let algorithm = browser
             .as_ref()
             .and_then(|browser| browser.requested.algorithm);
+        let filters = browser
+            .as_ref()
+            .map(|browser| browser.requested.filters.clone())
+            .unwrap_or_default();
         let is_browser = browser.is_some();
         let entries = tokio::task::spawn_blocking(move || {
             discover_if_active(source, &|| {
@@ -518,18 +527,23 @@ pub(super) fn load(
             })
             .map(|result| {
                 (
-                    entries(result.certificates, &result.locations, SystemTime::now())
-                        .into_iter()
-                        .filter(|entry| {
-                            algorithm.is_none_or(|algorithm| {
-                                let capabilities = entry.candidate.capabilities();
-                                capabilities.is_empty()
-                                    || capabilities
-                                        .iter()
-                                        .any(|capability| capability.algorithm == algorithm)
-                            })
+                    entries(
+                        result.certificates,
+                        &result.locations,
+                        SystemTime::now(),
+                        &filters,
+                    )
+                    .into_iter()
+                    .filter(|entry| {
+                        algorithm.is_none_or(|algorithm| {
+                            let capabilities = entry.candidate.capabilities();
+                            capabilities.is_empty()
+                                || capabilities
+                                    .iter()
+                                    .any(|capability| capability.algorithm == algorithm)
                         })
-                        .collect::<Vec<_>>(),
+                    })
+                    .collect::<Vec<_>>(),
                     result.unavailable,
                 )
             })
@@ -599,6 +613,7 @@ fn entries(
     candidates: Vec<CertificateCandidate>,
     locations: &HashMap<firmica_providers::ProviderId, ProviderLocation>,
     now: SystemTime,
+    filters: &CertificateFilters,
 ) -> Vec<Entry> {
     let mut key_counts = HashMap::new();
     for candidate in &candidates {
@@ -614,11 +629,16 @@ fn entries(
                 .is_some_and(|count| *count > 1);
             let assessment =
                 assess_document_signing(&candidate.identity().certificate_der, now).ok();
+            let filtered_out = !filters.is_empty()
+                && !assessment
+                    .as_ref()
+                    .is_some_and(|a| matches_certificate_filters(a, filters));
             Entry {
                 location: locations.get(candidate.reference().provider()).cloned(),
                 candidate,
                 assessment,
                 duplicate,
+                filtered_out,
             }
         })
         .collect()
@@ -673,6 +693,7 @@ mod tests {
                 vec![candidate(1, true), candidate(2, false)],
                 &HashMap::new(),
                 time,
+                &CertificateFilters::default(),
             ),
             ..Default::default()
         };
@@ -698,6 +719,7 @@ mod tests {
                 vec![candidate(1, true), candidate(2, true), candidate(1, true)],
                 &HashMap::new(),
                 time,
+                &CertificateFilters::default(),
             ),
             ..Default::default()
         };
@@ -732,7 +754,12 @@ mod tests {
         .collect();
         let mut picker = Picker {
             source: Some(NativeSource::Pkcs11),
-            entries: entries(candidates, &HashMap::new(), time),
+            entries: entries(
+                candidates,
+                &HashMap::new(),
+                time,
+                &CertificateFilters::default(),
+            ),
             ..Default::default()
         };
         picker.select_index(0, 1);
@@ -742,5 +769,27 @@ mod tests {
         assert!(Pkcs11Provider::selection_label(&selected)
             .unwrap()
             .starts_with("B · 02"));
+    }
+
+    #[test]
+    fn picker_filters_out_non_matching_certificates() {
+        use base64::{engine::general_purpose::URL_SAFE, Engine};
+        use firmica_protocol::{signing::SelectCertRequest, ProtocolRequest};
+
+        let time = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let encoded = URL_SAFE.encode("filters=subject.contains:unmatched-holder-xyz");
+        let uri =
+            ProtocolRequest::parse(&format!("afirma://selectcert?ver=4&properties={encoded}"))
+                .unwrap();
+        let filters = SelectCertRequest::decode(&uri).unwrap().filters().clone();
+        let mut picker = Picker {
+            source: Some(NativeSource::ALL[0]),
+            entries: entries(vec![candidate(1, true)], &HashMap::new(), time, &filters),
+            ..Default::default()
+        };
+        picker.select_index(0, 0);
+        assert!(picker.entries[0].filtered_out);
+        assert!(!picker.has_selection());
+        assert!(picker.selected().is_none());
     }
 }

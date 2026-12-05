@@ -1,4 +1,4 @@
-use crate::{AssessmentError, Restriction};
+use crate::{AssessmentError, KeyUsageFlags, Restriction};
 use der::{asn1::ObjectIdentifier, Decode, Encode};
 use std::{collections::BTreeSet, time::SystemTime};
 use x509_cert::{
@@ -15,14 +15,22 @@ const ANY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
 const DNIE_AUTHENTICATION_POLICY: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("2.16.724.1.2.2.2.4");
 
+pub(super) struct RestrictionReport {
+    pub restrictions: Vec<Restriction>,
+    pub key_usage: Option<KeyUsageFlags>,
+    pub policy_oids: Vec<String>,
+}
+
 pub(super) fn restrictions(
     tbs: &TbsCertificate,
     not_before: SystemTime,
     not_after: SystemTime,
     now: SystemTime,
-) -> Result<Vec<Restriction>, AssessmentError> {
+) -> Result<RestrictionReport, AssessmentError> {
     use AssessmentError::InvalidCertificate;
     let mut restrictions = Vec::new();
+    let mut key_usage = None;
+    let mut policy_oids = Vec::new();
     let mut restrict = |restriction| {
         if !restrictions.contains(&restriction) {
             restrictions.push(restriction);
@@ -48,6 +56,17 @@ pub(super) fn restrictions(
                 {
                     return Err(InvalidCertificate);
                 }
+                key_usage = Some(KeyUsageFlags {
+                    digital_signature: usage.digital_signature(),
+                    non_repudiation: usage.non_repudiation(),
+                    key_encipherment: usage.key_encipherment(),
+                    data_encipherment: usage.data_encipherment(),
+                    key_agreement: usage.key_agreement(),
+                    key_cert_sign: usage.key_cert_sign(),
+                    crl_sign: usage.crl_sign(),
+                    encipher_only: usage.encipher_only(),
+                    decipher_only: usage.decipher_only(),
+                });
                 if usage.key_cert_sign() {
                     restrict(Restriction::CertificateAuthority);
                 }
@@ -81,9 +100,11 @@ pub(super) fn restrictions(
             // A local purpose check cannot interpret critical certificate policy
             // semantics. Leave critical policies to the unhandled-extension rule.
             <CertificatePolicies as der::oid::AssociatedOid>::OID if !extension.critical => {
-                if declares_dnie_authentication(bytes)? {
+                let identifiers = parse_certificate_policies(bytes)?;
+                if identifiers.contains(&DNIE_AUTHENTICATION_POLICY) {
                     restrict(Restriction::KeyUsage);
                 }
+                policy_oids = identifiers.into_iter().map(|oid| oid.to_string()).collect();
             }
             <PrivateKeyUsagePeriod as der::oid::AssociatedOid>::OID => {
                 let period = decode_constraint::<PrivateKeyUsagePeriod>(bytes)?;
@@ -105,7 +126,11 @@ pub(super) fn restrictions(
             _ => {}
         }
     }
-    Ok(restrictions)
+    Ok(RestrictionReport {
+        restrictions,
+        key_usage,
+        policy_oids,
+    })
 }
 
 // Extension OCTET STRING contents are opaque to the outer certificate decoder.
@@ -123,7 +148,7 @@ fn decode_constraint<'a, T: Decode<'a> + Encode>(bytes: &'a [u8]) -> Result<T, A
     Ok(value)
 }
 
-fn declares_dnie_authentication(bytes: &[u8]) -> Result<bool, AssessmentError> {
+fn parse_certificate_policies(bytes: &[u8]) -> Result<BTreeSet<ObjectIdentifier>, AssessmentError> {
     use AssessmentError::InvalidCertificate;
     let policies = decode_constraint::<CertificatePolicies>(bytes)?;
     let mut identifiers = BTreeSet::new();
@@ -139,5 +164,5 @@ fn declares_dnie_authentication(bytes: &[u8]) -> Result<bool, AssessmentError> {
             return Err(InvalidCertificate);
         }
     }
-    Ok(identifiers.contains(&DNIE_AUTHENTICATION_POLICY))
+    Ok(identifiers)
 }

@@ -512,7 +512,14 @@ fn decodes_select_cert_requests_and_rejects_unsupported_options() {
         (
             &format!(
                 "afirma://selectcert?ver=4&properties={}",
-                URL_SAFE.encode("filters=nonexpired:")
+                URL_SAFE.encode("filters=qualified:")
+            ),
+            RequestError::Unsupported,
+        ),
+        (
+            &format!(
+                "afirma://selectcert?ver=4&properties={}",
+                URL_SAFE.encode("headless=true")
             ),
             RequestError::Unsupported,
         ),
@@ -542,6 +549,95 @@ fn decodes_select_cert_requests_and_rejects_unsupported_options() {
             SelectCertRequest::decode(&parsed).err(),
             Some(expected),
             "{uri}"
+        );
+    }
+}
+
+#[test]
+fn decodes_certificate_filters_for_sign_and_select_cert_and_rejects_unknown() {
+    use firmica_protocol::signing::{CertificateFilter, KeyUsageBit};
+
+    let thumbprint_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let props = format!(
+        "mode=explicit\nfilters=nonexpired:;signingcert:;subject.contains:Mar\\u00eda;issuer.contains:FNMT;policyid:2.16.724.1.2.2.2.3,1.2.3.4;keyusage.nonrepudiation:true;keyusage.keyencipherment:null;thumbprint:sha-256:{thumbprint_hex}\n"
+    );
+    let encoded = URL_SAFE.encode(&props);
+    let sign_req = SignRequest::decode(&request_with(&[("properties", Some(&encoded))])).unwrap();
+    assert_eq!(sign_req.filters().clause_count(), 1);
+    assert!(!format!("{:?}", sign_req.filters()).contains("María"));
+    assert_eq!(
+        sign_req.filters().clauses(),
+        &[vec![
+            CertificateFilter::NonExpired,
+            CertificateFilter::SigningCert,
+            CertificateFilter::SubjectContains("María".into()),
+            CertificateFilter::IssuerContains("FNMT".into()),
+            CertificateFilter::PolicyIds(vec!["2.16.724.1.2.2.2.3".into(), "1.2.3.4".into()]),
+            CertificateFilter::KeyUsage {
+                bit: KeyUsageBit::NonRepudiation,
+                required: true,
+            },
+            CertificateFilter::Sha256Thumbprint([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+                0x89, 0xab, 0xcd, 0xef,
+            ]),
+        ]]
+    );
+
+    let multi = URL_SAFE
+        .encode("filters.1=nonexpired:;subject.contains:Alice\nfilters.2=issuer.contains:Bob\n");
+    let select_uri = ProtocolRequest::parse(&format!(
+        "afirma://selectcert?ver=4&op=selectcert&properties={multi}"
+    ))
+    .unwrap();
+    let select_req = SelectCertRequest::decode(&select_uri).unwrap();
+    assert_eq!(select_req.filters().clause_count(), 2);
+    assert_eq!(
+        select_req.filters().clauses(),
+        &[
+            vec![
+                CertificateFilter::NonExpired,
+                CertificateFilter::SubjectContains("Alice".into()),
+            ],
+            vec![CertificateFilter::IssuerContains("Bob".into())],
+        ]
+    );
+
+    for (bad_props, expected) in [
+        (
+            "filters=nonexpired:\nfilters.1=signingcert:",
+            RequestError::Invalid,
+        ),
+        ("filters.2=nonexpired:", RequestError::Invalid),
+        ("filters.0=nonexpired:", RequestError::Invalid),
+        ("filters.abc=nonexpired:", RequestError::Invalid),
+        ("filters=nonexpired:true", RequestError::Invalid),
+        ("filters=policyid:01.2", RequestError::Invalid),
+        (
+            "filters=keyusage.nonrepudiation:maybe",
+            RequestError::Invalid,
+        ),
+        ("filters=thumbprint:sha-256:abcd", RequestError::Invalid),
+        ("filters=qualified:", RequestError::Unsupported),
+        ("filters=sscd:", RequestError::Unsupported),
+        (
+            "filters=subject.rfc2254:(CN=Test)",
+            RequestError::Unsupported,
+        ),
+        (
+            "filters=thumbprint:sha-1:0123456789abcdef0123456789abcdef01234567",
+            RequestError::Unsupported,
+        ),
+    ] {
+        let encoded = URL_SAFE.encode(bad_props);
+        let parsed =
+            ProtocolRequest::parse(&format!("afirma://selectcert?ver=4&properties={encoded}"))
+                .unwrap();
+        assert_eq!(
+            SelectCertRequest::decode(&parsed).err(),
+            Some(expected),
+            "{bad_props}"
         );
     }
 }

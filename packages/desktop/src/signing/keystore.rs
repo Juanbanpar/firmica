@@ -1,5 +1,6 @@
 use super::{read_bounded, DocumentInput, Error, Prepared};
-use firmica_protocol::signing::CertificateStore;
+use firmica_core::signing::matches_certificate_filters;
+use firmica_protocol::signing::{CertificateFilters, CertificateStore};
 use firmica_providers::{
     keystore::{
         JavaFormat, KeyStoreFormat, KeyStoreProvider, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,
@@ -30,6 +31,7 @@ pub struct KeyStoreEntry {
     pub alias: String,
     pub candidate: CertificateCandidate,
     pub eligible: bool,
+    pub filtered_out: bool,
     pub assessment: Option<CertificateAssessment>,
 }
 
@@ -46,6 +48,20 @@ impl KeyStoreSelection {
         password: SecretString,
         file_type: FileType,
         algorithm: Option<SignatureAlgorithm>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::load_filtered(
+            worker, path, password, file_type, algorithm, None, cancelled,
+        )
+    }
+
+    pub fn load_filtered(
+        worker: &Path,
+        path: &Path,
+        password: SecretString,
+        file_type: FileType,
+        algorithm: Option<SignatureAlgorithm>,
+        filters: Option<&CertificateFilters>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
         let (format, expected, limit) = match file_type {
@@ -78,7 +94,14 @@ impl KeyStoreSelection {
                     .to_owned();
                 let assessment =
                     assess_document_signing(&candidate.identity().certificate_der, now).ok();
-                let eligible = candidate.availability() != Availability::PublicOnly
+                let filtered_out = filters.is_some_and(|f| {
+                    !f.is_empty()
+                        && !assessment
+                            .as_ref()
+                            .is_some_and(|a| matches_certificate_filters(a, f))
+                });
+                let eligible = !filtered_out
+                    && candidate.availability() != Availability::PublicOnly
                     && candidate.capabilities().iter().any(|capability| {
                         algorithm.is_none_or(|algorithm| capability.algorithm == algorithm)
                     })
@@ -89,6 +112,7 @@ impl KeyStoreSelection {
                     alias,
                     candidate,
                     eligible,
+                    filtered_out,
                     assessment,
                 }
             })
