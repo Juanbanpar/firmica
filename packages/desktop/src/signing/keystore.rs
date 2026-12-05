@@ -155,6 +155,32 @@ impl KeyStoreSelection {
         Ok(self.provider.close()?)
     }
 
+    /// Extract the selected eligible leaf certificate DER and close the worker.
+    ///
+    /// Does not unlock any private key. Worker cleanup must succeed before the
+    /// public certificate bytes are returned.
+    pub fn into_selected_certificate(
+        self,
+    ) -> Result<(Vec<u8>, Option<CertificateAssessment>, String), Error> {
+        let Self {
+            provider,
+            mut entries,
+            selected,
+        } = self;
+        let selected = selected
+            .filter(|&index| index < entries.len() && entries[index].eligible)
+            .map(|index| entries.swap_remove(index));
+        provider.close()?;
+        let Some(entry) = selected else {
+            return Err(firmica_providers::Error::NotSigningIdentity.into());
+        };
+        Ok((
+            entry.candidate.identity().certificate_der.clone(),
+            entry.assessment,
+            entry.alias,
+        ))
+    }
+
     pub fn prepare(
         self,
         (name, document): (String, Vec<u8>),

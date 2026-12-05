@@ -37,19 +37,33 @@ fn store_label(store: CertificateStore, spanish: bool) -> &'static str {
 pub(super) fn BrowserConsent(
     spanish: bool,
     busy: bool,
+    operation: &'static str,
     version: ProtocolVersion,
     origin: String,
     store: CertificateStore,
     summary: Option<RequestSummary>,
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
+    let notice = if operation == "selectcert" {
+        tr(
+            spanish,
+            "Si autorizas la selección, esta sesión recibirá únicamente el certificado público elegido. No se firmará ningún documento ni se usará tu clave privada. Comprueba que el origen coincide con el sitio que estás usando.",
+            "If you approve, this session will receive only the public certificate you select. No document will be signed and your private key will not be used. Check that the origin matches the site you are using.",
+        )
+    } else {
+        tr(
+            spanish,
+            "Si autorizas la firma, esta sesión recibirá la firma y el certificado elegido. Comprueba que coincide con el sitio que estás usando.",
+            "If you approve, this session will receive the signature and the selected certificate. Check that the origin matches the site you are using.",
+        )
+    };
     rsx! {
         Card {
-            p { {tr(spanish, "Si autorizas la firma, esta sesión recibirá la firma y el certificado elegido. Comprueba que coincide con el sitio que estás usando.", "If you approve, this session will receive the signature and the selected certificate. Check that the origin matches the site you are using.")} }
+            p { "{notice}" }
             dl { class: "details",
                 dt { {tr(spanish, "Origen autorizado", "Authorized origin")} }
                 dd { id: "request-origin", class: "technical-value", "{origin}" }
-                dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "sign" }
+                dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "{operation}" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
                 dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} } dd { id: "request-store", {store_label(store, spanish)} }
                 if let Some(summary) = summary {
@@ -93,6 +107,7 @@ pub(super) fn finish_browser(
     }
     let result = match outcome {
         ReviewOutcome::Signed(_) => BrowserCompletion::Sent,
+        ReviewOutcome::SelectedCertificate(_) => BrowserCompletion::CertificateSent,
         ReviewOutcome::Rejected => BrowserCompletion::Rejected,
         ReviewOutcome::StoreUnavailable => BrowserCompletion::StoreUnavailable,
         ReviewOutcome::NoCertificates => BrowserCompletion::NoCertificates,

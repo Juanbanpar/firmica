@@ -1,14 +1,14 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine};
 use firmica_protocol::{
     signing::{
-        CertificateStore, RequestError, SignRequest, SignResponse, MAX_SIGNATURE_BYTES,
-        MAX_SIGN_RESPONSE_BYTES,
+        CertificateStore, RequestError, SelectCertRequest, SelectCertResponse, SignRequest,
+        SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
     },
     ProtocolRequest, MAX_INLINE_BASE64_BYTES,
 };
 use firmica_signing::{
     format::{Appearance, ContentMode, Format, PdfOptions, XmlMode},
-    limits::MAX_CONTENT_BYTES,
+    limits::{MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES},
     SignatureAlgorithm,
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -376,6 +376,91 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
             ]))
             .is_err(),
             "{bad_props}"
+        );
+    }
+}
+
+#[test]
+fn select_cert_response_is_url_safe_and_redacted() {
+    let response = SelectCertResponse::new(&[251, 255]).unwrap();
+    assert_eq!(format!("{response:?}"), "SelectCertResponse { .. }");
+    assert_eq!(response.into_wire(), "-_8=");
+    assert_eq!(SelectCertResponse::new(&[]), Err(RequestError::Invalid));
+    assert_eq!(
+        SelectCertResponse::new(&vec![0; MAX_CERTIFICATE_BYTES + 1]),
+        Err(RequestError::Invalid)
+    );
+}
+
+#[test]
+fn decodes_select_cert_requests_and_rejects_unsupported_options() {
+    let base = ProtocolRequest::parse("afirma://selectcert?ver=4&op=selectcert").unwrap();
+    assert_eq!(
+        SelectCertRequest::decode(&base).unwrap().store(),
+        CertificateStore::Default
+    );
+
+    let with_store_and_comments = ProtocolRequest::parse(&format!(
+        "afirma://selectcert?ver=4&op=selectcert&sticky=false&resetsticky=true&ksb64={}&properties={}",
+        URL_SAFE.encode("PKCS11"),
+        URL_SAFE.encode("# comment only\r\n! ignored comment\n")
+    ))
+    .unwrap();
+    assert_eq!(
+        SelectCertRequest::decode(&with_store_and_comments)
+            .unwrap()
+            .store(),
+        CertificateStore::Pkcs11
+    );
+
+    for (uri, expected) in [
+        ("afirma://selectcert?ver=3", RequestError::Unsupported),
+        ("afirma://sign?ver=4", RequestError::Unsupported),
+        (
+            "afirma://selectcert?ver=4&sticky=true",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://selectcert?ver=4&unknown=1",
+            RequestError::Unsupported,
+        ),
+        (
+            "afirma://selectcert?ver=4&dat=AA==",
+            RequestError::Unsupported,
+        ),
+        (
+            &format!(
+                "afirma://selectcert?ver=4&properties={}",
+                URL_SAFE.encode("filters=nonexpired:")
+            ),
+            RequestError::Unsupported,
+        ),
+        (
+            &format!(
+                "afirma://selectcert?ver=4&ksb64={}",
+                URL_SAFE.encode("PKCS11:/tmp/vendor.so")
+            ),
+            RequestError::Unsupported,
+        ),
+        ("afirma://selectcert?ver=4&op=sign", RequestError::Invalid),
+        (
+            "afirma://selectcert?ver=4&sticky=maybe",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://selectcert?ver=4&resetsticky=",
+            RequestError::Invalid,
+        ),
+        (
+            "afirma://selectcert?ver=4&properties=_w==",
+            RequestError::Invalid,
+        ),
+    ] {
+        let parsed = ProtocolRequest::parse(uri).unwrap();
+        assert_eq!(
+            SelectCertRequest::decode(&parsed).err(),
+            Some(expected),
+            "{uri}"
         );
     }
 }

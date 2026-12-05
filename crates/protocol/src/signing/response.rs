@@ -43,3 +43,32 @@ impl std::fmt::Debug for SignResponse {
         f.debug_struct("SignResponse").finish_non_exhaustive()
     }
 }
+
+/// A bounded certificate-selection response: URL-safe Base64 X.509 leaf DER.
+/// Construct only after explicit user consent to share the public certificate
+/// with the requesting browser origin; no private-key operation is performed.
+/// Debug deliberately omits the certificate contents.
+#[derive(Eq, PartialEq)]
+pub struct SelectCertResponse(String);
+
+impl SelectCertResponse {
+    /// Rejects empty or oversized certificate bytes. Does not authenticate or
+    /// validate the certificate; callers must pass a reviewed X.509 leaf DER.
+    pub fn new(certificate: &[u8]) -> Result<Self, RequestError> {
+        if certificate.is_empty() || certificate.len() > MAX_CERTIFICATE_BYTES {
+            return Err(RequestError::Invalid);
+        }
+        Ok(Self(URL_SAFE.encode(certificate)))
+    }
+
+    /// Consumes the result for delivery over its authenticated local session.
+    pub fn into_wire(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for SelectCertResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectCertResponse").finish_non_exhaustive()
+    }
+}

@@ -15,6 +15,9 @@ pub enum ReviewOutcome {
     Failed,
     /// Verified output released after explicit signing approval and key cleanup.
     Signed(firmica_protocol::signing::SignResponse),
+    /// Public leaf certificate released after explicit user selection and consent,
+    /// without invoking any private key.
+    SelectedCertificate(firmica_protocol::signing::SelectCertResponse),
 }
 
 /// An external review and an optional response path. No origin is authenticated by a URI.

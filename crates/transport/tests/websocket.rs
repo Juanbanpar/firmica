@@ -5,7 +5,10 @@
 mod browser;
 mod support;
 
-use firmica_protocol::{signing::SignResponse, MAX_URI_BYTES, MAX_WEBSOCKET_REQUEST_BYTES};
+use firmica_protocol::{
+    signing::{SelectCertRequest, SelectCertResponse, SignResponse},
+    Operation, MAX_URI_BYTES, MAX_WEBSOCKET_REQUEST_BYTES,
+};
 use firmica_transport::Decision;
 use futures_util::{SinkExt, StreamExt};
 use std::{sync::Arc, time::Duration};
@@ -423,6 +426,58 @@ async fn managed_listener_reports_only_canonical_rejected_origins_with_403() {
             .unwrap()
             .as_deref(),
         Some("https://sede.example.gob.es")
+    );
+    assert!(peer.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn select_cert_delivers_certificate_and_rejects_replay() {
+    let mut peer = Peer::start().await;
+    let mut socket = peer.connect().await;
+    let uri = format!("afirma://selectcert?op=selectcert&idsession={SESSION}&sticky=false");
+    socket
+        .send(Message::Text(uri.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
+
+    let pending = timeout(Duration::from_secs(5), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.request.operation, Operation::SelectCert);
+    assert!(SelectCertRequest::decode(&pending.request).is_ok());
+
+    pending
+        .reply
+        .send(Decision::SelectedCertificate(
+            SelectCertResponse::new(&[0x30, 0xfb, 0xff]).unwrap(),
+        ))
+        .unwrap();
+
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "MPv_");
+
+    // Replaying getresult or a second selectcert on the same session must fail closed.
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
+    );
+    socket.send(Message::Text(uri.into())).await.unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
     );
     assert!(peer.requests.try_recv().is_err());
 }

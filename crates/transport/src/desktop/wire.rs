@@ -48,6 +48,7 @@ pub(super) fn decision_wire(decision: Decision, version: ProtocolVersion) -> Str
         Decision::StoreUnavailable => ProtocolError::StoreUnavailable.wire(version),
         Decision::NoCertificates => ProtocolError::NoCertificates.wire(version),
         Decision::Signed(result) => result.into_wire(),
+        Decision::SelectedCertificate(result) => result.into_wire(),
     }
 }
 
@@ -104,6 +105,15 @@ mod tests {
                 v4
             ),
             "_w==|AQ=="
+        );
+        assert_eq!(
+            decision_wire(
+                Decision::SelectedCertificate(
+                    firmica_protocol::signing::SelectCertResponse::new(&[251, 255]).unwrap()
+                ),
+                v41
+            ),
+            "-_8="
         );
     }
 }

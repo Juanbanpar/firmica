@@ -10,11 +10,14 @@ use crate::{
         pkcs8::Pkcs8Paths,
         DocumentInput, Error, Prepared,
     },
-    views::signing::{
-        browser::{browser_reply, finish_browser},
-        form::Inputs,
-        messages::Status,
-        queue::QueuedDocument,
+    views::{
+        home::BrowserRequest,
+        signing::{
+            browser::{browser_reply, finish_browser},
+            form::Inputs,
+            messages::Status,
+            queue::QueuedDocument,
+        },
     },
 };
 use dioxus::prelude::*;
@@ -93,7 +96,7 @@ impl Operations {
                     &path,
                     secret,
                     file_type,
-                    browser_store.map(|request| request.algorithm),
+                    browser_store.and_then(|request| request.algorithm),
                     &|| {
                         opening.load(Ordering::Acquire)
                             || original.as_ref().is_some_and(|reply| reply.is_closed())
@@ -171,12 +174,13 @@ impl Operations {
                 .peek()
                 .as_ref()
                 .filter(|operation| !operation.reply.is_closed())
-                .map(|operation| {
-                    (
-                        operation.request.document().to_vec(),
-                        operation.request.algorithm(),
-                        operation.request.format().clone(),
-                    )
+                .and_then(|operation| match &operation.request {
+                    BrowserRequest::Sign(request) => Some((
+                        request.document().to_vec(),
+                        request.algorithm(),
+                        request.format().clone(),
+                    )),
+                    BrowserRequest::SelectCert(_) => None,
                 })
         });
         if external && inline.is_none() {

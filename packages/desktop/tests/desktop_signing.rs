@@ -101,6 +101,34 @@ fn pdf_and_xml_use_the_controlled_worker_and_cleanup_before_publication() {
 }
 
 #[test]
+#[ignore = "requires FIRMICA_TEST_WORKER; run serially against the built companion"]
+fn select_certificate_returns_leaf_der_and_closes_worker_before_release() {
+    for algorithm in [RSA, EC] {
+        let temp = tempfile::tempdir().unwrap();
+        let expected_cert = fixture(temp.path(), algorithm, false);
+        let before = children();
+        let store = KeyStoreSelection::load(
+            &worker(),
+            &temp.path().join("identity.p12"),
+            SecretString::from(PASSWORD),
+            FileType::Pkcs12,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(store.ready());
+        let (der, assessment, _) = store.into_selected_certificate().unwrap();
+        assert_eq!(
+            children(),
+            before,
+            "worker cleanup must complete before returning the selected certificate"
+        );
+        assert_eq!(der, expected_cert.to_der().unwrap());
+        assert!(assessment.unwrap().permits_local_signing());
+    }
+}
+
+#[test]
 fn bounded_reads_reject_nonregular_and_oversize_inputs() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("document");

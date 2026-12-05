@@ -124,7 +124,7 @@ pub(super) fn SigningForm(
                 }
             }
             if java_mode || use_pkcs12 {
-                KeystoreCredentials { keystore, certificate, password, password_generation, spanish, busy, on_change_keystore, java_mode }
+                KeystoreCredentials { keystore, certificate, password, password_generation, spanish, busy, on_change_keystore, java_mode, show_entry_password: true }
             }
             if native_source.is_some() && authentication == Some(Authentication::Password) {
                 label { class: "field-label", {tr(spanish, "Contraseña maestra del almacén", "Store primary password")}
@@ -175,7 +175,7 @@ pub(super) fn SigningForm(
 }
 
 #[component]
-fn KeystoreCredentials(
+pub(super) fn KeystoreCredentials(
     mut keystore: Signal<Option<KeyStoreSelection>>,
     certificate: Signal<Option<PathBuf>>,
     mut password: Signal<SecretString>,
@@ -184,6 +184,7 @@ fn KeystoreCredentials(
     busy: Signal<bool>,
     on_change_keystore: EventHandler<MouseEvent>,
     java_mode: bool,
+    show_entry_password: bool,
 ) -> Element {
     let state = keystore.read();
     let file_label = if java_mode {
@@ -258,7 +259,7 @@ fn KeystoreCredentials(
                 FileSelection { id: "sign-certificate", selected: certificate, busy, certificate: !java_mode, spanish }
             }
         }
-        if state.as_ref().is_none_or(KeyStoreSelection::needs_password) {
+        if state.as_ref().is_none_or(|loaded| show_entry_password && loaded.needs_password()) {
             label { class: "field-label", "{secret_label}"
                 for generation in [password_generation()] {
                     Input { key: "keystore-password-{generation}", id: "sign-password", r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
