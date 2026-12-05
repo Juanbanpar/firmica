@@ -35,7 +35,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let mut document = use_signal(|| None::<SelectedDocument>);
     let mut step = use_signal(|| SigningStep::Document);
     let mut draft = use_signal(|| None::<LocalDraft>);
-    let mut container = use_signal(|| None::<Document>);
+    let mut container = use_signal(|| None::<Arc<Document>>);
     let mut password = use_signal(|| Zeroizing::new(String::new()));
     let mut candidates = use_signal(Vec::<String>::new);
     let pending_import = use_hook(|| Rc::new(RefCell::new(Vec::<ImportedSigningIdentity>::new())));
@@ -93,7 +93,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             match documents::open(size).await {
                 Ok(mut input) => {
                     if is_container {
-                        container.set(Some(input));
+                        container.set(Some(Arc::new(input)));
                     } else {
                         let snapshot =
                             SelectedDocument::new(input.name, std::mem::take(&mut *input.bytes));
