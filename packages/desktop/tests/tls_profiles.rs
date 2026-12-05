@@ -269,3 +269,40 @@ fn invalid_origin_cannot_create_a_profile() {
     ));
     assert!(!base.exists());
 }
+
+#[test]
+fn profile_can_initialize_without_origin_export_ca_safely_and_pass_self_test() {
+    let temporary = tempfile::tempdir().unwrap();
+    let profiles = Profiles::at(temporary.path().join("config"));
+    assert!(matches!(profiles.self_test(), Err(Error::Missing)));
+
+    let profile = profiles.initialize_profile(None).unwrap();
+    assert!(profile.origins.is_empty());
+
+    let status = profiles.self_test().unwrap();
+    assert!(status.origins.is_empty());
+    assert!(!status.fingerprint.is_empty());
+
+    let exported = temporary.path().join("firmica-local-ca.pem");
+    profiles.export_trust_certificate(&exported).unwrap();
+    assert_eq!(
+        certificate(&exported).to_der().unwrap(),
+        certificate(&status.trust_certificate).to_der().unwrap()
+    );
+    assert!(matches!(
+        profiles.export_trust_certificate(&exported),
+        Err(Error::DestinationExists)
+    ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let link = temporary.path().join("dangling-link.pem");
+        symlink(temporary.path().join("does-not-exist"), &link).unwrap();
+        assert!(matches!(
+            profiles.export_trust_certificate(&link),
+            Err(Error::DestinationExists)
+        ));
+    }
+
+    let updated = profiles.update_origin(ORIGIN.into(), true).unwrap();
+    assert_eq!(updated.origins, BTreeSet::from([ORIGIN.to_owned()]));
+}

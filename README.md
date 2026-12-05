@@ -81,10 +81,10 @@ Open **Verify** (or click **Verify file** after signing) to check CAdES, PAdES, 
 
 ### Browser signing (`afirma://`)
 
-Desktop protocol 4 / 4.1 WSS signing requires a per-user loopback TLS profile (`127.0.0.1`) and explicit website origin allowlisting. Configure it in **Settings → Browser signing** or from the CLI (works headless):
+Desktop protocol 4 / 4.1 WSS signing requires a per-user loopback TLS profile (`127.0.0.1`) and explicit website origin allowlisting. Configure it in **Settings → Browser signing** (or authorize a blocked portal in one click from Firmica's prompt) or from the CLI:
 
 ```sh
-firmica tls init --origin https://example.org
+firmica tls init                       # or: firmica tls init --origin https://example.org
 firmica tls status
 firmica tls origins add https://signing.example.org
 firmica tls origins remove https://example.org

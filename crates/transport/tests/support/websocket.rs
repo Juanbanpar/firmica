@@ -38,6 +38,21 @@ impl Peer {
     }
 
     pub async fn with_origins(version: &str, jvc: u8, origins: &[&str]) -> Self {
+        Self::start_inner(version, jvc, origins, None).await
+    }
+
+    pub async fn managed(origins: &[&str]) -> (Self, mpsc::Receiver<String>) {
+        let (rejected_tx, rejected_rx) = mpsc::channel(4);
+        let peer = Self::start_inner("4", 4, origins, Some(rejected_tx)).await;
+        (peer, rejected_rx)
+    }
+
+    async fn start_inner(
+        version: &str,
+        jvc: u8,
+        origins: &[&str],
+        rejected: Option<mpsc::Sender<String>>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (certificate, key, authority) =
             super::tls::ephemeral_tls(directory.path(), "IP:127.0.0.1");
@@ -62,12 +77,11 @@ impl Peer {
         .unwrap();
         // Bind an ephemeral loopback port through the production server API.
         bootstrap.ports = vec![0];
-        let server = Server::bind_origins(
-            bootstrap,
-            tls,
-            origins.iter().map(|origin| (*origin).to_owned()).collect(),
-        )
-        .await
+        let origins = origins.iter().map(|origin| (*origin).to_owned()).collect();
+        let server = match rejected {
+            Some(observer) => Server::bind_managed(bootstrap, tls, origins, observer).await,
+            None => Server::bind_origins(bootstrap, tls, origins).await,
+        }
         .unwrap();
         let address = server.local_addr().unwrap();
         let (sender, requests) = mpsc::channel(1);
@@ -95,12 +109,20 @@ impl Peer {
         &self,
         origins: &[&str],
     ) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
+        self.connect_path("/", origins).await
+    }
+
+    pub async fn connect_path(
+        &self,
+        path: &str,
+        origins: &[&str],
+    ) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
         let stream = TcpStream::connect(self.address).await.unwrap();
         let stream = TlsConnector::from(self.client.clone())
             .connect("127.0.0.1".try_into().unwrap(), stream)
             .await
             .unwrap();
-        let mut request = format!("wss://{}/", self.address)
+        let mut request = format!("wss://{}{path}", self.address)
             .into_client_request()
             .unwrap();
         for origin in origins {

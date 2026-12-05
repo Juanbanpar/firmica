@@ -481,7 +481,7 @@ mod tests {
     fn foreign_read_access_and_unprotected_inheritance_are_rejected() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("config");
-        let profile = initialize(&base, "https://example.invalid").unwrap();
+        let profile = initialize(&base, Some("https://example.invalid")).unwrap();
         for (sddl, protected) in [
             ("D:P(A;;FA;;;OW)(A;;FR;;;WD)", true),
             ("D:AI(A;;FA;;;OW)", false),
@@ -520,7 +520,7 @@ mod tests {
         let cache = base.join("firmica");
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("cache-fixture"), b"existing renderer data").unwrap();
-        initialize(&base, "https://example.invalid").unwrap();
+        initialize(&base, Some("https://example.invalid")).unwrap();
         assert!(load(&base).unwrap().is_some());
         assert_eq!(
             fs::read(cache.join("cache-fixture")).unwrap(),
@@ -532,7 +532,7 @@ mod tests {
     fn directory_junctions_and_partial_profiles_fail_closed() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("config");
-        let profile = initialize(&base, "https://example.invalid").unwrap();
+        let profile = initialize(&base, Some("https://example.invalid")).unwrap();
         let directory = base.join(PROFILE_PARENT).join("browser-tls");
         let saved = base.join(PROFILE_PARENT).join("saved");
         fs::rename(&directory, &saved).unwrap();

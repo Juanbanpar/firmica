@@ -57,6 +57,8 @@ fn App() -> Element {
     let input = use_signal(|| None);
     use_context_provider(|| ui::VerificationInput(input));
     use_context_provider(invocation::inbox);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use_context_provider(invocation::browser_alerts);
     rsx! {
         ui::Stylesheet {}
 
