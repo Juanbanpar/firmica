@@ -159,6 +159,7 @@ fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl(
                     [40., 30., 400., 70.],
                     "Signed by synthetic test (not trusted)".into(),
                 )),
+                ..Default::default()
             },
             SystemTime::now(),
         )
@@ -195,6 +196,7 @@ fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
             drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
             style: AppearanceStyle::default(),
         }),
+        ..Default::default()
     };
     let preview = firmica_pades::preview(&original, &options)
         .unwrap()
@@ -295,7 +297,8 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
             preflight(
                 &original,
                 &PdfOptions {
-                    appearance: Some(appearance)
+                    appearance: Some(appearance),
+                    ..Default::default()
                 }
             ),
             Err(PadesError::InvalidAppearance)
@@ -361,6 +364,7 @@ fn poppler_independently_verifies_both_revisions_and_renders_appearance() {
                     [40., 30., 400., 70.],
                     "Firmica independent verification".into(),
                 )),
+                ..Default::default()
             },
             SystemTime::now(),
         )
@@ -477,6 +481,7 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
                 border: true,
             },
         }),
+        ..Default::default()
     };
     let preview = firmica_pades::preview(&original, &options)
         .unwrap()
@@ -557,6 +562,10 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
                 border: true,
             },
         }),
+        reason: Some("Aprobación de resolución".into()),
+        location: Some("A Coruña".into()),
+        contact_info: Some("soporte@ejemplo.es".into()),
+        last_page: false,
     };
     let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
     fs::write(temp.path().join("multi.pdf"), &signed).unwrap();
@@ -580,4 +589,98 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
     );
     assert!(temp.path().join("page-1.png").metadata().unwrap().len() > 1000);
     assert!(temp.path().join("page-2.png").metadata().unwrap().len() > 1000);
+}
+
+#[test]
+fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
+    use firmica_pades::resolve_last_page;
+
+    let original = two_page_pdf();
+    let mut options = PdfOptions {
+        appearance: Some(Appearance::single(
+            1,
+            [50., 50., 250., 110.],
+            "Firmado en última página".into(),
+        )),
+        last_page: true,
+        reason: Some("Aprobación de resolución".into()),
+        location: Some("A Coruña".into()),
+        contact_info: Some("soporte@ejemplo.es".into()),
+    };
+    resolve_last_page(&original, &mut options).unwrap();
+    assert!(!options.last_page);
+    assert_eq!(options.appearance.as_ref().unwrap().primary_page(), Some(2));
+
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+    let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
+    assert!(verify(&signed));
+    let doc = Document::load_mem(&signed).unwrap();
+    let p1 = doc
+        .get_dictionary(*doc.get_pages().get(&1).unwrap())
+        .unwrap();
+    let p2 = doc
+        .get_dictionary(*doc.get_pages().get(&2).unwrap())
+        .unwrap();
+    assert!(!p1.has(b"Annots"));
+    assert_eq!(p2.get(b"Annots").unwrap().as_array().unwrap().len(), 1);
+    let sig_dict = doc
+        .objects
+        .values()
+        .find_map(|obj| {
+            let dict = obj.as_dict().ok()?;
+            (dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"Sig")).then_some(dict)
+        })
+        .unwrap();
+    assert_eq!(
+        lopdf::decode_text_string(sig_dict.get(b"Reason").unwrap()).unwrap(),
+        "Aprobación de resolución"
+    );
+    assert_eq!(
+        lopdf::decode_text_string(sig_dict.get(b"Location").unwrap()).unwrap(),
+        "A Coruña"
+    );
+    assert_eq!(
+        lopdf::decode_text_string(sig_dict.get(b"ContactInfo").unwrap()).unwrap(),
+        "soporte@ejemplo.es"
+    );
+
+    // Invalid metadata or last_page without appearance fails closed.
+    assert_eq!(
+        preflight(
+            &original,
+            &PdfOptions {
+                last_page: true,
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::InvalidAppearance)
+    );
+    assert_eq!(
+        preflight(
+            &original,
+            &PdfOptions {
+                reason: Some("bad\nreason".into()),
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::InvalidAppearance)
+    );
+}
+
+#[test]
+fn appearance_text_support_matches_windows_1252_across_bmp() {
+    for code in 0_u32..=0xFFFF {
+        let Some(ch) = char::from_u32(code) else {
+            continue;
+        };
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let expected = (ch == '\n' || !ch.is_control()) && !encoding_rs::WINDOWS_1252.encode(s).2;
+        assert_eq!(
+            firmica_pades::supports_appearance_text(s),
+            expected,
+            "mismatch for U+{code:04X}"
+        );
+    }
 }

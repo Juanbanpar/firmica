@@ -4,6 +4,61 @@
 /// Maximum number of visual signature placements per PDF signature.
 pub const MAX_APPEARANCE_PLACEMENTS: usize = 512;
 
+/// Maximum UTF-8 byte length of a PDF signature metadata entry (`/Reason`,
+/// `/Location`, or `/ContactInfo`).
+pub const MAX_PDF_METADATA_BYTES: usize = 256;
+
+/// Check whether a PDF signature metadata string (`/Reason`, `/Location`, or
+/// `/ContactInfo`) is nonempty, bounded, and free of control characters.
+pub fn is_valid_pdf_metadata(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_PDF_METADATA_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+/// Check whether a visible PDF appearance label fits the built-in Helvetica
+/// WinAnsi font and size/line bounds (covers ASCII and Western European text,
+/// including Spanish accents).
+pub fn supports_appearance_text(text: &str) -> bool {
+    text.len() <= 2048 && text.lines().count() <= 8 && text.chars().all(is_winansi_appearance_char)
+}
+
+fn is_winansi_appearance_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n'
+            | '\u{0020}'..='\u{007E}'
+            | '\u{00A0}'..='\u{00FF}'
+            | '€'
+            | '‚'
+            | 'ƒ'
+            | '„'
+            | '…'
+            | '†'
+            | '‡'
+            | 'ˆ'
+            | '‰'
+            | 'Š'
+            | '‹'
+            | 'Œ'
+            | 'Ž'
+            | '‘'
+            | '’'
+            | '“'
+            | '”'
+            | '•'
+            | '–'
+            | '—'
+            | '˜'
+            | '™'
+            | 'š'
+            | '›'
+            | 'œ'
+            | 'ž'
+            | 'Ÿ'
+    )
+}
+
 /// Whether CMS embeds the exact document bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentMode {
@@ -132,6 +187,12 @@ pub struct TemplateFields {
     pub subject_serial: Option<String>,
     /// Certificate serial number in uppercase hexadecimal.
     pub cert_serial: Option<String>,
+    /// Optional signature reason (`signatureReason` / `/Reason`).
+    pub reason: Option<String>,
+    /// Optional signature production location (`signatureProductionCity` / `/Location`).
+    pub location: Option<String>,
+    /// Optional signer contact info (`contactInfo` / `/ContactInfo`).
+    pub contact_info: Option<String>,
 }
 
 /// UTC calendar components reported by the device clock for template rendering.
@@ -154,9 +215,9 @@ pub struct TemplateDate {
 /// Render a [`SignatureTemplate`] into concrete display text.
 ///
 /// Supports `$$SUBJECTCN$$`, `$$ISSUERCN$$`, `$$SUBJECTO$$`, `$$GIVENNAME$$`,
-/// `$$SURNAME$$`, `$$SUBJECTSERIAL$$`, `$$CERTSERIAL$$`, `$$SIGNDATE$$`,
-/// `$$SIGNDATETIME$$`, and `$$SIGNDATE=<pattern>$$` (with `yyyy`, `MM`, `dd`,
-/// `HH`, `mm`, `ss` tokens).
+/// `$$SURNAME$$`, `$$SUBJECTSERIAL$$`, `$$CERTSERIAL$$`, `$$REASON$$`,
+/// `$$LOCATION$$`, `$$CONTACTINFO$$`, `$$SIGNDATE$$`, `$$SIGNDATETIME$$`, and
+/// `$$SIGNDATE=<pattern>$$` (with `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss` tokens).
 pub fn render_signature_template(
     template: &SignatureTemplate,
     fields: &TemplateFields,
@@ -183,6 +244,9 @@ pub fn render_signature_template(
     let surname = bounded(fields.surname.as_deref(), "");
     let subject_serial = bounded(fields.subject_serial.as_deref(), "");
     let cert_serial = bounded(fields.cert_serial.as_deref(), "");
+    let reason = bounded(fields.reason.as_deref(), "");
+    let location = bounded(fields.location.as_deref(), "");
+    let contact_info = bounded(fields.contact_info.as_deref(), "");
 
     let format_date = |pattern: &str| -> String {
         use std::fmt::Write;
@@ -253,6 +317,9 @@ pub fn render_signature_template(
             "SURNAME" => rendered.push_str(&surname),
             "SUBJECTSERIAL" => rendered.push_str(&subject_serial),
             "CERTSERIAL" => rendered.push_str(&cert_serial),
+            "REASON" => rendered.push_str(&reason),
+            "LOCATION" => rendered.push_str(&location),
+            "CONTACTINFO" => rendered.push_str(&contact_info),
             "SIGNDATE" => rendered.push_str(&default_date),
             "SIGNDATETIME" => rendered.push_str(&default_datetime),
             _ if token.starts_with("SIGNDATE=") => {
@@ -286,11 +353,20 @@ pub fn render_signature_template(
         .join("\n")
 }
 
-/// PDF signature placement.
+/// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfOptions {
-    /// None creates an invisible widget on the first page.
+    /// `None` creates an invisible widget on the first page.
     pub appearance: Option<Appearance>,
+    /// Target the PDF's last page (AutoFirma `signaturePage=-1`) when resolving
+    /// a visible appearance. Cleared to `false` once resolved to a concrete page.
+    pub last_page: bool,
+    /// Optional `/Reason` entry in the PDF signature dictionary.
+    pub reason: Option<String>,
+    /// Optional `/Location` entry in the PDF signature dictionary.
+    pub location: Option<String>,
+    /// Optional `/ContactInfo` entry in the PDF signature dictionary.
+    pub contact_info: Option<String>,
 }
 
 /// Placement of content relative to an XML Signature.
@@ -358,6 +434,9 @@ mod tests {
             surname: Some("Pérez Gómez".into()),
             subject_serial: Some("IDCES-12345678A".into()),
             cert_serial: Some("01AB".into()),
+            reason: Some("Aprobación".into()),
+            location: Some("A Coruña".into()),
+            contact_info: Some("soporte@ejemplo.es".into()),
         };
         let date = Some(TemplateDate {
             year: 2026,

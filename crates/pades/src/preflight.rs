@@ -11,6 +11,29 @@ pub fn preflight(pdf: &[u8], options: &PdfOptions) -> Result<(), PadesError> {
     parse(pdf, options).map(|_| ())
 }
 
+/// Resolve `options.last_page` (AutoFirma `signaturePage=-1`) into concrete
+/// 1-based page numbers using the PDF's page count.
+pub fn resolve_last_page(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesError> {
+    if !options.last_page {
+        return Ok(());
+    }
+    let doc = parse(pdf, options)?;
+    let last_page = *doc
+        .get_pages()
+        .keys()
+        .last()
+        .ok_or(PadesError::InvalidPdf)?;
+    let appearance = options
+        .appearance
+        .as_mut()
+        .ok_or(PadesError::InvalidAppearance)?;
+    for placement in &mut appearance.placements {
+        placement.page = last_page;
+    }
+    options.last_page = false;
+    Ok(())
+}
+
 pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
     if pdf.len() > MAX_CONTENT_BYTES {
         return Err(PadesError::InputTooLarge);
@@ -50,14 +73,31 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     if pages.is_empty() {
         return Err(PadesError::InvalidPdf);
     }
+    for value in [&options.reason, &options.location, &options.contact_info]
+        .into_iter()
+        .flatten()
+    {
+        if !firmica_signing::format::is_valid_pdf_metadata(value) {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    if options.last_page && options.appearance.is_none() {
+        return Err(PadesError::InvalidAppearance);
+    }
+    let last_page = *pages.keys().last().ok_or(PadesError::InvalidPdf)?;
     if let Some(appearance) = &options.appearance {
         if !crate::appearance::valid(appearance) {
             return Err(PadesError::InvalidAppearance);
         }
         let mut media_boxes = BTreeMap::new();
         for placement in &appearance.placements {
+            let target_page = if options.last_page {
+                last_page
+            } else {
+                placement.page
+            };
             let page = *pages
-                .get(&placement.page)
+                .get(&target_page)
                 .ok_or(PadesError::InvalidAppearance)?;
             let [x0, y0, x1, y1] = placement.rectangle;
             if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())

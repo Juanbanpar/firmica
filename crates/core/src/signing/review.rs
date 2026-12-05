@@ -72,11 +72,22 @@ impl SigningReview {
         let mut format = format.into();
         let pdf_preview = match &mut format {
             Format::Pades(options) => {
+                let reason = options.reason.clone();
+                let location = options.location.clone();
+                let contact_info = options.contact_info.clone();
                 if let Some(appearance) = &mut options.appearance {
                     if let Some(template) = appearance.template.take() {
-                        appearance.text = render_template(&assessment, now, &template)?;
+                        appearance.text = render_template(
+                            &assessment,
+                            now,
+                            &template,
+                            reason,
+                            location,
+                            contact_info,
+                        )?;
                     }
                 }
+                firmica_pades::resolve_last_page(&document, options)?;
                 firmica_pades::preview(&document, options)?.map(Arc::from)
             }
             Format::Xades(mode) => {
@@ -161,6 +172,9 @@ pub fn template_fields_from_assessment(
         surname: certificate.subject_surname().map(ToOwned::to_owned),
         subject_serial: certificate.subject_serial_number().map(ToOwned::to_owned),
         cert_serial: (!serial_hex.is_empty()).then_some(serial_hex),
+        reason: None,
+        location: None,
+        contact_info: None,
     }
 }
 
@@ -176,11 +190,17 @@ fn render_template(
     certificate: &CertificateAssessment,
     now: SystemTime,
     template: &firmica_signing::format::SignatureTemplate,
+    reason: Option<String>,
+    location: Option<String>,
+    contact_info: Option<String>,
 ) -> Result<String, firmica_pades::PadesError> {
     use firmica_signing::format::{render_signature_template, TemplateDate};
     let at =
         der::DateTime::from_system_time(now).map_err(|_| firmica_pades::PadesError::InvalidTime)?;
-    let fields = template_fields_from_assessment(certificate);
+    let mut fields = template_fields_from_assessment(certificate);
+    fields.reason = reason;
+    fields.location = location;
+    fields.contact_info = contact_info;
     let date = TemplateDate {
         year: at.year(),
         month: at.month(),

@@ -164,6 +164,9 @@ pub(crate) fn preview_template_text(
         surname: Some(tr(es, "Apellidos", "Surname").to_owned()),
         subject_serial: Some("IDCES-00000000A".to_owned()),
         cert_serial: Some("01A2B3".to_owned()),
+        reason: None,
+        location: None,
+        contact_info: None,
     };
     let fields = certificate.unwrap_or(&fallback);
     render_signature_template(

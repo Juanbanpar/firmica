@@ -154,7 +154,8 @@ fn decodes_format_specific_placement_and_pdf_appearance_without_ignoring_options
                 1,
                 [40., 30., 400., 70.],
                 "Reviewed label  ".into(),
-            ))
+            )),
+            ..Default::default()
         })
     );
     for (name, properties) in [
@@ -264,4 +265,111 @@ fn distinguishes_malformed_sign_requests_from_unsupported_options() {
         SignRequest::decode(&request("&sticky=true")).err(),
         Some(RequestError::Unsupported)
     );
+}
+
+#[test]
+fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() {
+    use firmica_signing::format::{AppearanceStyle, SignaturePlacement, SignatureTemplate};
+
+    let props = concat!(
+        "signaturePage=-1\n",
+        "signaturePositionOnPageLowerLeftX=40\n",
+        "signaturePositionOnPageLowerLeftY=30\n",
+        "signaturePositionOnPageUpperRightX=400\n",
+        "signaturePositionOnPageUpperRightY=110\n",
+        "signatureReason=Aprobaci\\u00f3n de resoluci\\u00f3n\n",
+        "signatureProductionCity=A Coru\\u00f1a\n",
+        "contactInfo=soporte\\@ejemplo.es\n",
+    );
+    // Unknown escape `\@` must fail closed.
+    let bad = URL_SAFE.encode(props);
+    assert_eq!(
+        SignRequest::decode(&request_with(&[
+            ("format", Some("PAdES")),
+            ("properties", Some(&bad)),
+        ]))
+        .err(),
+        Some(RequestError::Unsupported)
+    );
+
+    let props = concat!(
+        "signaturePage=-1\n",
+        "signaturePositionOnPageLowerLeftX=40\n",
+        "signaturePositionOnPageLowerLeftY=30\n",
+        "signaturePositionOnPageUpperRightX=400\n",
+        "signaturePositionOnPageUpperRightY=110\n",
+        "signatureReason=Aprobaci\\u00f3n de \\\n",
+        "  resoluci\\u00f3n\n",
+        "signatureProductionCity=A Coru\\u00f1a\n",
+        "contactInfo=soporte@ejemplo.es\n",
+        "layer2Text=Firmado por $$SUBJECTCN$$\\nMotivo\\: $$REASON$$\\nFecha\\=$$SIGNDATE=dd/MM/yyyy$$\n",
+    );
+    let encoded = URL_SAFE.encode(props);
+    let decoded = SignRequest::decode(&request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&encoded)),
+    ]))
+    .unwrap();
+    assert_eq!(
+        decoded.format(),
+        &Format::Pades(PdfOptions {
+            appearance: Some(Appearance {
+                placements: vec![SignaturePlacement {
+                    page: 1,
+                    rectangle: [40., 30., 400., 110.],
+                }],
+                text: String::new(),
+                template: Some(SignatureTemplate {
+                    body: "Firmado por $$SUBJECTCN$$\nMotivo: $$REASON$$\nFecha=$$SIGNDATE=dd/MM/yyyy$$"
+                        .into(),
+                    spanish: true,
+                }),
+                drawing: Vec::new(),
+                style: AppearanceStyle::default(),
+            }),
+            last_page: true,
+            reason: Some("Aprobación de resolución".into()),
+            location: Some("A Coruña".into()),
+            contact_info: Some("soporte@ejemplo.es".into()),
+        })
+    );
+
+    // Invisible PAdES with metadata only (no visible appearance).
+    let invisible = URL_SAFE.encode("signatureReason=Trámite electrónico\n");
+    let decoded = SignRequest::decode(&request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&invisible)),
+    ]))
+    .unwrap();
+    assert_eq!(
+        decoded.format(),
+        &Format::Pades(PdfOptions {
+            appearance: None,
+            last_page: false,
+            reason: Some("Trámite electrónico".into()),
+            location: None,
+            contact_info: None,
+        })
+    );
+
+    // Malformed unicode escapes, surrogates, NUL, and non-WinAnsi text fail closed.
+    for bad_props in [
+        "signatureReason=\\u00",
+        "signatureReason=\\uZZZZ",
+        "signatureReason=\\uD800",
+        "signatureReason=\\u0000",
+        "signatureReason=line1\\nline2",
+        "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado ✓",
+        "signaturePage=-2\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
+    ] {
+        let encoded = URL_SAFE.encode(bad_props);
+        assert!(
+            SignRequest::decode(&request_with(&[
+                ("format", Some("PAdES")),
+                ("properties", Some(&encoded)),
+            ]))
+            .is_err(),
+            "{bad_props}"
+        );
+    }
 }

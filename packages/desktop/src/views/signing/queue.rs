@@ -95,6 +95,7 @@ pub(super) fn apply_to_all_pdfs(
                 if let Some(appearance) = bp.apply_to_pdf(item.document.bytes()) {
                     item.format = Format::Pades(PdfOptions {
                         appearance: Some(appearance),
+                        ..Default::default()
                     });
                     item.visible_incomplete = false;
                     if index != active_index {

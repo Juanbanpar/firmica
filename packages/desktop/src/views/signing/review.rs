@@ -156,6 +156,20 @@ pub(super) fn Review(
                         dt { {tr(spanish, "Marca visible", "Visible mark")} }
                         dd { id: "sign-review-appearance", "{mark}" }
                     }
+                    if let Format::Pades(options) = &active.format {
+                        if let Some(reason) = &options.reason {
+                            dt { {tr(spanish, "Motivo", "Reason")} }
+                            dd { class: "wrap-value", "{reason}" }
+                        }
+                        if let Some(location) = &options.location {
+                            dt { {tr(spanish, "Ubicación", "Location")} }
+                            dd { class: "wrap-value", "{location}" }
+                        }
+                        if let Some(contact_info) = &options.contact_info {
+                            dt { {tr(spanish, "Contacto", "Contact")} }
+                            dd { class: "wrap-value", "{contact_info}" }
+                        }
+                    }
                 }
             }
             if is_batch {

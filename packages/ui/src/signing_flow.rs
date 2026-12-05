@@ -365,7 +365,10 @@ pub fn SignatureStep(
                             emit_format(
                                 format,
                                 on_format_change,
-                                Format::Pades(PdfOptions { appearance }),
+                                Format::Pades(PdfOptions {
+                                    appearance,
+                                    ..Default::default()
+                                }),
                                 true,
                             );
                         },
@@ -462,7 +465,10 @@ mod tests {
             let input = SelectedDocument::new(name.into(), bytes.to_vec());
             assert!(matches!(
                 input.default_format(),
-                Format::Pades(PdfOptions { appearance: None })
+                Format::Pades(PdfOptions {
+                    appearance: None,
+                    ..
+                })
             ));
             assert_eq!(
                 input.clone().into_signing_input(),
