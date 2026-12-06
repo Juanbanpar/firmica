@@ -96,7 +96,7 @@ fn error_text(error: &Error, es: bool) -> String {
             return format!("{} {}", tr(es, "Firma bloqueada:", "Signing blocked:"), restrictions.iter().map(|restriction| restriction_text(*restriction, es)).collect::<Vec<_>>().join("; "));
         }
         Error::Approval(ApprovalError::UnsupportedAlgorithm) => tr(es, "El certificado no admite el algoritmo elegido.", "The certificate does not support the chosen algorithm."),
-        Error::Approval(ApprovalError::Pades(_)) => tr(es, "No se puede firmar este PDF o su apariencia. No se admiten PDF cifrados, certificados, bloqueados ni XFA. Comprueba la página y las coordenadas.", "Cannot sign this PDF or appearance. Encrypted, certified, locked and XFA PDFs are unsupported. Check the page and coordinates."),
+        Error::Approval(ApprovalError::Pades(_)) => tr(es, "No se puede firmar este PDF o su apariencia. No se admiten PDF protegidos con contraseña de apertura, bloqueados contra cambios ni XFA. Comprueba la página, el campo y las coordenadas.", "Cannot sign this PDF or appearance. Password-locked, no-changes certified, locked, and XFA PDFs are unsupported. Check the page, field, and coordinates."),
         Error::Approval(ApprovalError::Xades(_)) => tr(es, "No se puede firmar este XML. Revisa el formato; no se admiten DTD, identificadores duplicados ni firmas XML previas.", "Cannot sign this XML. Check the format; DTDs, duplicate IDs and existing XML signatures are unsupported."),
         Error::Approval(_) => tr(es, "No se pudo completar la firma. No se ha guardado ningún resultado.", "Signing failed. No result was saved."),
         Error::DestinationExists => tr(es, "El destino ya existe. No se ha reemplazado.", "The destination already exists. It was not replaced."),

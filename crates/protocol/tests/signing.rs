@@ -342,6 +342,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
                     spanish: true,
                 }),
                 drawing: Vec::new(),
+                rubric_image: None,
                 style: AppearanceStyle::default(),
             }),
             deferred_pages: vec![PageTarget::FromEnd(1)],
@@ -381,6 +382,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
                 text: "Firmado en varias páginas".into(),
                 template: None,
                 drawing: Vec::new(),
+                rubric_image: None,
                 style: AppearanceStyle {
                     font_family: AppearanceFont::Times,
                     font_style: AppearanceFontStyle::BoldItalic,
@@ -452,13 +454,12 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
         "signatureReason=line1\\nline2",
         "layer2FontSize=10",
         "signaturePage=1\nsignaturePages=all\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
-        "signaturePages=append\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
         "signaturePages=5-2\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
         "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontFamily=9\nlayer2Text=Firmado",
         "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontStyle=4\nlayer2Text=Firmado",
         "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2FontSize=2\nlayer2Text=Firmado",
         "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado ✓",
-        "signaturePage=-2\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
+        "signaturePage=0\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=200\nsignaturePositionOnPageUpperRightY=80\nlayer2Text=Firmado",
     ] {
         let encoded = URL_SAFE.encode(bad_props);
         assert!(
@@ -1091,5 +1092,122 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
         let encoded = URL_SAFE.encode(bad);
         let req = request_with(&[("format", Some(format)), ("properties", Some(&encoded))]);
         assert_eq!(SignRequest::decode(&req).err(), Some(expected), "{bad}");
+    }
+}
+
+#[test]
+fn wave_3b_pades_defaults_append_rubric_image_and_signature_field() {
+    use base64::engine::general_purpose::STANDARD;
+    use firmica_signing::format::{PageTarget, RubricImageData, SignatureTemplate};
+
+    // 1. Coordinates without layer2Text default to AutoFirma's Spanish template (and page 1 if signaturePage omitted).
+    let no_text_props = URL_SAFE.encode(
+        "signaturePositionOnPageLowerLeftX=40\n\
+         signaturePositionOnPageLowerLeftY=30\n\
+         signaturePositionOnPageUpperRightX=240\n\
+         signaturePositionOnPageUpperRightY=90\n",
+    );
+    let req = request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&no_text_props)),
+    ]);
+    let Format::Pades(opts) = SignRequest::decode(&req).unwrap().format().clone() else {
+        panic!("expected PAdES");
+    };
+    let app = opts.appearance.unwrap();
+    assert_eq!(app.placements[0].page, 1);
+    assert_eq!(
+        app.template,
+        Some(SignatureTemplate {
+            body: SignatureTemplate::default_body(true).to_owned(),
+            spanish: true,
+        })
+    );
+
+    // 2. signaturePage=append, signaturePages=append, and signaturePage=-2.
+    for (line, expected) in [
+        ("signaturePage=append", PageTarget::Append),
+        ("signaturePages=append", PageTarget::Append),
+        ("signaturePage=-2", PageTarget::FromEnd(2)),
+    ] {
+        let props = URL_SAFE.encode(format!(
+            "{line}\n\
+             signaturePositionOnPageLowerLeftX=20\n\
+             signaturePositionOnPageLowerLeftY=20\n\
+             signaturePositionOnPageUpperRightX=200\n\
+             signaturePositionOnPageUpperRightY=80\n"
+        ));
+        let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&props))]);
+        let Format::Pades(opts) = SignRequest::decode(&req).unwrap().format().clone() else {
+            panic!("expected PAdES");
+        };
+        assert_eq!(opts.deferred_pages, vec![expected], "{line}");
+    }
+
+    // 3. Valid JPEG and PNG signatureRubricImage (image-only without layer2Text).
+    // Minimal 1x1 baseline grayscale JPEG (SOI + SOF0(8-bit, 1x1, 1 comp) + EOI).
+    let minimal_jpeg: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xD9,
+    ];
+    let jpeg_props = URL_SAFE.encode(format!(
+        "signaturePage=1\n\
+         signaturePositionOnPageLowerLeftX=20\n\
+         signaturePositionOnPageLowerLeftY=20\n\
+         signaturePositionOnPageUpperRightX=120\n\
+         signaturePositionOnPageUpperRightY=60\n\
+         signatureRubricImage={}\n",
+        STANDARD.encode(minimal_jpeg)
+    ));
+    let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&jpeg_props))]);
+    let Format::Pades(opts) = SignRequest::decode(&req).unwrap().format().clone() else {
+        panic!("expected PAdES");
+    };
+    let app = opts.appearance.unwrap();
+    assert!(app.text.is_empty() && app.template.is_none());
+    let rubric = app.rubric_image.unwrap();
+    assert_eq!((rubric.width, rubric.height), (1, 1));
+    assert!(matches!(
+        rubric.data,
+        RubricImageData::Jpeg { components: 1, .. }
+    ));
+
+    // Minimal 1x1 red opaque PNG.
+    let minimal_png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+        .unwrap();
+    let png_props = URL_SAFE.encode(format!(
+        "signatureField=Firma1\n\
+         signatureRubricImage={}\n\
+         allowSigningCertifiedPdfs=true\n",
+        STANDARD.encode(&minimal_png)
+    ));
+    let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&png_props))]);
+    let Format::Pades(opts) = SignRequest::decode(&req).unwrap().format().clone() else {
+        panic!("expected PAdES");
+    };
+    assert_eq!(opts.signature_field.as_deref(), Some("Firma1"));
+    assert_eq!(opts.allow_certified, Some(true));
+    let app = opts.appearance.unwrap();
+    assert_eq!(app.placements[0].rectangle, [0.0, 0.0, 0.0, 0.0]);
+    let rubric = app.rubric_image.unwrap();
+    assert_eq!((rubric.width, rubric.height), (1, 1));
+    assert!(matches!(
+        rubric.data,
+        RubricImageData::Rgb { alpha: None, .. }
+    ));
+
+    // 4. Reject SVG rubric image and signatureField + signaturePage conflict.
+    for bad in [
+        format!(
+            "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=100\nsignaturePositionOnPageUpperRightY=50\nsignatureRubricImage={}",
+            STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        ),
+        "signatureField=Firma1\nsignaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=100\nsignaturePositionOnPageUpperRightY=50".into(),
+        "allowSigningCertifiedPdfs=maybe".into(),
+    ] {
+        let encoded = URL_SAFE.encode(&bad);
+        let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&encoded))]);
+        assert!(SignRequest::decode(&req).is_err(), "{bad}");
     }
 }

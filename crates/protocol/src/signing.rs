@@ -6,6 +6,7 @@
 mod filters;
 mod properties;
 mod response;
+mod rubric;
 
 use crate::{Operation, ProtocolRequest};
 use base64::{

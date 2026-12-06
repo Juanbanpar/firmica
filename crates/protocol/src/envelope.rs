@@ -6,11 +6,14 @@ use thiserror::Error;
 
 /// Maximum native invocation, control query, or WebSocket metadata size.
 pub const MAX_URI_BYTES: usize = 64 * 1024;
+/// Maximum Base64 `properties` size over WebSocket (allows bounded PAdES rubric images).
+pub const MAX_PROPERTIES_BASE64_BYTES: usize = 512 * 1024;
 /// Maximum Base64 document size before percent encoding.
 pub const MAX_INLINE_BASE64_BYTES: usize = MAX_CONTENT_BYTES.div_ceil(3) * 4;
-/// Maximum WebSocket request: one inline document plus bounded URI metadata.
+/// Maximum WebSocket request: one inline document, bounded properties, plus URI metadata.
 /// Native OS invocations retain [`MAX_URI_BYTES`].
-pub const MAX_WEBSOCKET_REQUEST_BYTES: usize = MAX_INLINE_BASE64_BYTES + MAX_URI_BYTES;
+pub const MAX_WEBSOCKET_REQUEST_BYTES: usize =
+    MAX_INLINE_BASE64_BYTES + MAX_PROPERTIES_BASE64_BYTES + MAX_URI_BYTES;
 const MAX_PARAMETERS: usize = 64;
 
 /// Parsed envelope. Parameter values may contain documents, credentials, or session secrets.
@@ -131,7 +134,7 @@ fn parse_query_bounded(
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(ParseError::Syntax);
         }
-        if inline_data && key != "dat" {
+        if inline_data && key != "dat" && key != "properties" {
             metadata_bytes += pair.len() + 1;
             if metadata_bytes > MAX_URI_BYTES {
                 return Err(ParseError::TooLarge);
@@ -157,6 +160,9 @@ fn parse_query_bounded(
             .map_err(|_| ParseError::Encoding)?
             .into_owned();
         if inline_data && key == "dat" && value.len() > MAX_INLINE_BASE64_BYTES {
+            return Err(ParseError::TooLarge);
+        }
+        if inline_data && key == "properties" && value.len() > MAX_PROPERTIES_BASE64_BYTES {
             return Err(ParseError::TooLarge);
         }
         // Newlines in Base64-encoded properties are allowed; NUL and other controls are not.

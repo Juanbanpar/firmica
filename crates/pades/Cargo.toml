@@ -13,6 +13,7 @@ firmica-signing = { workspace = true, features = ["verification"] }
 firmica-cades.workspace = true
 lopdf = { version = "0.45.0", default-features = false }
 der.workspace = true
+flate2 = "1"
 sha2.workspace = true
 encoding_rs = "0.8"
 thiserror.workspace = true

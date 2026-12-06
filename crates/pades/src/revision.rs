@@ -1,22 +1,24 @@
 use crate::{
-    appearance,
+    appearance::{self, add_font, add_rubric_image},
     byte_range::embed,
-    preflight::{dictionary_value, has_field_name, parse, resolve_placements},
+    preflight::{
+        appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
+        resolve_placements,
+    },
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
 use firmica_signing::{SignatureAlgorithm, SigningKey};
 use lopdf::{
-    dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, StringFormat,
+    dictionary, encryption, Dictionary, Document, IncrementalDocument, Object, ObjectId,
+    StringFormat,
 };
 use std::{collections::BTreeMap, time::SystemTime};
 
-/// Append one approval signature; invokes the provider once after PDF preflight.
+/// Sign a PDF in an incremental update, preserving the original document bytes.
 ///
-/// Hashes the complete final revision except the hexadecimal `/Contents` value,
-/// including its delimiters. Fixed-width ByteRange replacement preserves offsets.
-/// No earlier revision is reserialized. Adds a fresh field; does not fill an
-/// existing signature field or modify a certified/locked document.
-///
+/// The original bytes are copied verbatim as the prefix of the returned PDF.
+/// Multiple placements share one signed revision: the first holds the `/Sig`
+/// widget and additional placements render matching visual stamp annotations.
 /// `signing_time` is a caller claim, not trusted time. Provider verification and
 /// certificate restrictions/consent are caller responsibilities. Errors return
 /// no partial output. Close the provider successfully before publishing bytes.
@@ -27,7 +29,7 @@ pub fn sign(
     options: &PdfOptions,
     signing_time: SystemTime,
 ) -> Result<Vec<u8>, PadesError> {
-    let doc = parse(pdf, options)?;
+    let mut doc = parse(pdf, options)?;
     let identity = key.identity();
     if !identity.within_limits() {
         return Err(PadesError::InputTooLarge);
@@ -53,13 +55,47 @@ pub fn sign(
     let mut catalog = doc.catalog()?.clone();
     let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
     let mut fields = array_value(&doc, &acroform, b"Fields")?;
-    let page_map = doc.get_pages();
-    let placements = match &options.appearance {
-        Some(appearance) => resolve_placements(&page_map, appearance, &options.deferred_pages)?,
-        None => Vec::new(),
+    let mut page_map = doc.get_pages();
+
+    let existing_field = options
+        .signature_field
+        .as_deref()
+        .map(|name| find_signature_field(&doc, &page_map, name))
+        .transpose()?;
+
+    let (placements, appended) = if let Some(field) = &existing_field {
+        let placements = match &options.appearance {
+            Some(appearance) => {
+                let rect = if appearance.placements[0].rectangle == [0.0, 0.0, 0.0, 0.0] {
+                    field.rect
+                } else {
+                    appearance.placements[0].rectangle
+                };
+                vec![crate::SignaturePlacement {
+                    page: field.page_number,
+                    rectangle: rect,
+                }]
+            }
+            None => Vec::new(),
+        };
+        (placements, false)
+    } else {
+        match &options.appearance {
+            Some(appearance) => {
+                let (placements, deferred_append) =
+                    resolve_placements(&page_map, appearance, &options.deferred_pages)?;
+                (placements, options.append_page || deferred_append)
+            }
+            None => (Vec::new(), false),
+        }
     };
-    let primary_page = placements.first().map_or(1, |placement| placement.page);
-    let primary_page_id = *page_map.get(&primary_page).ok_or(PadesError::InvalidPdf)?;
+
+    let append_box = if appended {
+        Some(appended_page_media_box(&doc, &page_map)?)
+    } else {
+        None
+    };
+
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
     let mut register_page = |page_id: ObjectId| -> Result<(), PadesError> {
         if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
@@ -69,103 +105,189 @@ pub fn sign(
         }
         Ok(())
     };
-    register_page(primary_page_id)?;
-    for placement in &placements {
-        let page_id = *page_map
-            .get(&placement.page)
-            .ok_or(PadesError::InvalidAppearance)?;
-        register_page(page_id)?;
-    }
-    let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
-    let new = &mut update.new_document;
-    let mut sig_dict = dictionary! {
-        "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => "ETSI.CAdES.detached",
-        "M" => Object::string_literal(date),
-        "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
-        "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
-    };
-    if let Some(reason) = &options.reason {
-        sig_dict.set("Reason", pdf_text_string(reason));
-    }
-    if let Some(location) = &options.location {
-        sig_dict.set("Location", pdf_text_string(location));
-    }
-    if let Some(contact_info) = &options.contact_info {
-        sig_dict.set("ContactInfo", pdf_text_string(contact_info));
-    }
-    let sig = new.add_object(sig_dict);
-    let primary_rectangle = placements.first().map_or([0.0; 4], |p| p.rectangle);
-    // Object numbers are unique across all revisions; the name avoids earlier field names.
-    let field_name = format!("FirmicaSignature{}", sig.0);
-    if has_field_name(update.get_prev_documents(), &field_name)? {
-        return Err(PadesError::UnsupportedPdf);
-    }
-    let new = &mut update.new_document;
-    let font = options
-        .appearance
-        .as_ref()
-        .filter(|a| !a.text.trim().is_empty())
-        .map(|a| appearance::add_font(new, a.style.font_family, a.style.font_style));
-    let mut widget = dictionary! {
-        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig", "F" => 132,
-        "T" => Object::string_literal(field_name), "V" => sig, "P" => primary_page_id,
-        "Rect" => primary_rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
-    };
-    if let Some(appearance) = &options.appearance {
-        if let Some(first) = placements.first() {
-            let stream = appearance::add(
-                new,
-                first.rectangle,
-                &appearance.text,
-                &appearance.drawing,
-                appearance.style,
-                font,
-            );
-            widget.set("AP", dictionary! {"N" => stream});
+    if existing_field.is_none() {
+        let primary_page = placements.first().map_or(1, |placement| placement.page);
+        if let Some(&primary_page_id) = page_map.get(&primary_page) {
+            register_page(primary_page_id)?;
         }
-    }
-    let widget_id = new.add_object(widget);
-    fields.push(widget_id.into());
-    if let Some((_, annotations)) = touched_pages.get_mut(&primary_page_id) {
-        annotations.push(widget_id.into());
-    }
-    if let Some(appearance) = &options.appearance {
-        for placement in placements.iter().skip(1) {
-            let page_id = *page_map
-                .get(&placement.page)
-                .ok_or(PadesError::InvalidAppearance)?;
-            let stream = appearance::add(
-                new,
-                placement.rectangle,
-                &appearance.text,
-                &appearance.drawing,
-                appearance.style,
-                font,
-            );
-            let stamp_id = new.add_object(dictionary! {
-                "Type" => "Annot",
-                "Subtype" => "Stamp",
-                "Rect" => placement.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
-                "F" => 4,
-                "AP" => dictionary! { "N" => stream },
-            });
-            if let Some((_, annotations)) = touched_pages.get_mut(&page_id) {
-                annotations.push(stamp_id.into());
+        for placement in &placements {
+            if let Some(&page_id) = page_map.get(&placement.page) {
+                register_page(page_id)?;
             }
         }
     }
+
+    let encryption_state = doc.encryption_state.take();
+    let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
+    if let Some(media_box) = append_box {
+        let next_page_num = page_map
+            .keys()
+            .next_back()
+            .copied()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(PadesError::InvalidPdf)?;
+        let (new_page_id, new_page_dict) = append_blank_page(&mut update, media_box)?;
+        page_map.insert(next_page_num, new_page_id);
+        touched_pages.insert(new_page_id, (new_page_dict, Vec::new()));
+    }
+
+    let sig = {
+        let new = &mut update.new_document;
+        let mut sig_dict = dictionary! {
+            "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => "ETSI.CAdES.detached",
+            "M" => Object::string_literal(date),
+            "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
+            "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
+        };
+        if let Some(reason) = &options.reason {
+            sig_dict.set("Reason", pdf_text_string(reason));
+        }
+        if let Some(location) = &options.location {
+            sig_dict.set("Location", pdf_text_string(location));
+        }
+        if let Some(contact_info) = &options.contact_info {
+            sig_dict.set("ContactInfo", pdf_text_string(contact_info));
+        }
+        new.add_object(sig_dict)
+    };
+
+    let (font, rubric) = match &options.appearance {
+        Some(appearance) => {
+            let new = &mut update.new_document;
+            let font = (!appearance.text.trim().is_empty()).then(|| {
+                add_font(
+                    new,
+                    appearance.style.font_family,
+                    appearance.style.font_style,
+                )
+            });
+            let rubric = appearance
+                .rubric_image
+                .as_ref()
+                .map(|img| {
+                    Ok::<_, PadesError>((add_rubric_image(new, img)?, img.width, img.height))
+                })
+                .transpose()?;
+            (font, rubric)
+        }
+        None => (None, None),
+    };
+
+    if let Some(field) = existing_field {
+        let mut field_dict = update
+            .get_prev_documents()
+            .get_dictionary(field.field_id)?
+            .clone();
+        field_dict.set("V", sig);
+        let stream = match (&options.appearance, placements.first()) {
+            (Some(appearance), Some(primary)) => Some(appearance::add(
+                &mut update.new_document,
+                primary.rectangle,
+                &appearance.text,
+                &appearance.drawing,
+                rubric,
+                appearance.style,
+                font,
+            )),
+            _ => None,
+        };
+        if field.widget_id == field.field_id {
+            if let Some(stream) = stream {
+                field_dict.set("AP", dictionary! { "N" => stream });
+            }
+            update.new_document.set_object(field.field_id, field_dict);
+        } else {
+            update.new_document.set_object(field.field_id, field_dict);
+            if let Some(stream) = stream {
+                let mut widget_dict = update
+                    .get_prev_documents()
+                    .get_dictionary(field.widget_id)?
+                    .clone();
+                widget_dict.set("AP", dictionary! { "N" => stream });
+                update.new_document.set_object(field.widget_id, widget_dict);
+            }
+        }
+    } else {
+        let primary_page = placements.first().map_or(1, |placement| placement.page);
+        let primary_page_id = *page_map.get(&primary_page).ok_or(PadesError::InvalidPdf)?;
+        let mut field_name = format!("FirmicaSignature{}", sig.0);
+        while has_field_name(update.get_prev_documents(), &field_name)? {
+            field_name.push('_');
+        }
+        let mut widget = dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig",
+            "T" => Object::string_literal(field_name),
+            "V" => sig, "P" => primary_page_id,
+            "Rect" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+            "F" => 132,
+        };
+        if let (Some(appearance), Some(primary)) = (&options.appearance, placements.first()) {
+            let stream = appearance::add(
+                &mut update.new_document,
+                primary.rectangle,
+                &appearance.text,
+                &appearance.drawing,
+                rubric,
+                appearance.style,
+                font,
+            );
+            widget.set(
+                "Rect",
+                primary
+                    .rectangle
+                    .into_iter()
+                    .map(Object::Real)
+                    .collect::<Vec<_>>(),
+            );
+            widget.set("AP", dictionary! { "N" => stream });
+        }
+        let widget_id = update.new_document.add_object(widget);
+        fields.push(widget_id.into());
+        if let Some((_, annotations)) = touched_pages.get_mut(&primary_page_id) {
+            annotations.push(widget_id.into());
+        }
+
+        if let Some(appearance) = &options.appearance {
+            for placement in placements.iter().skip(1) {
+                let page_id = *page_map
+                    .get(&placement.page)
+                    .ok_or(PadesError::InvalidAppearance)?;
+                let stream = appearance::add(
+                    &mut update.new_document,
+                    placement.rectangle,
+                    &appearance.text,
+                    &appearance.drawing,
+                    rubric,
+                    appearance.style,
+                    font,
+                );
+                let stamp = update.new_document.add_object(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Stamp",
+                    "P" => page_id,
+                    "Rect" => placement
+                        .rectangle
+                        .into_iter()
+                        .map(Object::Real)
+                        .collect::<Vec<_>>(),
+                    "F" => 4,
+                    "AP" => dictionary! { "N" => stream },
+                });
+                if let Some((_, annotations)) = touched_pages.get_mut(&page_id) {
+                    annotations.push(stamp.into());
+                }
+            }
+        }
+    }
+
     let flags = acroform
         .get(b"SigFlags")
         .and_then(Object::as_i64)
-        .unwrap_or(0)
-        | 3;
-    acroform.set("SigFlags", flags);
+        .unwrap_or(0);
     acroform.set("Fields", fields);
-    catalog.set("AcroForm", new.add_object(acroform));
-    // PDF 1.7 defines the ETSI subfilter through the Adobe extension dictionary.
-    if update.get_prev_documents().version != "2.0"
-        && catalog.get(b"Version").and_then(Object::as_name).ok() != Some(b"2.0")
-    {
+    acroform.set("SigFlags", flags | 3);
+    catalog.set("AcroForm", update.new_document.add_object(acroform));
+    if update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
     }
     let mut extensions = dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
@@ -186,6 +308,35 @@ pub fn sign(
         page.set("Annots", annotations);
         update.new_document.set_object(page_id, page);
     }
+
+    // ISO 32000-1 §7.6.1: In encrypted PDFs, every new/updated string and stream
+    // must be encrypted EXCEPT `/Contents` of the `/Type /Sig` dictionary.
+    // lopdf 0.45's `IncrementalDocument::save_to` encrypts `/Sig /Contents`, so we
+    // took `encryption_state` out before `create_from` and encrypt explicitly here.
+    if let Some(state) = encryption_state {
+        let encrypt_id = state
+            .encrypt_object_id()
+            .ok_or(PadesError::UnsupportedPdf)?;
+        for (&obj_id, obj) in &mut update.new_document.objects {
+            if obj_id == sig {
+                let dict = obj.as_dict_mut().map_err(|_| PadesError::Encoding)?;
+                let placeholder = dict.remove(b"Contents").ok_or(PadesError::Encoding)?;
+                encryption::encrypt_object(&state, obj_id, obj)
+                    .map_err(|_| PadesError::Encoding)?;
+                obj.as_dict_mut()
+                    .map_err(|_| PadesError::Encoding)?
+                    .set("Contents", placeholder);
+            } else {
+                encryption::encrypt_object(&state, obj_id, obj)
+                    .map_err(|_| PadesError::Encoding)?;
+            }
+        }
+        update
+            .new_document
+            .trailer
+            .set(b"Encrypt", Object::Reference(encrypt_id));
+    }
+
     let mut output = Vec::new();
     update
         .save_to(&mut output)
@@ -205,6 +356,37 @@ pub fn sign(
     )
 }
 
+/// Append a new blank page directly under the root `/Pages` tree node in an incremental update.
+pub(super) fn append_blank_page(
+    update: &mut IncrementalDocument,
+    media_box: [f32; 4],
+) -> Result<(ObjectId, Dictionary), PadesError> {
+    let (pages_id, mut pages_dict, mut kids, count) = {
+        let prev = update.get_prev_documents();
+        let catalog = prev.catalog()?;
+        let pages_id = catalog.get(b"Pages")?.as_reference()?;
+        let pages_dict = prev.get_dictionary(pages_id)?.clone();
+        let kids = array_value(prev, &pages_dict, b"Kids")?;
+        let count = pages_dict
+            .get(b"Count")
+            .and_then(Object::as_i64)
+            .map_err(|_| PadesError::InvalidPdf)?;
+        (pages_id, pages_dict, kids, count)
+    };
+    let page_dict = dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => media_box.into_iter().map(Object::Real).collect::<Vec<_>>(),
+        "Resources" => Dictionary::new(),
+    };
+    let page_id = update.new_document.add_object(page_dict.clone());
+    kids.push(page_id.into());
+    pages_dict.set("Kids", kids);
+    pages_dict.set("Count", count.checked_add(1).ok_or(PadesError::InvalidPdf)?);
+    update.new_document.set_object(pages_id, pages_dict);
+    Ok((page_id, page_dict))
+}
+
 pub(super) fn array_value(
     doc: &Document,
     dict: &Dictionary,
@@ -216,15 +398,16 @@ pub(super) fn array_value(
     Ok(doc.dereference(dict.get(key)?)?.1.as_array()?.clone())
 }
 
+/// Encode a PDF text string: ASCII stays a plain literal string; non-ASCII
+/// (such as Spanish accents or Unicode) uses UTF-16BE with BOM per ISO 32000-1 §7.9.2.2.
 fn pdf_text_string(value: &str) -> Object {
     if value.is_ascii() {
-        Object::string_literal(value)
-    } else {
-        let mut bytes = Vec::with_capacity(2 + value.len() * 2);
-        bytes.extend_from_slice(&[0xFE, 0xFF]);
-        for unit in value.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_be_bytes());
-        }
-        Object::String(bytes, StringFormat::Literal)
+        return Object::string_literal(value);
     }
+    let mut bytes = Vec::with_capacity(2 + value.len() * 2);
+    bytes.extend_from_slice(&[0xFE, 0xFF]);
+    for unit in value.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    Object::String(bytes, StringFormat::Literal)
 }

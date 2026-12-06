@@ -1,4 +1,5 @@
-use super::{decode, RequestError};
+use super::{decode, rubric::decode_rubric_image, RequestError};
+use crate::envelope::MAX_PROPERTIES_BASE64_BYTES;
 use firmica_signing::format::{
     is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
     supports_appearance_text, Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle,
@@ -16,7 +17,7 @@ pub(super) fn properties(encoded: Option<&str>) -> Result<BTreeMap<String, Strin
     let Some(encoded) = encoded else {
         return Ok(properties);
     };
-    if encoded.len() > 4096 {
+    if encoded.len() > MAX_PROPERTIES_BASE64_BYTES {
         return Err(RequestError::Invalid);
     }
     let bytes = decode(encoded)?;
@@ -40,6 +41,7 @@ pub(super) fn properties(encoded: Option<&str>) -> Result<BTreeMap<String, Strin
         let value = unescape_property(raw_value)?;
         if key.is_empty()
             || key.chars().any(char::is_control)
+            || (key != "signatureRubricImage" && value.len() > 4096)
             || value
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
@@ -496,33 +498,65 @@ pub(super) fn decode_format(
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;
+            let signature_field = take_pdf_metadata(&mut properties, "signatureField")?;
+            let allow_certified = match properties.remove("allowSigningCertifiedPdfs") {
+                Some(raw) if raw.trim().eq_ignore_ascii_case("true") => Some(true),
+                Some(raw) if raw.trim().eq_ignore_ascii_case("false") => Some(false),
+                Some(_) => return Err(RequestError::Invalid),
+                None => None,
+            };
             let raw_page = properties.remove("signaturePage");
             let raw_pages = properties.remove("signaturePages");
             if raw_page.is_some() && raw_pages.is_some() {
                 return Err(RequestError::Invalid);
             }
-            let (appearance, deferred_pages) = if raw_page.is_some() || raw_pages.is_some() {
-                let (page, deferred_pages) = if let Some(raw) = raw_page {
-                    parse_signature_page(&raw)?
-                } else {
-                    (1, parse_signature_pages(raw_pages.as_deref().unwrap())?)
-                };
-                let mut rectangle = [0.; 4];
-                for (coordinate, name) in rectangle.iter_mut().zip([
-                    "signaturePositionOnPageLowerLeftX",
-                    "signaturePositionOnPageLowerLeftY",
-                    "signaturePositionOnPageUpperRightX",
-                    "signaturePositionOnPageUpperRightY",
-                ]) {
-                    *coordinate = properties
-                        .remove(name)
-                        .ok_or(RequestError::Unsupported)?
-                        .parse::<f32>()
-                        .map_err(|_| RequestError::Invalid)?;
-                    if !coordinate.is_finite() {
-                        return Err(RequestError::Invalid);
+            const COORD_KEYS: [&str; 4] = [
+                "signaturePositionOnPageLowerLeftX",
+                "signaturePositionOnPageLowerLeftY",
+                "signaturePositionOnPageUpperRightX",
+                "signaturePositionOnPageUpperRightY",
+            ];
+            let has_any_coord = COORD_KEYS.iter().any(|k| properties.contains_key(*k));
+            let has_explicit_placement = raw_page.is_some() || raw_pages.is_some() || has_any_coord;
+            if signature_field.is_some() && has_explicit_placement {
+                return Err(RequestError::Invalid);
+            }
+            let has_field_visual = signature_field.is_some()
+                && (properties.contains_key("layer2Text")
+                    || properties.contains_key("signatureRubricImage")
+                    || properties.contains_key("layer2FontFamily")
+                    || properties.contains_key("layer2FontStyle")
+                    || properties.contains_key("layer2FontSize"));
+
+            let (appearance, deferred_pages) = if has_explicit_placement || has_field_visual {
+                let (page, deferred_pages, rectangle) = if has_explicit_placement {
+                    let (page, deferred_pages) = if let Some(raw) = raw_page {
+                        parse_signature_page(&raw)?
+                    } else if let Some(raw) = raw_pages {
+                        (1, parse_signature_pages(&raw)?)
+                    } else {
+                        (1, Vec::new())
+                    };
+                    let mut rectangle = [0.; 4];
+                    for (coordinate, name) in rectangle.iter_mut().zip(COORD_KEYS) {
+                        *coordinate = properties
+                            .remove(name)
+                            .ok_or(RequestError::Unsupported)?
+                            .parse::<f32>()
+                            .map_err(|_| RequestError::Invalid)?;
+                        if !coordinate.is_finite() {
+                            return Err(RequestError::Invalid);
+                        }
                     }
-                }
+                    if rectangle[0] >= rectangle[2] || rectangle[1] >= rectangle[3] {
+                        return Err(RequestError::Unsupported);
+                    }
+                    (page, deferred_pages, rectangle)
+                } else {
+                    // Placeholder rect resolved to the existing signatureField's widget rect in preflight.
+                    (1, Vec::new(), [0., 0., 0., 0.])
+                };
+
                 let font_family = match properties.remove("layer2FontFamily") {
                     Some(raw) => parse_font_family(&raw)?,
                     None => AppearanceFont::default(),
@@ -541,38 +575,48 @@ pub(super) fn decode_format(
                     font_size,
                     ..AppearanceStyle::default()
                 };
-                let raw_text = properties
-                    .remove("layer2Text")
-                    .ok_or(RequestError::Unsupported)?;
-                let text = raw_text.replace("\r\n", "\n");
-                if text.trim().is_empty()
-                    || !supports_appearance_text(&text)
-                    || rectangle[0] >= rectangle[2]
-                    || rectangle[1] >= rectangle[3]
-                {
-                    return Err(RequestError::Unsupported);
-                }
-                let appearance = if text.contains("$$") {
-                    Appearance {
-                        placements: vec![SignaturePlacement { page, rectangle }],
-                        text: String::new(),
-                        template: Some(SignatureTemplate {
-                            body: text,
+                let rubric_image = properties
+                    .remove("signatureRubricImage")
+                    .map(|raw| decode_rubric_image(&raw))
+                    .transpose()?;
+                let (text, template) = match properties.remove("layer2Text") {
+                    Some(raw_text) => {
+                        let text = raw_text.replace("\r\n", "\n");
+                        if text.trim().is_empty() || !supports_appearance_text(&text) {
+                            return Err(RequestError::Unsupported);
+                        }
+                        if text.contains("$$") {
+                            (
+                                String::new(),
+                                Some(SignatureTemplate {
+                                    body: text,
+                                    spanish: true,
+                                }),
+                            )
+                        } else {
+                            (text, None)
+                        }
+                    }
+                    None if rubric_image.is_some() => (String::new(), None),
+                    None => (
+                        String::new(),
+                        Some(SignatureTemplate {
+                            body: SignatureTemplate::default_body(true).to_owned(),
                             spanish: true,
                         }),
-                        drawing: Vec::new(),
-                        style,
-                    }
-                } else {
-                    Appearance {
+                    ),
+                };
+                (
+                    Some(Appearance {
                         placements: vec![SignaturePlacement { page, rectangle }],
                         text,
-                        template: None,
+                        template,
                         drawing: Vec::new(),
+                        rubric_image,
                         style,
-                    }
-                };
-                (Some(appearance), deferred_pages)
+                    }),
+                    deferred_pages,
+                )
             } else {
                 (None, Vec::new())
             };
@@ -584,6 +628,9 @@ pub(super) fn decode_format(
                 contact_info,
                 policy,
                 claimed_roles,
+                signature_field,
+                append_page: false,
+                allow_certified,
             })
         }
         "facturae" | "facturae32" | "facturae 3.2" | "facturae322" => {
@@ -655,12 +702,15 @@ pub(super) fn decode_format(
 }
 
 fn parse_signature_page(raw: &str) -> Result<(u32, Vec<PageTarget>), RequestError> {
-    let parsed = raw
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| RequestError::Invalid)?;
-    if parsed == -1 || parsed == -666 {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("append") {
+        return Ok((1, vec![PageTarget::Append]));
+    }
+    let parsed = trimmed.parse::<i64>().map_err(|_| RequestError::Invalid)?;
+    if parsed == -666 {
         Ok((1, vec![PageTarget::FromEnd(1)]))
+    } else if parsed <= -1 && parsed >= -i64::from(u32::MAX) {
+        Ok((1, vec![PageTarget::FromEnd((-parsed) as u32)]))
     } else if parsed >= 1 && parsed <= i64::from(u32::MAX) {
         Ok((parsed as u32, Vec::new()))
     } else {
@@ -677,7 +727,7 @@ fn parse_signature_pages(raw: &str) -> Result<Vec<PageTarget>, RequestError> {
         return Ok(vec![PageTarget::All]);
     }
     if trimmed.eq_ignore_ascii_case("append") {
-        return Err(RequestError::Unsupported);
+        return Ok(vec![PageTarget::Append]);
     }
     let mut targets = Vec::new();
     for token in trimmed.split(',') {

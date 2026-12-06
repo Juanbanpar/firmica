@@ -311,6 +311,7 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
                 spanish: true,
             }),
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle::default(),
         }),
         deferred_pages: vec![PageTarget::FromEnd(1)],

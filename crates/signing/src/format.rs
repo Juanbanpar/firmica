@@ -14,6 +14,72 @@ pub const MIN_APPEARANCE_FONT_SIZE: u8 = 4;
 /// Maximum allowed explicit PDF appearance font size in points (`layer2FontSize`).
 pub const MAX_APPEARANCE_FONT_SIZE: u8 = 72;
 
+/// Maximum decoded byte size of a browser PDF rubric image (`signatureRubricImage`).
+pub const MAX_RUBRIC_IMAGE_BYTES: usize = 256 * 1024;
+
+/// Maximum width or height in pixels of a visible PDF rubric image.
+pub const MAX_RUBRIC_IMAGE_DIMENSION: u32 = 2048;
+
+/// Validated raster payload for a visible PDF signature rubric image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RubricImageData {
+    /// Validated JPEG stream (`components` is `1` for DeviceGray or `3` for DeviceRGB).
+    Jpeg {
+        /// Color component count (`1` = grayscale, `3` = RGB).
+        components: u8,
+        /// Raw JPEG bytes embedded with `/Filter /DCTDecode`.
+        bytes: Vec<u8>,
+    },
+    /// Decoded 8-bit RGB raster pixels (`width * height * 3`) with optional 8-bit alpha mask.
+    Rgb {
+        /// Packed 8-bit RGB bytes (`width * height * 3`).
+        rgb: Vec<u8>,
+        /// Optional 8-bit alpha mask (`width * height`) embedded as `/SMask`.
+        alpha: Option<Vec<u8>>,
+    },
+}
+
+/// Validated raster image for a visible PDF signature mark (`signatureRubricImage`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RubricImage {
+    /// Width in pixels (`1..=MAX_RUBRIC_IMAGE_DIMENSION`).
+    pub width: u32,
+    /// Height in pixels (`1..=MAX_RUBRIC_IMAGE_DIMENSION`).
+    pub height: u32,
+    /// Validated image payload.
+    pub data: RubricImageData,
+}
+
+impl RubricImage {
+    /// Check dimensions, pixel-buffer sizes, and format bounds.
+    pub fn is_valid(&self) -> bool {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_RUBRIC_IMAGE_DIMENSION
+            || self.height > MAX_RUBRIC_IMAGE_DIMENSION
+        {
+            return false;
+        }
+        let Some(pixels) = (self.width as usize).checked_mul(self.height as usize) else {
+            return false;
+        };
+        let Some(rgb_len) = pixels.checked_mul(3) else {
+            return false;
+        };
+        match &self.data {
+            RubricImageData::Jpeg { components, bytes } => {
+                matches!(components, 1 | 3)
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_RUBRIC_IMAGE_BYTES
+                    && bytes.starts_with(&[0xFF, 0xD8])
+            }
+            RubricImageData::Rgb { rgb, alpha } => {
+                rgb.len() == rgb_len && alpha.as_ref().is_none_or(|a| a.len() == pixels)
+            }
+        }
+    }
+}
+
 /// Maximum UTF-8 byte length for signature policy identifiers, qualifiers, or descriptions.
 pub const MAX_POLICY_TEXT_BYTES: usize = 512;
 
@@ -343,6 +409,8 @@ pub enum PageTarget {
     Range(u32, u32),
     /// Every page in the document (`signaturePages=all`).
     All,
+    /// Append a new blank page at the end of the PDF (`signaturePage=append` / `signaturePages=append`).
+    Append,
 }
 
 /// Optional PDF signature appearance in page user-space coordinates.
@@ -359,6 +427,8 @@ pub struct Appearance {
     pub template: Option<SignatureTemplate>,
     /// Freehand strokes using normalized 0–1000 coordinates from the top left.
     pub drawing: Vec<Vec<[u16; 2]>>,
+    /// Optional validated raster rubric image (`signatureRubricImage`).
+    pub rubric_image: Option<RubricImage>,
     /// Layout and border styling for each placement box.
     pub style: AppearanceStyle,
 }
@@ -371,6 +441,7 @@ impl Appearance {
             text,
             template: None,
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle::default(),
         }
     }
@@ -649,6 +720,13 @@ pub struct PdfOptions {
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles embedded in the detached CMS signature.
     pub claimed_roles: Vec<String>,
+    /// Optional existing empty `/FT /Sig` AcroForm field name (`signatureField`) to fill.
+    pub signature_field: Option<String>,
+    /// Append a new blank page at the end of the PDF for the signature placement (`signaturePage=append`).
+    pub append_page: bool,
+    /// Optional override for certified PDFs (`/DocMDP` `/P 2`/`/P 3`). `Some(false)` rejects
+    /// certified PDFs; `/P 1` (no changes allowed) is always rejected unconditionally.
+    pub allow_certified: Option<bool>,
 }
 
 /// Placement of content relative to an XML Signature.
@@ -853,6 +931,7 @@ mod tests {
             text: "ok".into(),
             template: None,
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle::default(),
         };
         assert_eq!(appearance.primary_page(), Some(3));
