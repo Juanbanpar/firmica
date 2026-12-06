@@ -196,6 +196,7 @@ impl Picker {
 
 pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str {
     match source {
+        NativeSource::AllLocal => tr(spanish, "Todos los almacenes", "All stores"),
         #[cfg(windows)]
         NativeSource::CurrentUser => tr(spanish, "Windows (usuario)", "Windows (Current User)"),
         #[cfg(windows)]
@@ -214,6 +215,7 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
 
 pub(super) fn source_value(source: NativeSource) -> &'static str {
     match source {
+        NativeSource::AllLocal => "all",
         #[cfg(windows)]
         NativeSource::CurrentUser => "user",
         #[cfg(windows)]
@@ -310,7 +312,9 @@ pub(super) fn CertificatePicker(
                 }
             }
 
-            if !state.unavailable.is_empty() {
+            if !state.unavailable.is_empty()
+                && (source != NativeSource::AllLocal || selectable_count == 0)
+            {
                 Alert { variant: AlertVariant::Warning,
                     {tr(spanish, "Almacenes no disponibles:", "Unavailable stores:")} " "
                     {state.unavailable.iter().map(|source| source_label(*source, spanish)).collect::<Vec<_>>().join(", ")}

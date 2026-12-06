@@ -9,6 +9,7 @@ pub use discovery::{discover_if_active, ProviderLocation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeSource {
+    AllLocal,
     #[cfg(windows)]
     CurrentUser,
     #[cfg(windows)]
@@ -26,6 +27,7 @@ pub enum NativeSource {
 
 impl NativeSource {
     pub const ALL: &'static [Self] = &[
+        Self::AllLocal,
         #[cfg(windows)]
         Self::CurrentUser,
         #[cfg(windows)]
@@ -40,6 +42,18 @@ impl NativeSource {
 
     fn sources(&self) -> &[Self] {
         match self {
+            Self::AllLocal => &[
+                #[cfg(windows)]
+                Self::CurrentUser,
+                #[cfg(windows)]
+                Self::LocalMachine,
+                #[cfg(target_os = "macos")]
+                Self::Keychain,
+                #[cfg(target_os = "linux")]
+                Self::SharedNss,
+                Self::Firefox,
+                Self::Pkcs11,
+            ],
             #[cfg(windows)]
             Self::WindowsPersonal => &[Self::CurrentUser, Self::LocalMachine],
             Self::MozillaWithOs => &[
