@@ -74,11 +74,22 @@ impl Change {
                 (Some(status), None, None)
             }
             Self::Renew => {
+                let previously_trusted = profiles
+                    .status()
+                    .ok()
+                    .flatten()
+                    .and_then(|old| inspect_trust(Some(&old)))
+                    .is_some_and(|report| report.any_trusted());
                 let status = profiles
                     .renew()
                     .and_then(local_tls::Profile::status)
                     .map_err(SetupError::Tls)?;
-                (Some(status), None, Some(Notice::Renewed))
+                let trust_after = if previously_trusted {
+                    browser_trust::install_all(&status.trust_certificate, &status.fingerprint).ok()
+                } else {
+                    None
+                };
+                (Some(status), trust_after, Some(Notice::Renewed))
             }
             Self::InstallTrust => {
                 let status = profiles

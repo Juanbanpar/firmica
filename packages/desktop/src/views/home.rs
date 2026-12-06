@@ -45,6 +45,21 @@ pub struct BrowserOperation {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Debug, PartialEq)]
+enum ReadinessBanner {
+    NeedsSetup {
+        needs_trust: bool,
+        needs_handler: bool,
+        other_handler: Option<String>,
+        can_install_trust: bool,
+    },
+    ExpiringSoon {
+        expires: String,
+    },
+    SetupDone,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Clone, Copy)]
 struct BrowserUiState {
     browser: Signal<Option<BrowserOperation>>,
@@ -54,6 +69,9 @@ struct BrowserUiState {
     authorized_origin: Signal<Option<String>>,
     auth_error: Signal<bool>,
     fallback_busy: Signal<bool>,
+    readiness: Signal<Option<ReadinessBanner>>,
+    readiness_busy: Signal<bool>,
+    readiness_error: Signal<bool>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -96,6 +114,9 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
     let mut authorized_origin = use_signal(|| None::<String>);
     let mut auth_error = use_signal(|| false);
     let mut fallback_busy = use_signal(|| false);
+    let mut readiness = use_signal(|| None::<ReadinessBanner>);
+    let readiness_busy = use_signal(|| false);
+    let readiness_error = use_signal(|| false);
 
     use_context_provider(|| BrowserUiState {
         browser,
@@ -105,6 +126,17 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
         authorized_origin,
         auth_error,
         fallback_busy,
+        readiness,
+        readiness_busy,
+        readiness_error,
+    });
+
+    use_future(move || async move {
+        let detected = tokio::task::spawn_blocking(inspect_browser_readiness)
+            .await
+            .ok()
+            .flatten();
+        readiness.set(detected);
     });
 
     let focus_and_show_home = move || {
@@ -311,6 +343,9 @@ pub fn Home() -> Element {
         mut authorized_origin,
         mut auth_error,
         mut fallback_busy,
+        mut readiness,
+        mut readiness_busy,
+        mut readiness_error,
     } = use_context::<BrowserUiState>();
     let fallback = use_context::<FallbackInbox>().0;
     use_context_provider(|| fallback);
@@ -339,7 +374,9 @@ pub fn Home() -> Element {
         (operation.generation, kind)
     });
     let active_alert = browser_alert.read().clone();
+    let has_active_alert = active_alert.is_some();
     let saved_origin = authorized_origin.read().clone();
+    let active_readiness = readiness.read().clone();
     rsx! {
         if let Some((generation, kind)) = active_browser {
             // A new request must get fresh password, consent and cancellation
@@ -534,6 +571,189 @@ pub fn Home() -> Element {
                     )}
                 }
             }
+            if !has_active_alert && completion().is_none() && !fallback_busy() {
+                if let Some(banner) = active_readiness {
+                    match banner {
+                        ReadinessBanner::NeedsSetup {
+                            needs_trust,
+                            needs_handler,
+                            other_handler,
+                            can_install_trust,
+                        } => rsx! {
+                            ui::Alert {
+                                id: "browser-readiness-banner".to_owned(),
+                                class: "page-banner".to_owned(),
+                                variant: ui::AlertVariant::Info,
+                                div { class: "stack",
+                                    p {
+                                        if needs_trust && needs_handler {
+                                            {ui::tr(
+                                                es,
+                                                "Activa la firma desde el navegador en un clic para confiar el certificado local y registrar los enlaces afirma://.",
+                                                "Enable browser signing in one click to trust the local certificate and register afirma:// links.",
+                                            )}
+                                        } else if needs_trust {
+                                            {ui::tr(
+                                                es,
+                                                "Tu navegador todavía no confía en el certificado local de Firmica.",
+                                                "Your browser does not yet trust Firmica's local certificate.",
+                                            )}
+                                        } else if let Some(other) = &other_handler {
+                                            {ui::tr(
+                                                es,
+                                                "Los enlaces afirma:// están asociados actualmente a otra aplicación: ",
+                                                "afirma:// links are currently handled by another application: ",
+                                            )}
+                                            span { class: "technical-value", "{other}" }
+                                        } else {
+                                            {ui::tr(
+                                                es,
+                                                "Los enlaces afirma:// todavía no están registrados para Firmica.",
+                                                "afirma:// links are not yet registered to Firmica.",
+                                            )}
+                                        }
+                                    }
+                                    if readiness_error() {
+                                        p { class: "supporting-text",
+                                            {ui::tr(
+                                                es,
+                                                "No se pudo completar automáticamente. Abre Ajustes → Firma desde el navegador para ver los detalles.",
+                                                "Could not finish automatically. Open Settings → Browser signing for details.",
+                                            )}
+                                        }
+                                    }
+                                    div { class: "actions",
+                                        if can_install_trust || needs_handler {
+                                            ui::Button {
+                                                id: "enable-browser-signing-one-click",
+                                                size: ui::ButtonSize::Small,
+                                                variant: ui::ButtonVariant::Primary,
+                                                disabled: readiness_busy(),
+                                                onclick: move |_| {
+                                                    if readiness_busy() {
+                                                        return;
+                                                    }
+                                                    readiness_busy.set(true);
+                                                    readiness_error.set(false);
+                                                    spawn(async move {
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            apply_one_click_browser_setup(
+                                                                can_install_trust,
+                                                                needs_handler,
+                                                            )
+                                                        })
+                                                        .await
+                                                        .unwrap_or(Err(()));
+                                                        match res {
+                                                            Ok(next) => readiness.set(Some(next)),
+                                                            Err(()) => readiness_error.set(true),
+                                                        }
+                                                        readiness_busy.set(false);
+                                                    });
+                                                },
+                                                if readiness_busy() {
+                                                    {ui::tr(es, "Activando…", "Enabling…")}
+                                                } else {
+                                                    {ui::tr(es, "Activar firma en navegadores", "Enable browser signing")}
+                                                }
+                                            }
+                                        }
+                                        Link { class: "dx-button", "data-style": "outline", "data-size": "sm", to: Route::BrowserSetup {},
+                                            {ui::tr(es, "Configurar", "Configure")}
+                                        }
+                                        ui::Button {
+                                            size: ui::ButtonSize::Small,
+                                            variant: ui::ButtonVariant::Ghost,
+                                            disabled: readiness_busy(),
+                                            onclick: move |_| readiness.set(None),
+                                            {ui::tr(es, "Ahora no", "Not now")}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        ReadinessBanner::ExpiringSoon { expires } => rsx! {
+                            ui::Alert {
+                                id: "browser-tls-expiring-banner".to_owned(),
+                                class: "page-banner".to_owned(),
+                                variant: ui::AlertVariant::Warning,
+                                div { class: "stack",
+                                    p {
+                                        {ui::tr(
+                                            es,
+                                            "El certificado TLS local para navegadores caduca pronto (",
+                                            "Your local browser TLS certificate expires soon (",
+                                        )}
+                                        "{expires}"
+                                        {ui::tr(es, "). Renuévalo en un clic para evitar errores en los portales.", "). Renew it in one click to avoid portal errors.")}
+                                    }
+                                    div { class: "actions",
+                                        ui::Button {
+                                            id: "renew-browser-tls-one-click",
+                                            size: ui::ButtonSize::Small,
+                                            variant: ui::ButtonVariant::Primary,
+                                            disabled: readiness_busy(),
+                                            onclick: move |_| {
+                                                if readiness_busy() {
+                                                    return;
+                                                }
+                                                readiness_busy.set(true);
+                                                readiness_error.set(false);
+                                                spawn(async move {
+                                                    let res = tokio::task::spawn_blocking(apply_one_click_renewal)
+                                                        .await
+                                                        .unwrap_or(Err(()));
+                                                    match res {
+                                                        Ok(()) => readiness.set(Some(ReadinessBanner::SetupDone)),
+                                                        Err(()) => readiness_error.set(true),
+                                                    }
+                                                    readiness_busy.set(false);
+                                                });
+                                            },
+                                            if readiness_busy() {
+                                                {ui::tr(es, "Renovando…", "Renewing…")}
+                                            } else {
+                                                {ui::tr(es, "Renovar certificado local", "Renew local certificate")}
+                                            }
+                                        }
+                                        ui::Button {
+                                            size: ui::ButtonSize::Small,
+                                            variant: ui::ButtonVariant::Ghost,
+                                            disabled: readiness_busy(),
+                                            onclick: move |_| readiness.set(None),
+                                            {ui::tr(es, "Descartar", "Dismiss")}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        ReadinessBanner::SetupDone => rsx! {
+                            ui::Alert {
+                                id: "browser-readiness-done".to_owned(),
+                                class: "page-banner".to_owned(),
+                                variant: ui::AlertVariant::Success,
+                                div { class: "stack",
+                                    p {
+                                        {ui::tr(
+                                            es,
+                                            "Firma en navegadores activada y lista para portales AutoFirma.",
+                                            "Browser signing is enabled and ready for AutoFirma portals.",
+                                        )}
+                                    }
+                                    div { class: "actions",
+                                        ui::Button {
+                                            size: ui::ButtonSize::Small,
+                                            variant: ui::ButtonVariant::Ghost,
+                                            onclick: move |_| readiness.set(None),
+                                            {ui::tr(es, "Cerrar", "Dismiss")}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
             if let Some(result) = completion() {
                 ui::Alert {
                     id: "browser-status".to_owned(),
@@ -571,4 +791,88 @@ pub fn Home() -> Element {
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn inspect_browser_readiness() -> Option<ReadinessBanner> {
+    use crate::{browser_trust, handler_status, local_tls::Profiles};
+
+    let status = Profiles::system()
+        .and_then(|profiles| profiles.ensure_initialized())
+        .and_then(crate::local_tls::Profile::status)
+        .ok()?;
+    if status.expires_soon {
+        return Some(ReadinessBanner::ExpiringSoon {
+            expires: status.expires,
+        });
+    }
+    let trust = browser_trust::inspect(&status.trust_certificate, &status.fingerprint).ok();
+    let can_install_trust = trust.as_ref().is_some_and(|r| r.can_install_any());
+    let needs_trust = can_install_trust
+        || trust
+            .as_ref()
+            .is_some_and(|r| !r.targets.is_empty() && !r.all_trusted());
+    let handler = handler_status::inspect();
+    let (needs_handler, other_handler) = match handler {
+        handler_status::HandlerState::NotRegistered => (true, None),
+        handler_status::HandlerState::OtherHandler(other) => (true, Some(other)),
+        handler_status::HandlerState::FirmicaActive | handler_status::HandlerState::Unavailable => {
+            (false, None)
+        }
+    };
+    if needs_trust || needs_handler {
+        Some(ReadinessBanner::NeedsSetup {
+            needs_trust,
+            needs_handler,
+            other_handler,
+            can_install_trust,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn apply_one_click_browser_setup(
+    install_trust: bool,
+    register_handler: bool,
+) -> Result<ReadinessBanner, ()> {
+    use crate::{browser_trust, handler_status, local_tls::Profiles};
+
+    let profiles = Profiles::system().map_err(|_| ())?;
+    let status = profiles
+        .ensure_initialized()
+        .and_then(crate::local_tls::Profile::status)
+        .map_err(|_| ())?;
+    let mut any_ok = false;
+    if install_trust {
+        let report = browser_trust::install_all(&status.trust_certificate, &status.fingerprint)
+            .map_err(|_| ())?;
+        if report.any_trusted() {
+            any_ok = true;
+        }
+    }
+    if register_handler && handler_status::set_default().is_ok() {
+        any_ok = true;
+    }
+    if !any_ok {
+        return Err(());
+    }
+    match inspect_browser_readiness() {
+        Some(remaining) => Ok(remaining),
+        None => Ok(ReadinessBanner::SetupDone),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn apply_one_click_renewal() -> Result<(), ()> {
+    use crate::{browser_trust, local_tls::Profiles};
+
+    let profiles = Profiles::system().map_err(|_| ())?;
+    let status = profiles
+        .renew()
+        .and_then(crate::local_tls::Profile::status)
+        .map_err(|_| ())?;
+    let _ = browser_trust::install_all(&status.trust_certificate, &status.fingerprint);
+    Ok(())
 }
