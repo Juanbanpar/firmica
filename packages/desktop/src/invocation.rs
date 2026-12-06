@@ -3,16 +3,18 @@ use clap::Parser;
 use dioxus::prelude::*;
 use firmica_core::{Inbox, IncomingReview, ReviewOutcome};
 use firmica_protocol::{Operation, ProtocolRequest, WebSocketBootstrap};
-use firmica_transport::{Decision, PendingRequest, Server, ServerConfig};
+use firmica_transport::{Decision, PendingRequest, Server, ServerConfig, ServerControl};
 use std::{
     collections::{BTreeSet, HashSet},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 static INBOX: OnceLock<Inbox> = OnceLock::new();
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 static BROWSER_ALERTS: OnceLock<BrowserAlerts> = OnceLock::new();
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+static ACTIVE_SERVER: OnceLock<Mutex<Option<ServerControl>>> = OnceLock::new();
 #[cfg(windows)]
 mod windows;
 pub fn inbox() -> Inbox {
@@ -25,6 +27,7 @@ pub fn inbox() -> Inbox {
 pub enum BrowserAlert {
     MissingTlsProfile,
     BlockedOrigin(String),
+    LegacyServiceUnsupported,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -45,6 +48,26 @@ impl Default for BrowserAlerts {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn browser_alerts() -> BrowserAlerts {
     BROWSER_ALERTS.get_or_init(BrowserAlerts::default).clone()
+}
+
+/// Push an updated canonical origin allowlist to any running managed WSS listener
+/// so newly authorized websites can connect immediately without waiting for timeout.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub fn refresh_browser_origins(origins: &BTreeSet<String>) {
+    let slot = ACTIVE_SERVER.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some(control) = guard.as_ref() {
+            let _ = control.update_origins(origins.clone());
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn set_active_server(control: Option<ServerControl>) {
+    let slot = ACTIVE_SERVER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = control;
+    }
 }
 
 #[derive(Parser)]
@@ -158,17 +181,31 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
     let initial = args.uri;
     runtime.spawn(async move {
         let mut receiver = receiver;
-        let mut server_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut active_server: Option<(ServerControl, tokio::task::JoinHandle<()>)> = None;
         while let Some(uri) = receiver.recv().await {
             let Ok(request) = ProtocolRequest::parse(&uri) else {
                 eprintln!("Firmica: rejected invalid invocation");
                 continue;
             };
             if request.operation == Operation::WebSocket {
-                // A second URI must not terminate or replace an active browser session.
-                if server_task.as_ref().is_some_and(|task| !task.is_finished()) {
-                    eprintln!("Firmica: WSS session already active");
-                    continue;
+                if let Some((control, task)) = active_server.as_ref() {
+                    if !task.is_finished() {
+                        // A second URI must not terminate or replace an active browser review.
+                        if control.is_busy() {
+                            eprintln!("Firmica: WSS session already active");
+                            continue;
+                        }
+                        // An idle listener (finished operation or blocked-origin retry) can
+                        // shut down cleanly so the browser's new session binds immediately.
+                        control.shutdown();
+                        if let Some((_, old_task)) = active_server.take() {
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(2), old_task)
+                                    .await;
+                        }
+                    } else {
+                        active_server = None;
+                    }
                 }
                 let Some(browser_tls) = &browser_tls else {
                     eprintln!("Firmica: WSS requires TLS configuration");
@@ -228,16 +265,24 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
                         }
                     }
                 };
+                let control = server.control();
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                set_active_server(Some(control.clone()));
                 let (requests, mut pending) = tokio::sync::mpsc::channel::<PendingRequest>(1);
-                server_task = Some(tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let _ = server.run(requests).await;
-                }));
+                });
+                active_server = Some((control, handle));
                 tokio::spawn(async move {
                     while let Some(pending) = pending.recv().await {
                         tokio::spawn(forward_review(pending, inbox()));
                     }
                 });
             } else if request.operation == Operation::Service {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let _ = browser_alerts()
+                    .sender
+                    .try_send(BrowserAlert::LegacyServiceUnsupported);
                 eprintln!("Firmica: legacy HTTPS socket transport is not implemented");
             } else if inbox()
                 .sender

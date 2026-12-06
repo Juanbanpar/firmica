@@ -66,6 +66,9 @@ pub fn BrowserSetup() -> Element {
                 .unwrap_or_else(|_| Err(std::io::Error::other("profile task interrupted").into()));
             match result {
                 Ok((snapshot, feedback)) => {
+                    if let Some(status) = snapshot.as_ref() {
+                        crate::invocation::refresh_browser_origins(&status.origins);
+                    }
                     error.set(None);
                     notice.set(feedback);
                     profile.set(snapshot);

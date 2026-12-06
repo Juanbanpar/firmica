@@ -1,4 +1,6 @@
 mod home;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use home::use_browser_dispatcher;
 pub use home::Home;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod nss_setup;

@@ -38,30 +38,74 @@ pub struct BrowserOperation {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[component]
-pub fn Home() -> Element {
+#[derive(Clone, Copy)]
+struct BrowserUiState {
+    browser: Signal<Option<BrowserOperation>>,
+    completion: Signal<Option<BrowserCompletion>>,
+    browser_alert: Signal<Option<crate::invocation::BrowserAlert>>,
+    authorizing: Signal<bool>,
+    authorized_origin: Signal<Option<String>>,
+    auth_error: Signal<bool>,
+    fallback_busy: Signal<bool>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone)]
+struct FallbackInbox(firmica_core::Inbox);
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn bring_window_to_front() {
+    let window = dioxus::desktop::window();
+    window.set_minimized(false);
+    window.set_visible(true);
+    window.set_focus();
+}
+
+/// Mounts the app-wide browser invocation and alert dispatcher so incoming
+/// `afirma://` requests wake Firmica, bring the window to front, and navigate
+/// to the signing view regardless of which tab the user currently has open.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
     use crate::invocation::{BrowserAlert, BrowserAlerts};
-    use crate::local_tls::Profiles;
     use crate::Route;
     use firmica_core::{Inbox, ReviewOutcome};
     use firmica_protocol::signing::{
         RequestError, SaveRequest, SelectCertRequest, SignAndSaveRequest, SignRequest,
     };
     use firmica_protocol::Operation;
-    let es = ui::use_spanish();
+
     let incoming = use_context::<Inbox>();
     let alerts = use_context::<BrowserAlerts>();
+    let drafts = use_context::<super::SigningDrafts>();
+    let navigator = use_navigator();
     // The generic review retains unsupported/direct URI behavior. Only a live
     // transport reply can receive signing output; a bare URI never supplies one.
-    let fallback = use_context_provider(Inbox::default);
+    let fallback = use_context_provider(|| FallbackInbox(Inbox::default())).0;
     let mut browser = use_signal(|| None::<BrowserOperation>);
     let mut completion = use_signal(|| None::<BrowserCompletion>);
     let mut browser_alert = use_signal(|| None::<BrowserAlert>);
-    let mut authorizing = use_signal(|| false);
+    let authorizing = use_signal(|| false);
     let mut authorized_origin = use_signal(|| None::<String>);
     let mut auth_error = use_signal(|| false);
     let mut fallback_busy = use_signal(|| false);
-    let drafts = use_context::<super::SigningDrafts>();
+
+    use_context_provider(|| BrowserUiState {
+        browser,
+        completion,
+        browser_alert,
+        authorizing,
+        authorized_origin,
+        auth_error,
+        fallback_busy,
+    });
+
+    let focus_and_show_home = move || {
+        bring_window_to_front();
+        if !matches!(*current_route.peek(), Route::Home {}) {
+            navigator.push(Route::Home {});
+        }
+    };
+
     use_future(move || {
         let alerts = alerts.clone();
         async move {
@@ -69,16 +113,21 @@ pub fn Home() -> Element {
                 authorized_origin.set(None);
                 auth_error.set(false);
                 browser_alert.set(Some(alert));
+                focus_and_show_home();
             }
         }
     });
+
     use_future(move || {
         let incoming = incoming.clone();
         let fallback = fallback.clone();
         async move {
             let mut generation = 0_u64;
             while let Ok(incoming) = incoming.receiver.recv().await {
-                if browser.peek().is_some() || *fallback_busy.peek() || drafts.is_active() {
+                if browser.peek().is_some()
+                    || *fallback_busy.peek()
+                    || drafts.is_local_review_active()
+                {
                     if let Some(reply) = incoming.reply {
                         let _ = reply.try_send(ReviewOutcome::Unsupported);
                     }
@@ -122,6 +171,7 @@ pub fn Home() -> Element {
                                 {
                                     let _ = reply.try_send(ReviewOutcome::StoreUnavailable);
                                     completion.set(Some(BrowserCompletion::StoreUnavailable));
+                                    focus_and_show_home();
                                     continue;
                                 }
                             }
@@ -137,6 +187,7 @@ pub fn Home() -> Element {
                                 browser_origin: browser_origin.clone(),
                                 reply: reply.clone(),
                             }));
+                            focus_and_show_home();
                             continue;
                         }
                         Err(RequestError::Invalid) => {
@@ -164,10 +215,32 @@ pub fn Home() -> Element {
                     if let Some(reply) = error.into_inner().reply {
                         let _ = reply.try_send(ReviewOutcome::Unsupported);
                     }
+                } else {
+                    focus_and_show_home();
                 }
             }
         }
     });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+pub fn Home() -> Element {
+    use crate::invocation::BrowserAlert;
+    use crate::local_tls::Profiles;
+    use crate::Route;
+    let es = ui::use_spanish();
+    let BrowserUiState {
+        browser,
+        completion,
+        mut browser_alert,
+        mut authorizing,
+        mut authorized_origin,
+        mut auth_error,
+        mut fallback_busy,
+    } = use_context::<BrowserUiState>();
+    let fallback = use_context::<FallbackInbox>().0;
+    use_context_provider(|| fallback);
     #[derive(Clone, Copy, PartialEq)]
     enum ActiveBrowserKind {
         Sign,
@@ -231,6 +304,30 @@ pub fn Home() -> Element {
                             }
                         }
                     },
+                    BrowserAlert::LegacyServiceUnsupported => rsx! {
+                        ui::Alert {
+                            id: "browser-legacy-service".to_owned(),
+                            class: "page-banner".to_owned(),
+                            variant: ui::AlertVariant::Warning,
+                            div { class: "stack",
+                                p {
+                                    {ui::tr(
+                                        es,
+                                        "Este sitio web solicitó un modo antiguo de AutoFirma (afirma://service) que Firmica todavía no admite.",
+                                        "This website requested a legacy AutoFirma transport (afirma://service) that Firmica does not support yet.",
+                                    )}
+                                }
+                                div { class: "actions",
+                                    ui::Button {
+                                        size: ui::ButtonSize::Small,
+                                        variant: ui::ButtonVariant::Ghost,
+                                        onclick: move |_| browser_alert.set(None),
+                                        {ui::tr(es, "Descartar", "Dismiss")}
+                                    }
+                                }
+                            }
+                        }
+                    },
                     BrowserAlert::BlockedOrigin(origin) => {
                         let origin_to_save = origin.clone();
                         rsx! {
@@ -274,7 +371,8 @@ pub fn Home() -> Element {
                                                     })
                                                     .await;
                                                     match result {
-                                                        Ok(Ok(_)) => {
+                                                        Ok(Ok(status)) => {
+                                                            crate::invocation::refresh_browser_origins(&status.origins);
                                                             browser_alert.set(None);
                                                             authorized_origin.set(Some(target));
                                                         }
@@ -317,8 +415,8 @@ pub fn Home() -> Element {
                             span { class: "technical-value", "{origin}" }
                             {ui::tr(
                                 es,
-                                ". Pulsa firmar de nuevo en el navegador.",
-                                ". Click Sign again in your browser.",
+                                ". Si el navegador no continúa automáticamente, pulsa firmar de nuevo.",
+                                ". If your browser does not continue automatically, click Sign again.",
                             )}
                         }
                         div { class: "actions",

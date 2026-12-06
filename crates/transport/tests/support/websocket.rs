@@ -1,5 +1,5 @@
 use firmica_protocol::{ProtocolRequest, WebSocketBootstrap};
-use firmica_transport::{load_tls, PendingRequest, Server};
+use firmica_transport::{load_tls, PendingRequest, Server, ServerControl};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{net::TcpStream, sync::mpsc};
 use tokio_rustls::{
@@ -25,6 +25,7 @@ pub struct Peer {
     _directory: tempfile::TempDir,
     client: Arc<rustls::ClientConfig>,
     pub requests: mpsc::Receiver<PendingRequest>,
+    pub control: ServerControl,
     pub task: tokio::task::JoinHandle<()>,
 }
 
@@ -84,6 +85,7 @@ impl Peer {
         }
         .unwrap();
         let address = server.local_addr().unwrap();
+        let control = server.control();
         let (sender, requests) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             server.run(sender).await.unwrap();
@@ -97,6 +99,7 @@ impl Peer {
             _directory: directory,
             client: Arc::new(client),
             requests,
+            control,
             task,
         }
     }

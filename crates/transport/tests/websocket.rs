@@ -11,9 +11,9 @@ use firmica_protocol::{
     },
     Operation, MAX_URI_BYTES, MAX_WEBSOCKET_REQUEST_BYTES,
 };
-use firmica_transport::Decision;
+use firmica_transport::{Decision, TransportError};
 use futures_util::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use support::websocket::{Client, Peer, ORIGIN, SESSION};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 use tokio_rustls::{rustls, TlsConnector};
@@ -465,7 +465,7 @@ async fn select_cert_delivers_certificate_and_rejects_replay() {
         .unwrap();
     assert_eq!(received(&mut socket).await.to_text().unwrap(), "MPv_");
 
-    // Replaying getresult or a second selectcert on the same session must fail closed.
+    // Replaying getresult after delivery must fail closed.
     socket
         .send(Message::Text(
             format!("getresult?idsession={SESSION}").into(),
@@ -476,17 +476,41 @@ async fn select_cert_delivers_certificate_and_rejects_replay() {
         received(&mut socket).await.to_text().unwrap(),
         "err-00:=AF600002 - Operation not supported"
     );
+    // A sequential second operation on the same authenticated, origin-pinned
+    // session is admitted for fresh review, while a concurrent third while
+    // in-flight is rejected.
+    socket
+        .send(Message::Text(uri.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
+    let second = timeout(Duration::from_secs(5), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
     socket.send(Message::Text(uri.into())).await.unwrap();
     assert_eq!(
         received(&mut socket).await.to_text().unwrap(),
         "err-00:=AF600002 - Operation not supported"
     );
     assert!(peer.requests.try_recv().is_err());
+    second.reply.send(Decision::Reject).unwrap();
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-11:=AF500001 - Operation cancelled by user"
+    );
 }
 
 #[tokio::test]
 async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
-    // 1. afirma://save -> Decision::Saved -> "OK", replay rejected.
+    // 1. afirma://save -> Decision::Saved -> "OK", then sequential afirma://signandsave
+    //    on the same authenticated WSS session -> "<cert>|<sig>".
     let mut peer = Peer::start().await;
     let mut socket = peer.connect().await;
     let save_uri =
@@ -505,6 +529,12 @@ async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
         SaveRequest::decode(&pending.request).unwrap().filename(),
         Some("receipt.bin")
     );
+    // Concurrent operation while save is pending must fail closed.
+    socket.send(Message::Text(save_uri.into())).await.unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF600002 - Operation not supported"
+    );
     pending.reply.send(Decision::Saved).unwrap();
     socket
         .send(Message::Text(
@@ -513,6 +543,7 @@ async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
         .await
         .unwrap();
     assert_eq!(received(&mut socket).await.to_text().unwrap(), "OK");
+    // Replaying getresult after delivery must fail closed.
     socket
         .send(Message::Text(
             format!("getresult?idsession={SESSION}").into(),
@@ -523,21 +554,14 @@ async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
         received(&mut socket).await.to_text().unwrap(),
         "err-00:=AF600002 - Operation not supported"
     );
-    socket.send(Message::Text(save_uri.into())).await.unwrap();
-    assert_eq!(
-        received(&mut socket).await.to_text().unwrap(),
-        "err-00:=AF600002 - Operation not supported"
-    );
     assert!(peer.requests.try_recv().is_err());
 
-    // 2. afirma://signandsave -> Decision::Signed -> "<cert>|<sig>", replay rejected.
-    let mut peer = Peer::start().await;
-    let mut socket = peer.connect().await;
+    // 2. Sequential afirma://signandsave on the same session -> "<cert>|<sig>".
     let sign_and_save_uri = format!(
         "afirma://signandsave?op=signandsave&cop=sign&idsession={SESSION}&format=CAdES&algorithm=SHA256withRSA&filename=signed.csig&dat=AA=="
     );
     socket
-        .send(Message::Text(sign_and_save_uri.clone().into()))
+        .send(Message::Text(sign_and_save_uri.into()))
         .await
         .unwrap();
     assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
@@ -564,7 +588,9 @@ async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
         .unwrap();
     assert_eq!(received(&mut socket).await.to_text().unwrap(), "QQ==|Qg==");
     socket
-        .send(Message::Text(sign_and_save_uri.into()))
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -572,4 +598,94 @@ async fn save_and_sign_and_save_deliver_results_and_reject_replay() {
         "err-00:=AF600002 - Operation not supported"
     );
     assert!(peer.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn managed_listener_live_origin_update_busy_tracking_and_shutdown() {
+    const PORTAL: &str = "https://sede.example.gob.es";
+    let (mut peer, mut rejected_rx) = Peer::managed(&[]).await;
+    assert!(!peer.control.is_busy());
+
+    // Unauthorized portal gets 403 and is reported.
+    assert!(peer.connect_with_origins(&[PORTAL]).await.is_err());
+    assert_eq!(
+        timeout(Duration::from_secs(5), rejected_rx.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(PORTAL)
+    );
+
+    // Invalid origins are rejected by update_origins.
+    assert!(matches!(
+        peer.control
+            .update_origins(BTreeSet::from(["https://*.gob.es".into()])),
+        Err(TransportError::Origin)
+    ));
+
+    // Authorizing the portal takes effect immediately on the running listener.
+    peer.control
+        .update_origins(BTreeSet::from([PORTAL.into()]))
+        .unwrap();
+    let mut socket = peer.connect_with_origins(&[PORTAL]).await.unwrap();
+    socket
+        .send(Message::Text(
+            format!("afirma://selectcert?op=selectcert&idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "#wait");
+    assert!(peer.control.is_busy());
+
+    let pending = timeout(Duration::from_secs(5), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    pending
+        .reply
+        .send(Decision::SelectedCertificate(
+            SelectCertResponse::new(&[0x30, 0x00]).unwrap(),
+        ))
+        .unwrap();
+    // Still busy until the browser retrieves the result via getresult?.
+    assert!(peer.control.is_busy());
+
+    socket
+        .send(Message::Text(
+            format!("getresult?idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(received(&mut socket).await.to_text().unwrap(), "MAA=");
+    assert!(!peer.control.is_busy());
+
+    // Revoking the origin immediately blocks further operations on the open socket.
+    peer.control.update_origins(BTreeSet::new()).unwrap();
+    socket
+        .send(Message::Text(
+            format!("afirma://selectcert?op=selectcert&idsession={SESSION}").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        received(&mut socket).await.to_text().unwrap(),
+        "err-00:=AF620010 - Invalid WebSocket session"
+    );
+    assert!(peer.requests.try_recv().is_err());
+
+    // Explicit shutdown terminates an idle listener immediately.
+    peer.control.shutdown();
+    timeout(Duration::from_secs(2), &mut peer.task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Immutable Server::bind_origins listeners must reject live origin updates.
+    let immutable = Peer::start().await;
+    assert!(matches!(
+        immutable
+            .control
+            .update_origins(BTreeSet::from([PORTAL.into()])),
+        Err(TransportError::Origin)
+    ));
 }

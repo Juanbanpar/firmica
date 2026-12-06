@@ -37,7 +37,11 @@ try {
       }
       socket.close();
       socket = await open();
-      const reconnected = [await exchange(socket, hello), await exchange(socket, query)];
+      const reconnected = [
+        await exchange(socket, hello),
+        await exchange(socket, query),
+        await exchange(socket, sign),
+      ];
       await fetch(`/release/${index}`);
       let result;
       const deadline = performance.now() + 5000;
@@ -45,7 +49,11 @@ try {
         result = await exchange(socket, query);
         if (result === '#wait') await new Promise(resolve => setTimeout(resolve, 25));
       } while (result === '#wait' && performance.now() < deadline);
-      const consumed = [await exchange(socket, query), await exchange(socket, sign)];
+      const consumed = [
+        await exchange(socket, query),
+        await exchange(socket, sign),
+        await exchange(socket, sign),
+      ];
       socket.close();
       return { name: scenario.name, initial, reconnected, result, consumed };
     }, { index, scenario }));

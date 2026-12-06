@@ -105,7 +105,7 @@ test('unmodified AutoScript: URI → TLS WebSocket → headless peer → async p
     }),{endpoint,message});
     assert.equal(await exchange(`echo=-idsession=${session}@EOF`),'OK','reconnect retains session');
     assert.match(await exchange('getresult?idsession=invalidsession123'),/^err-00:=AF620010 - /);
-    assert.match(await exchange(`afirma://sign?idsession=${session}`),/^err-00:=AF600002 - /,'completed session cannot sign twice');
+    assert.match(await exchange(`getresult?idsession=${session}`),/^err-00:=AF600002 - /,'completed result cannot be replayed');
     assert.match(await exchange(`getresult?idsession=${session}&idsession=${session}`),/^err-00:=AF620010 - /,'duplicate session fields are rejected');
     const port = Number(new URL(endpoint).port);
     const ca = await readFile(cert);
@@ -357,6 +357,86 @@ test('unmodified AutoScript: signAndSaveToFile → TLS WebSocket → headless pe
     assert.equal(request.searchParams.get('cop'), 'sign');
     assert.equal(request.searchParams.get('filename'), 'signed.csig');
     assert.ok(frames.some(f => f.direction === 'received' && f.data === '#wait'));
+  } finally {
+    probe?.kill('SIGTERM');
+    await browser?.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unmodified AutoScript: sequential selectCertificate → sign reuses one WebSocket session', { timeout: 60000 }, async () => {
+  const script = await autoscript();
+  const dir = await mkdtemp(path.join(tmpdir(), 'firmica-multiop-'));
+  const cert = path.join(dir, 'cert.pem');
+  const key = path.join(dir, 'key.pem');
+  const leafDer = path.join(dir, 'leaf.der');
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+  execFileSync('openssl', ['x509','-in',cert,'-outform','DER','-out',leafDer], { stdio: 'ignore' });
+  const expectedCertB64 = (await readFile(leafDer)).toString('base64');
+  const pin = createHash('sha256').update(execFileSync('openssl',
+    ['pkey','-pubin','-outform','DER'], {input:execFileSync('openssl',['x509','-in',cert,'-pubkey','-noout'])})).digest('base64');
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>AutoScript sequential ops test</title>
+    <button id="run">Select then sign</button>
+    <output id="result"></output><script src="/autoscript.js"></script><script>
+    AutoScript.enableProgressDialog(false);
+    AutoScript.setPortRange(49164, 49166);
+    AutoScript.cargarAppAfirma();
+    AutoScript.setKeyStore(AutoScript.KEYSTORE_PKCS11);
+    document.querySelector('#run').onclick = () => AutoScript.selectCertificate('',
+      (certificateB64) => {
+        AutoScript.sign('c3ludGhldGljIHRlc3QgZG9jdW1lbnQ=', 'SHA256withRSA', 'CAdES', ${JSON.stringify('mode=explicit')},
+          () => { window.operationResult = { unexpectedSuccess: true }; },
+          (type, message, code) => { window.operationResult = { ok: true, certificateB64, signCancelType: type, signCancelCode: code }; document.querySelector('#result').textContent = 'done'; });
+      },
+      (type, message, code) => { window.operationResult = { ok: false, stage: 'select', type, message, code }; });
+    </script></html>`;
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/autoscript.js' ? 'text/javascript' : 'text/html');
+    res.end(req.url === '/autoscript.js' ? script : html);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let browser, probe;
+  let bootstrapCount = 0;
+  try {
+    browser = await chromium.launch({ args: [`--ignore-certificate-errors-spki-list=${pin}`] });
+    const page = await browser.newPage();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Page.enable');
+    const frames = [];
+    page.on('websocket', ws => {
+      ws.on('framesent', frame => frames.push({ direction: 'sent', data: frame.payload }));
+      ws.on('framereceived', frame => frames.push({ direction: 'received', data: frame.payload }));
+    });
+    const invoked = new Promise((resolve, reject) => {
+      cdp.on('Page.frameRequestedNavigation', async event => {
+        if (!event.url.startsWith('afirma://')) return;
+        bootstrapCount += 1;
+        if (bootstrapCount > 1) return;
+        try {
+          const binary = process.env.FIRMICA_PROBE || path.join(root, 'target/debug/examples/probe');
+          probe = spawn(binary, [cert, key, origin, event.url], {
+            stdio: ['ignore', 'pipe', 'inherit'],
+            env: { ...process.env, FIRMICA_PROBE_CERT_DER: leafDer },
+          });
+          probe.once('error', reject);
+          await waitReady(probe);
+          resolve();
+        } catch (error) { reject(error); }
+      });
+    });
+    await page.goto(origin);
+    await Promise.all([page.locator('#run').click(), invoked]);
+    await page.waitForFunction(() => window.operationResult, undefined, { timeout: 30000 });
+    const result = await page.evaluate(() => window.operationResult);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.certificateB64, expectedCertB64);
+    assert.equal(result.signCancelType, 'es.gob.afirma.core.AOCancelledOperationException');
+    assert.equal(result.signCancelCode, 'AF500001');
+    assert.equal(bootstrapCount, 1, 'second operation should reuse the open WebSocket session');
+    assert.ok(frames.some(f => f.direction === 'sent' && f.data.startsWith('afirma://selectcert?')));
+    assert.ok(frames.some(f => f.direction === 'sent' && f.data.startsWith('afirma://sign?')));
   } finally {
     probe?.kill('SIGTERM');
     await browser?.close();
