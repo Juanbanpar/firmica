@@ -32,6 +32,7 @@ pub enum BrowserRequest {
     SelectCert(firmica_protocol::signing::SelectCertRequest),
     Save(Box<firmica_protocol::signing::SaveRequest>),
     Load(Box<firmica_protocol::signing::LoadRequest>),
+    Intermediate(Box<super::signing::IntermediatePending>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -244,6 +245,43 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
                         Err(RequestError::Unsupported) => {}
                     }
                 }
+                if incoming.reply.is_none()
+                    && incoming.browser_origin.is_none()
+                    && matches!(
+                        incoming.request.operation,
+                        Operation::Sign | Operation::Cosign | Operation::Countersign
+                    )
+                    && incoming.request.parameter("stservlet").is_some()
+                {
+                    let version = incoming.request.version;
+                    if let Ok(invocation) =
+                        firmica_protocol::mobile::MobileInvocation::decode(incoming.request)
+                    {
+                        let origin_label =
+                            format!("HTTPS servlet: {}", invocation.storage().url().as_str());
+                        let (reply, _) = async_channel::bounded(1);
+                        generation = generation.wrapping_add(1);
+                        completion.set(None);
+                        browser_alert.set(None);
+                        authorized_origin.set(None);
+                        auth_error.set(false);
+                        browser.set(Some(BrowserOperation {
+                            generation,
+                            request: BrowserRequest::Intermediate(Box::new(
+                                super::signing::IntermediatePending {
+                                    invocation: Some(invocation),
+                                    received: std::time::Instant::now(),
+                                },
+                            )),
+                            version,
+                            browser_origin: origin_label,
+                            reply,
+                        }));
+                        focus_and_show_home();
+                        continue;
+                    }
+                    continue;
+                }
                 fallback_busy.set(true);
                 if let Err(error) = fallback.sender.try_send(incoming) {
                     fallback_busy.set(false);
@@ -280,6 +318,7 @@ pub fn Home() -> Element {
     enum ActiveBrowserKind {
         Sign,
         PickDocument,
+        Intermediate,
         SelectCert,
         Save,
         Load,
@@ -292,6 +331,7 @@ pub fn Home() -> Element {
             BrowserRequest::DeferredSign(_) | BrowserRequest::DeferredSignAndSave(_) => {
                 ActiveBrowserKind::PickDocument
             }
+            BrowserRequest::Intermediate(_) => ActiveBrowserKind::Intermediate,
             BrowserRequest::SelectCert(_) => ActiveBrowserKind::SelectCert,
             BrowserRequest::Save(_) => ActiveBrowserKind::Save,
             BrowserRequest::Load(_) => ActiveBrowserKind::Load,
@@ -317,6 +357,9 @@ pub fn Home() -> Element {
                     },
                     ActiveBrowserKind::PickDocument => rsx! {
                         super::signing::BrowserPickDocument { key: "browser-pick-{generation}", browser, completion }
+                    },
+                    ActiveBrowserKind::Intermediate => rsx! {
+                        super::signing::BrowserIntermediate { key: "browser-intermediate-{generation}", browser, completion }
                     },
                     ActiveBrowserKind::Sign => rsx! {
                         super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }

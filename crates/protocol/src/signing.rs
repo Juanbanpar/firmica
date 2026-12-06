@@ -346,6 +346,19 @@ impl SignRequest {
     pub fn into_document(self) -> Vec<u8> {
         self.document
     }
+
+    #[cfg(feature = "mobile")]
+    pub(crate) fn clone_inner(&self) -> Self {
+        Self {
+            operation: self.operation,
+            document: self.document.clone(),
+            algorithm: self.algorithm,
+            format: self.format.clone(),
+            store: self.store,
+            filters: self.filters.clone(),
+            sticky: self.sticky,
+        }
+    }
 }
 
 /// A decoded certificate-selection request. Carries only the requested store

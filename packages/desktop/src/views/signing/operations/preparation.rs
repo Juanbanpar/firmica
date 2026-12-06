@@ -209,6 +209,7 @@ impl Operations {
                     )),
                     BrowserRequest::DeferredSign(_)
                     | BrowserRequest::DeferredSignAndSave(_)
+                    | BrowserRequest::Intermediate(_)
                     | BrowserRequest::SelectCert(_)
                     | BrowserRequest::Save(_)
                     | BrowserRequest::Load(_) => None,
