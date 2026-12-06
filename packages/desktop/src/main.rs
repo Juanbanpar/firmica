@@ -12,7 +12,7 @@ mod invocation;
 #[cfg(target_os = "linux")]
 mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use desktop::{local_tls, module_config, nss_config, signing};
+use desktop::{browser_trust, handler_status, local_tls, module_config, nss_config, signing};
 mod views;
 
 #[derive(Debug, Clone, Routable, PartialEq)]

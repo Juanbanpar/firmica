@@ -1,6 +1,10 @@
 //! Local desktop signing, provider configuration, and browser trust setup.
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod browser_trust;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod handler_status;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local_tls;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod module_config;
