@@ -89,7 +89,7 @@ impl NativeSource {
             ],
             // The pinned AutoFirma browser entry point promotes MOZ_UNI to MOZ_UNI_WITH_OS.
             CertificateStore::Mozilla | CertificateStore::MozillaWithOs => &[Self::MozillaWithOs],
-            CertificateStore::Pkcs11 => &[Self::Pkcs11],
+            CertificateStore::Pkcs11 | CertificateStore::Dnie => &[Self::Pkcs11],
         }
     }
 }

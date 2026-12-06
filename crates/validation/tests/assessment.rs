@@ -497,3 +497,43 @@ fn rejects_empty_malformed_trailing_and_oversize_der() {
         Some(AssessmentError::InputTooLarge)
     );
 }
+
+#[test]
+fn parses_qc_statements_and_client_auth_eku_for_selection_filters() {
+    use der::Sequence;
+
+    #[derive(Sequence)]
+    struct QcStatement {
+        statement_id: ObjectIdentifier,
+    }
+
+    let mut certificate = fixture();
+    let statements = vec![
+        QcStatement {
+            statement_id: ObjectIdentifier::new_unwrap("0.4.0.1862.1.1"), // id-etsi-qcs-QcCompliance
+        },
+        QcStatement {
+            statement_id: ObjectIdentifier::new_unwrap("0.4.0.1862.1.4"), // id-etsi-qcs-QcSSCD
+        },
+    ];
+    raw_extension(
+        &mut certificate,
+        ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3"), // QCStatements
+        statements.to_der().unwrap(),
+        false,
+    );
+    extend(
+        &mut certificate,
+        ExtendedKeyUsage(vec![ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2")]), // id-kp-clientAuth
+        false,
+    );
+    let der = certificate.to_der().unwrap();
+    let report = assess_document_signing(&der, instant(NOW)).unwrap();
+    assert!(report.is_qualified());
+    assert!(report.is_qscd());
+    assert!(report.is_auth_certificate());
+    assert_eq!(report.extended_key_usages(), &["1.3.6.1.5.5.7.3.2"]);
+    // ClientAuth-only EKU still restricts local document signing!
+    assert!(!report.permits_local_signing());
+    assert_eq!(report.restrictions(), &[Restriction::ExtendedKeyUsage]);
+}

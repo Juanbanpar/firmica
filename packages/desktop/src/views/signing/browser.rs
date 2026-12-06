@@ -27,6 +27,7 @@ fn store_label(store: CertificateStore, spanish: bool) -> &'static str {
             "Mozilla with OS stores",
         ),
         CertificateStore::Pkcs11 => "PKCS#11",
+        CertificateStore::Dnie => "DNIe (PKCS#11)",
         CertificateStore::Java => "JKS",
         CertificateStore::JavaCaseExact => "CaseExactJKS",
         CertificateStore::Jceks => "JCEKS",

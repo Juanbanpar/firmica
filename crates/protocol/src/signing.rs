@@ -17,7 +17,7 @@ use firmica_signing::{format::Format, limits::MAX_CONTENT_BYTES, SignatureAlgori
 use properties::{consume_select_cert_advisory, decode_format, properties};
 use thiserror::Error;
 
-pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit};
+pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit, Rfc2254Expr};
 pub use response::{
     SelectCertResponse, SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
 };
@@ -45,6 +45,8 @@ pub enum CertificateStore {
     MozillaWithOs,
     /// A user-authorized PKCS#11 module.
     Pkcs11,
+    /// Spanish DNIe smart card hint (`DNIEJAVA`), routed to PKCS#11 on desktop.
+    Dnie,
     /// A locally selected Java KeyStore.
     Java,
     /// A locally selected Java KeyStore with case-sensitive aliases.
@@ -91,6 +93,7 @@ impl CertificateStore {
             "MOZ_UNI" => Ok(Self::Mozilla),
             "MOZ_UNI_WITH_OS" => Ok(Self::MozillaWithOs),
             "PKCS11" => Ok(Self::Pkcs11),
+            "DNIEJAVA" => Ok(Self::Dnie),
             "JAVA" => Ok(Self::Java),
             "JAVACE" => Ok(Self::JavaCaseExact),
             "JCEKS" => Ok(Self::Jceks),

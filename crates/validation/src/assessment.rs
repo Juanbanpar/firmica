@@ -94,11 +94,17 @@ pub struct CertificateAssessment {
     issuer_name: Option<String>,
     serial: Vec<u8>,
     fingerprint: [u8; 32],
+    sha1_fingerprint: [u8; 20],
+    subject_attributes: Vec<(String, String)>,
+    issuer_attributes: Vec<(String, String)>,
     not_before: SystemTime,
     not_after: SystemTime,
     assessed_at: SystemTime,
     key_usage: Option<KeyUsageFlags>,
+    extended_key_usages: Vec<String>,
     policy_oids: Vec<String>,
+    is_qualified: bool,
+    is_qscd: bool,
     restrictions: Vec<Restriction>,
 }
 
@@ -153,6 +159,21 @@ impl CertificateAssessment {
         &self.fingerprint
     }
 
+    /// SHA-1 of the exact DER certificate, used only for legacy `thumbprint:sha-1:` selection filters.
+    pub fn sha1_fingerprint(&self) -> &[u8; 20] {
+        &self.sha1_fingerprint
+    }
+
+    /// Parsed `(oid, value)` RDN attribute pairs from the subject DN (for RFC 2254 filter matching).
+    pub fn subject_attributes(&self) -> &[(String, String)] {
+        &self.subject_attributes
+    }
+
+    /// Parsed `(oid, value)` RDN attribute pairs from the issuer DN (for RFC 2254 filter matching).
+    pub fn issuer_attributes(&self) -> &[(String, String)] {
+        &self.issuer_attributes
+    }
+
     /// Inclusive start of the claimed certificate validity period.
     pub fn not_before(&self) -> SystemTime {
         self.not_before
@@ -173,9 +194,54 @@ impl CertificateAssessment {
         self.key_usage
     }
 
+    /// Dotted OIDs declared in the `ExtendedKeyUsage` extension, when present.
+    pub fn extended_key_usages(&self) -> &[String] {
+        &self.extended_key_usages
+    }
+
     /// Dotted OIDs declared in the non-critical `CertificatePolicies` extension.
     pub fn policy_oids(&self) -> &[String] {
         &self.policy_oids
+    }
+
+    /// Whether the certificate carries the unverified `id-etsi-qcs-QcCompliance` QCStatement claim.
+    ///
+    /// Used only for AutoFirma `qualified:` / `nonqualified:` certificate selection filters;
+    /// does not establish legal qualification or issuer trust.
+    pub fn is_qualified(&self) -> bool {
+        self.is_qualified
+    }
+
+    /// Whether the certificate carries the unverified `id-etsi-qcs-QcSSCD` QCStatement claim.
+    ///
+    /// Used only for AutoFirma `sscd:` certificate selection filters; does not establish
+    /// hardware custody or legal qualification.
+    pub fn is_qscd(&self) -> bool {
+        self.is_qscd
+    }
+
+    /// Whether the certificate is usable as a client authentication certificate (`authcert:` filter):
+    /// declares `id-kp-clientAuth` (`1.3.6.1.5.5.7.3.2`) or DNIe authentication policy
+    /// (`2.16.724.1.2.2.2.4`), or has `digitalSignature` without CA key-signing or conflicting EKU.
+    pub fn is_auth_certificate(&self) -> bool {
+        if self
+            .restrictions
+            .contains(&Restriction::CertificateAuthority)
+        {
+            return false;
+        }
+        if self
+            .extended_key_usages
+            .iter()
+            .any(|oid| oid == "1.3.6.1.5.5.7.3.2")
+            || self
+                .policy_oids
+                .iter()
+                .any(|oid| oid == "2.16.724.1.2.2.2.4")
+        {
+            return true;
+        }
+        self.extended_key_usages.is_empty() && self.key_usage.is_none_or(|ku| ku.digital_signature)
     }
 
     /// All detected local restrictions, without duplicates.
@@ -234,6 +300,10 @@ pub fn assess_document_signing(
     if not_before > not_after {
         return Err(InvalidCertificate);
     }
+    let sha1_fingerprint: [u8; 20] = {
+        use sha1::Digest as _;
+        sha1::Sha1::digest(encoded).into()
+    };
     let report = restrictions(tbs, not_before, not_after, now)?;
     Ok(CertificateAssessment {
         subject: tbs.subject.to_string(),
@@ -246,13 +316,49 @@ pub fn assess_document_signing(
         issuer_name: display_name(&tbs.issuer),
         serial: serial.as_bytes().to_vec(),
         fingerprint: certificate_fingerprint(encoded),
+        sha1_fingerprint,
+        subject_attributes: rdn_attributes(&tbs.subject),
+        issuer_attributes: rdn_attributes(&tbs.issuer),
         not_before,
         not_after,
         assessed_at: now,
         key_usage: report.key_usage,
+        extended_key_usages: report.extended_key_usages,
         policy_oids: report.policy_oids,
+        is_qualified: report.is_qualified,
+        is_qscd: report.is_qscd,
         restrictions: report.restrictions,
     })
+}
+
+fn rdn_attributes(name: &x509_cert::name::Name) -> Vec<(String, String)> {
+    use der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+    let mut attrs = Vec::new();
+    for field in name.0.iter().flat_map(|rdn| rdn.0.iter()) {
+        let value = field
+            .value
+            .decode_as::<Utf8StringRef<'_>>()
+            .map(|text| text.as_str())
+            .or_else(|_| {
+                field
+                    .value
+                    .decode_as::<PrintableStringRef<'_>>()
+                    .map(|text| text.as_str())
+            })
+            .or_else(|_| {
+                field
+                    .value
+                    .decode_as::<Ia5StringRef<'_>>()
+                    .map(|text| text.as_str())
+            });
+        if let Ok(value) = value {
+            let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                attrs.push((field.oid.to_string(), text));
+            }
+        }
+    }
+    attrs
 }
 
 fn display_name(name: &x509_cert::name::Name) -> Option<String> {
