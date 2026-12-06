@@ -78,7 +78,7 @@ impl Sources {
                 self.register_nss(store, path)
             }
             NativeSource::Firefox => {
-                let path = crate::nss_config::selected_profile()
+                let path = crate::nss_config::active_profile()
                     .map_err(|_| ProviderError::Unavailable)?
                     .ok_or(ProviderError::Unavailable)?;
                 self.register_nss(store, path)

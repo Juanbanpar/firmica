@@ -1,7 +1,7 @@
 use super::home::{BrowserCompletion, BrowserOperation, BrowserRequest};
 use crate::signing::{
     keystore::{requested_format, FileType, KeyStoreSelection},
-    native::{browser_allows_file, NativeSource},
+    native::NativeSource,
     read_document, Error, Prepared, MAX_BATCH_DOCUMENTS, MAX_BATCH_TOTAL_BYTES,
 };
 use dioxus::{html::HasFileData, prelude::*};
@@ -93,11 +93,21 @@ pub fn LocalSigning(
     });
     let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
-    let initial_source = if browser.is_none() {
-        CertificateSource::Native(NativeSource::ALL[0])
-    } else {
-        CertificateSource::Pkcs12
-    };
+    let initial_source = browser
+        .and_then(|browser| {
+            browser
+                .peek()
+                .as_ref()
+                .and_then(|operation| match &operation.request {
+                    BrowserRequest::Sign(request) => Some(request.store()),
+                    BrowserRequest::SignAndSave(request) => Some(request.sign().store()),
+                    BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => None,
+                })
+        })
+        .map_or(
+            CertificateSource::Native(NativeSource::ALL[0]),
+            CertificateSource::default_for_browser,
+        );
     let mut input_source = use_signal(|| initial_source);
     let mut certificate = use_signal(|| None::<PathBuf>);
     let mut key_file = use_signal(|| None::<PathBuf>);
@@ -197,12 +207,12 @@ pub fn LocalSigning(
         .and_then(|request| requested_format(request.store));
     let source = if expected_java.is_some() {
         CertificateSource::Java
-    } else if browser_store
-        .as_ref()
-        .is_some_and(|request| !browser_allows_file(request.store))
-        && input_source() == CertificateSource::Pkcs12
-    {
-        CertificateSource::ChooseNative
+    } else if let Some(requested) = browser_store.as_ref() {
+        if input_source().allowed(Some(requested.store)) {
+            input_source()
+        } else {
+            CertificateSource::default_for_browser(requested.store)
+        }
     } else {
         input_source()
     };
@@ -309,6 +319,18 @@ pub fn LocalSigning(
         );
     };
     let select_source = EventHandler::new(on_select_source);
+    let mut browser_auto_loaded = use_signal(|| false);
+    use_effect(move || {
+        if external
+            && !*browser_auto_loaded.peek()
+            && source.native().is_some()
+            && !native_certificates.peek().loaded()
+            && !*busy.peek()
+        {
+            browser_auto_loaded.set(true);
+            select_source.call(source);
+        }
+    });
     let open_cancellation = cancelled;
     let queued_docs = documents.read().clone();
     let total_queue_bytes: usize = queued_docs

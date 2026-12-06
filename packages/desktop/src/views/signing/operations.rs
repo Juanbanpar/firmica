@@ -150,6 +150,15 @@ impl Operations {
                         busy.set(false);
                         return;
                     };
+                    if let Some(Err(error)) = prepared
+                        .peek()
+                        .as_ref()
+                        .map(|pending| pending.check_destination(&path))
+                    {
+                        status.set(Status::Failed(error));
+                        busy.set(false);
+                        return;
+                    }
                     Some(path)
                 } else {
                     None
@@ -240,6 +249,15 @@ impl Operations {
                     .map(|folder| SaveTarget::Directory(folder.path().to_owned()))
             };
             if let Some(target) = target {
+                let check = prepared.peek().as_ref().map(|pending| match &target {
+                    SaveTarget::File(path) => pending.check_destination(path),
+                    SaveTarget::Directory(directory) => pending.check_batch_destinations(directory),
+                });
+                if let Some(Err(error)) = check {
+                    status.set(Status::Failed(error));
+                    busy.set(false);
+                    return;
+                }
                 let pending = prepared.write().take();
                 if let Some(pending) = pending {
                     status.set(Status::Signing);

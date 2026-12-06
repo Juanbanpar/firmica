@@ -10,7 +10,7 @@ use super::{
 use crate::{
     signing::{
         keystore::{requested_format, FileType, KeyStoreSelection},
-        native::{browser_allows_file, NativeSource},
+        native::NativeSource,
         packaged_worker, Error,
     },
     views::home::{BrowserCompletion, BrowserOperation, BrowserRequest},
@@ -96,11 +96,21 @@ pub(crate) fn BrowserSelectCert(
     mut browser: Signal<Option<BrowserOperation>>,
     completion: Signal<Option<BrowserCompletion>>,
 ) -> Element {
-    let mut input_source = use_signal(|| CertificateSource::Pkcs12);
+    let initial_source = browser
+        .peek()
+        .as_ref()
+        .and_then(|operation| match &operation.request {
+            BrowserRequest::SelectCert(request) => {
+                Some(CertificateSource::default_for_browser(request.store()))
+            }
+            _ => None,
+        })
+        .unwrap_or(CertificateSource::Pkcs12);
+    let mut input_source = use_signal(|| initial_source);
     let mut certificate = use_signal(|| None::<PathBuf>);
     let mut password = use_signal(SecretString::default);
     let mut password_generation = use_signal(|| 0_u64);
-    let native_certificates = use_signal(|| native::Picker::for_selection(None));
+    let native_certificates = use_signal(|| native::Picker::for_selection(initial_source.native()));
     let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut selected_review = use_signal(|| None::<CertificateSelectionReview>);
     let mut acknowledged = use_signal(|| false);
@@ -162,12 +172,10 @@ pub(crate) fn BrowserSelectCert(
     let expected_java = requested_format(browser_store.store);
     let source = if expected_java.is_some() {
         CertificateSource::Java
-    } else if !browser_allows_file(browser_store.store)
-        && input_source() == CertificateSource::Pkcs12
-    {
-        CertificateSource::ChooseNative
-    } else {
+    } else if input_source().allowed(Some(browser_store.store)) {
         input_source()
+    } else {
+        CertificateSource::default_for_browser(browser_store.store)
     };
     let java_mode = source == CertificateSource::Java;
     let use_pkcs12 = source == CertificateSource::Pkcs12;
@@ -222,6 +230,17 @@ pub(crate) fn BrowserSelectCert(
                 on_outcome: report_store_error,
             }),
         );
+    });
+    let mut auto_loaded = use_signal(|| false);
+    use_effect(move || {
+        if !*auto_loaded.peek()
+            && source.native().is_some()
+            && !native_certificates.peek().loaded()
+            && !*busy.peek()
+        {
+            auto_loaded.set(true);
+            select_source.call(source);
+        }
     });
 
     let keystore_cancellation = cancelled.clone();

@@ -72,11 +72,37 @@ pub(crate) fn shared_database() -> Option<PathBuf> {
         .find_map(|path| path.canonicalize().ok().filter(|path| valid_sql_db(path)))
 }
 
+/// Returns the user's saved Firefox profile if configured, otherwise
+/// auto-detects Firefox's default available profile (from `[Install...]` or
+/// `Default=1` in `profiles.ini`, or a sole available SQL profile).
+pub fn active_profile() -> Result<Option<PathBuf>, local_tls::Error> {
+    if let Some(saved) = selected_profile()? {
+        return Ok(Some(saved));
+    }
+    let available: Vec<Profile> = profiles()
+        .into_iter()
+        .filter(|profile| profile.available)
+        .collect();
+    let candidate = available
+        .iter()
+        .find(|profile| profile.is_default)
+        .or_else(|| (available.len() == 1).then(|| &available[0]));
+    let Some(profile) = candidate else {
+        return Ok(None);
+    };
+    let canonical = profile.path.canonicalize()?;
+    if !valid_sql_db(&canonical) {
+        return Ok(None);
+    }
+    Ok(Some(canonical))
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
     pub path: PathBuf,
     pub available: bool,
+    pub is_default: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -139,17 +165,30 @@ pub fn profiles() -> Vec<Profile> {
 }
 
 fn parse(directory: &Path, ini: &str) -> Vec<Profile> {
-    fn profile(directory: &Path, name: &str, path: &str, relative: &str) -> Option<Profile> {
+    fn resolve_relative(directory: &Path, raw: &str) -> Option<PathBuf> {
+        let path = Path::new(raw);
+        if !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            Some(directory.join(path))
+        } else {
+            None
+        }
+    }
+
+    fn profile(
+        directory: &Path,
+        name: &str,
+        path: &str,
+        relative: &str,
+        default_flag: bool,
+    ) -> Option<Profile> {
         let path = Path::new(path);
         let path = match relative {
             "0" if path.is_absolute() => path.to_owned(),
-            "1" if !path.as_os_str().is_empty()
-                && path
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))) =>
-            {
-                directory.join(path)
-            }
+            "1" => resolve_relative(directory, path.to_str()?)?,
             _ => return None,
         };
         let available = valid_sql_db(&path);
@@ -161,35 +200,70 @@ fn parse(directory: &Path, ini: &str) -> Vec<Profile> {
                 .collect(),
             path,
             available,
+            is_default: default_flag,
         })
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Profile,
+        Install,
+    }
+
     let mut profiles = Vec::new();
-    let (mut active, mut name, mut path, mut relative) = (false, "", "", "");
+    let mut install_defaults = Vec::new();
+    let (mut section, mut name, mut path, mut relative, mut default_flag) =
+        (Section::Other, "", "", "", false);
     for line in ini.lines().map(str::trim).chain(["[End]"]) {
         if line.starts_with('[') && line.ends_with(']') {
-            if active {
-                if let Some(profile) = profile(directory, name, path, relative) {
+            if section == Section::Profile {
+                if let Some(profile) = profile(directory, name, path, relative, default_flag) {
                     profiles.push(profile);
                 }
             }
             if profiles.len() == 64 {
                 break;
             }
-            active = line
+            section = if line
                 .strip_prefix("[Profile")
                 .and_then(|line| line.strip_suffix(']'))
                 .is_some_and(|index| {
                     !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
-                });
-            (name, path, relative) = ("", "", "");
-        } else if active {
+                }) {
+                Section::Profile
+            } else if line.starts_with("[Install") && line.len() > "[Install]".len() {
+                Section::Install
+            } else {
+                Section::Other
+            };
+            (name, path, relative, default_flag) = ("", "", "", false);
+        } else if section == Section::Profile {
             match line.split_once('=') {
                 Some(("Name", value)) => name = value,
                 Some(("Path", value)) => path = value,
                 Some(("IsRelative", value)) => relative = value,
+                Some(("Default", "1")) => default_flag = true,
                 _ => {}
             }
+        } else if section == Section::Install {
+            if let Some(("Default", value)) = line.split_once('=') {
+                let candidate = Path::new(value);
+                if candidate.is_absolute() {
+                    install_defaults.push(candidate.to_owned());
+                } else if let Some(resolved) = resolve_relative(directory, value) {
+                    install_defaults.push(resolved);
+                }
+            }
+        }
+    }
+    if !install_defaults.is_empty()
+        && profiles
+            .iter()
+            .any(|profile| install_defaults.contains(&profile.path))
+    {
+        for profile in &mut profiles {
+            profile.is_default = install_defaults.contains(&profile.path);
         }
     }
     profiles
@@ -206,15 +280,35 @@ mod tests {
         #[cfg(unix)]
         let (root, custom) = ("/home/example/.mozilla/firefox", "/custom/签名");
 
-        let text = format!("[Profile0]\nName=First\nPath=Profiles/perfíl.default\nIsRelative=1\n\n[Profile1]\nName=Second\nIsRelative=0\nPath={custom}\n[InstallABC]\nDefault=ignored\n[Profile2]\nPath=../outside\nIsRelative=1\n");
+        let text = format!("[Profile0]\nName=First\nPath=Profiles/perfíl.default\nIsRelative=1\nDefault=1\n\n[Profile1]\nName=Second\nIsRelative=0\nPath={custom}\n[InstallABC]\nDefault=ignored\n[Profile2]\nPath=../outside\nIsRelative=1\n");
         let profiles = parse(Path::new(root), &text);
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].name, "First");
+        assert!(profiles[0].is_default);
+        assert!(!profiles[1].is_default);
         assert_eq!(
             profiles[0].path,
             Path::new(root).join("Profiles").join("perfíl.default")
         );
         assert_eq!(profiles[1].path, Path::new(custom));
         assert!(profiles.iter().all(|profile| !profile.available));
+    }
+
+    #[test]
+    fn install_section_default_overrides_legacy_profile_default_flag() {
+        #[cfg(windows)]
+        let root = r"C:\Users\example\Firefox";
+        #[cfg(unix)]
+        let root = "/home/example/.mozilla/firefox";
+
+        let text = concat!(
+            "[Profile0]\nName=Old\nPath=old.default\nIsRelative=1\nDefault=1\n\n",
+            "[Profile1]\nName=Active\nPath=active.default-release\nIsRelative=1\n\n",
+            "[Install4F96D1932A9F858E]\nDefault=active.default-release\nLocked=1\n",
+        );
+        let profiles = parse(Path::new(root), text);
+        assert_eq!(profiles.len(), 2);
+        assert!(!profiles[0].is_default);
+        assert!(profiles[1].is_default);
     }
 }

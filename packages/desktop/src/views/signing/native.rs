@@ -297,12 +297,12 @@ pub(super) fn CertificatePicker(
                             {tr(spanish, "Cargar certificados", "Load certificates")}
                         }
                     }
-                    if browser_store.is_none() && source == NativeSource::Pkcs11 {
+                    if source == NativeSource::Pkcs11 {
                         Link { class: "inline-setup-link", to: crate::Route::Pkcs11Setup {},
                             {tr(spanish, "Configurar módulos", "Configure modules")}
                         }
                     }
-                    if browser_store.is_none() && source == NativeSource::Firefox {
+                    if matches!(source, NativeSource::Firefox | NativeSource::MozillaWithOs) {
                         Link { class: "inline-setup-link", to: crate::Route::NssSetup {},
                             {tr(spanish, "Cambiar perfil de Firefox", "Change Firefox profile")}
                         }
