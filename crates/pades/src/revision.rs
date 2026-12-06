@@ -193,7 +193,16 @@ pub fn sign(
     if output.len() > MAX_SIGNATURE_BYTES {
         return Err(PadesError::InputTooLarge);
     }
-    embed(key, algorithm, output, pdf.len(), sig.0, reserve)
+    embed(
+        key,
+        algorithm,
+        output,
+        pdf.len(),
+        sig.0,
+        reserve,
+        options.policy.as_ref(),
+        &options.claimed_roles,
+    )
 }
 
 pub(super) fn array_value(

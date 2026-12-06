@@ -152,6 +152,19 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
             return Err(PadesError::InvalidAppearance);
         }
     }
+    if let Some(policy) = &options.policy {
+        if !policy.is_valid() || policy.oid().is_none() {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    if options.claimed_roles.len() > firmica_signing::format::MAX_CLAIMED_ROLES
+        || options
+            .claimed_roles
+            .iter()
+            .any(|role| !firmica_signing::format::is_valid_claimed_role(role))
+    {
+        return Err(PadesError::InvalidAppearance);
+    }
     if !options.deferred_pages.is_empty() && options.appearance.is_none() {
         return Err(PadesError::InvalidAppearance);
     }

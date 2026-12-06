@@ -22,9 +22,9 @@ fn encrypted_pkcs8_uses_the_existing_review_and_signature_formats() {
     let input = temp.path().join("document");
     let before = children();
     for (index, (format, bytes)) in [
-        (Format::Cades(ContentMode::Detached), DOCUMENT),
+        (Format::cades(ContentMode::Detached), DOCUMENT),
         (Format::Pades(PdfOptions::default()), PDF),
-        (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+        (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
     ]
     .into_iter()
     .enumerate()

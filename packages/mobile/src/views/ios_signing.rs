@@ -44,7 +44,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let mut identities = use_signal(Identities::new);
     let mut selected = use_signal(|| None::<StoredSigningIdentity>);
     let mut delete_confirmation = use_signal(|| false);
-    let mut format = use_signal(|| Format::Cades(ContentMode::Attached));
+    let mut format = use_signal(|| Format::cades(ContentMode::Attached));
     let mut pending = use_signal(|| None::<(SigningReview, StoredSigningIdentity)>);
     let mut review = use_signal(|| None::<ReviewDetails>);
     let mut consent = use_signal(|| false);

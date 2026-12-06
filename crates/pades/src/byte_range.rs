@@ -1,8 +1,9 @@
 use crate::PadesError;
-use firmica_signing::{SignatureAlgorithm, SigningKey};
+use firmica_signing::{format::SignaturePolicy, SignatureAlgorithm, SigningKey};
 
 const RANGE: &[u8] = b"[0 9999999999 9999999999 9999999999]";
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn embed(
     key: &mut dyn SigningKey,
     algorithm: SignatureAlgorithm,
@@ -10,6 +11,8 @@ pub(super) fn embed(
     previous_length: usize,
     signature_object: u32,
     reserve: usize,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
 ) -> Result<Vec<u8>, PadesError> {
     // Locate only within our own new signature object, never in untrusted original bytes.
     let object_header = format!("\n{} 0 obj", signature_object);
@@ -46,7 +49,13 @@ pub(super) fn embed(
     let digest = algorithm
         .digest()
         .digest_slices(&[&output[..start], &output[end..]]);
-    let cms = firmica_cades::sign_pdf_digest(key, &digest, algorithm)?;
+    let cms = firmica_cades::sign_pdf_digest_with_options(
+        key,
+        &digest,
+        algorithm,
+        policy,
+        claimed_roles,
+    )?;
     if cms.len() > reserve {
         return Err(PadesError::Encoding);
     }

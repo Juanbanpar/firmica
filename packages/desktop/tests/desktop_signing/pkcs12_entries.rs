@@ -56,7 +56,7 @@ fn pkcs12_entry_selection_binds_review_to_original_key_and_chain() {
             .prepare(
                 ("browser document".into(), DOCUMENT.to_vec()),
                 password.into(),
-                Format::Cades(ContentMode::Detached),
+                Format::cades(ContentMode::Detached),
                 Some(algorithm),
                 &|| sender.is_closed(),
             )
@@ -77,7 +77,7 @@ fn pkcs12_entry_selection_binds_review_to_original_key_and_chain() {
             .prepare(
                 ("browser document".into(), DOCUMENT.to_vec()),
                 password.into(),
-                Format::Cades(ContentMode::Detached),
+                Format::cades(ContentMode::Detached),
                 Some(algorithm),
                 &|| false,
             )
@@ -103,9 +103,9 @@ fn pkcs12_entry_selection_binds_review_to_original_key_and_chain() {
         assert_eq!(children(), before);
 
         for (n, (format, document)) in [
-            (Format::Cades(ContentMode::Detached), DOCUMENT),
+            (Format::cades(ContentMode::Detached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), PDF),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+            (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
         ]
         .into_iter()
         .enumerate()

@@ -59,9 +59,9 @@ fn pdf_and_xml_use_the_controlled_worker_and_cleanup_before_publication() {
         fixture(temp.path(), algorithm, false);
         for (format, document) in [
             (Format::Pades(PdfOptions::default()), PDF),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
-            (Format::Xades(XmlMode::Enveloping), DOCUMENT),
-            (Format::Xades(XmlMode::Detached), DOCUMENT),
+            (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+            (Format::xades(XmlMode::Enveloping), DOCUMENT),
+            (Format::xades(XmlMode::Detached), DOCUMENT),
         ] {
             let before = children();
             let pending = prepare_pkcs12(
@@ -436,7 +436,7 @@ fn cleanup_failure_and_expiry_discard_late_signatures() {
             NativeSource::Pkcs11,
             candidate,
             Credentials::None,
-            (Some(EC), Format::Cades(ContentMode::Attached)),
+            (Some(EC), Format::cades(ContentMode::Attached)),
             registry,
             &|| false,
         )
@@ -518,12 +518,12 @@ fn batch_signing_signs_multiple_formats_and_closes_worker_before_publication() {
                 DocumentInput {
                     name: "invoice.xml".into(),
                     bytes: b"<invoice><total>42</total></invoice>".to_vec(),
-                    format: Format::Xades(XmlMode::Enveloped),
+                    format: Format::xades(XmlMode::Enveloped),
                 },
                 DocumentInput {
                     name: "notes.bin".into(),
                     bytes: DOCUMENT.to_vec(),
-                    format: Format::Cades(ContentMode::Attached),
+                    format: Format::cades(ContentMode::Attached),
                 },
             ],
             SecretString::default(),
@@ -574,7 +574,7 @@ fn batch_signing_signs_multiple_formats_and_closes_worker_before_publication() {
         );
         verify_pdf_or_xml(
             temp.path(),
-            &Format::Xades(XmlMode::Enveloped),
+            &Format::xades(XmlMode::Enveloped),
             &fs::read(&saved[2]).unwrap(),
         );
     }
@@ -594,12 +594,12 @@ fn batch_signing_signs_multiple_formats_and_closes_worker_before_publication() {
             DocumentInput {
                 name: "fresh.bin".into(),
                 bytes: DOCUMENT.to_vec(),
-                format: Format::Cades(ContentMode::Attached),
+                format: Format::cades(ContentMode::Attached),
             },
             DocumentInput {
                 name: "notes.bin".into(),
                 bytes: DOCUMENT.to_vec(),
-                format: Format::Cades(ContentMode::Attached),
+                format: Format::cades(ContentMode::Attached),
             },
         ],
         SecretString::default(),
@@ -670,7 +670,7 @@ fn sign_and_save_for_browser_saves_privately_and_closes_worker_before_returning(
         &temp.path().join("identity.p12"),
         SecretString::from(PASSWORD),
         EC,
-        Format::Cades(ContentMode::Attached),
+        Format::cades(ContentMode::Attached),
     )
     .unwrap();
     let response = pending
@@ -706,7 +706,7 @@ fn sign_and_save_for_browser_saves_privately_and_closes_worker_before_returning(
         &temp.path().join("identity.p12"),
         SecretString::from(PASSWORD),
         EC,
-        Format::Cades(ContentMode::Attached),
+        Format::cades(ContentMode::Attached),
     )
     .unwrap();
     assert!(matches!(
@@ -723,7 +723,7 @@ fn sign_and_save_for_browser_saves_privately_and_closes_worker_before_returning(
         &temp.path().join("identity.p12"),
         SecretString::from(PASSWORD),
         EC,
-        Format::Cades(ContentMode::Attached),
+        Format::cades(ContentMode::Attached),
     )
     .unwrap();
     assert!(matches!(

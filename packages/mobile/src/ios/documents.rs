@@ -320,13 +320,13 @@ pub(super) mod tests {
                     "attached",
                     "document.txt",
                     content.as_slice(),
-                    Format::Cades(ContentMode::Attached),
+                    Format::cades(ContentMode::Attached),
                 ),
                 (
                     "detached",
                     "document.txt",
                     content.as_slice(),
-                    Format::Cades(ContentMode::Detached),
+                    Format::cades(ContentMode::Detached),
                 ),
                 (
                     "pdf",
@@ -338,7 +338,7 @@ pub(super) mod tests {
                     "xml",
                     "document.xml",
                     b"<document>Firmica simulator</document>".as_slice(),
-                    Format::Xades(XmlMode::Enveloped),
+                    Format::xades(XmlMode::Enveloped),
                 ),
             ] {
                 let extension = format.extension();

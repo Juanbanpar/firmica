@@ -14,6 +14,183 @@ pub const MIN_APPEARANCE_FONT_SIZE: u8 = 4;
 /// Maximum allowed explicit PDF appearance font size in points (`layer2FontSize`).
 pub const MAX_APPEARANCE_FONT_SIZE: u8 = 72;
 
+/// Maximum UTF-8 byte length for signature policy identifiers, qualifiers, or descriptions.
+pub const MAX_POLICY_TEXT_BYTES: usize = 512;
+
+/// Maximum number of claimed signer roles per signature.
+pub const MAX_CLAIMED_ROLES: usize = 8;
+
+/// Maximum UTF-8 byte length for a single claimed signer role.
+pub const MAX_CLAIMED_ROLE_BYTES: usize = 128;
+
+/// Check whether a signature policy identifier, qualifier, or description is
+/// nonempty, bounded, and free of control characters.
+pub fn is_valid_policy_text(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_POLICY_TEXT_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+/// Check whether a claimed signer role is nonempty, bounded, and free of control characters.
+pub fn is_valid_claimed_role(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_CLAIMED_ROLE_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+/// Check whether a string is a valid dotted ASN.1 Object Identifier (e.g. `2.16.724.1.3.1.1.2.1.9`).
+pub fn is_valid_oid(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(first) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(second) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    if first > 2 || (first < 2 && second >= 40) {
+        return false;
+    }
+    let mut count = 2usize;
+    for part in parts {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u64>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+        if count > 32 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Digest algorithm used to represent a signature policy document's precomputed hash.
+///
+/// Separate from [`crate::DigestAlgorithm`]: signing digests remain SHA-256/384/512 only,
+/// while official Spanish AGE 1.8/1.9 and FacturaE 3.1 policies publish SHA-1 policy hashes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyDigestAlgorithm {
+    /// SHA-1 (20 bytes) — used by official AGE 1.8/1.9 and FacturaE 3.1 policy digests.
+    Sha1,
+    /// SHA-256 (32 bytes).
+    Sha256,
+    /// SHA-384 (48 bytes).
+    Sha384,
+    /// SHA-512 (64 bytes).
+    Sha512,
+}
+
+impl PolicyDigestAlgorithm {
+    /// Expected byte length of the policy hash for this algorithm.
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// Explicit signature policy (ETSI EPES / AGE / FacturaE), embedded offline
+/// without performing network fetches.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignaturePolicy {
+    /// Policy identifier: OID (`2.16.724...`), URN (`urn:oid:...`), or HTTP(S) URI (XAdES/FacturaE).
+    pub identifier: String,
+    /// Precomputed policy document digest bytes matching [`Self::hash_algorithm`].
+    pub hash: Vec<u8>,
+    /// Digest algorithm used to produce [`Self::hash`].
+    pub hash_algorithm: PolicyDigestAlgorithm,
+    /// Optional policy qualifier URL (`SPURI` / `id-spq-ets-uri`).
+    pub qualifier: Option<String>,
+    /// Optional human-readable policy description (emitted in XAdES `<xades:Description>`).
+    pub description: Option<String>,
+}
+
+impl SignaturePolicy {
+    /// Official Spanish AGE v1.9 signature policy (`expPolicy=FirmaAGE` / `FirmaAGE19`).
+    pub fn age_19() -> Self {
+        Self {
+            identifier: "urn:oid:2.16.724.1.3.1.1.2.1.9".to_owned(),
+            // SHA-1 Base64: G7roucf600+f03r/o0bAOQ6WAs0=
+            hash: vec![
+                0x1b, 0xba, 0xe8, 0xb9, 0xc7, 0xfa, 0xd3, 0x4f, 0x9f, 0xd3, 0x7a, 0xff, 0xa3, 0x46,
+                0xc0, 0x39, 0x0e, 0x96, 0x02, 0xcd,
+            ],
+            hash_algorithm: PolicyDigestAlgorithm::Sha1,
+            qualifier: Some(
+                "https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf".to_owned(),
+            ),
+            description: Some(
+                "Política de Firma Electrónica y de Certificados de la Administración General del Estado v1.9"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Official Spanish AGE v1.8 signature policy (`expPolicy=FirmaAGE18`).
+    pub fn age_18() -> Self {
+        Self {
+            identifier: "urn:oid:2.16.724.1.3.1.1.2.1.8".to_owned(),
+            // SHA-1 Base64: 7SxX3erFuH31TvAw9LZ70N7p1vA=
+            hash: vec![
+                0xed, 0x2c, 0x57, 0xdd, 0xea, 0xc5, 0xb8, 0x7d, 0xf5, 0x4e, 0xf0, 0x30, 0xf4, 0xb6,
+                0x7b, 0xd0, 0xde, 0xe9, 0xd6, 0xf0,
+            ],
+            hash_algorithm: PolicyDigestAlgorithm::Sha1,
+            qualifier: Some(
+                "http://administracionelectronica.gob.es/es/ctt/politicafirma/politica_firma_AGE_v1_8.pdf"
+                    .to_owned(),
+            ),
+            description: Some(
+                "Política de Firma Electrónica y de Certificados de la Administración General del Estado v1.8"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Official Spanish FacturaE v3.1 signature policy (`format=FacturaE`).
+    pub fn facturae_31() -> Self {
+        const URL: &str = "http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf";
+        Self {
+            identifier: URL.to_owned(),
+            // SHA-1 Base64: Ohixl6upD6av8N7pEvDABhEL6hM=
+            hash: vec![
+                0x3a, 0x18, 0xb1, 0x97, 0xab, 0xa9, 0x0f, 0xa6, 0xaf, 0xf0, 0xde, 0xe9, 0x12, 0xf0,
+                0xc0, 0x06, 0x11, 0x0b, 0xea, 0x13,
+            ],
+            hash_algorithm: PolicyDigestAlgorithm::Sha1,
+            qualifier: Some(URL.to_owned()),
+            description: Some("Política de Firma FacturaE v3.1".to_owned()),
+        }
+    }
+
+    /// Return the dotted OID when [`Self::identifier`] is a dotted OID or `urn:oid:` URN.
+    pub fn oid(&self) -> Option<&str> {
+        let candidate = self
+            .identifier
+            .strip_prefix("urn:oid:")
+            .or_else(|| self.identifier.strip_prefix("URN:OID:"))
+            .unwrap_or(&self.identifier);
+        is_valid_oid(candidate).then_some(candidate)
+    }
+
+    /// Validate identifier, digest length, optional qualifier, and optional description.
+    pub fn is_valid(&self) -> bool {
+        is_valid_policy_text(&self.identifier)
+            && self.hash.len() == self.hash_algorithm.digest_len()
+            && self
+                .qualifier
+                .as_deref()
+                .is_none_or(|q| is_valid_policy_text(q) && q.is_ascii())
+            && self.description.as_deref().is_none_or(is_valid_policy_text)
+    }
+}
+
 /// Check whether a PDF signature metadata string (`/Reason`, `/Location`, or
 /// `/ContactInfo`) is nonempty, bounded, and free of control characters.
 pub fn is_valid_pdf_metadata(value: &str) -> bool {
@@ -425,6 +602,34 @@ pub fn render_signature_template(
         .join("\n")
 }
 
+/// CAdES signature options including optional EPES policy and claimed roles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CadesOptions {
+    /// Whether signed content is embedded or detached.
+    pub mode: ContentMode,
+    /// Optional explicit signature policy (`id-aa-ets-sigPolicyId`).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signer roles (`id-aa-ets-signerAttr`).
+    pub claimed_roles: Vec<String>,
+}
+
+impl CadesOptions {
+    /// Create CAdES options with the given content placement and no policy or roles.
+    pub const fn new(mode: ContentMode) -> Self {
+        Self {
+            mode,
+            policy: None,
+            claimed_roles: Vec::new(),
+        }
+    }
+}
+
+impl From<ContentMode> for CadesOptions {
+    fn from(mode: ContentMode) -> Self {
+        Self::new(mode)
+    }
+}
+
 /// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfOptions {
@@ -440,6 +645,10 @@ pub struct PdfOptions {
     pub location: Option<String>,
     /// Optional `/ContactInfo` entry in the PDF signature dictionary.
     pub contact_info: Option<String>,
+    /// Optional explicit signature policy embedded in the detached CMS signature.
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signer roles embedded in the detached CMS signature.
+    pub claimed_roles: Vec<String>,
 }
 
 /// Placement of content relative to an XML Signature.
@@ -454,35 +663,115 @@ pub enum XmlMode {
     Detached,
 }
 
+/// XAdES signature options including optional EPES policy, claimed roles, and FacturaE metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XadesOptions {
+    /// Placement of signed content relative to the XML signature.
+    pub mode: XmlMode,
+    /// Optional explicit signature policy (`<xades:SignaturePolicyIdentifier>`).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signer roles (`<xades:SignerRole><xades:ClaimedRoles>`).
+    pub claimed_roles: Vec<String>,
+    /// Emit FacturaE `<xades:DataObjectFormat>` metadata (`Description` + `ObjectIdentifier`).
+    pub facturae: bool,
+}
+
+impl XadesOptions {
+    /// Create XAdES options with the given XML mode and no policy or FacturaE metadata.
+    pub const fn new(mode: XmlMode) -> Self {
+        Self {
+            mode,
+            policy: None,
+            claimed_roles: Vec::new(),
+            facturae: false,
+        }
+    }
+
+    /// Create default Spanish FacturaE 3.1 enveloped XAdES-EPES options (`emisor` role).
+    pub fn facturae() -> Self {
+        Self {
+            mode: XmlMode::Enveloped,
+            policy: Some(SignaturePolicy::facturae_31()),
+            claimed_roles: vec!["emisor".to_owned()],
+            facturae: true,
+        }
+    }
+}
+
+impl From<XmlMode> for XadesOptions {
+    fn from(mode: XmlMode) -> Self {
+        Self::new(mode)
+    }
+}
+
 /// Complete format choices bound to an immutable document review.
 // Held once per document; keeping PdfOptions unboxed avoids indirection at call sites.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
-    /// CMS/CAdES content placement.
-    Cades(ContentMode),
-    /// Incremental PDF signature with optional visible placements.
+    /// CMS/CAdES content placement and optional policy/roles.
+    Cades(CadesOptions),
+    /// Incremental PDF signature with optional visible placements and policy/roles.
     Pades(PdfOptions),
-    /// XML signature with fixed local references and transforms.
-    Xades(XmlMode),
+    /// XML signature with fixed local references, transforms, and optional policy/roles/FacturaE metadata.
+    Xades(XadesOptions),
 }
 
 impl From<ContentMode> for Format {
     fn from(mode: ContentMode) -> Self {
-        Self::Cades(mode)
+        Self::Cades(CadesOptions::new(mode))
+    }
+}
+
+impl From<XmlMode> for Format {
+    fn from(mode: XmlMode) -> Self {
+        Self::Xades(XadesOptions::new(mode))
     }
 }
 
 impl Format {
+    /// Construct a plain CAdES format with no policy or claimed roles.
+    pub const fn cades(mode: ContentMode) -> Self {
+        Self::Cades(CadesOptions::new(mode))
+    }
+
+    /// Construct a plain XAdES format with no policy, claimed roles, or FacturaE metadata.
+    pub const fn xades(mode: XmlMode) -> Self {
+        Self::Xades(XadesOptions::new(mode))
+    }
+
+    /// Active signature policy, if any.
+    pub fn policy(&self) -> Option<&SignaturePolicy> {
+        match self {
+            Self::Cades(options) => options.policy.as_ref(),
+            Self::Pades(options) => options.policy.as_ref(),
+            Self::Xades(options) => options.policy.as_ref(),
+        }
+    }
+
+    /// Claimed signer roles, if any.
+    pub fn claimed_roles(&self) -> &[String] {
+        match self {
+            Self::Cades(options) => &options.claimed_roles,
+            Self::Pades(options) => &options.claimed_roles,
+            Self::Xades(options) => &options.claimed_roles,
+        }
+    }
+
     /// Display label for the format and content placement.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Cades(ContentMode::Attached) => "CAdES (attached)",
-            Self::Cades(ContentMode::Detached) => "CAdES (detached)",
+            Self::Cades(options) => match options.mode {
+                ContentMode::Attached => "CAdES (attached)",
+                ContentMode::Detached => "CAdES (detached)",
+            },
             Self::Pades(_) => "PAdES",
-            Self::Xades(XmlMode::Enveloped) => "XAdES (enveloped)",
-            Self::Xades(XmlMode::Enveloping) => "XAdES (enveloping)",
-            Self::Xades(XmlMode::Detached) => "XAdES (internally detached)",
+            Self::Xades(options) if options.facturae => "FacturaE (XAdES)",
+            Self::Xades(options) => match options.mode {
+                XmlMode::Enveloped => "XAdES (enveloped)",
+                XmlMode::Enveloping => "XAdES (enveloping)",
+                XmlMode::Detached => "XAdES (internally detached)",
+            },
         }
     }
     /// Suggested output extension, without a leading dot.

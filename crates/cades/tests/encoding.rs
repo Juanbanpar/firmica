@@ -52,6 +52,8 @@ fn options(algorithm: SignatureAlgorithm, mode: ContentMode) -> SigningOptions {
         algorithm,
         mode,
         signing_time: SystemTime::now(),
+        policy: None,
+        claimed_roles: Vec::new(),
     }
 }
 
@@ -541,18 +543,18 @@ fn invalid_inputs_and_capabilities_are_rejected_before_key_invocation() {
     let original = key.identity.clone();
     let opts = options(RSA, ContentMode::Detached);
     assert_eq!(
-        sign(&mut key, &vec![0; MAX_CONTENT_BYTES + 1], opts).err(),
+        sign(&mut key, &vec![0; MAX_CONTENT_BYTES + 1], opts.clone()).err(),
         Some(CadesError::InputTooLarge)
     );
     key.identity.certificate_der = vec![0; MAX_CERTIFICATE_BYTES + 1];
     assert_eq!(
-        sign(&mut key, MESSAGE, opts).err(),
+        sign(&mut key, MESSAGE, opts.clone()).err(),
         Some(CadesError::InputTooLarge)
     );
     key.identity = original.clone();
     key.identity.additional_certificates = vec![vec![]; MAX_CERTIFICATES];
     assert_eq!(
-        sign(&mut key, MESSAGE, opts).err(),
+        sign(&mut key, MESSAGE, opts.clone()).err(),
         Some(CadesError::InputTooLarge)
     );
     for invalid in [vec![], vec![0x30, 0x00], {
@@ -563,14 +565,14 @@ fn invalid_inputs_and_capabilities_are_rejected_before_key_invocation() {
         key.identity.certificate_der = invalid;
         key.identity.additional_certificates.clear();
         assert_eq!(
-            sign(&mut key, MESSAGE, opts).err(),
+            sign(&mut key, MESSAGE, opts.clone()).err(),
             Some(CadesError::InvalidCertificate)
         );
     }
     key.identity = original.clone();
     key.identity.additional_certificates.push(vec![0]);
     assert_eq!(
-        sign(&mut key, MESSAGE, opts).err(),
+        sign(&mut key, MESSAGE, opts.clone()).err(),
         Some(CadesError::InvalidCertificate)
     );
     key.identity = original;
@@ -580,7 +582,7 @@ fn invalid_inputs_and_capabilities_are_rejected_before_key_invocation() {
             MESSAGE,
             SigningOptions {
                 signing_time: UNIX_EPOCH + Duration::from_secs(253_402_300_800),
-                ..opts
+                ..opts.clone()
             }
         )
         .err(),
@@ -592,7 +594,7 @@ fn invalid_inputs_and_capabilities_are_rejected_before_key_invocation() {
             MESSAGE,
             SigningOptions {
                 signing_time: UNIX_EPOCH - Duration::from_secs(1),
-                ..opts
+                ..opts.clone()
             }
         )
         .err(),
@@ -699,4 +701,74 @@ fn autofirma_reference_and_spongycastle_verify_shared_semantics() {
             }
         }
     }
+}
+
+#[test]
+fn cades_epes_encodes_age_policy_and_claimed_roles_and_verifies() {
+    use firmica_cades::SignaturePolicy;
+
+    let mut fixture = fixture(RSA);
+    let policy = SignaturePolicy::age_19();
+    let opts = SigningOptions {
+        algorithm: RSA,
+        mode: ContentMode::Detached,
+        signing_time: SystemTime::now(),
+        policy: Some(policy.clone()),
+        claimed_roles: vec!["Apoderado".into(), "Representante".into()],
+    };
+    let signed = sign(&mut fixture.provider, MESSAGE, opts).unwrap();
+
+    // OpenSSL + Firmica independent verification both pass.
+    assert_eq!(
+        verify(&signed, &fixture.certificate, Some(MESSAGE), true).unwrap(),
+        MESSAGE
+    );
+    let firmica_cades::Verification::Signatures(sigs) =
+        firmica_cades::verify(&signed, Some(MESSAGE)).unwrap()
+    else {
+        panic!("expected verified signatures");
+    };
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(
+        sigs[0].status,
+        firmica_signing::verification::Integrity::Valid
+    );
+
+    // Inspect exact DER signed attributes: id-aa-ets-sigPolicyId & id-aa-ets-signerAttr.
+    let data = parse(&signed);
+    let policy_attr = attribute(&data, "1.2.840.113549.1.9.16.2.15");
+    let policy_der = policy_attr.to_der().unwrap();
+    let expected_oid_der = ObjectIdentifier::new_unwrap("2.16.724.1.3.1.1.2.1.9")
+        .to_der()
+        .unwrap();
+    assert!(policy_der
+        .windows(expected_oid_der.len())
+        .any(|w| w == expected_oid_der));
+    assert!(policy_der
+        .windows(policy.hash.len())
+        .any(|w| w == policy.hash.as_slice()));
+    let uri_bytes = b"https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
+    assert!(policy_der.windows(uri_bytes.len()).any(|w| w == uri_bytes));
+
+    let signer_attr = attribute(&data, "1.2.840.113549.1.9.16.2.18");
+    let signer_der = signer_attr.to_der().unwrap();
+    assert!(signer_der
+        .windows(b"Apoderado".len())
+        .any(|w| w == b"Apoderado"));
+    assert!(signer_der
+        .windows(b"Representante".len())
+        .any(|w| w == b"Representante"));
+
+    // Non-OID URL policy fails closed before invoking the key.
+    let bad_opts = SigningOptions {
+        algorithm: RSA,
+        mode: ContentMode::Detached,
+        signing_time: SystemTime::now(),
+        policy: Some(SignaturePolicy::facturae_31()),
+        claimed_roles: Vec::new(),
+    };
+    assert_eq!(
+        sign(&mut fixture.provider, MESSAGE, bad_opts).err(),
+        Some(CadesError::InvalidPolicy)
+    );
 }

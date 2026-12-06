@@ -328,3 +328,87 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     )
     .unwrap()
 }
+
+#[test]
+fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{SignaturePolicy, XadesOptions};
+
+    let mut key = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
+
+    // 1. XAdES-EPES with AGE 1.9 + claimed roles containing XML metacharacters.
+    let age_opts = XadesOptions {
+        mode: XmlMode::Enveloped,
+        policy: Some(SignaturePolicy::age_19()),
+        claimed_roles: vec!["A & <B> \"C\"".into()],
+        facturae: false,
+    };
+    let signed_age = sign(
+        &mut key,
+        b"<solicitud><texto>Hola</texto></solicitud>",
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        age_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        firmica_xades::verify(&signed_age).unwrap().unwrap().status,
+        Integrity::Valid
+    );
+    let age_xml = String::from_utf8(signed_age).unwrap();
+    assert!(age_xml.contains("<xades:SignaturePolicyIdentifier>"));
+    assert!(age_xml
+        .contains("Qualifier=\"OIDAsURN\">urn:oid:2.16.724.1.3.1.1.2.1.9</xades:Identifier>"));
+    assert!(
+        age_xml.contains("<ds:DigestMethod Algorithm=\"http://www.w3.org/2000/09/xmldsig#sha1\"/>")
+    );
+    assert!(age_xml.contains("<ds:DigestValue>G7roucf600+f03r/o0bAOQ6WAs0=</ds:DigestValue>"));
+    assert!(age_xml.contains("<xades:SPURI>https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf</xades:SPURI>"));
+    assert!(
+        age_xml.contains("<xades:ClaimedRole>A &amp; &lt;B&gt; &quot;C&quot;</xades:ClaimedRole>")
+    );
+    // XSD element order: SigningCertificateV2 < SignaturePolicyIdentifier < SignerRole
+    let pos_cert = age_xml.find("</xades:SigningCertificateV2>").unwrap();
+    let pos_pol = age_xml.find("<xades:SignaturePolicyIdentifier>").unwrap();
+    let pos_role = age_xml.find("<xades:SignerRole>").unwrap();
+    assert!(pos_cert < pos_pol && pos_pol < pos_role);
+
+    // 2. FacturaE 3.1 enveloped signature on a realistic FacturaE XML root.
+    let invoice = br#"<?xml version="1.0" encoding="UTF-8"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"><FileHeader><SchemaVersion>3.2.2</SchemaVersion></FileHeader></fe:Facturae>"#;
+    let signed_fe = sign(
+        &mut key,
+        invoice,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        XadesOptions::facturae(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        firmica_xades::verify(&signed_fe).unwrap().unwrap().status,
+        Integrity::Valid
+    );
+    let fe_xml = String::from_utf8(signed_fe).unwrap();
+    assert!(fe_xml.contains("<xades:Identifier>http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf</xades:Identifier>"));
+    assert!(fe_xml.contains("<ds:DigestValue>Ohixl6upD6av8N7pEvDABhEL6hM=</ds:DigestValue>"));
+    assert!(fe_xml.contains("<xades:ClaimedRole>emisor</xades:ClaimedRole>"));
+    assert!(fe_xml.contains("<xades:Description>facturae</xades:Description>"));
+    assert!(fe_xml.contains("urn:oid:1.2.840.10003.5.109.10"));
+    assert!(fe_xml.ends_with("</fe:Facturae>"));
+
+    // 3. FacturaE requires Enveloped mode.
+    let bad_fe = XadesOptions {
+        mode: XmlMode::Enveloping,
+        ..XadesOptions::facturae()
+    };
+    assert_eq!(
+        sign(
+            &mut key,
+            b"<doc/>",
+            SignatureAlgorithm::RsaPkcs1v15Sha256,
+            bad_fe,
+            SystemTime::now(),
+        )
+        .err(),
+        Some(firmica_xades::XadesError::InvalidPolicy)
+    );
+}

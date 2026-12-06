@@ -1,16 +1,24 @@
-use crate::{CadesError, CONTENT_TYPE, DATA, MESSAGE_DIGEST, SIGNING_CERTIFICATE_V2, SIGNING_TIME};
+use crate::{
+    CadesError, CONTENT_TYPE, DATA, ID_AT_TITLE, MESSAGE_DIGEST, SHA1, SHA256, SHA384, SHA512,
+    SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID, SPQ_ETS_URI,
+};
 use cms::signed_data::SignedAttributes;
 use der::{
-    asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec, UtcTime},
+    asn1::{
+        GeneralizedTime, Ia5String, ObjectIdentifier, OctetString, SetOfVec, UtcTime, Utf8StringRef,
+    },
     Any, Sequence,
 };
-use firmica_signing::certificate_fingerprint;
+use firmica_signing::{
+    certificate_fingerprint,
+    format::{is_valid_claimed_role, PolicyDigestAlgorithm, SignaturePolicy, MAX_CLAIMED_ROLES},
+};
 use std::time::SystemTime;
-use x509_cert::{attr::Attribute, time::Time};
+use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned, time::Time};
 
 // RFC 5035 §4: SHA-256 is the DEFAULT and must be omitted in DER. issuerSerial
 // is optional because SignerInfo identifies issuer/serial; ETSI §6.3(g) recommends
-// omitting it. Policies are deliberately absent (ETSI §5.2.2.3).
+// omitting it.
 #[derive(Sequence)]
 struct EssCertIdV2 {
     cert_hash: OctetString,
@@ -21,10 +29,39 @@ struct SigningCertificateV2 {
     certs: Vec<EssCertIdV2>,
 }
 
+// RFC 5126 §5.8.1 / ETSI EN 319 122-1 §5.2.9: id-aa-ets-sigPolicyId.
+#[derive(Sequence)]
+struct OtherHashAlgAndValue {
+    hash_algorithm: AlgorithmIdentifierOwned,
+    hash_value: OctetString,
+}
+
+#[derive(Sequence)]
+struct SigPolicyQualifierInfo {
+    sig_policy_qualifier_id: ObjectIdentifier,
+    sig_qualifier: Any,
+}
+
+#[derive(Sequence)]
+struct SignaturePolicyId {
+    sig_policy_id: ObjectIdentifier,
+    sig_policy_hash: OtherHashAlgAndValue,
+    sig_policy_qualifiers: Option<Vec<SigPolicyQualifierInfo>>,
+}
+
+// RFC 5126 §5.11.1 / ETSI TS 101 733: id-aa-ets-signerAttr with claimedAttributes.
+#[derive(Sequence)]
+struct SignerAttribute {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
+    claimed_attributes: Vec<Attribute>,
+}
+
 pub(super) fn signed_attributes(
     certificate: &[u8],
     content_digest: &[u8],
     signing_time: Option<SystemTime>,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
 ) -> Result<SignedAttributes, CadesError> {
     let time = signing_time
         .map(|time| {
@@ -56,7 +93,75 @@ pub(super) fn signed_attributes(
     if let Some(time) = time {
         attributes.push(attribute(SIGNING_TIME, Any::encode_from(&time)?)?);
     }
+    if let Some(policy) = policy {
+        let encoded = encode_policy(policy)?;
+        attributes.push(attribute(SIG_POLICY_ID, Any::encode_from(&encoded)?)?);
+    }
+    if !claimed_roles.is_empty() {
+        let encoded = encode_claimed_roles(claimed_roles)?;
+        attributes.push(attribute(SIGNER_ATTR, Any::encode_from(&encoded)?)?);
+    }
     Ok(SignedAttributes::try_from(attributes)?)
+}
+
+fn encode_policy(policy: &SignaturePolicy) -> Result<SignaturePolicyId, CadesError> {
+    if !policy.is_valid() {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let oid = policy
+        .oid()
+        .and_then(|value| ObjectIdentifier::new(value).ok())
+        .ok_or(CadesError::InvalidPolicy)?;
+    let hash_algorithm = match policy.hash_algorithm {
+        PolicyDigestAlgorithm::Sha1 => AlgorithmIdentifierOwned {
+            oid: SHA1,
+            parameters: Some(Any::null()),
+        },
+        PolicyDigestAlgorithm::Sha256 => AlgorithmIdentifierOwned {
+            oid: SHA256,
+            parameters: None,
+        },
+        PolicyDigestAlgorithm::Sha384 => AlgorithmIdentifierOwned {
+            oid: SHA384,
+            parameters: None,
+        },
+        PolicyDigestAlgorithm::Sha512 => AlgorithmIdentifierOwned {
+            oid: SHA512,
+            parameters: None,
+        },
+    };
+    let qualifiers = match policy.qualifier.as_deref() {
+        Some(uri) => {
+            let ia5 = Ia5String::new(uri).map_err(|_| CadesError::InvalidPolicy)?;
+            Some(vec![SigPolicyQualifierInfo {
+                sig_policy_qualifier_id: SPQ_ETS_URI,
+                sig_qualifier: Any::encode_from(&ia5)?,
+            }])
+        }
+        None => None,
+    };
+    Ok(SignaturePolicyId {
+        sig_policy_id: oid,
+        sig_policy_hash: OtherHashAlgAndValue {
+            hash_algorithm,
+            hash_value: OctetString::new(policy.hash.clone())?,
+        },
+        sig_policy_qualifiers: qualifiers,
+    })
+}
+
+fn encode_claimed_roles(roles: &[String]) -> Result<SignerAttribute, CadesError> {
+    if roles.len() > MAX_CLAIMED_ROLES || roles.iter().any(|r| !is_valid_claimed_role(r)) {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let mut claimed = Vec::with_capacity(roles.len());
+    for role in roles {
+        let value = Utf8StringRef::new(role.trim()).map_err(|_| CadesError::InvalidPolicy)?;
+        claimed.push(attribute(ID_AT_TITLE, Any::encode_from(&value)?)?);
+    }
+    Ok(SignerAttribute {
+        claimed_attributes: claimed,
+    })
 }
 
 fn attribute(oid: ObjectIdentifier, value: Any) -> der::Result<Attribute> {

@@ -1,14 +1,15 @@
-//! Single-signer CMS/CAdES B-B encoding and offline verification.
+//! Single-signer CMS/CAdES B-B / B-EPES encoding and offline verification.
 //!
-//! Produces and verifies DER `SignedData` with SHA-256, `content-type`,
-//! `message-digest`, `signing-time`, and `SigningCertificateV2` attributes
+//! Produces and verifies DER `SignedData` with SHA-256/384/512, `content-type`,
+//! `message-digest`, `signing-time`, `SigningCertificateV2`, and optional
+//! `id-aa-ets-sigPolicyId` / `id-aa-ets-signerAttr` attributes
 //! following [CMS (RFC 5652)](https://www.rfc-editor.org/rfc/rfc5652),
 //! [ESSCertIDv2 (RFC 5035)](https://www.rfc-editor.org/rfc/rfc5035), and
 //! [ETSI EN 319 122-1 V1.3.1](https://www.etsi.org/deliver/etsi_en/319100_319199/31912201/01.03.01_60/en_31912201v010301p.pdf)
 //! clauses 5 and 6.3.
 //!
 //! Scope limits: does not perform certificate trust/revocation checks, add
-//! timestamps or signature policies, or support co-/countersignatures. Signing
+//! timestamps, or fetch policy documents over the network. Signing
 //! time is an unauthenticated caller claim.
 //!
 //! Signing providers may block; run encoding off the main thread and confirm
@@ -26,6 +27,8 @@
 //!         algorithm: SignatureAlgorithm::RsaPkcs1v15Sha256,
 //!         mode: ContentMode::Detached,
 //!         signing_time: SystemTime::now(),
+//!         policy: None,
+//!         claimed_roles: Vec::new(),
 //!     })
 //! }
 //! ```
@@ -40,9 +43,9 @@ mod verification;
 
 use der::asn1::ObjectIdentifier;
 
-pub use encoding::{sign, sign_pdf_digest, SigningOptions};
+pub use encoding::{sign, sign_pdf_digest, sign_pdf_digest_with_options, SigningOptions};
 pub use error::CadesError;
-pub use firmica_signing::format::ContentMode;
+pub use firmica_signing::format::{ContentMode, SignaturePolicy};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use verification::{
     verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,
@@ -50,14 +53,19 @@ pub use verification::{
 
 const DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
 const SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
 const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
 const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
 const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
+const SIG_POLICY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.15");
+const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.18");
+const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
+const ID_AT_TITLE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.12");
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const RSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
 const RSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
