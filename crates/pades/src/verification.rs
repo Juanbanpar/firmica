@@ -3,7 +3,7 @@ use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{Integrity, SignatureCheck},
 };
-use lopdf::{xref::XrefEntry, Dictionary, Document, LoadOptions, Object};
+use lopdf::{encryption, xref::XrefEntry, Dictionary, Document, LoadOptions, Object, StringFormat};
 use std::collections::BTreeSet;
 
 const MAX_REVISIONS: usize = 32;
@@ -88,9 +88,15 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 return Err(VerificationError::Unsupported);
             }
             let check = match (id, byte_range) {
-                (Some(id), Some([start, end, size])) => {
-                    check_pdf(pdf, id, signature, start, end, size)
-                }
+                (Some(id), Some([start, end, size])) => check_pdf(
+                    pdf,
+                    id,
+                    signature,
+                    document.encryption_state.as_ref(),
+                    start,
+                    end,
+                    size,
+                ),
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
@@ -120,8 +126,7 @@ fn load(pdf: &[u8]) -> Result<Document, VerificationError> {
         },
     )
     .map_err(|_| VerificationError::Invalid)?;
-    if doc.objects.len() > 100_000 || doc.trailer.has(b"Encrypt") || doc.encryption_state.is_some()
-    {
+    if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
         return Err(VerificationError::Unsupported);
     }
     Ok(doc)
@@ -225,6 +230,7 @@ fn check_pdf(
     pdf: &[u8],
     id: lopdf::ObjectId,
     signature: &Dictionary,
+    encryption_state: Option<&encryption::EncryptionState>,
     start: usize,
     end: usize,
     size: usize,
@@ -246,7 +252,7 @@ fn check_pdf(
         .strip_prefix(b"<")
         .and_then(|gap| gap.strip_suffix(b">"))
         .ok_or(Integrity::Invalid)?;
-    let contents = signature
+    let parsed_contents = signature
         .get(b"Contents")
         .and_then(Object::as_str)
         .map_err(|_| Integrity::Invalid)?;
@@ -258,17 +264,23 @@ fn check_pdf(
         return Err(Integrity::Invalid);
     }
 
+    let mut raw_contents = Vec::with_capacity(gap.len() / 2 + 1);
     let mut digits = gap
         .iter()
         .filter(|byte| !byte.is_ascii_whitespace())
         .filter_map(|byte| char::from(*byte).to_digit(16).map(|digit| digit as u8));
-    for byte in contents {
-        let high = digits.next().ok_or(Integrity::Invalid)?;
-        if *byte != high * 16 + digits.next().unwrap_or_default() {
+    while let Some(high) = digits.next() {
+        raw_contents.push(high * 16 + digits.next().unwrap_or_default());
+    }
+    if let Some(state) = encryption_state {
+        // lopdf::Document::decrypt runs decrypt_object on /Sig /Contents even though
+        // ISO 32000-1 §7.6.1 leaves /Contents unencrypted; verify exact equivalence.
+        let mut expected = Object::String(raw_contents.clone(), StringFormat::Hexadecimal);
+        let _ = encryption::decrypt_object(state, id, &mut expected);
+        if expected.as_str().ok() != Some(parsed_contents) {
             return Err(Integrity::Invalid);
         }
-    }
-    if digits.next().is_some() {
+    } else if raw_contents.as_slice() != parsed_contents {
         return Err(Integrity::Invalid);
     }
 
@@ -276,7 +288,11 @@ fn check_pdf(
     // change to the sentinel on the reachable signature in the signed revision.
     // This rules out a gap covering another hex string elsewhere in the PDF.
     let mut proof = revision.to_vec();
-    let marker = if contents == b"\x00" { b"FF" } else { b"00" };
+    let marker = if raw_contents == b"\x00" {
+        b"FF"
+    } else {
+        b"00"
+    };
     proof[start + 1..end - 1].fill(b' ');
     proof
         .get_mut(start + 1..start + 3)
@@ -293,15 +309,22 @@ fn check_pdf(
         return Err(Integrity::Invalid);
     }
     let dict = doc.get_dictionary(id).map_err(|_| Integrity::Invalid)?;
-    let sentinel = if marker == b"00" { [0] } else { [255] };
-    if dict.get(b"Contents").and_then(Object::as_str).ok() != Some(&sentinel)
+    let sentinel_byte = if marker == b"00" { 0u8 } else { 255u8 };
+    let expected_sentinel = if let Some(state) = doc.encryption_state.as_ref() {
+        let mut obj = Object::String(vec![sentinel_byte], StringFormat::Hexadecimal);
+        let _ = encryption::decrypt_object(state, id, &mut obj);
+        obj.as_str().map_err(|_| Integrity::Invalid)?.to_vec()
+    } else {
+        vec![sentinel_byte]
+    };
+    if dict.get(b"Contents").and_then(Object::as_str).ok() != Some(expected_sentinel.as_slice())
         || range(dict)? != [start, end, size]
         || dict.get(b"SubFilter").and_then(Object::as_name).ok() != Some(subfilter)
     {
         return Err(Integrity::Invalid);
     }
     let checks = firmica_cades::verify_pdf_slices(
-        contents,
+        &raw_contents,
         &[&revision[..start], &revision[end..]],
         subfilter == b"ETSI.CAdES.detached",
     )

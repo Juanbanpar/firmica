@@ -203,6 +203,7 @@ fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
             text: "Titular: María Pérez\nEmisor: Certificación".into(),
             template: None,
             drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
+            rubric_image: None,
             style: AppearanceStyle::default(),
         }),
         ..Default::default()
@@ -295,6 +296,7 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
             text: "test".into(),
             template: None,
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle::default(),
         },
         Appearance::single(0, [1., 1., 2., 2.], "test".into()),
@@ -488,6 +490,7 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
             text: "Firmado por María Pérez\nFecha: 04/12/2026".into(),
             template: None,
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
@@ -570,6 +573,7 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
             text: "Firmado por María Pérez\nEmisor: FNMT\nFecha: 04/12/2026".into(),
             template: None,
             drawing: vec![vec![[50, 800], [300, 180], [650, 720], [940, 260]]],
+            rubric_image: None,
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
@@ -671,6 +675,7 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
             text: "Firmado con Courier Bold".into(),
             template: None,
             drawing: Vec::new(),
+            rubric_image: None,
             style: AppearanceStyle {
                 font_family: AppearanceFont::Courier,
                 font_style: AppearanceFontStyle::Bold,
@@ -738,6 +743,7 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
                     text: "ok".into(),
                     template: None,
                     drawing: Vec::new(),
+                    rubric_image: None,
                     style: AppearanceStyle {
                         font_size: Some(2),
                         ..AppearanceStyle::default()
@@ -806,4 +812,288 @@ fn pades_epes_age_policy_and_claimed_roles_verify_and_reject_non_oid_policy() {
         preflight(&original, &bad),
         Err(PadesError::InvalidAppearance)
     );
+}
+
+#[test]
+fn append_page_rubric_image_and_existing_signature_field_sign_and_verify() {
+    use firmica_pades::{resolve_pages, PageTarget};
+    use firmica_signing::{
+        format::{RubricImage, RubricImageData},
+        verification::Integrity,
+    };
+
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+
+    // 1. PageTarget::Append adds a 3rd page in both preview and signed PDF, with PNG RGBA rubric image.
+    let original = two_page_pdf();
+    let png_rubric = RubricImage {
+        width: 2,
+        height: 2,
+        data: RubricImageData::Rgb {
+            rgb: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0],
+            alpha: Some(vec![255, 128, 255, 64]),
+        },
+    };
+    let mut append_opts = PdfOptions {
+        appearance: Some(Appearance {
+            placements: vec![SignaturePlacement {
+                page: 1,
+                rectangle: [50., 50., 260., 120.],
+            }],
+            text: "Firmado en página añadida".into(),
+            template: None,
+            drawing: Vec::new(),
+            rubric_image: Some(png_rubric),
+            style: AppearanceStyle::default(),
+        }),
+        deferred_pages: vec![PageTarget::Append],
+        ..Default::default()
+    };
+    resolve_pages(&original, &mut append_opts).unwrap();
+    assert!(append_opts.append_page);
+    assert!(append_opts.deferred_pages.is_empty());
+    assert_eq!(
+        append_opts.appearance.as_ref().unwrap().primary_page(),
+        Some(3)
+    );
+
+    let preview_bytes = firmica_pades::preview(&original, &append_opts)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Document::load_mem(&preview_bytes)
+            .unwrap()
+            .get_pages()
+            .len(),
+        3
+    );
+
+    let signed_append = sign(
+        &mut key,
+        &original,
+        algorithm,
+        &append_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let parsed_append = Document::load_mem(&signed_append).unwrap();
+    assert_eq!(parsed_append.get_pages().len(), 3);
+    assert!(parsed_append.objects.values().any(|obj| {
+        obj.as_stream().ok().is_some_and(|s| {
+            s.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image")
+                && s.dict.has(b"SMask")
+        })
+    }));
+    let checks = firmica_pades::verify(&signed_append).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+
+    // 2. Existing empty signatureField is filled in-place without duplicating AcroForm /Fields.
+    let mut doc = Document::load_mem(&original).unwrap();
+    let page1_id = *doc.get_pages().get(&1).unwrap();
+    let field_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Sig",
+        "T" => Object::string_literal("FirmaCiudadano"),
+        "P" => page1_id,
+        "Rect" => vec![40.0.into(), 40.0.into(), 240.0.into(), 100.0.into()],
+        "F" => 132,
+    });
+    doc.get_object_mut(page1_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Annots", vec![field_id.into()]);
+    let acro = doc.add_object(dictionary! { "Fields" => vec![field_id.into()] });
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    doc.get_object_mut(root)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("AcroForm", acro);
+    let mut with_field = Vec::new();
+    doc.save_to(&mut with_field).unwrap();
+
+    let mut field_opts = PdfOptions {
+        signature_field: Some("FirmaCiudadano".into()),
+        appearance: Some(Appearance::single(
+            1,
+            [0.0, 0.0, 0.0, 0.0],
+            "Firmado en campo existente".into(),
+        )),
+        ..Default::default()
+    };
+    resolve_pages(&with_field, &mut field_opts).unwrap();
+    assert_eq!(
+        field_opts.appearance.as_ref().unwrap().placements[0].rectangle,
+        [40.0, 40.0, 240.0, 100.0]
+    );
+    let signed_field = sign(
+        &mut key,
+        &with_field,
+        algorithm,
+        &field_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let parsed_field = Document::load_mem(&signed_field).unwrap();
+    let acro_dict = parsed_field
+        .dereference(parsed_field.catalog().unwrap().get(b"AcroForm").unwrap())
+        .unwrap()
+        .1
+        .as_dict()
+        .unwrap();
+    let fields_arr = parsed_field
+        .dereference(acro_dict.get(b"Fields").unwrap())
+        .unwrap()
+        .1
+        .as_array()
+        .unwrap();
+    assert_eq!(fields_arr.len(), 1, "existing field must not be duplicated");
+    let field_checks = firmica_pades::verify(&signed_field).unwrap();
+    assert_eq!(field_checks.len(), 1);
+    assert_eq!(field_checks[0].signature.status, Integrity::Valid);
+
+    // Re-signing the same already-signed field fails closed.
+    assert_eq!(
+        preflight(&signed_field, &field_opts),
+        Err(PadesError::InvalidAppearance)
+    );
+}
+
+#[test]
+fn owner_password_encrypted_and_docmdp_certified_pdfs() {
+    use firmica_signing::verification::Integrity;
+    use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
+
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+    let original = two_page_pdf();
+
+    // 1. Owner-password-only encrypted PDF (empty user password "", FILLABLE allowed).
+    let encrypt_pdf = |user_pw: &str, perms: Permissions| -> Vec<u8> {
+        let mut doc = Document::load_mem(&original).unwrap();
+        doc.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal("0123456789abcdef"),
+                Object::string_literal("0123456789abcdef"),
+            ],
+        );
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: "owner-secret-password",
+            user_password: user_pw,
+            key_length: 128,
+            permissions: perms,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+    let enc_bytes = encrypt_pdf("", Permissions::PRINTABLE | Permissions::FILLABLE);
+
+    let signed_enc = sign(
+        &mut key,
+        &enc_bytes,
+        algorithm,
+        &PdfOptions {
+            reason: Some("Firma en PDF con contraseña de propietario".into()),
+            ..Default::default()
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    let checks = firmica_pades::verify(&signed_enc).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+
+    // User-password-protected PDF MUST still be rejected.
+    let user_pw_bytes = encrypt_pdf("user-secret", Permissions::all());
+    assert_eq!(
+        preflight(&user_pw_bytes, &PdfOptions::default()),
+        Err(PadesError::UnsupportedPdf)
+    );
+
+    // Owner-password PDF forbidding FILLABLE MUST still be rejected.
+    let no_fill_bytes = encrypt_pdf("", Permissions::PRINTABLE);
+    assert_eq!(
+        preflight(&no_fill_bytes, &PdfOptions::default()),
+        Err(PadesError::UnsupportedPdf)
+    );
+
+    // 2. Certified PDFs (/Perms /DocMDP): /P 1 rejected, /P 2 & /P 3 permitted (except append/blocked).
+    let make_certified = |p_level: i64| -> Vec<u8> {
+        let mut doc = Document::load_mem(&original).unwrap();
+        let cert_sig = doc.add_object(dictionary! {
+            "Type" => "Sig",
+            "Reference" => vec![Object::Dictionary(dictionary! {
+                "Type" => "SigRef",
+                "TransformMethod" => "DocMDP",
+                "TransformParams" => dictionary! { "Type" => "TransformParams", "P" => p_level, "V" => "1.2" },
+            })],
+        });
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Perms", dictionary! { "DocMDP" => cert_sig });
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let cert_p1 = make_certified(1);
+    assert_eq!(
+        preflight(
+            &cert_p1,
+            &PdfOptions {
+                allow_certified: Some(true),
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::UnsupportedPdf)
+    );
+
+    let cert_p2 = make_certified(2);
+    assert!(preflight(&cert_p2, &PdfOptions::default()).is_ok());
+    assert_eq!(
+        preflight(
+            &cert_p2,
+            &PdfOptions {
+                allow_certified: Some(false),
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::UnsupportedPdf)
+    );
+    assert_eq!(
+        preflight(
+            &cert_p2,
+            &PdfOptions {
+                appearance: Some(Appearance::single(1, [40., 40., 200., 90.], "ok".into())),
+                deferred_pages: vec![firmica_pades::PageTarget::Append],
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::UnsupportedPdf)
+    );
+
+    let cert_p3 = make_certified(3);
+    let signed_p3 = sign(
+        &mut key,
+        &cert_p3,
+        algorithm,
+        &PdfOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let p3_checks = firmica_pades::verify(&signed_p3).unwrap();
+    assert_eq!(p3_checks.len(), 1);
+    assert_eq!(p3_checks[0].signature.status, Integrity::Valid);
 }

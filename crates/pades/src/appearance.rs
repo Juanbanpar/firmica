@@ -1,14 +1,19 @@
 use crate::{
-    preflight::{parse, resolve_box, resolve_placements, resolve_rotate},
+    preflight::{
+        appended_page_media_box, find_signature_field, parse, resolve_box, resolve_placements,
+        resolve_rotate,
+    },
     Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition, PadesError,
     PdfOptions,
 };
 use encoding_rs::WINDOWS_1252;
 use firmica_signing::format::{
-    MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MIN_APPEARANCE_FONT_SIZE,
+    RubricImage, RubricImageData, MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS,
+    MIN_APPEARANCE_FONT_SIZE,
 };
+use flate2::{write::ZlibEncoder, Compression};
 use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, fmt::Write as _, io::Write as _};
 
 /// Maximum number of points across all strokes in an appearance.
 pub const MAX_DRAWING_POINTS: usize = 4096;
@@ -24,11 +29,16 @@ pub fn supports_appearance_text(text: &str) -> bool {
 
 pub(super) fn valid(appearance: &Appearance) -> bool {
     let count = appearance.drawing.iter().map(Vec::len).sum::<usize>();
+    let has_rubric = appearance.rubric_image.is_some();
     appearance.template.is_none()
         && !appearance.placements.is_empty()
         && appearance.placements.len() <= MAX_PLACEMENTS
-        && (!appearance.text.trim().is_empty() || count > 0)
+        && (!appearance.text.trim().is_empty() || count > 0 || has_rubric)
         && supports_appearance_text(&appearance.text)
+        && appearance
+            .rubric_image
+            .as_ref()
+            .is_none_or(RubricImage::is_valid)
         && appearance.style.font_size.is_none_or(|size| {
             (MIN_APPEARANCE_FONT_SIZE..=MAX_APPEARANCE_FONT_SIZE).contains(&size)
         })
@@ -88,20 +98,55 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     let Some(appearance) = &options.appearance else {
         return Ok(None);
     };
-    let page_map = parsed.get_pages();
-    let placements = resolve_placements(&page_map, appearance, &options.deferred_pages)?;
+    let mut page_map = parsed.get_pages();
+    let (placements, appended) = if let Some(field_name) = &options.signature_field {
+        let field = find_signature_field(&parsed, &page_map, field_name)?;
+        let rect = if appearance.placements[0].rectangle == [0.0, 0.0, 0.0, 0.0] {
+            field.rect
+        } else {
+            appearance.placements[0].rectangle
+        };
+        (
+            vec![crate::SignaturePlacement {
+                page: field.page_number,
+                rectangle: rect,
+            }],
+            false,
+        )
+    } else {
+        let (placements, deferred_append) =
+            resolve_placements(&page_map, appearance, &options.deferred_pages)?;
+        (placements, options.append_page || deferred_append)
+    };
+    let append_box = if appended {
+        Some(appended_page_media_box(&parsed, &page_map)?)
+    } else {
+        None
+    };
+
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
     for placement in &placements {
-        let page_id = *page_map
-            .get(&placement.page)
-            .ok_or(PadesError::InvalidAppearance)?;
-        if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
-            let page = parsed.get_dictionary(page_id)?.clone();
-            let annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
-            slot.insert((page, annotations));
+        if let Some(&page_id) = page_map.get(&placement.page) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
+                let page = parsed.get_dictionary(page_id)?.clone();
+                let annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
+                slot.insert((page, annotations));
+            }
         }
     }
     let mut copy = IncrementalDocument::create_from(pdf.to_vec(), parsed);
+    if let Some(media_box) = append_box {
+        let next_page_num = page_map
+            .keys()
+            .next_back()
+            .copied()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(PadesError::InvalidPdf)?;
+        let (new_page_id, new_page_dict) =
+            crate::revision::append_blank_page(&mut copy, media_box)?;
+        page_map.insert(next_page_num, new_page_id);
+        touched_pages.insert(new_page_id, (new_page_dict, Vec::new()));
+    }
     let doc = &mut copy.new_document;
     let font = (!appearance.text.trim().is_empty()).then(|| {
         add_font(
@@ -110,6 +155,11 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
             appearance.style.font_style,
         )
     });
+    let rubric = appearance
+        .rubric_image
+        .as_ref()
+        .map(|img| Ok::<_, PadesError>((add_rubric_image(doc, img)?, img.width, img.height)))
+        .transpose()?;
     for placement in &placements {
         let page_id = *page_map
             .get(&placement.page)
@@ -119,6 +169,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
             placement.rectangle,
             &appearance.text,
             &appearance.drawing,
+            rubric,
             appearance.style,
             font,
         );
@@ -157,11 +208,75 @@ pub(super) fn add_font(
     })
 }
 
+pub(super) fn add_rubric_image(
+    document: &mut Document,
+    image: &RubricImage,
+) -> Result<ObjectId, PadesError> {
+    match &image.data {
+        RubricImageData::Jpeg { components, bytes } => {
+            let color_space = if *components == 1 {
+                "DeviceGray"
+            } else {
+                "DeviceRGB"
+            };
+            Ok(document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => i64::from(image.width),
+                    "Height" => i64::from(image.height),
+                    "ColorSpace" => color_space,
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                },
+                bytes.clone(),
+            )))
+        }
+        RubricImageData::Rgb { rgb, alpha } => {
+            let compressed_rgb = flate_compress(rgb)?;
+            let mut dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => i64::from(image.width),
+                "Height" => i64::from(image.height),
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            };
+            if let Some(alpha_bytes) = alpha {
+                let compressed_alpha = flate_compress(alpha_bytes)?;
+                let smask_id = document.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Width" => i64::from(image.width),
+                        "Height" => i64::from(image.height),
+                        "ColorSpace" => "DeviceGray",
+                        "BitsPerComponent" => 8,
+                        "Filter" => "FlateDecode",
+                    },
+                    compressed_alpha,
+                ));
+                dict.set("SMask", smask_id);
+            }
+            Ok(document.add_object(Stream::new(dict, compressed_rgb)))
+        }
+    }
+}
+
+fn flate_compress(bytes: &[u8]) -> Result<Vec<u8>, PadesError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).map_err(|_| PadesError::Encoding)?;
+    encoder.finish().map_err(|_| PadesError::Encoding)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add(
     document: &mut Document,
     rectangle: [f32; 4],
     text: &str,
     drawing: &[Vec<[u16; 2]>],
+    rubric_image: Option<(ObjectId, u32, u32)>,
     style: AppearanceStyle,
     font: Option<ObjectId>,
 ) -> ObjectId {
@@ -188,30 +303,55 @@ pub(super) fn add(
     let inner_w = (width - 2.0 * pad).max(1.0);
     let inner_h = (height - 2.0 * pad).max(1.0);
     let has_drawing = !drawing.is_empty();
+    let has_rubric = rubric_image.is_some();
+    let has_graphic = has_drawing || has_rubric;
     let trimmed = text.trim();
     let has_text = !trimmed.is_empty();
 
-    let (text_x, text_y, text_w, text_h) = match (has_drawing, has_text, style.drawing_position) {
+    let (text_x, text_y, text_w, text_h) = match (has_graphic, has_text, style.drawing_position) {
         (true, false, _) => {
-            draw(&mut graphics, drawing, inner_x, inner_y, inner_w, inner_h);
+            if let Some((_, iw, ih)) = rubric_image {
+                draw_image(&mut graphics, iw, ih, inner_x, inner_y, inner_w, inner_h);
+            }
+            if has_drawing {
+                draw(&mut graphics, drawing, inner_x, inner_y, inner_w, inner_h);
+            }
             (inner_x, inner_y, inner_w, inner_h)
         }
         (true, true, DrawingPosition::AboveText) => {
             let split = inner_h * 0.42;
-            draw(
-                &mut graphics,
-                drawing,
-                inner_x,
-                inner_y + split,
-                inner_w,
-                inner_h - split,
-            );
+            if let Some((_, iw, ih)) = rubric_image {
+                draw_image(
+                    &mut graphics,
+                    iw,
+                    ih,
+                    inner_x,
+                    inner_y + split,
+                    inner_w,
+                    inner_h - split,
+                );
+            }
+            if has_drawing {
+                draw(
+                    &mut graphics,
+                    drawing,
+                    inner_x,
+                    inner_y + split,
+                    inner_w,
+                    inner_h - split,
+                );
+            }
             (inner_x, inner_y, inner_w, split)
         }
         (true, true, DrawingPosition::BesideText) => {
             let gap = 3.0_f32.min(inner_w * 0.04);
             let draw_w = (inner_w - gap) * 0.36;
-            draw(&mut graphics, drawing, inner_x, inner_y, draw_w, inner_h);
+            if let Some((_, iw, ih)) = rubric_image {
+                draw_image(&mut graphics, iw, ih, inner_x, inner_y, draw_w, inner_h);
+            }
+            if has_drawing {
+                draw(&mut graphics, drawing, inner_x, inner_y, draw_w, inner_h);
+            }
             (
                 inner_x + draw_w + gap,
                 inner_y,
@@ -236,7 +376,7 @@ pub(super) fn add(
             .min(max_size);
         let _ = write!(graphics, "BT /F1 {size:.4} Tf ");
         let total_text_h = size * (1.0 + (lines.len().saturating_sub(1)) as f32 * 1.22);
-        let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_drawing {
+        let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_graphic {
             text_y + (text_h + total_text_h) * 0.5 - size
         } else {
             text_y + text_h - margin - size
@@ -253,11 +393,13 @@ pub(super) fn add(
         graphics.push_str("ET ");
     }
     graphics.push('Q');
-    let resources = if let Some(font_id) = font.filter(|_| has_text) {
-        dictionary! { "Font" => dictionary! { "F1" => font_id } }
-    } else {
-        Dictionary::new()
-    };
+    let mut resources = Dictionary::new();
+    if let Some(font_id) = font.filter(|_| has_text) {
+        resources.set("Font", dictionary! { "F1" => font_id });
+    }
+    if let Some((img_id, _, _)) = rubric_image {
+        resources.set("XObject", dictionary! { "Im1" => img_id });
+    }
     document.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
@@ -266,6 +408,28 @@ pub(super) fn add(
         },
         graphics.into_bytes(),
     ))
+}
+
+fn draw_image(
+    graphics: &mut String,
+    img_w: u32,
+    img_h: u32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+) {
+    let iw = img_w as f32;
+    let ih = img_h as f32;
+    let scale = (box_w / iw).min(box_h / ih);
+    let draw_w = (iw * scale).max(1.0);
+    let draw_h = (ih * scale).max(1.0);
+    let dx = box_x + (box_w - draw_w) * 0.5;
+    let dy = box_y + (box_h - draw_h) * 0.5;
+    let _ = write!(
+        graphics,
+        "q {draw_w:.4} 0 0 {draw_h:.4} {dx:.4} {dy:.4} cm /Im1 Do Q "
+    );
 }
 
 fn draw(

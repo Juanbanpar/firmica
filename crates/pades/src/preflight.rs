@@ -1,7 +1,24 @@
 use crate::{PadesError, PageTarget, PdfOptions, SignaturePlacement, MAX_CONTENT_BYTES};
 use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
+use lopdf::{encryption::Permissions, Dictionary, Document, LoadOptions, Object, ObjectId};
 use std::collections::{BTreeMap, BTreeSet};
+
+const DEFAULT_APPEND_MEDIA_BOX: [f32; 4] = [0.0, 0.0, 595.0, 842.0];
+
+/// Resolved target for filling an existing empty `/FT /Sig` AcroForm field.
+#[derive(Clone, Debug)]
+pub(super) struct ExistingSignatureField {
+    /// Indirect object ID of the `/FT /Sig` field dictionary.
+    pub(super) field_id: ObjectId,
+    /// Indirect object ID of the `/Subtype /Widget` annotation (equals `field_id` when merged).
+    pub(super) widget_id: ObjectId,
+    /// One-based page number hosting the widget annotation.
+    pub(super) page_number: u32,
+    /// Page dictionary object ID hosting the widget annotation.
+    pub(super) page_id: ObjectId,
+    /// Widget `/Rect` in page user-space coordinates (`[x0, y0, x1, y1]`).
+    pub(super) rect: [f32; 4],
+}
 
 /// Validate the PDF and appearance without accessing a private key.
 ///
@@ -12,19 +29,45 @@ pub fn preflight(pdf: &[u8], options: &PdfOptions) -> Result<(), PadesError> {
     parse(pdf, options).map(|_| ())
 }
 
-/// Resolve `options.deferred_pages` (AutoFirma `signaturePage=-1` / `signaturePages`)
-/// into concrete 1-based page placements using the PDF's page count.
+/// Resolve `options.deferred_pages` (AutoFirma `signaturePage=-1` / `append` / `signaturePages`)
+/// and placeholder `signatureField` placements into concrete 1-based page placements
+/// using the PDF's structure.
 pub fn resolve_pages(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesError> {
-    if options.deferred_pages.is_empty() {
+    let has_field_placeholder = options.signature_field.is_some()
+        && options.appearance.as_ref().is_some_and(|a| {
+            a.placements.len() == 1 && a.placements[0].rectangle == [0.0, 0.0, 0.0, 0.0]
+        });
+    if options.deferred_pages.is_empty() && !has_field_placeholder {
         return Ok(());
     }
     let doc = parse(pdf, options)?;
     let pages = doc.get_pages();
+    if has_field_placeholder {
+        let field_name = options
+            .signature_field
+            .as_deref()
+            .ok_or(PadesError::InvalidAppearance)?;
+        let field = find_signature_field(&doc, &pages, field_name)?;
+        if field.rect[2] <= field.rect[0] || field.rect[3] <= field.rect[1] {
+            return Err(PadesError::InvalidAppearance);
+        }
+        let appearance = options
+            .appearance
+            .as_mut()
+            .ok_or(PadesError::InvalidAppearance)?;
+        appearance.placements = vec![SignaturePlacement {
+            page: field.page_number,
+            rectangle: field.rect,
+        }];
+        return Ok(());
+    }
     let appearance = options
         .appearance
         .as_mut()
         .ok_or(PadesError::InvalidAppearance)?;
-    appearance.placements = resolve_placements(&pages, appearance, &options.deferred_pages)?;
+    let (resolved, appended) = resolve_placements(&pages, appearance, &options.deferred_pages)?;
+    appearance.placements = resolved;
+    options.append_page = options.append_page || appended;
     options.deferred_pages.clear();
     Ok(())
 }
@@ -33,9 +76,9 @@ pub(super) fn resolve_placements(
     pages: &BTreeMap<u32, ObjectId>,
     appearance: &crate::Appearance,
     deferred: &[PageTarget],
-) -> Result<Vec<SignaturePlacement>, PadesError> {
+) -> Result<(Vec<SignaturePlacement>, bool), PadesError> {
     if deferred.is_empty() {
-        return Ok(appearance.placements.clone());
+        return Ok((appearance.placements.clone(), false));
     }
     let [template] = appearance.placements.as_slice() else {
         return Err(PadesError::InvalidAppearance);
@@ -45,10 +88,12 @@ pub(super) fn resolve_placements(
         return Err(PadesError::InvalidPdf);
     }
     let count = page_numbers.len();
+    let max_page = *page_numbers.last().unwrap();
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::new();
-    let mut push_page = |page: u32| -> Result<(), PadesError> {
-        if !pages.contains_key(&page) {
+    let mut appended = false;
+    let mut push_page = |page: u32, is_append: bool| -> Result<(), PadesError> {
+        if !is_append && !pages.contains_key(&page) {
             return Err(PadesError::InvalidAppearance);
         }
         if seen.insert(page) {
@@ -64,7 +109,7 @@ pub(super) fn resolve_placements(
     };
     for &target in deferred {
         match target {
-            PageTarget::Page(page) => push_page(page)?,
+            PageTarget::Page(page) => push_page(page, false)?,
             PageTarget::FromEnd(offset) => {
                 if offset == 0 {
                     return Err(PadesError::InvalidAppearance);
@@ -72,7 +117,7 @@ pub(super) fn resolve_placements(
                 let index = count
                     .checked_sub(offset as usize)
                     .ok_or(PadesError::InvalidAppearance)?;
-                push_page(page_numbers[index])?;
+                push_page(page_numbers[index], false)?;
             }
             PageTarget::Range(start, end) => {
                 if start == 0 || start > end {
@@ -86,7 +131,7 @@ pub(super) fn resolve_placements(
                     return Err(PadesError::InvalidAppearance);
                 }
                 for page in start..=end {
-                    push_page(page)?;
+                    push_page(page, false)?;
                 }
             }
             PageTarget::All => {
@@ -94,15 +139,32 @@ pub(super) fn resolve_placements(
                     return Err(PadesError::InvalidAppearance);
                 }
                 for &page in &page_numbers {
-                    push_page(page)?;
+                    push_page(page, false)?;
                 }
+            }
+            PageTarget::Append => {
+                let next = max_page.checked_add(1).ok_or(PadesError::InvalidPdf)?;
+                appended = true;
+                push_page(next, true)?;
             }
         }
     }
     if resolved.is_empty() {
         return Err(PadesError::InvalidAppearance);
     }
-    Ok(resolved)
+    Ok((resolved, appended))
+}
+
+pub(super) fn appended_page_media_box(
+    doc: &Document,
+    pages: &BTreeMap<u32, ObjectId>,
+) -> Result<[f32; 4], PadesError> {
+    if let Some(&last_page_id) = pages.values().next_back() {
+        if let Some(media) = resolve_box(doc, last_page_id, b"MediaBox")? {
+            return Ok(media);
+        }
+    }
+    Ok(DEFAULT_APPEND_MEDIA_BOX)
 }
 
 pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
@@ -123,8 +185,18 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     if doc.objects.len() > 100_000 {
         return Err(PadesError::InputTooLarge);
     }
-    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") || doc.encryption_state.is_some() {
+    // lopdf auto-decrypts owner-password-only PDFs (empty user password "") during load
+    // and stores `encryption_state` while removing `/Encrypt` from the trailer.
+    // A remaining `/Encrypt` entry means a non-empty user password is required.
+    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
         return Err(PadesError::UnsupportedPdf);
+    }
+    if let Some(state) = doc.encryption_state.as_ref() {
+        if state.encrypt_object_id().is_none()
+            || !state.permissions().contains(Permissions::FILLABLE)
+        {
+            return Err(PadesError::UnsupportedPdf);
+        }
     }
     if !matches!(
         doc.version.as_str(),
@@ -133,13 +205,11 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         return Err(PadesError::InvalidPdf);
     }
     let catalog = doc.catalog()?;
-    if catalog.has(b"Perms") {
-        return Err(PadesError::UnsupportedPdf);
-    }
     if dictionary_value(&doc, catalog, b"AcroForm")?.has(b"XFA") {
         return Err(PadesError::UnsupportedPdf);
     }
-    inspect_objects(&doc)?;
+    let doc_mdp_level = inspect_perms(&doc, catalog)?;
+    inspect_objects(&doc, doc_mdp_level, options.signature_field.as_deref())?;
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Err(PadesError::InvalidPdf);
@@ -149,6 +219,14 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         .flatten()
     {
         if !firmica_signing::format::is_valid_pdf_metadata(value) {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    if let Some(field_name) = &options.signature_field {
+        if !firmica_signing::format::is_valid_pdf_metadata(field_name) {
+            return Err(PadesError::InvalidAppearance);
+        }
+        if options.append_page || !options.deferred_pages.is_empty() {
             return Err(PadesError::InvalidAppearance);
         }
     }
@@ -168,16 +246,41 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     if !options.deferred_pages.is_empty() && options.appearance.is_none() {
         return Err(PadesError::InvalidAppearance);
     }
-    if let Some(appearance) = &options.appearance {
+
+    let mut will_append = options.append_page;
+    let mut placement_count = 0usize;
+    if let Some(field_name) = &options.signature_field {
+        let field = find_signature_field(&doc, &pages, field_name)?;
+        if let Some(appearance) = &options.appearance {
+            if !crate::appearance::valid(appearance) {
+                return Err(PadesError::InvalidAppearance);
+            }
+            if appearance.placements.len() != 1 {
+                return Err(PadesError::InvalidAppearance);
+            }
+            let rect = if appearance.placements[0].rectangle == [0.0, 0.0, 0.0, 0.0] {
+                field.rect
+            } else {
+                appearance.placements[0].rectangle
+            };
+            validate_rect_in_page(&doc, field.page_id, rect)?;
+            placement_count = 1;
+        }
+    } else if let Some(appearance) = &options.appearance {
         if !crate::appearance::valid(appearance) {
             return Err(PadesError::InvalidAppearance);
         }
-        let placements = resolve_placements(&pages, appearance, &options.deferred_pages)?;
+        let (placements, appended) =
+            resolve_placements(&pages, appearance, &options.deferred_pages)?;
+        will_append = will_append || appended;
+        placement_count = placements.len();
+        let append_page_num = pages
+            .keys()
+            .next_back()
+            .copied()
+            .and_then(|n| n.checked_add(1));
         let mut media_boxes = BTreeMap::new();
         for placement in &placements {
-            let page = *pages
-                .get(&placement.page)
-                .ok_or(PadesError::InvalidAppearance)?;
             let [x0, y0, x1, y1] = placement.rectangle;
             if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
                 || x1 <= x0
@@ -187,20 +290,283 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
             {
                 return Err(PadesError::InvalidAppearance);
             }
-            let [mx0, my0, mx1, my1] = if let Some(&cached) = media_boxes.get(&page) {
-                cached
+            let [mx0, my0, mx1, my1] = if will_append && Some(placement.page) == append_page_num {
+                appended_page_media_box(&doc, &pages)?
             } else {
-                let resolved =
-                    resolve_box(&doc, page, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
-                media_boxes.insert(page, resolved);
-                resolved
+                let page = *pages
+                    .get(&placement.page)
+                    .ok_or(PadesError::InvalidAppearance)?;
+                if let Some(&cached) = media_boxes.get(&page) {
+                    cached
+                } else {
+                    let resolved =
+                        resolve_box(&doc, page, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
+                    media_boxes.insert(page, resolved);
+                    resolved
+                }
             };
             if x0 < mx0 || y0 < my0 || x1 > mx1 || y1 > my1 {
                 return Err(PadesError::InvalidAppearance);
             }
         }
+    } else if will_append {
+        return Err(PadesError::InvalidAppearance);
     }
+
+    if let Some(level) = doc_mdp_level {
+        if options.allow_certified == Some(false) {
+            return Err(PadesError::UnsupportedPdf);
+        }
+        // Certified PDFs never permit page insertion, and /P 2 forbids extra stamp annotations.
+        if will_append || (level == 2 && placement_count > 1) {
+            return Err(PadesError::UnsupportedPdf);
+        }
+    }
+
     Ok(doc)
+}
+
+fn validate_rect_in_page(
+    doc: &Document,
+    page: ObjectId,
+    rectangle: [f32; 4],
+) -> Result<(), PadesError> {
+    let [x0, y0, x1, y1] = rectangle;
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
+        || x1 <= x0
+        || y1 <= y0
+        || !(x1 - x0).is_finite()
+        || !(y1 - y0).is_finite()
+    {
+        return Err(PadesError::InvalidAppearance);
+    }
+    let [mx0, my0, mx1, my1] =
+        resolve_box(doc, page, b"MediaBox")?.ok_or(PadesError::InvalidPdf)?;
+    if x0 < mx0 || y0 < my0 || x1 > mx1 || y1 > my1 {
+        return Err(PadesError::InvalidAppearance);
+    }
+    Ok(())
+}
+
+/// Inspect `Catalog /Perms`. Returns `Ok(None)` for uncertified PDFs,
+/// `Ok(Some(2 | 3))` for certified PDFs allowing signing, or `Err(UnsupportedPdf)`
+/// for `/P 1`, `/UR3`, empty/malformed `/Perms`, or unknown keys.
+fn inspect_perms(doc: &Document, catalog: &Dictionary) -> Result<Option<i64>, PadesError> {
+    if !catalog.has(b"Perms") {
+        return Ok(None);
+    }
+    let perms = doc
+        .dereference(catalog.get(b"Perms")?)?
+        .1
+        .as_dict()
+        .map_err(|_| PadesError::UnsupportedPdf)?;
+    if perms.is_empty() {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    let mut level: Option<i64> = None;
+    for (key, value) in perms.iter() {
+        if key.as_slice() != b"DocMDP" {
+            // Reject /UR3 usage rights and any unknown permission entry.
+            return Err(PadesError::UnsupportedPdf);
+        }
+        let sig = doc
+            .dereference(value)?
+            .1
+            .as_dict()
+            .map_err(|_| PadesError::UnsupportedPdf)?;
+        let refs = doc
+            .dereference(
+                sig.get(b"Reference")
+                    .map_err(|_| PadesError::UnsupportedPdf)?,
+            )?
+            .1
+            .as_array()
+            .map_err(|_| PadesError::UnsupportedPdf)?;
+        let mut found_p = None;
+        for entry in refs {
+            let entry = doc
+                .dereference(entry)?
+                .1
+                .as_dict()
+                .map_err(|_| PadesError::UnsupportedPdf)?;
+            if entry.get(b"TransformMethod").and_then(Object::as_name).ok() == Some(b"DocMDP") {
+                let p = match entry.get(b"TransformParams") {
+                    Ok(params) => {
+                        let params = doc
+                            .dereference(params)?
+                            .1
+                            .as_dict()
+                            .map_err(|_| PadesError::UnsupportedPdf)?;
+                        params.get(b"P").and_then(Object::as_i64).unwrap_or(2)
+                    }
+                    Err(_) => 2,
+                };
+                found_p = Some(p);
+            }
+        }
+        let p = found_p.ok_or(PadesError::UnsupportedPdf)?;
+        if !matches!(p, 2 | 3) {
+            return Err(PadesError::UnsupportedPdf);
+        }
+        level = Some(p);
+    }
+    Ok(level)
+}
+
+/// Locate an existing empty `/FT /Sig` field by exact or qualified (`Parent.Child`) name.
+pub(super) fn find_signature_field(
+    doc: &Document,
+    pages: &BTreeMap<u32, ObjectId>,
+    target: &str,
+) -> Result<ExistingSignatureField, PadesError> {
+    let catalog = doc.catalog()?;
+    let Ok(acroform_obj) = catalog.get(b"AcroForm") else {
+        return Err(PadesError::InvalidAppearance);
+    };
+    let acroform = doc.dereference(acroform_obj)?.1.as_dict()?;
+    let Ok(fields_obj) = acroform.get(b"Fields") else {
+        return Err(PadesError::InvalidAppearance);
+    };
+    let fields = doc.dereference(fields_obj)?.1.as_array()?;
+    let page_by_id: BTreeMap<ObjectId, u32> = pages.iter().map(|(&num, &id)| (id, num)).collect();
+
+    let mut stack: Vec<(ObjectId, String, Option<Vec<u8>>)> = Vec::new();
+    for item in fields {
+        if let Ok(id) = item.as_reference() {
+            stack.push((id, String::new(), None));
+        }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some((id, prefix, inherited_ft)) = stack.pop() {
+        if !visited.insert(id) || visited.len() > 10_000 {
+            return Err(PadesError::InvalidPdf);
+        }
+        let dict = doc.get_dictionary(id)?;
+        let local_name = dict
+            .get(b"T")
+            .ok()
+            .and_then(|v| doc.dereference(v).ok())
+            .and_then(|(_, v)| lopdf::decode_text_string(v).ok());
+        let qualified = match (&prefix.is_empty(), &local_name) {
+            (true, Some(name)) => name.clone(),
+            (false, Some(name)) => format!("{prefix}.{name}"),
+            (_, None) => prefix.clone(),
+        };
+        let ft = dict
+            .get(b"FT")
+            .and_then(Object::as_name)
+            .ok()
+            .map(|n| n.to_vec())
+            .or(inherited_ft);
+
+        let name_matches = local_name.as_deref() == Some(target) || qualified == target;
+        if name_matches && ft.as_deref() == Some(b"Sig") {
+            // Reject already-signed fields.
+            if let Ok(v) = dict.get(b"V") {
+                if !matches!(doc.dereference(v)?.1, Object::Null) {
+                    return Err(PadesError::InvalidAppearance);
+                }
+            }
+            // Locate the widget annotation (either merged with the field or its single Widget kid).
+            let widget_id =
+                if dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") {
+                    id
+                } else if let Ok(kids_obj) = dict.get(b"Kids") {
+                    let kids = doc.dereference(kids_obj)?.1.as_array()?;
+                    let mut found = None;
+                    for kid in kids {
+                        if let Ok(kid_id) = kid.as_reference() {
+                            let kid_dict = doc.get_dictionary(kid_id)?;
+                            if kid_dict.get(b"Subtype").and_then(Object::as_name).ok()
+                                == Some(b"Widget")
+                            {
+                                found = Some(kid_id);
+                                break;
+                            }
+                        }
+                    }
+                    found.ok_or(PadesError::InvalidAppearance)?
+                } else {
+                    id
+                };
+            let widget = doc.get_dictionary(widget_id)?;
+            let page_id = widget
+                .get(b"P")
+                .and_then(Object::as_reference)
+                .ok()
+                .filter(|pid| page_by_id.contains_key(pid))
+                .or_else(|| find_widget_page(doc, pages, widget_id))
+                .ok_or(PadesError::InvalidAppearance)?;
+            let page_number = *page_by_id.get(&page_id).ok_or(PadesError::InvalidPdf)?;
+            let rect = parse_rect(doc, widget).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            return Ok(ExistingSignatureField {
+                field_id: id,
+                widget_id,
+                page_number,
+                page_id,
+                rect,
+            });
+        }
+
+        if let Ok(kids_obj) = dict.get(b"Kids") {
+            if let Ok(kids) = doc.dereference(kids_obj)?.1.as_array() {
+                for kid in kids {
+                    if let Ok(kid_id) = kid.as_reference() {
+                        stack.push((kid_id, qualified.clone(), ft.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Err(PadesError::InvalidAppearance)
+}
+
+fn find_widget_page(
+    doc: &Document,
+    pages: &BTreeMap<u32, ObjectId>,
+    widget_id: ObjectId,
+) -> Option<ObjectId> {
+    for &page_id in pages.values() {
+        let Ok(page) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Ok(annots_obj) = page.get(b"Annots") else {
+            continue;
+        };
+        let Ok((_, Object::Array(annots))) = doc.dereference(annots_obj) else {
+            continue;
+        };
+        if annots
+            .iter()
+            .any(|a| a.as_reference().ok() == Some(widget_id))
+        {
+            return Some(page_id);
+        }
+    }
+    None
+}
+
+fn parse_rect(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
+    let rect_obj = dict.get(b"Rect").ok()?;
+    let values = doc.dereference(rect_obj).ok()?.1.as_array().ok()?;
+    if values.len() != 4 {
+        return None;
+    }
+    let coords = [
+        values[0].as_float().ok()?,
+        values[1].as_float().ok()?,
+        values[2].as_float().ok()?,
+        values[3].as_float().ok()?,
+    ];
+    if !coords.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        coords[0].min(coords[2]),
+        coords[1].min(coords[3]),
+        coords[0].max(coords[2]),
+        coords[1].max(coords[3]),
+    ])
 }
 
 fn resolve_inherited<'a>(
@@ -302,7 +668,11 @@ pub(super) fn has_field_name(doc: &Document, target: &str) -> Result<bool, Pades
     Ok(false)
 }
 
-fn inspect_objects(doc: &Document) -> Result<(), PadesError> {
+fn inspect_objects(
+    doc: &Document,
+    doc_mdp_level: Option<i64>,
+    target_field: Option<&str>,
+) -> Result<(), PadesError> {
     let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
     let mut count = 0;
     while let Some((object, depth)) = stack.pop() {
@@ -320,14 +690,99 @@ fn inspect_objects(doc: &Document) -> Result<(), PadesError> {
             _ => None,
         };
         if let Some(dictionary) = dictionary {
-            if dictionary.has(b"Lock")
-                || dictionary.has(b"XFA")
-                || dictionary.has(b"TransformMethod")
-            {
+            if dictionary.has(b"XFA") {
                 return Err(PadesError::UnsupportedPdf);
+            }
+            if let Ok(method) = dictionary.get(b"TransformMethod") {
+                let allowed_doc_mdp =
+                    doc_mdp_level.is_some() && method.as_name().ok() == Some(b"DocMDP");
+                if !allowed_doc_mdp {
+                    return Err(PadesError::UnsupportedPdf);
+                }
+            }
+            if let Ok(lock_obj) = dictionary.get(b"Lock") {
+                inspect_lock(doc, dictionary, lock_obj, target_field)?;
             }
             stack.extend(dictionary.iter().map(|(_, value)| (value, depth + 1)));
         }
     }
     Ok(())
+}
+
+fn inspect_lock(
+    doc: &Document,
+    owner_dict: &Dictionary,
+    lock_obj: &Object,
+    target_field: Option<&str>,
+) -> Result<(), PadesError> {
+    let lock = doc
+        .dereference(lock_obj)?
+        .1
+        .as_dict()
+        .map_err(|_| PadesError::UnsupportedPdf)?;
+    let action = lock
+        .get(b"Action")
+        .and_then(Object::as_name)
+        .map_err(|_| PadesError::UnsupportedPdf)?;
+    // Only an active lock on an already-signed field restricts further edits,
+    // except malformed /Lock dicts without /Action which always fail closed above.
+    let is_signed_owner = owner_dict
+        .get(b"V")
+        .ok()
+        .and_then(|v| doc.dereference(v).ok())
+        .is_some_and(|(_, v)| !matches!(v, Object::Null));
+    if !is_signed_owner {
+        return Ok(());
+    }
+    match action {
+        b"All" => Err(PadesError::UnsupportedPdf),
+        b"Include" => {
+            let fields = doc
+                .dereference(
+                    lock.get(b"Fields")
+                        .map_err(|_| PadesError::UnsupportedPdf)?,
+                )?
+                .1
+                .as_array()
+                .map_err(|_| PadesError::UnsupportedPdf)?;
+            if let Some(target) = target_field {
+                for f in fields {
+                    if lopdf::decode_text_string(doc.dereference(f)?.1)
+                        .ok()
+                        .as_deref()
+                        == Some(target)
+                    {
+                        return Err(PadesError::UnsupportedPdf);
+                    }
+                }
+            }
+            Ok(())
+        }
+        b"Exclude" => {
+            let fields = doc
+                .dereference(
+                    lock.get(b"Fields")
+                        .map_err(|_| PadesError::UnsupportedPdf)?,
+                )?
+                .1
+                .as_array()
+                .map_err(|_| PadesError::UnsupportedPdf)?;
+            let Some(target) = target_field else {
+                return Err(PadesError::UnsupportedPdf);
+            };
+            let allowed = fields.iter().any(|f| {
+                doc.dereference(f)
+                    .ok()
+                    .and_then(|(_, v)| lopdf::decode_text_string(v).ok())
+                    .as_deref()
+                    == Some(target)
+            });
+            if allowed {
+                Ok(())
+            } else {
+                Err(PadesError::UnsupportedPdf)
+            }
+        }
+        _ => Err(PadesError::UnsupportedPdf),
+    }
 }

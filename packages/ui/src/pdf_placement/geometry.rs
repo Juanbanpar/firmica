@@ -142,6 +142,7 @@ impl PdfPlacementBlueprint {
             text: String::new(),
             template: self.template.clone(),
             drawing: self.drawing.clone(),
+            rubric_image: None,
             style: self.style,
         })
     }
