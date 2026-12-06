@@ -198,20 +198,29 @@ async fn protocol_41_in_chromium_and_firefox() {
                     "#wait"
                 ])
             );
-            assert_eq!(case["reconnected"], json!(["OK", "#wait"]));
+            assert_eq!(
+                case["reconnected"],
+                json!(["OK", "#wait", "err-00:=AF600002 - Operation not supported"])
+            );
             assert_eq!(case["result"], *expected);
             assert_eq!(
                 case["consumed"],
                 json!([
                     "err-00:=AF600002 - Operation not supported",
+                    "#wait",
                     "err-00:=AF600002 - Operation not supported"
                 ])
             );
         }
         for worker in workers {
+            let mut requests = worker.await.unwrap();
+            let second = requests
+                .try_recv()
+                .expect("sequential operation after completion should reach the application");
+            assert_eq!(second.request.operation, Operation::Sign);
             assert!(
-                worker.await.unwrap().try_recv().is_err(),
-                "replayed request reached the application"
+                requests.try_recv().is_err(),
+                "concurrent or replayed request reached the application"
             );
         }
         service.abort();
