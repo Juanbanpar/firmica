@@ -427,4 +427,36 @@ fn certificate_filters_match_and_reject_assessed_certificates() {
         &expired,
         &decode_filters("filters=nonexpired:")
     ));
+
+    // Wave 3C filters: singular `filter=`, sha-1 thumbprint, encodedcert, authcert, nonqualified,
+    // and compound RFC 2254 expressions with wildcards and negation.
+    let sha1_hex: String = assessment
+        .sha1_fingerprint()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let encoded_cert = b64url(CERTIFICATE);
+    let cn = assessment.subject_name().unwrap();
+    assert!(matches_certificate_filters(
+        &assessment,
+        &decode_filters(&format!(
+            "filter=thumbprint:sha-1:{sha1_hex};encodedcert:{encoded_cert};nonqualified:;subject.rfc2254:(&(CN=*{cn}*)(!(O=NoSuchOrg)))"
+        ))
+    ));
+    assert_eq!(
+        matches_certificate_filters(&assessment, &decode_filters("filter=authcert:")),
+        assessment.is_auth_certificate()
+    );
+    assert!(!matches_certificate_filters(
+        &assessment,
+        &decode_filters("filter=qualified:")
+    ));
+    assert!(!matches_certificate_filters(
+        &assessment,
+        &decode_filters("filter=sscd:")
+    ));
+    assert!(!matches_certificate_filters(
+        &assessment,
+        &decode_filters(&format!("filter=subject.rfc2254:(!(CN=*{cn}*))"))
+    ));
 }

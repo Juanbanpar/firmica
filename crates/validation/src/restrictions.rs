@@ -1,5 +1,5 @@
 use crate::{AssessmentError, KeyUsageFlags, Restriction};
-use der::{asn1::ObjectIdentifier, Decode, Encode};
+use der::{asn1::ObjectIdentifier, AnyRef, Decode, Encode, Sequence};
 use std::{collections::BTreeSet, time::SystemTime};
 use x509_cert::{
     ext::pkix::{
@@ -14,11 +14,24 @@ const MICROSOFT_DOCUMENT_SIGNING: ObjectIdentifier =
 const ANY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
 const DNIE_AUTHENTICATION_POLICY: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("2.16.724.1.2.2.2.4");
+const QC_STATEMENTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3");
+const QC_COMPLIANCE: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.1");
+const QC_SSCD: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.4");
+
+#[derive(Sequence)]
+struct QcStatement<'a> {
+    statement_id: ObjectIdentifier,
+    #[allow(dead_code)]
+    statement_info: Option<AnyRef<'a>>,
+}
 
 pub(super) struct RestrictionReport {
     pub restrictions: Vec<Restriction>,
     pub key_usage: Option<KeyUsageFlags>,
+    pub extended_key_usages: Vec<String>,
     pub policy_oids: Vec<String>,
+    pub is_qualified: bool,
+    pub is_qscd: bool,
 }
 
 pub(super) fn restrictions(
@@ -30,7 +43,10 @@ pub(super) fn restrictions(
     use AssessmentError::InvalidCertificate;
     let mut restrictions = Vec::new();
     let mut key_usage = None;
+    let mut extended_key_usages = Vec::new();
     let mut policy_oids = Vec::new();
+    let mut is_qualified = false;
+    let mut is_qscd = false;
     let mut restrict = |restriction| {
         if !restrictions.contains(&restriction) {
             restrictions.push(restriction);
@@ -88,6 +104,7 @@ pub(super) fn restrictions(
                 if usage.0.is_empty() {
                     return Err(InvalidCertificate);
                 }
+                extended_key_usages = usage.0.iter().map(ToString::to_string).collect();
                 if !usage.0.iter().any(|purpose| {
                     matches!(
                         *purpose,
@@ -95,6 +112,20 @@ pub(super) fn restrictions(
                     )
                 }) {
                     restrict(Restriction::ExtendedKeyUsage);
+                }
+            }
+            // Non-critical ETSI QCStatements (RFC 3739 / EN 319 412-5): parse declared
+            // QcCompliance / QcSSCD claims strictly for certificate-selection filters.
+            // This does not establish legal qualification or issuer trust.
+            QC_STATEMENTS if !extension.critical => {
+                if let Ok(statements) = Vec::<QcStatement<'_>>::from_der(bytes) {
+                    for statement in statements {
+                        if statement.statement_id == QC_COMPLIANCE {
+                            is_qualified = true;
+                        } else if statement.statement_id == QC_SSCD {
+                            is_qscd = true;
+                        }
+                    }
                 }
             }
             // A local purpose check cannot interpret critical certificate policy
@@ -129,7 +160,10 @@ pub(super) fn restrictions(
     Ok(RestrictionReport {
         restrictions,
         key_usage,
+        extended_key_usages,
         policy_oids,
+        is_qualified,
+        is_qscd,
     })
 }
 

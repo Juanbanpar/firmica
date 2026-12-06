@@ -39,9 +39,16 @@ pub(super) fn properties(encoded: Option<&str>) -> Result<BTreeMap<String, Strin
         let (raw_key, raw_value) = split_key_value(&logical);
         let key = unescape_property(raw_key)?;
         let value = unescape_property(raw_value)?;
+        let value_limit = if key == "signatureRubricImage" {
+            usize::MAX
+        } else if key == "filter" || key == "filters" || key.starts_with("filters.") {
+            16 * 1024
+        } else {
+            4096
+        };
         if key.is_empty()
             || key.chars().any(char::is_control)
-            || (key != "signatureRubricImage" && value.len() > 4096)
+            || value.len() > value_limit
             || value
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))

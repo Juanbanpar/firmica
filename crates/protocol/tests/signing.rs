@@ -78,6 +78,7 @@ fn decodes_only_safe_autoscript_store_families() {
     for (value, store) in [
         ("PKCS12", Pkcs12),
         ("PKCS11", Pkcs11),
+        ("DNIEJAVA", Dnie),
         ("WINDOWS", Windows),
         ("APPLE", Apple),
         ("SHARED_NSS", SharedNss),
@@ -91,7 +92,6 @@ fn decodes_only_safe_autoscript_store_families() {
         assert_eq!(SignRequest::decode(&request).unwrap().store(), store);
     }
     for value in [
-        "DNIEJAVA",
         "WINCA",
         "UNKNOWN",
         "pkcs11",
@@ -520,7 +520,7 @@ fn decodes_select_cert_requests_and_rejects_unsupported_options() {
         (
             &format!(
                 "afirma://selectcert?ver=4&properties={}",
-                URL_SAFE.encode("filters=qualified:")
+                URL_SAFE.encode("filters=unknownfilter:")
             ),
             RequestError::Unsupported,
         ),
@@ -627,14 +627,9 @@ fn decodes_certificate_filters_for_sign_and_select_cert_and_rejects_unknown() {
             RequestError::Invalid,
         ),
         ("filters=thumbprint:sha-256:abcd", RequestError::Invalid),
-        ("filters=qualified:", RequestError::Unsupported),
-        ("filters=sscd:", RequestError::Unsupported),
+        ("filters=unknownfilter:", RequestError::Unsupported),
         (
-            "filters=subject.rfc2254:(CN=Test)",
-            RequestError::Unsupported,
-        ),
-        (
-            "filters=thumbprint:sha-1:0123456789abcdef0123456789abcdef01234567",
+            "filters=thumbprint:md5:0123456789abcdef0123456789abcdef",
             RequestError::Unsupported,
         ),
     ] {
@@ -1208,6 +1203,77 @@ fn wave_3b_pades_defaults_append_rubric_image_and_signature_field() {
     ] {
         let encoded = URL_SAFE.encode(&bad);
         let req = request_with(&[("format", Some("PAdES")), ("properties", Some(&encoded))]);
+        assert!(SignRequest::decode(&req).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn wave_3c_extended_certificate_filters_and_dniejava() {
+    use base64::engine::general_purpose::STANDARD;
+    use firmica_protocol::signing::{CertificateFilter, Rfc2254Expr};
+
+    let sha1_hex = "0123456789abcdef0123456789abcdef01234567";
+    let synthetic_der = [0x30u8, 0x03, 0x02, 0x01, 0x01];
+    let expected_encoded_hash = firmica_signing::certificate_fingerprint(&synthetic_der);
+
+    // 1. Singular `filter=` alias + authcert, qualified, nonqualified, sscd, sha-1 thumbprint,
+    //    encodedcert, subject.rfc2254, issuer.rfc2254.
+    let props = URL_SAFE.encode(format!(
+        "filter=authcert:;qualified:FNMT;nonqualified:;sscd:;thumbprint:sha-1:{sha1_hex};encodedcert:{};subject.rfc2254:(&(CN=*PEREZ*)(!(O=Test)));issuer.rfc2254:O=*FNMT*\n",
+        STANDARD.encode(synthetic_der)
+    ));
+    let req = request_with(&[("keystore", Some("DNIEJAVA")), ("properties", Some(&props))]);
+    let decoded = SignRequest::decode(&req).unwrap();
+    assert_eq!(decoded.store(), CertificateStore::Dnie);
+    assert_eq!(decoded.filters().clause_count(), 1);
+    let clause = &decoded.filters().clauses()[0];
+    assert_eq!(
+        clause,
+        &[
+            CertificateFilter::AuthCert,
+            CertificateFilter::Qualified(Some("FNMT".into())),
+            CertificateFilter::NonQualified,
+            CertificateFilter::Sscd,
+            CertificateFilter::Sha1Thumbprint([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            ]),
+            CertificateFilter::EncodedCertSha256(expected_encoded_hash),
+            CertificateFilter::SubjectRfc2254(Rfc2254Expr::And(vec![
+                Rfc2254Expr::Match {
+                    attribute: "CN".into(),
+                    segments: vec!["PEREZ".into()],
+                    leading_wildcard: true,
+                    trailing_wildcard: true,
+                },
+                Rfc2254Expr::Not(Box::new(Rfc2254Expr::Match {
+                    attribute: "O".into(),
+                    segments: vec!["Test".into()],
+                    leading_wildcard: false,
+                    trailing_wildcard: false,
+                })),
+            ])),
+            CertificateFilter::IssuerRfc2254(Rfc2254Expr::Match {
+                attribute: "O".into(),
+                segments: vec!["FNMT".into()],
+                leading_wildcard: true,
+                trailing_wildcard: true,
+            }),
+        ]
+    );
+
+    // 2. Fail-closed checks: mixing filter + filters, bad sha-1 length, non-DER encodedcert,
+    //    excessive RFC 2254 nesting, malformed RFC 2254 syntax.
+    for bad in [
+        "filter=nonexpired:\nfilters=signingcert:",
+        "filter=thumbprint:sha-1:0123",
+        "filter=encodedcert:AAAA",
+        "filter=subject.rfc2254:((((((((((CN=a))))))))))",
+        "filter=subject.rfc2254:(CN>=5)",
+        "filter=subject.rfc2254:(CN=unclosed",
+    ] {
+        let encoded = URL_SAFE.encode(bad);
+        let req = request_with(&[("properties", Some(&encoded))]);
         assert!(SignRequest::decode(&req).is_err(), "{bad}");
     }
 }

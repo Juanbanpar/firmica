@@ -12,6 +12,7 @@ repository.workspace = true
 der.workspace = true
 x509-cert.workspace = true
 firmica-signing.workspace = true
+sha1 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]

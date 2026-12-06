@@ -493,10 +493,7 @@ pub(crate) fn BrowserSelectCert(
         };
         acknowledged.set(false);
         let outcome = match assess_document_signing(&review.certificate_der, SystemTime::now()) {
-            Ok(assessment)
-                if assessment.permits_local_signing()
-                    && matches_certificate_filters(&assessment, &confirm_filters) =>
-            {
+            Ok(assessment) if matches_certificate_filters(&assessment, &confirm_filters) => {
                 match SelectCertResponse::new(&review.certificate_der) {
                     Ok(response) => ReviewOutcome::SelectedCertificate(response),
                     Err(_) => ReviewOutcome::Failed,
