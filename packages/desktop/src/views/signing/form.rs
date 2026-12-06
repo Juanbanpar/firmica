@@ -65,7 +65,7 @@ pub(super) fn SigningForm(
                 source,
                 busy: busy(),
                 source_locked: keystore.read().is_some(),
-                store: browser_store.map(|request| request.store),
+                store: browser_store.as_ref().map(|request| request.store),
                 spanish,
                 on_select: on_select_source,
             }
@@ -74,7 +74,7 @@ pub(super) fn SigningForm(
                     picker: native_certificates,
                     busy,
                     spanish,
-                    browser_store,
+                    browser_store: browser_store.clone(),
                     on_report_store_error,
                     on_refresh: move |_| on_select_source.call(CertificateSource::Native(source)),
                     on_selection_change: move |_| {
@@ -218,6 +218,7 @@ pub(super) fn KeystoreCredentials(
                             entry.assessment.as_ref(),
                             entry.eligible,
                             false,
+                            entry.filtered_out,
                             spanish,
                         );
                         rsx! {

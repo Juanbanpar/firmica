@@ -3,6 +3,7 @@
 //! The wire format follows AutoScript 1.10.1 at clienteafirma revision
 //! `0d7f3cf01fb65d2be5b245622d2c8f490f36e718`. Decoding is not consent.
 
+mod filters;
 mod properties;
 mod response;
 
@@ -15,6 +16,7 @@ use firmica_signing::{format::Format, limits::MAX_CONTENT_BYTES, SignatureAlgori
 use properties::{decode_format, properties};
 use thiserror::Error;
 
+pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit};
 pub use response::{
     SelectCertResponse, SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
 };
@@ -87,6 +89,7 @@ pub struct SignRequest {
     algorithm: SignatureAlgorithm,
     format: Format,
     store: CertificateStore,
+    filters: CertificateFilters,
 }
 
 impl SignRequest {
@@ -143,12 +146,14 @@ impl SignRequest {
             None | Some("") => return Err(RequestError::Invalid),
             Some(_) => return Err(RequestError::Unsupported),
         };
+        let mut props = properties(request.parameter("properties"))?;
+        let filters = filters::take_filters(&mut props)?;
         let format = decode_format(
             request
                 .parameter("format")
                 .filter(|value| !value.is_empty())
                 .ok_or(RequestError::Invalid)?,
-            properties(request.parameter("properties"))?,
+            props,
         )?;
         let document = decode(request.parameter("dat").ok_or(RequestError::Invalid)?)?;
         if document.len() > MAX_CONTENT_BYTES {
@@ -159,6 +164,7 @@ impl SignRequest {
             algorithm,
             format,
             store,
+            filters,
         })
     }
 
@@ -174,6 +180,10 @@ impl SignRequest {
     pub fn store(&self) -> CertificateStore {
         self.store
     }
+    /// Optional AutoFirma certificate selection filters (`filters` / `filters.1..N`).
+    pub fn filters(&self) -> &CertificateFilters {
+        &self.filters
+    }
     /// Exact inline document, retained for a retry after an incorrect password.
     pub fn document(&self) -> &[u8] {
         &self.document
@@ -185,17 +195,19 @@ impl SignRequest {
 }
 
 /// A decoded certificate-selection request. Carries only the requested store
-/// family; no paths, URLs, document bytes, or credentials.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// family and optional certificate filters; no paths, URLs, document bytes, or credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectCertRequest {
     store: CertificateStore,
+    filters: CertificateFilters,
 }
 
 impl SelectCertRequest {
     /// Accepts protocol 4.x `selectcert` with an optional store family (`ksb64`)
-    /// and empty or comment-only `properties`. Unknown fields, filter properties,
-    /// sticky certificates, keystore arguments, and other operations are rejected,
-    /// never ignored. Session authentication remains the transport's responsibility.
+    /// and optional AutoFirma `filters` / `filters.1..N` properties. Unknown fields,
+    /// unsupported filter types, sticky certificates, keystore arguments, and other
+    /// operations are rejected, never ignored. Session authentication remains the
+    /// transport's responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
         if request.operation != Operation::SelectCert || request.version.major != 4 {
             return Err(RequestError::Unsupported);
@@ -229,15 +241,22 @@ impl SelectCertRequest {
             Some(_) => return Err(RequestError::Invalid),
         }
         let store = CertificateStore::decode(request.parameter("ksb64"))?;
-        if !properties(request.parameter("properties"))?.is_empty() {
+        let mut props = properties(request.parameter("properties"))?;
+        let filters = filters::take_filters(&mut props)?;
+        if !props.is_empty() {
             return Err(RequestError::Unsupported);
         }
-        Ok(Self { store })
+        Ok(Self { store, filters })
     }
 
     /// Browser-requested store family. No local selector or credentials are carried.
     pub fn store(&self) -> CertificateStore {
         self.store
+    }
+
+    /// Optional AutoFirma certificate selection filters (`filters` / `filters.1..N`).
+    pub fn filters(&self) -> &CertificateFilters {
+        &self.filters
     }
 }
 

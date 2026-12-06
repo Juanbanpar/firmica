@@ -339,3 +339,90 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
     assert!(prepared.pdf_preview().is_some());
     assert_eq!(key.calls, 0);
 }
+
+#[test]
+fn certificate_filters_match_and_reject_assessed_certificates() {
+    use firmica_core::signing::matches_certificate_filters;
+    use firmica_protocol::{signing::SelectCertRequest, ProtocolRequest};
+    use firmica_validation::assess_document_signing;
+    use std::time::UNIX_EPOCH;
+
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let valid_at = assess_document_signing(CERTIFICATE, UNIX_EPOCH)
+        .unwrap()
+        .not_before();
+    let assessment = assess_document_signing(CERTIFICATE, valid_at).unwrap();
+    let fingerprint_hex: String = assessment
+        .fingerprint()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let decode_filters = |props: &str| {
+        let encoded = b64url(props.as_bytes());
+        let uri =
+            ProtocolRequest::parse(&format!("afirma://selectcert?ver=4&properties={encoded}"))
+                .unwrap();
+        SelectCertRequest::decode(&uri).unwrap().filters().clone()
+    };
+
+    assert!(matches_certificate_filters(
+        &assessment,
+        &decode_filters("")
+    ));
+    assert!(matches_certificate_filters(
+        &assessment,
+        &decode_filters(&format!(
+            "filters=nonexpired:;signingcert:;keyusage.digitalsignature:true;thumbprint:sha-256:{fingerprint_hex}"
+        ))
+    ));
+    assert!(matches_certificate_filters(
+        &assessment,
+        &decode_filters(&format!(
+            "filters=subject.contains:{};issuer.contains:{}",
+            assessment.subject_name().unwrap().to_lowercase(),
+            assessment.issuer_name().unwrap().to_uppercase(),
+        ))
+    ));
+    assert!(!matches_certificate_filters(
+        &assessment,
+        &decode_filters("filters=subject.contains:nonexistent-holder")
+    ));
+    assert!(!matches_certificate_filters(
+        &assessment,
+        &decode_filters("filters=policyid:2.16.724.1.2.2.2.3")
+    ));
+    // OR across numbered clauses: first fails, second matches.
+    assert!(matches_certificate_filters(
+        &assessment,
+        &decode_filters("filters.1=subject.contains:nope\nfilters.2=nonexpired:;signingcert:")
+    ));
+    // Expired assessment fails `nonexpired:`.
+    let expired = assess_document_signing(CERTIFICATE, UNIX_EPOCH).unwrap();
+    assert!(!matches_certificate_filters(
+        &expired,
+        &decode_filters("filters=nonexpired:")
+    ));
+}

@@ -115,6 +115,7 @@ pub(super) fn candidate_badge(
     assessment: Option<&CertificateAssessment>,
     eligible: bool,
     duplicate: bool,
+    filtered_out: bool,
     spanish: bool,
 ) -> (&'static str, BadgeVariant) {
     if duplicate {
@@ -132,6 +133,9 @@ pub(super) fn candidate_badge(
             ),
             _ => (tr(spanish, "Disponible", "Ready"), BadgeVariant::Success),
         };
+    }
+    if filtered_out {
+        return (tr(spanish, "Filtrado", "Filtered"), BadgeVariant::Outline);
     }
     if candidate.availability() == Availability::PublicOnly {
         return (

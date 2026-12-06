@@ -21,7 +21,7 @@ use crate::{
     },
 };
 use dioxus::prelude::*;
-use firmica_core::ReviewOutcome;
+use firmica_core::{signing::matches_certificate_filters, ReviewOutcome};
 use firmica_providers::{Authentication, CertificateCandidate, Credentials};
 use secrecy::SecretString;
 use std::sync::{
@@ -91,12 +91,13 @@ impl Operations {
                     closing.close()?;
                     return Ok(None);
                 }
-                KeyStoreSelection::load(
+                KeyStoreSelection::load_filtered(
                     &packaged_worker()?,
                     &path,
                     secret,
                     file_type,
-                    browser_store.and_then(|request| request.algorithm),
+                    browser_store.as_ref().and_then(|request| request.algorithm),
+                    browser_store.as_ref().map(|request| &request.filters),
                     &|| {
                         opening.load(Ordering::Acquire)
                             || original.as_ref().is_some_and(|reply| reply.is_closed())
@@ -221,7 +222,7 @@ impl Operations {
                 .peek()
                 .selected()
                 .filter(|(source, _)| {
-                    browser_store.is_none_or(|request| {
+                    browser_store.as_ref().is_none_or(|request| {
                         NativeSource::for_browser(request.store).contains(source)
                     })
                 })
@@ -254,6 +255,7 @@ impl Operations {
         spawn(async move {
             let opening = cancellation.clone();
             let original = reply.clone();
+            let filters = browser_store.map(|request| request.filters);
             let result = tokio::task::spawn_blocking(move || {
                 let invalidated = || {
                     opening.load(Ordering::Acquire)
@@ -268,7 +270,7 @@ impl Operations {
                         .map(QueuedDocument::into_signing_input)
                         .collect())
                 };
-                match input {
+                let prepared = match input {
                     CertificateInput::Pkcs8(paths, secret) => Prepared::open_pkcs8_documents(
                         &packaged_worker()?,
                         local_batch()?,
@@ -317,7 +319,14 @@ impl Operations {
                             &invalidated,
                         )
                     }
+                }?;
+                if let Some(filters) = filters.as_ref().filter(|f| !f.is_empty()) {
+                    if !matches_certificate_filters(prepared.review().certificate(), filters) {
+                        prepared.cancel()?;
+                        return Err(firmica_providers::Error::NotSigningIdentity.into());
+                    }
                 }
+                Ok(prepared)
             })
             .await
             .unwrap_or(Err(Error::Task));

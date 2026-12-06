@@ -41,6 +41,7 @@ pub(super) fn BrowserConsent(
     version: ProtocolVersion,
     origin: String,
     store: CertificateStore,
+    #[props(default)] filter_count: usize,
     summary: Option<RequestSummary>,
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
@@ -66,6 +67,18 @@ pub(super) fn BrowserConsent(
                 dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "{operation}" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
                 dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} } dd { id: "request-store", {store_label(store, spanish)} }
+                if filter_count > 0 {
+                    dt { {tr(spanish, "Filtro de certificado", "Certificate filter")} }
+                    dd { id: "request-filters",
+                        if filter_count == 1 {
+                            {tr(spanish, "Activo (1 regla)", "Active (1 rule)")}
+                        } else if spanish {
+                            "Activo ({filter_count} reglas)"
+                        } else {
+                            "Active ({filter_count} rules)"
+                        }
+                    }
+                }
                 if let Some(summary) = summary {
                     dt { {tr(spanish, "Documento del navegador", "Browser document")} }
                     dd { id: "request-document-size", "{summary.size} bytes" }

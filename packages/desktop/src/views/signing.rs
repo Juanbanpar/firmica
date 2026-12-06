@@ -155,15 +155,22 @@ pub fn LocalSigning(
                 native::BrowserStore {
                     store: request.store(),
                     algorithm: Some(request.algorithm()),
+                    filters: request.filters().clone(),
                 },
             ))
         })
     });
-    let browser_store = browser_request.as_ref().map(|(_, _, _, store)| *store);
-    let expected_java = browser_store.and_then(|request| requested_format(request.store));
+    let browser_store = browser_request
+        .as_ref()
+        .map(|(_, _, _, store)| store.clone());
+    let expected_java = browser_store
+        .as_ref()
+        .and_then(|request| requested_format(request.store));
     let source = if expected_java.is_some() {
         CertificateSource::Java
-    } else if browser_store.is_some_and(|request| !browser_allows_file(request.store))
+    } else if browser_store
+        .as_ref()
+        .is_some_and(|request| !browser_allows_file(request.store))
         && input_source() == CertificateSource::Pkcs12
     {
         CertificateSource::ChooseNative
@@ -231,15 +238,16 @@ pub fn LocalSigning(
     let keystore_cancellation = cancelled.clone();
 
     let discovery_cancellation = cancelled.clone();
+    let select_browser_store = browser_store.clone();
     let on_select_source = move |next: CertificateSource| {
         if busy()
             || prepared.peek().is_some()
             || keystore.peek().is_some()
-            || !next.allowed(browser_store.map(|request| request.store))
+            || !next.allowed(select_browser_store.as_ref().map(|request| request.store))
         {
             return;
         }
-        let browser_discovery = if let Some(requested) = browser_store {
+        let browser_discovery = if let Some(requested) = select_browser_store.clone() {
             let Some(reply) = browser_reply(browser).filter(|reply| !reply.is_closed()) else {
                 return;
             };
@@ -509,7 +517,17 @@ pub fn LocalSigning(
         main { class: "page", lang: if spanish { "es" } else { "en" },
             PageHeading { title: page_title }
             if let Some((version, origin, summary, request)) = browser_request {
-                BrowserConsent { spanish, busy: busy(), operation: "sign", version, origin, store: request.store, summary: details.is_none().then_some(summary), on_reject: move |_| actions.reject(inputs, &reject_cancellation) }
+                BrowserConsent {
+                    spanish,
+                    busy: busy(),
+                    operation: "sign",
+                    version,
+                    origin,
+                    store: request.store,
+                    filter_count: request.filters.clause_count(),
+                    summary: details.is_none().then_some(summary),
+                    on_reject: move |_| actions.reject(inputs, &reject_cancellation),
+                }
             }
             if !text.is_empty() || can_stop {
                 div { class: "status-row",
@@ -534,11 +552,17 @@ pub fn LocalSigning(
                         on_cancel: on_cancel_review,
                     }
                 } else {
-                    SigningForm { inputs, spanish, external, busy, browser_store, source,
-                        on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
-                        on_report_store_error: report_store_error,
-                        on_continue: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
-                        on_select_source: select_source,
+                    {
+                        let change_store = browser_store.clone();
+                        let prepare_store = browser_store.clone();
+                        rsx! {
+                            SigningForm { inputs, spanish, external, busy, browser_store: browser_store.clone(), source,
+                                on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, change_store.clone(), &keystore_cancellation),
+                                on_report_store_error: report_store_error,
+                                on_continue: move |_| actions.prepare(inputs, source, prepare_store.clone(), &open_cancellation),
+                                on_select_source: select_source,
+                            }
+                        }
                     }
                 }
             } else {
@@ -662,23 +686,29 @@ pub fn LocalSigning(
                                 }
                             }
                         },
-                        SigningStep::Certificate => rsx! {
-                            SigningForm { inputs, spanish, external, busy, browser_store, source,
-                                on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, browser_store, &keystore_cancellation),
-                                on_report_store_error: report_store_error,
-                                on_continue: move |_| step.set(SigningStep::Signature),
-                                on_select_source: select_source,
+                        SigningStep::Certificate => {
+                            let change_store = browser_store.clone();
+                            rsx! {
+                                SigningForm { inputs, spanish, external, busy, browser_store: browser_store.clone(), source,
+                                    on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, change_store.clone(), &keystore_cancellation),
+                                    on_report_store_error: report_store_error,
+                                    on_continue: move |_| step.set(SigningStep::Signature),
+                                    on_select_source: select_source,
+                                }
                             }
                         },
-                        SigningStep::Signature => rsx! {
-                            QueueSignatureWorkspace {
-                                documents,
-                                active_index: active_doc_index,
-                                certificate: selected_certificate_fields,
-                                es: spanish,
-                                busy: busy(),
-                                on_remove: remove_document,
-                                on_next: move |_| actions.prepare(inputs, source, browser_store, &open_cancellation),
+                        SigningStep::Signature => {
+                            let prepare_store = browser_store.clone();
+                            rsx! {
+                                QueueSignatureWorkspace {
+                                    documents,
+                                    active_index: active_doc_index,
+                                    certificate: selected_certificate_fields,
+                                    es: spanish,
+                                    busy: busy(),
+                                    on_remove: remove_document,
+                                    on_next: move |_| actions.prepare(inputs, source, prepare_store.clone(), &open_cancellation),
+                                }
                             }
                         },
                         SigningStep::Review => rsx! {

@@ -10,8 +10,10 @@
 
 mod approval;
 mod error;
+mod filters;
 mod review;
 
 pub use approval::ApprovedSignature;
 pub use error::ApprovalError;
+pub use filters::matches_certificate_filters;
 pub use review::{template_fields_from_assessment, template_fields_from_der, SigningReview};

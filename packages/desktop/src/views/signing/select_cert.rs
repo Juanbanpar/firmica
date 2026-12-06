@@ -16,8 +16,8 @@ use crate::{
     views::home::{BrowserCompletion, BrowserOperation, BrowserRequest},
 };
 use dioxus::prelude::*;
-use firmica_core::ReviewOutcome;
-use firmica_protocol::signing::SelectCertResponse;
+use firmica_core::{signing::matches_certificate_filters, ReviewOutcome};
+use firmica_protocol::signing::{CertificateFilters, SelectCertResponse};
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::SecretString;
 use std::{
@@ -52,6 +52,7 @@ impl CertificateSelectionReview {
     fn from_der(
         certificate_der: Vec<u8>,
         assessment: Option<CertificateAssessment>,
+        filters: &CertificateFilters,
         source: &'static str,
         location: Option<String>,
         spanish: bool,
@@ -61,7 +62,8 @@ impl CertificateSelectionReview {
             None => assess_document_signing(&certificate_der, SystemTime::now())
                 .map_err(|_| firmica_providers::Error::NotSigningIdentity)?,
         };
-        if !assessment.permits_local_signing() {
+        if !assessment.permits_local_signing() || !matches_certificate_filters(&assessment, filters)
+        {
             return Err(firmica_providers::Error::NotSigningIdentity.into());
         }
         SelectCertResponse::new(&certificate_der)
@@ -151,6 +153,7 @@ pub(crate) fn BrowserSelectCert(
             native::BrowserStore {
                 store: request.store(),
                 algorithm: None,
+                filters: request.filters().clone(),
             },
         ))
     });
@@ -190,11 +193,12 @@ pub(crate) fn BrowserSelectCert(
     let can_stop = matches!(&*status.read(), Status::Discovering | Status::Opening);
 
     let discovery_cancellation = cancelled.clone();
+    let select_store = browser_store.clone();
     let select_source = EventHandler::new(move |next: CertificateSource| {
         if busy()
             || selected_review.peek().is_some()
             || keystore.peek().is_some()
-            || !next.allowed(Some(browser_store.store))
+            || !next.allowed(Some(select_store.store))
         {
             return;
         }
@@ -215,13 +219,14 @@ pub(crate) fn BrowserSelectCert(
             discovery_cancellation.clone(),
             Some(native::BrowserDiscovery {
                 reply,
-                requested: browser_store,
+                requested: select_store.clone(),
                 on_outcome: report_store_error,
             }),
         );
     });
 
     let keystore_cancellation = cancelled.clone();
+    let keystore_filters = browser_store.filters.clone();
     let on_change_keystore = move |_| {
         if busy() || !(java_mode || use_pkcs12) {
             return;
@@ -238,6 +243,7 @@ pub(crate) fn BrowserSelectCert(
         *password_generation.write() += 1;
         keystore_cancellation.store(false, Ordering::Release);
         let active = keystore_cancellation.clone();
+        let filters = keystore_filters.clone();
         busy.set(true);
         status.set(if closing.is_some() {
             Status::Cancelling
@@ -252,12 +258,13 @@ pub(crate) fn BrowserSelectCert(
                     closing.close()?;
                     return Ok(None);
                 }
-                KeyStoreSelection::load(
+                KeyStoreSelection::load_filtered(
                     &packaged_worker()?,
                     &path,
                     secret,
                     file_type,
                     None,
+                    Some(&filters),
                     &|| {
                         opening.load(Ordering::Acquire)
                             || original.as_ref().is_some_and(|reply| reply.is_closed())
@@ -345,6 +352,7 @@ pub(crate) fn BrowserSelectCert(
     };
 
     let prepare_cancellation = cancelled.clone();
+    let review_store = browser_store.clone();
     let on_review = move |_| {
         if busy() {
             return;
@@ -371,6 +379,7 @@ pub(crate) fn BrowserSelectCert(
             };
             prepare_cancellation.store(false, Ordering::Release);
             let active = prepare_cancellation.clone();
+            let filters = review_store.filters.clone();
             busy.set(true);
             status.set(Status::Opening);
             spawn(async move {
@@ -379,6 +388,7 @@ pub(crate) fn BrowserSelectCert(
                     CertificateSelectionReview::from_der(
                         der,
                         assessment,
+                        &filters,
                         source_label,
                         (!alias.is_empty()).then_some(alias),
                         spanish,
@@ -425,7 +435,7 @@ pub(crate) fn BrowserSelectCert(
             .peek()
             .selected()
             .filter(|(native_src, _)| {
-                NativeSource::for_browser(browser_store.store).contains(native_src)
+                NativeSource::for_browser(review_store.store).contains(native_src)
             })
             .and_then(|_| {
                 native_certificates
@@ -435,7 +445,14 @@ pub(crate) fn BrowserSelectCert(
         else {
             return;
         };
-        match CertificateSelectionReview::from_der(der, None, source_label, location, spanish) {
+        match CertificateSelectionReview::from_der(
+            der,
+            None,
+            &review_store.filters,
+            source_label,
+            location,
+            spanish,
+        ) {
             Ok(review) => {
                 acknowledged.set(false);
                 selected_review.set(Some(review));
@@ -445,6 +462,7 @@ pub(crate) fn BrowserSelectCert(
         }
     };
 
+    let confirm_filters = browser_store.filters.clone();
     let on_confirm = move |_| {
         if busy() || !acknowledged() {
             return;
@@ -458,7 +476,10 @@ pub(crate) fn BrowserSelectCert(
         };
         acknowledged.set(false);
         let outcome = match assess_document_signing(&review.certificate_der, SystemTime::now()) {
-            Ok(assessment) if assessment.permits_local_signing() => {
+            Ok(assessment)
+                if assessment.permits_local_signing()
+                    && matches_certificate_filters(&assessment, &confirm_filters) =>
+            {
                 match SelectCertResponse::new(&review.certificate_der) {
                     Ok(response) => ReviewOutcome::SelectedCertificate(response),
                     Err(_) => ReviewOutcome::Failed,
@@ -492,6 +513,7 @@ pub(crate) fn BrowserSelectCert(
                 version,
                 origin: origin.clone(),
                 store: browser_store.store,
+                filter_count: browser_store.filters.clause_count(),
                 summary: None,
                 on_reject,
             }
