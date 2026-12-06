@@ -17,8 +17,8 @@ required-features = ["desktop"]
 dioxus = { workspace = true, features = ["router"], optional = true }
 ui = { workspace = true, optional = true, features = ["local-signing"] }
 firmica-core.workspace = true
-firmica-protocol.workspace = true
-firmica-transport = { workspace = true, features = ["desktop"] }
+firmica-protocol = { workspace = true, features = ["mobile"] }
+firmica-transport = { workspace = true, features = ["desktop", "mobile"] }
 tokio.workspace = true
 async-channel.workspace = true
 clap.workspace = true

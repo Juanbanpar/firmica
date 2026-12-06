@@ -47,6 +47,11 @@ impl SignResponse {
     pub fn into_wire(self) -> String {
         self.0
     }
+
+    #[cfg(feature = "mobile")]
+    pub(crate) fn as_wire(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for SignResponse {

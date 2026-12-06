@@ -17,6 +17,7 @@ use std::{
 
 mod browser;
 pub(super) mod form;
+mod intermediate;
 mod load;
 mod messages;
 mod native;
@@ -29,6 +30,7 @@ mod save;
 mod select_cert;
 mod selection;
 
+pub(super) use intermediate::{BrowserIntermediate, IntermediatePending};
 pub(super) use load::BrowserLoad;
 pub(super) use pick_document::BrowserPickDocument;
 pub(super) use save::BrowserSave;
@@ -108,6 +110,7 @@ pub fn LocalSigning(
                     BrowserRequest::Batch(request) => Some(request.store()),
                     BrowserRequest::DeferredSign(_)
                     | BrowserRequest::DeferredSignAndSave(_)
+                    | BrowserRequest::Intermediate(_)
                     | BrowserRequest::SelectCert(_)
                     | BrowserRequest::Save(_)
                     | BrowserRequest::Load(_) => None,
@@ -251,6 +254,7 @@ pub fn LocalSigning(
                 }
                 BrowserRequest::DeferredSign(_)
                 | BrowserRequest::DeferredSignAndSave(_)
+                | BrowserRequest::Intermediate(_)
                 | BrowserRequest::SelectCert(_)
                 | BrowserRequest::Save(_)
                 | BrowserRequest::Load(_) => None,

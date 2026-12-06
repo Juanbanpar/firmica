@@ -8,14 +8,17 @@
 //! deadlines and signing consent belong to the transport and application.
 //!
 //! The pinned script enables AES for indirect requests after processing an AES
-//! response. Its first indirect request can contain DES ciphertext even when
-//! the invocation advertises AES parameters.
+//! response. Its first indirect request in a page session may arrive encrypted
+//! with the companion `legDes` DES-ECB key while still carrying the mandatory
+//! AES-256 `cipher` configuration. Responses are always encrypted with AES-256-CBC,
+//! which upgrades AutoScript to AES-256-CBC for all subsequent indirect requests.
 
 mod cipher;
+mod des_legacy;
 
 use self::cipher::{Cipher, MAX_XML_BYTES};
 use crate::{
-    signing::{RequestError, SignRequest, MAX_SIGNATURE_BYTES},
+    signing::{RequestError, SignRequest, SignResponse, MAX_SIGNATURE_BYTES},
     Operation, ParseError, ProtocolRequest, ProtocolVersion, MAX_INLINE_BASE64_BYTES,
     MAX_URI_BYTES,
 };
@@ -122,9 +125,11 @@ pub enum SigningPayload {
     Indirect(Retrieval),
 }
 
-/// A parsed mobile signing invocation. No fields establish the website's identity.
+/// A parsed mobile or desktop `forceWSMode` intermediate-server signing invocation.
+/// No fields establish the website's identity.
 /// This type deliberately omits `Debug` because it owns session secrets.
 pub struct MobileInvocation {
+    operation: Operation,
     session: SessionId,
     storage: Servlet,
     cipher: Cipher,
@@ -132,8 +137,10 @@ pub struct MobileInvocation {
 }
 
 impl MobileInvocation {
-    /// Accepts the pinned AutoScript v4 AES signing flow. Unknown fields, DES-only
-    /// requests, desktop session fields and mixed inline/indirect parameters fail.
+    /// Accepts the pinned AutoScript v4 AES signing flow (`sign`, `cosign`,
+    /// `countersign`, including desktop `forceWSMode` `aw=true`). Unknown fields,
+    /// DES-only requests lacking AES-256 `cipher`, desktop session fields, and
+    /// mixed inline/indirect parameters fail closed.
     pub fn parse(uri: &str) -> Result<Self, MobileError> {
         Self::decode(ProtocolRequest::parse(uri)?)
     }
@@ -141,16 +148,30 @@ impl MobileInvocation {
     /// Consume a parsed native envelope so its AES settings are not copied
     /// into a second parameter map.
     pub fn decode(request: ProtocolRequest) -> Result<Self, MobileError> {
-        let mut fields = request.parameters;
-        let cipher = Cipher::take(&mut fields)?;
-        if request.operation != Operation::Sign || take(&mut fields, "jvc")? != "4" {
+        let operation = request.operation;
+        if !matches!(
+            operation,
+            Operation::Sign | Operation::Cosign | Operation::Countersign
+        ) {
             return Err(MobileError::Unsupported);
         }
+        let mut fields = request.parameters;
+        let cipher = Cipher::take(&mut fields)?;
+        if take(&mut fields, "jvc")? != "4" {
+            return Err(MobileError::Unsupported);
+        }
+        consume_active_wait(&mut fields)?;
         let storage = Servlet::parse(&take(&mut fields, "stservlet")?)?;
         let (session, payload) = if let Some(file) = fields.remove("fileid") {
             let file = SessionId::parse(file)?;
             let session = SessionId::parse(take(&mut fields, "rid")?)?;
             let servlet = Servlet::parse(&take(&mut fields, "rtservlet")?)?;
+            // Optional AutoScript minimumClientVersion on indirect URIs.
+            if let Some(mcv) = fields.remove("mcv") {
+                if mcv.trim().is_empty() || mcv.len() > 32 || mcv.chars().any(char::is_control) {
+                    return Err(MobileError::Invalid);
+                }
+            }
             if !fields.is_empty() || file.as_str().eq_ignore_ascii_case(session.as_str()) {
                 return Err(MobileError::Invalid);
             }
@@ -160,14 +181,20 @@ impl MobileInvocation {
             )
         } else {
             let session = SessionId::parse(take(&mut fields, "id")?)?;
-            (session, SigningPayload::Inline(signing(fields)?))
+            (session, SigningPayload::Inline(signing(operation, fields)?))
         };
         Ok(Self {
+            operation,
             session,
             storage,
             cipher,
             payload,
         })
+    }
+
+    /// Requested signing operation (`sign`, `cosign`, or `countersign`).
+    pub fn operation(&self) -> Operation {
+        self.operation
     }
 
     /// Identifier used when the original browser polls for its result.
@@ -185,22 +212,25 @@ impl MobileInvocation {
         &self.payload
     }
 
-    /// Decodes AES-CBC ciphertext from the authorized retrieval servlet. The
-    /// document, session, cipher and storage destination must pass validation
-    /// before presenting a signing review.
+    /// Decodes AES-256-CBC ciphertext (or first-request AutoScript 1.10.1 DES-ECB
+    /// ciphertext when the invocation carried a matching `legDes` alongside its
+    /// mandatory AES-256 `cipher`) from the authorized retrieval servlet. The
+    /// document, operation, session, cipher and storage destination must pass
+    /// validation before presenting a signing review.
     pub fn decode_retrieved(&self, body: &[u8]) -> Result<SignRequest, MobileError> {
         if !matches!(self.payload, SigningPayload::Indirect(_)) {
             return Err(MobileError::Invalid);
         }
         let plaintext = self.cipher.decrypt(body)?;
-        let mut fields = xml_fields(&plaintext)?;
+        let mut fields = xml_fields(&plaintext, self.operation)?;
         // buildXML serializes the unset value of AutoScript's dlgload hint.
         if fields
             .remove("dlgload")
-            .is_some_and(|value| value != "undefined")
+            .is_some_and(|value| !matches!(value.as_str(), "undefined" | "true" | "false"))
         {
             return Err(MobileError::Unsupported);
         }
+        consume_active_wait(&mut fields)?;
         let cipher = Cipher::take(&mut fields)?;
         if cipher != self.cipher
             || SessionId::parse(take(&mut fields, "id")?)? != self.session
@@ -208,7 +238,31 @@ impl MobileInvocation {
         {
             return Err(MobileError::Binding);
         }
-        signing(fields)
+        signing(self.operation, fields)
+    }
+
+    /// Returns an owned copy of the inline [`SignRequest`] when this invocation
+    /// carries an inline payload, without exposing `Clone` on [`SignRequest`] globally.
+    pub fn clone_inline_request(&self) -> Option<SignRequest> {
+        match &self.payload {
+            SigningPayload::Inline(request) => Some(request.clone_inner()),
+            SigningPayload::Indirect(_) => None,
+        }
+    }
+
+    /// Encrypts the certificate and signature from a verified [`SignResponse`]
+    /// independently with AES-256-CBC for delivery to the storage servlet.
+    pub fn encode_sign_response(&self, response: &SignResponse) -> Result<Delivery, MobileError> {
+        use base64::{engine::general_purpose::URL_SAFE, Engine};
+        let (cert_b64, sig_b64) = response
+            .as_wire()
+            .split_once('|')
+            .ok_or(MobileError::Invalid)?;
+        let cert = URL_SAFE
+            .decode(cert_b64)
+            .map_err(|_| MobileError::Invalid)?;
+        let sig = URL_SAFE.decode(sig_b64).map_err(|_| MobileError::Invalid)?;
+        self.encode_signature(&cert, &sig)
     }
 
     /// Encrypts the certificate and signature independently for the original
@@ -278,9 +332,28 @@ fn take(fields: &mut Fields, key: &str) -> Result<String, MobileError> {
     fields.remove(key).ok_or(MobileError::Invalid)
 }
 
-fn signing(mut fields: Fields) -> Result<SignRequest, MobileError> {
+fn consume_active_wait(fields: &mut Fields) -> Result<(), MobileError> {
+    if let Some(aw) = fields.remove("aw") {
+        if !matches!(aw.as_str(), "true" | "false") {
+            return Err(MobileError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn operation_name(operation: Operation) -> Result<&'static str, MobileError> {
+    match operation {
+        Operation::Sign => Ok("sign"),
+        Operation::Cosign => Ok("cosign"),
+        Operation::Countersign => Ok("countersign"),
+        _ => Err(MobileError::Unsupported),
+    }
+}
+
+fn signing(operation: Operation, mut fields: Fields) -> Result<SignRequest, MobileError> {
+    let expected_op = operation_name(operation)?;
     if fields.remove("ver").as_deref() != Some("4")
-        || fields.remove("op").as_deref() != Some("sign")
+        || fields.remove("op").as_deref() != Some(expected_op)
     {
         return Err(MobileError::Unsupported);
     }
@@ -292,13 +365,14 @@ fn signing(mut fields: Fields) -> Result<SignRequest, MobileError> {
         return Err(MobileError::Invalid);
     }
     Ok(SignRequest::decode(&ProtocolRequest {
-        operation: Operation::Sign,
+        operation,
         version: ProtocolVersion { major: 4, minor: 0 },
         parameters: fields,
     })?)
 }
 
-fn xml_fields(bytes: &[u8]) -> Result<Fields, MobileError> {
+fn xml_fields(bytes: &[u8], operation: Operation) -> Result<Fields, MobileError> {
+    let expected_root = operation_name(operation)?;
     let text = std::str::from_utf8(bytes).map_err(|_| MobileError::Invalid)?;
     let xml = roxmltree::Document::parse_with_options(
         text,
@@ -309,7 +383,7 @@ fn xml_fields(bytes: &[u8]) -> Result<Fields, MobileError> {
     )
     .map_err(|_| MobileError::Invalid)?;
     let root = xml.root_element();
-    if root.tag_name().name() != "sign"
+    if root.tag_name().name() != expected_root
         || root.tag_name().namespace().is_some()
         || root.attributes().len() != 0
         || xml.root().children().count() != 1
@@ -572,5 +646,41 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn first_indirect_des_fallback_decrypts_and_accepts_desktop_force_ws_mode() {
+        use base64::engine::general_purpose::URL_SAFE;
+
+        let current = config([7; 32]);
+        let invocation = indirect(&current);
+        let xml_body = xml(&current).replace(
+            "</sign>",
+            r#"<e k="aw" v="true"/><e k="appname" v="PortalAGE"/></sign>"#,
+        );
+        let raw = xml_body.as_bytes();
+        let pad = (8 - (raw.len() % 8)) % 8;
+        let ct = des_legacy::encrypt_ecb_for_test(raw, b"01234567");
+        let wire = format!("{pad}.{}\n", URL_SAFE.encode(ct));
+
+        let decoded = invocation.decode_retrieved(wire.as_bytes()).unwrap();
+        assert_eq!(decoded.document(), b"test");
+
+        // Tampered pad digit fails closed.
+        let bad_pad = format!(
+            "{}.{}",
+            (pad + 1) % 8,
+            URL_SAFE.encode(des_legacy::encrypt_ecb_for_test(raw, b"01234567"))
+        );
+        assert!(invocation.decode_retrieved(bad_pad.as_bytes()).is_err());
+
+        // Desktop forceWSMode inline invocation with aw=true and appname is accepted.
+        let desktop_uri = format!("{}&aw=true&appname=PortalAGE", inline(&current));
+        let desktop_inv = MobileInvocation::parse(&desktop_uri).unwrap();
+        assert_eq!(desktop_inv.operation(), Operation::Sign);
+        let SigningPayload::Inline(req) = desktop_inv.payload() else {
+            panic!("expected inline payload");
+        };
+        assert_eq!(req.document(), b"test");
     }
 }
