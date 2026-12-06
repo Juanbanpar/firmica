@@ -479,7 +479,10 @@ pub(super) fn decode_format(
             | "facturae"
             | "facturae32"
             | "facturae 3.2"
+            | "facturae321"
+            | "facturae 3.2.1"
             | "facturae322"
+            | "facturae 3.2.2"
     );
     match operation {
         SignOperation::Sign => {}
@@ -564,6 +567,20 @@ pub(super) fn decode_format(
             {
                 return Err(RequestError::Unsupported);
             }
+            if let Some(level) = properties.remove("certificationLevel") {
+                match level.trim() {
+                    "0" => {}
+                    "1" | "2" | "3" => return Err(RequestError::Unsupported),
+                    _ => return Err(RequestError::Invalid),
+                }
+            }
+            if let Some(rotation) = properties.remove("signatureRotation") {
+                match rotation.trim() {
+                    "0" => {}
+                    "90" | "180" | "270" => return Err(RequestError::Unsupported),
+                    _ => return Err(RequestError::Invalid),
+                }
+            }
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;
@@ -595,7 +612,8 @@ pub(super) fn decode_format(
                     || properties.contains_key("signatureRubricImage")
                     || properties.contains_key("layer2FontFamily")
                     || properties.contains_key("layer2FontStyle")
-                    || properties.contains_key("layer2FontSize"));
+                    || properties.contains_key("layer2FontSize")
+                    || properties.contains_key("layer2FontColor"));
 
             let (appearance, deferred_pages) = if has_explicit_placement || has_field_visual {
                 let (page, deferred_pages, rectangle) = if has_explicit_placement {
@@ -638,10 +656,15 @@ pub(super) fn decode_format(
                     Some(raw) => Some(parse_font_size(&raw)?),
                     None => None,
                 };
+                let font_color = match properties.remove("layer2FontColor") {
+                    Some(raw) => Some(parse_font_color(&raw)?),
+                    None => None,
+                };
                 let style = AppearanceStyle {
                     font_family,
                     font_style,
                     font_size,
+                    font_color,
                     ..AppearanceStyle::default()
                 };
                 let rubric_image = properties
@@ -702,21 +725,35 @@ pub(super) fn decode_format(
                 allow_certified,
             })
         }
-        "facturae" | "facturae32" | "facturae 3.2" | "facturae322" => {
+        "facturae" | "facturae32" | "facturae 3.2" | "facturae321" | "facturae 3.2.1"
+        | "facturae322" | "facturae 3.2.2" => {
             if properties
                 .remove("mode")
                 .is_some_and(|m| !m.eq_ignore_ascii_case("implicit"))
             {
                 return Err(RequestError::Unsupported);
             }
+            consume_utf8_encoding(&mut properties)?;
+            let facturae_roles = match properties.remove("role") {
+                Some(raw) => {
+                    let normalized_role = match raw.trim().to_ascii_lowercase().as_str() {
+                        "emisor" | "supplier" => "emisor",
+                        "receptor" | "customer" => "receptor",
+                        "tercero" | "third party" => "tercero",
+                        _ => return Err(RequestError::Unsupported),
+                    };
+                    if !claimed_roles.is_empty() {
+                        return Err(RequestError::Invalid);
+                    }
+                    vec![normalized_role.to_owned()]
+                }
+                None if claimed_roles.is_empty() => vec!["emisor".to_owned()],
+                None => claimed_roles,
+            };
             Format::Xades(XadesOptions {
                 mode: XmlMode::Enveloped,
                 policy: Some(policy.unwrap_or_else(SignaturePolicy::facturae_31)),
-                claimed_roles: if claimed_roles.is_empty() {
-                    vec!["emisor".to_owned()]
-                } else {
-                    claimed_roles
-                },
+                claimed_roles: facturae_roles,
                 facturae: true,
             })
         }
@@ -725,6 +762,7 @@ pub(super) fn decode_format(
         | "xades enveloping"
         | "xades detached"
         | "xades internally detached" => {
+            consume_utf8_encoding(&mut properties)?;
             let explicit_mode = match effective {
                 "xades enveloped" => Some(XmlMode::Enveloped),
                 "xades enveloping" => Some(XmlMode::Enveloping),
@@ -874,4 +912,43 @@ fn parse_font_size(raw: &str) -> Result<u8, RequestError> {
     } else {
         Err(RequestError::Unsupported)
     }
+}
+
+fn parse_font_color(raw: &str) -> Result<[u8; 3], RequestError> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RequestError::Invalid);
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| RequestError::Invalid)?;
+        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| RequestError::Invalid)?;
+        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| RequestError::Invalid)?;
+        return Ok([r, g, b]);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "black" => Ok([0, 0, 0]),
+        "white" => Ok([255, 255, 255]),
+        "light_gray" | "lightgray" => Ok([192, 192, 192]),
+        "gray" => Ok([128, 128, 128]),
+        "dark_gray" | "darkgray" => Ok([64, 64, 64]),
+        "red" => Ok([255, 0, 0]),
+        "pink" => Ok([255, 175, 175]),
+        "orange" => Ok([255, 200, 0]),
+        "yellow" => Ok([255, 255, 0]),
+        "green" => Ok([0, 255, 0]),
+        "magenta" => Ok([255, 0, 255]),
+        "cyan" => Ok([0, 255, 255]),
+        "blue" => Ok([0, 0, 255]),
+        _ => Err(RequestError::Unsupported),
+    }
+}
+
+fn consume_utf8_encoding(properties: &mut BTreeMap<String, String>) -> Result<(), RequestError> {
+    if let Some(raw) = properties.remove("encoding") {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "utf-8" | "utf8") {
+            return Err(RequestError::Unsupported);
+        }
+    }
+    Ok(())
 }

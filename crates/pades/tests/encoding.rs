@@ -1097,3 +1097,31 @@ fn owner_password_encrypted_and_docmdp_certified_pdfs() {
     assert_eq!(p3_checks.len(), 1);
     assert_eq!(p3_checks[0].signature.status, Integrity::Valid);
 }
+
+#[test]
+fn pades_font_color_emits_rgb_operator_and_verifies() {
+    use firmica_signing::verification::Integrity;
+
+    let algorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    let mut key = key(algorithm);
+    let pdf = two_page_pdf();
+    let mut appearance = Appearance::single(1, [40., 40., 220., 100.], "Firmado en azul".into());
+    appearance.style.font_color = Some([0, 0, 255]);
+    let signed = sign(
+        &mut key,
+        &pdf,
+        algorithm,
+        &PdfOptions {
+            appearance: Some(appearance),
+            ..Default::default()
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert!(signed
+        .windows(b"0.0000 0.0000 1.0000 rg ".len())
+        .any(|w| w == b"0.0000 0.0000 1.0000 rg "));
+    let checks = firmica_pades::verify(&signed).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+}

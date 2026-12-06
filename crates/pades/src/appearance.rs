@@ -374,6 +374,15 @@ pub(super) fn add(
         let size = ((text_w - 2.0 * margin) / (longest * 1.05))
             .min((text_h - 2.0 * margin) / (lines.len() as f32 * 1.22))
             .min(max_size);
+        if let Some([r, g, b]) = style.font_color {
+            let _ = write!(
+                graphics,
+                "{:.4} {:.4} {:.4} rg ",
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0
+            );
+        }
         let _ = write!(graphics, "BT /F1 {size:.4} Tf ");
         let total_text_h = size * (1.0 + (lines.len().saturating_sub(1)) as f32 * 1.22);
         let top_baseline = if style.drawing_position == DrawingPosition::BesideText && has_graphic {

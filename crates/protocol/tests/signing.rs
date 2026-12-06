@@ -1517,3 +1517,72 @@ fn decodes_local_json_batch_and_encodes_wire_response() {
     assert_eq!(decoded_json["signs"][1]["result"], "SKIPPED");
     assert!(decoded_json["signs"][1].get("signature").is_none());
 }
+
+#[test]
+fn wave_4d_portal_polish_font_color_certification_level_and_facturae_role() {
+    let pades_props = URL_SAFE.encode(
+        "certificationLevel=0\n\
+         signatureRotation=0\n\
+         signaturePage=1\n\
+         signaturePositionOnPageLowerLeftX=10\n\
+         signaturePositionOnPageLowerLeftY=10\n\
+         signaturePositionOnPageUpperRightX=160\n\
+         signaturePositionOnPageUpperRightY=60\n\
+         layer2FontColor=blue\n\
+         layer2Text=Firmado\n",
+    );
+    let req = request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&pades_props)),
+    ]);
+    let decoded = SignRequest::decode(&req).unwrap();
+    let Format::Pades(opts) = decoded.format() else {
+        panic!("expected PAdES");
+    };
+    assert_eq!(
+        opts.appearance.as_ref().unwrap().style.font_color,
+        Some([0, 0, 255])
+    );
+
+    let hex_props = URL_SAFE.encode(
+        "signaturePage=1\n\
+         signaturePositionOnPageLowerLeftX=10\n\
+         signaturePositionOnPageLowerLeftY=10\n\
+         signaturePositionOnPageUpperRightX=160\n\
+         signaturePositionOnPageUpperRightY=60\n\
+         layer2FontColor=#1A2B3C\n",
+    );
+    let hex_req = request_with(&[("format", Some("PAdES")), ("properties", Some(&hex_props))]);
+    let Format::Pades(hex_opts) = SignRequest::decode(&hex_req).unwrap().format().clone() else {
+        panic!("expected PAdES");
+    };
+    assert_eq!(
+        hex_opts.appearance.as_ref().unwrap().style.font_color,
+        Some([0x1A, 0x2B, 0x3C])
+    );
+
+    // FacturaE 3.2.1 / 3.2.2 aliases, role=receptor, and encoding=UTF-8.
+    let fe_props = URL_SAFE.encode("role=receptor\nencoding=UTF-8\n");
+    for fmt in ["FacturaE321", "FacturaE 3.2.1", "FacturaE 3.2.2"] {
+        let fe_req = request_with(&[("format", Some(fmt)), ("properties", Some(&fe_props))]);
+        let fe_decoded = SignRequest::decode(&fe_req).unwrap();
+        let Format::Xades(opts) = fe_decoded.format() else {
+            panic!("expected XAdES for {fmt}");
+        };
+        assert!(opts.facturae);
+        assert_eq!(opts.claimed_roles, vec!["receptor".to_owned()]);
+    }
+
+    // Fail-closed checks: certificationLevel=1, signatureRotation=90, non-UTF-8 encoding, invalid hex color.
+    for (fmt, prop) in [
+        ("PAdES", "certificationLevel=1\n"),
+        ("PAdES", "signatureRotation=90\n"),
+        ("PAdES", "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=100\nsignaturePositionOnPageUpperRightY=50\nlayer2FontColor=#ZZZ\n"),
+        ("FacturaE", "encoding=ISO-8859-1\n"),
+        ("FacturaE", "role=unknown\n"),
+    ] {
+        let encoded = URL_SAFE.encode(prop);
+        let bad = request_with(&[("format", Some(fmt)), ("properties", Some(&encoded))]);
+        assert!(SignRequest::decode(&bad).is_err(), "{fmt}: {prop}");
+    }
+}
