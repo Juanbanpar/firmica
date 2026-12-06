@@ -306,3 +306,66 @@ fn profile_can_initialize_without_origin_export_ca_safely_and_pass_self_test() {
     let updated = profiles.update_origin(ORIGIN.into(), true).unwrap();
     assert_eq!(updated.origins, BTreeSet::from([ORIGIN.to_owned()]));
 }
+
+#[test]
+fn ensure_initialized_is_idempotent_under_concurrency_and_renew_preserves_origins() {
+    const SECOND_ORIGIN: &str = "https://sede.example.gob.es";
+    let temporary = tempfile::tempdir().unwrap();
+    let profiles = Profiles::at(temporary.path().join("config"));
+
+    // Concurrent ensure_initialized calls converge on the exact same identity.
+    let (first_status, second_status) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| profiles.ensure_initialized().unwrap().status().unwrap());
+        let b = scope.spawn(|| profiles.ensure_initialized().unwrap().status().unwrap());
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(first_status.fingerprint, second_status.fingerprint);
+    assert!(!first_status.expires_soon);
+    assert!(first_status.origins.is_empty());
+
+    // Authorize two origins, then renew: both CA and leaf rotate, origins stay intact.
+    profiles.update_origin(ORIGIN.into(), true).unwrap();
+    profiles.update_origin(SECOND_ORIGIN.into(), true).unwrap();
+    let before = profiles.load().unwrap().unwrap();
+    let before_ca = certificate(&before.certificate.with_file_name("ca.pem"))
+        .to_der()
+        .unwrap();
+    let before_leaf = certificate(&before.certificate).to_der().unwrap();
+
+    let renewed = profiles.renew().unwrap();
+    let renewed_status = renewed.status().unwrap();
+    assert_eq!(
+        renewed_status.origins,
+        BTreeSet::from([ORIGIN.to_owned(), SECOND_ORIGIN.to_owned()])
+    );
+    assert_ne!(renewed_status.fingerprint, first_status.fingerprint);
+    assert!(!renewed_status.expires_soon);
+
+    let after = profiles.load().unwrap().unwrap();
+    let after_ca_path = after.certificate.with_file_name("ca.pem");
+    assert_ne!(certificate(&after_ca_path).to_der().unwrap(), before_ca);
+    assert_ne!(
+        certificate(&after.certificate).to_der().unwrap(),
+        before_leaf
+    );
+    assert!(firmica_transport::load_tls(&after.certificate, &after.key).is_ok());
+    let ca_text = String::from_utf8(certificate(&after_ca_path).to_text().unwrap()).unwrap();
+    assert!(ca_text.contains("CA:TRUE, pathlen:0"));
+    assert!(ca_text.contains("X509v3 Name Constraints: critical"));
+    assert!(ca_text.contains("DNS:localhost"));
+    assert!(ca_text.contains("IP:127.0.0.1/255.255.255.255"));
+
+    // Renewal also recovers an expired/mismatched certificate pair while keeping saved origins.
+    let other = Profiles::at(temporary.path().join("other"))
+        .ensure_initialized()
+        .unwrap();
+    fs::copy(&other.certificate, &after.certificate).unwrap();
+    assert!(matches!(profiles.load(), Err(Error::Invalid)));
+    assert!(matches!(profiles.ensure_initialized(), Err(Error::Invalid)));
+    let recovered = profiles.renew().unwrap();
+    assert_eq!(
+        recovered.origins,
+        BTreeSet::from([ORIGIN.to_owned(), SECOND_ORIGIN.to_owned()])
+    );
+    assert!(profiles.self_test().is_ok());
+}

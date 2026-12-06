@@ -121,9 +121,11 @@ impl BrowserTls {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Managed => tokio::task::spawn_blocking(|| {
                 let profile = crate::local_tls::Profiles::system()
-                    .and_then(|profiles| profiles.load())
-                    .map_err(|_| SnapshotError::Message("invalid local TLS profile"))?
-                    .ok_or(SnapshotError::MissingProfile)?;
+                    .and_then(|profiles| profiles.ensure_initialized())
+                    .map_err(|error| match error {
+                        crate::local_tls::Error::Missing => SnapshotError::MissingProfile,
+                        _ => SnapshotError::Message("invalid local TLS profile"),
+                    })?;
                 let tls = firmica_transport::load_tls(&profile.certificate, &profile.key)
                     .map_err(|_| SnapshotError::Message("invalid local TLS identity"))?;
                 Ok((tls, profile.origins, true))
@@ -179,6 +181,16 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
         }
     };
     let initial = args.uri;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if matches!(browser_tls, Some(BrowserTls::Managed)) {
+        runtime.spawn(async {
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::local_tls::Profiles::system()
+                    .and_then(|profiles| profiles.ensure_initialized())
+            })
+            .await;
+        });
+    }
     runtime.spawn(async move {
         let mut receiver = receiver;
         let mut active_server: Option<(ServerControl, tokio::task::JoinHandle<()>)> = None;
@@ -392,6 +404,8 @@ mod tests {
         ])
         .is_ok());
         assert!(Arguments::try_parse_from(["firmica", "tls", "status"]).is_ok());
+        assert!(Arguments::try_parse_from(["firmica", "tls", "ensure"]).is_ok());
+        assert!(Arguments::try_parse_from(["firmica", "tls", "renew"]).is_ok());
         assert!(Arguments::try_parse_from(["firmica", "tls", "origins", "list"]).is_ok());
         for command in ["add", "remove"] {
             assert!(Arguments::try_parse_from([

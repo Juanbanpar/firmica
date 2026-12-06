@@ -60,6 +60,7 @@ const PROFILE_PARENT: &str = "firmica-config";
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
+const RENEWAL_NOTICE_DAYS: i32 = 30;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -69,6 +70,10 @@ pub enum Command {
         #[arg(long)]
         origin: Option<String>,
     },
+    /// Ensure a valid local TLS identity exists, creating one if absent.
+    Ensure,
+    /// Rotate the local CA and server certificate while preserving authorized origins.
+    Renew,
     /// Validate the configured identity and show its trust certificate fingerprint.
     Status,
     /// Manage the browser origins authorized to connect.
@@ -130,11 +135,17 @@ pub struct ProfileStatus {
     pub trust_certificate: PathBuf,
     pub fingerprint: String,
     pub expires: String,
+    pub expires_soon: bool,
 }
 
 impl Profile {
     pub fn status(self) -> Result<ProfileStatus, Error> {
         let fingerprint = self.authority.digest(MessageDigest::sha256())?;
+        let now = Asn1Time::days_from_now(0)?;
+        let leaf_remaining = now.diff(self.leaf.not_after())?;
+        let ca_remaining = now.diff(self.authority.not_after())?;
+        let expires_soon =
+            leaf_remaining.days <= RENEWAL_NOTICE_DAYS || ca_remaining.days <= RENEWAL_NOTICE_DAYS;
         Ok(ProfileStatus {
             origins: self.origins,
             trust_certificate: self.certificate.with_file_name("ca.pem"),
@@ -144,6 +155,7 @@ impl Profile {
                 .collect::<Vec<_>>()
                 .join(":"),
             expires: self.leaf.not_after().to_string(),
+            expires_soon,
         })
     }
 }
@@ -152,6 +164,8 @@ pub fn execute(command: Command) -> Result<(), Error> {
     let profiles = Profiles::system()?;
     let profile = match command {
         Command::Init { origin } => profiles.initialize_profile(origin.as_deref())?,
+        Command::Ensure => profiles.ensure_initialized()?,
+        Command::Renew => profiles.renew()?,
         Command::Status => profiles.load()?.ok_or(Error::Missing)?,
         Command::Origins { command } => {
             let directory = profile_directory(&profiles.base)?.ok_or(Error::Missing)?;
@@ -217,6 +231,31 @@ impl Profiles {
     /// Create a TLS identity with an optional initial browser origin.
     pub fn initialize_profile(&self, origin: Option<&str>) -> Result<Profile, Error> {
         initialize(&self.base, origin)
+    }
+
+    /// Return the existing validated TLS profile, or create a new unique local
+    /// profile (with no pre-authorized origins) if none exists yet.
+    ///
+    /// Concurrent initializers converge on the winning profile; corrupted,
+    /// expired, or improperly permissioned profiles still fail closed.
+    pub fn ensure_initialized(&self) -> Result<Profile, Error> {
+        if let Some(profile) = self.load()? {
+            return Ok(profile);
+        }
+        match initialize(&self.base, None) {
+            Ok(profile) => Ok(profile),
+            Err(Error::Exists) => self.load()?.ok_or(Error::Invalid),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Generate a fresh NameConstraints-locked CA and loopback server keypair
+    /// while preserving all currently authorized browser origins.
+    ///
+    /// If no profile exists yet, initializes a new one. Fails closed if
+    /// directory permissions or the saved origin list are invalid.
+    pub fn renew(&self) -> Result<Profile, Error> {
+        renew(&self.base)
     }
 
     /// Export a copy of the public trust certificate (`ca.pem`) without overwriting
@@ -286,6 +325,41 @@ fn initialize(base: &Path, origin: Option<&str>) -> Result<Profile, Error> {
     read_profile(staging.path())?;
     storage::publish(staging.path(), &destination)?;
     read_profile(&destination)
+}
+
+fn renew(base: &Path) -> Result<Profile, Error> {
+    let Some(directory) = profile_directory(base)? else {
+        return match initialize(base, None) {
+            Ok(profile) => Ok(profile),
+            Err(Error::Exists) => load(base)?.ok_or(Error::Invalid),
+            Err(error) => Err(error),
+        };
+    };
+    let _lock = storage::lock(&directory.join("origins.lock"))?;
+    let origins = read_origins(&directory)?;
+    let mut origin_bytes = String::new();
+    for origin in &origins {
+        origin_bytes.push_str(origin);
+        origin_bytes.push('\n');
+    }
+    let staging = storage::staging(&directory)?;
+    let (authority_key, authority) = authority()?;
+    let (server_key, server) = listener(&authority_key, &authority)?;
+    // No CA key bytes are serialized, even into the temporary staging directory.
+    drop(authority_key);
+    let server_key = SecretBox::new(Box::new(server_key.private_key_to_pem_pkcs8()?));
+    let staged_ca = staging.path().join("ca.pem");
+    let staged_cert = staging.path().join("certificate.pem");
+    let staged_key = staging.path().join("private-key.pem");
+    write_private(&staged_ca, &authority.to_pem()?)?;
+    write_private(&staged_cert, &server.to_pem()?)?;
+    write_private(&staged_key, server_key.expose_secret())?;
+    write_private(&staging.path().join("origin"), origin_bytes.as_bytes())?;
+    read_profile(staging.path())?;
+    storage::replace(&staged_ca, &directory.join("ca.pem"))?;
+    storage::replace(&staged_cert, &directory.join("certificate.pem"))?;
+    storage::replace(&staged_key, &directory.join("private-key.pem"))?;
+    read_profile(&directory)
 }
 
 fn load(base: &Path) -> Result<Option<Profile>, Error> {
