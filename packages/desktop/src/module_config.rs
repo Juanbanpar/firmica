@@ -39,6 +39,15 @@ pub struct Module {
     fingerprint: [u8; 32],
 }
 
+/// An unapproved OS-installed PKCS#11 driver discovered in a standard system location.
+/// Never loaded until explicitly authorized and pinned by canonical path and SHA-256.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetectedModule {
+    pub name: String,
+    pub path: PathBuf,
+    pub fingerprint: [u8; 32],
+}
+
 impl Module {
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
@@ -65,6 +74,29 @@ pub fn add(name: String, path: PathBuf) -> Result<(), Error> {
     }
     let path = canonical_module(&path)?;
     let fingerprint = fingerprint(&path)?;
+    insert_authorized(name, path, fingerprint)
+}
+
+/// Record authorization for a pre-inspected library only if its canonical path and
+/// SHA-256 fingerprint still match what was shown to the user.
+pub fn add_pinned(
+    name: String,
+    path: PathBuf,
+    expected_fingerprint: [u8; 32],
+) -> Result<(), Error> {
+    let name = name.trim().to_owned();
+    if !valid_name(&name) {
+        return Err(Error::Invalid);
+    }
+    let path = canonical_module(&path)?;
+    let actual = fingerprint(&path)?;
+    if actual != expected_fingerprint {
+        return Err(Error::Changed);
+    }
+    insert_authorized(name, path, actual)
+}
+
+fn insert_authorized(name: String, path: PathBuf, fingerprint: [u8; 32]) -> Result<(), Error> {
     update(move |modules| {
         if modules
             .iter()
@@ -83,6 +115,168 @@ pub fn add(name: String, path: PathBuf) -> Result<(), Error> {
         });
         Ok(())
     })
+}
+
+/// Inspect standard OS system directories for well-known smart-card PKCS#11 drivers
+/// (DNIe, OpenSC, Bit4id/FNMT, YubiKey) that are not yet configured.
+///
+/// Only reads regular, non-writable system libraries to compute their SHA-256
+/// fingerprint for explicit user confirmation; never loads or executes any library.
+pub fn detect_system_modules() -> Vec<DetectedModule> {
+    let existing = list().unwrap_or_default();
+    detect_in_candidates(SYSTEM_PKCS11_CANDIDATES, &existing, true)
+}
+
+#[cfg(target_os = "linux")]
+const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
+    ("DNIe oficial", "/usr/lib64/libpkcs11-dnie.so"),
+    (
+        "DNIe oficial",
+        "/usr/lib/x86_64-linux-gnu/libpkcs11-dnie.so",
+    ),
+    (
+        "DNIe oficial",
+        "/usr/lib/aarch64-linux-gnu/libpkcs11-dnie.so",
+    ),
+    ("DNIe oficial", "/usr/lib/libpkcs11-dnie.so"),
+    ("OpenSC (DNIe / tarjetas)", "/usr/lib64/opensc-pkcs11.so"),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib64/pkcs11/opensc-pkcs11.so",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib/x86_64-linux-gnu/pkcs11/opensc-pkcs11.so",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib/aarch64-linux-gnu/opensc-pkcs11.so",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib/aarch64-linux-gnu/pkcs11/opensc-pkcs11.so",
+    ),
+    ("OpenSC (DNIe / tarjetas)", "/usr/lib/opensc-pkcs11.so"),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/usr/lib/pkcs11/opensc-pkcs11.so",
+    ),
+    ("Bit4id / FNMT", "/usr/lib64/libbit4xpki.so"),
+    ("Bit4id / FNMT", "/usr/lib/x86_64-linux-gnu/libbit4xpki.so"),
+    ("Bit4id / FNMT", "/usr/lib/libbit4xpki.so"),
+    ("YubiKey (YKCS11)", "/usr/lib64/libykcs11.so"),
+    ("YubiKey (YKCS11)", "/usr/lib/x86_64-linux-gnu/libykcs11.so"),
+    (
+        "YubiKey (YKCS11)",
+        "/usr/lib/aarch64-linux-gnu/libykcs11.so",
+    ),
+    ("YubiKey (YKCS11)", "/usr/lib/libykcs11.so"),
+];
+
+#[cfg(windows)]
+const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
+    ("DNIe oficial", r"C:\Program Files\DNIe\DNIe_P11.dll"),
+    ("DNIe oficial", r"C:\Windows\System32\UsrPkcs11.dll"),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        r"C:\Program Files\OpenSC Project\OpenSC\pkcs11\opensc-pkcs11.dll",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        r"C:\Windows\System32\opensc-pkcs11.dll",
+    ),
+    (
+        "YubiKey (YKCS11)",
+        r"C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll",
+    ),
+];
+
+#[cfg(target_os = "macos")]
+const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
+    ("DNIe oficial", "/Library/DNIe/lib/libpkcs11-dnie.so"),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/Library/OpenSC/lib/opensc-pkcs11.so",
+    ),
+    (
+        "OpenSC (DNIe / tarjetas)",
+        "/Library/OpenSC/lib/onepin-opensc-pkcs11.so",
+    ),
+    ("YubiKey (YKCS11)", "/usr/local/lib/libykcs11.dylib"),
+    ("YubiKey (YKCS11)", "/opt/homebrew/lib/libykcs11.dylib"),
+];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[];
+
+fn detect_in_candidates(
+    candidates: &[(&str, &str)],
+    existing: &[Module],
+    require_system_permissions: bool,
+) -> Vec<DetectedModule> {
+    let mut seen_paths: HashSet<PathBuf> = existing.iter().map(|m| m.path.clone()).collect();
+    let mut seen_names: HashSet<String> = existing.iter().map(|m| m.name.clone()).collect();
+    let mut detected = Vec::new();
+    for &(base_name, raw_path) in candidates {
+        let Ok(canonical) = canonical_module(Path::new(raw_path)) else {
+            continue;
+        };
+        if !seen_paths.insert(canonical.clone()) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if require_system_permissions && !safe_system_library(&metadata) {
+            continue;
+        }
+        let Ok(hash) = fingerprint(&canonical) else {
+            continue;
+        };
+        let mut name = base_name.to_owned();
+        if !seen_names.insert(name.clone()) {
+            let mut n = 2usize;
+            loop {
+                let candidate_name = format!("{base_name} ({n})");
+                if seen_names.insert(candidate_name.clone()) {
+                    name = candidate_name;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        detected.push(DetectedModule {
+            name,
+            path: canonical,
+            fingerprint: hash,
+        });
+    }
+    detected
+}
+
+fn safe_system_library(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == 0 && (metadata.mode() & 0o022 == 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = metadata;
+        true
+    }
 }
 
 pub fn set_enabled(entry: &Module, enabled: bool) -> Result<(), Error> {
@@ -216,5 +410,32 @@ mod tests {
         for input in [relative, valid] {
             assert!(matches!(decode(encode(&input)), Err(Error::Invalid)));
         }
+    }
+
+    #[test]
+    fn detect_deduplicates_canonical_paths_and_skips_configured_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("opensc-pkcs11.so");
+        fs::write(&lib, b"synthetic pkcs11 driver").unwrap();
+        let canonical = canonical_module(&lib).unwrap();
+        let path_str = canonical.to_str().unwrap();
+
+        let detected = detect_in_candidates(
+            &[("OpenSC", path_str), ("OpenSC duplicate", path_str)],
+            &[],
+            false,
+        );
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].name, "OpenSC");
+        assert_eq!(detected[0].path, canonical);
+        assert_eq!(detected[0].fingerprint, fingerprint(&canonical).unwrap());
+
+        let existing = vec![Module {
+            name: "Already configured".into(),
+            path: canonical.clone(),
+            enabled: true,
+            fingerprint: detected[0].fingerprint,
+        }];
+        assert!(detect_in_candidates(&[("OpenSC", path_str)], &existing, false).is_empty());
     }
 }

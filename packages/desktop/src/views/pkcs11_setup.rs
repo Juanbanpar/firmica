@@ -1,5 +1,5 @@
 use crate::{
-    module_config::{self, Error, Module},
+    module_config::{self, DetectedModule, Error, Module},
     signing::packaged_worker,
     Route,
 };
@@ -12,7 +12,7 @@ use std::{
         Arc,
     },
 };
-use ui::{tr, AppIcon, Button, ButtonVariant, Icon, Input};
+use ui::{hex_lower as hex, tr, AppIcon, Button, ButtonVariant, Card, Icon, Input};
 
 #[derive(Clone, PartialEq)]
 enum Availability {
@@ -41,6 +41,7 @@ impl Availability {
 pub fn Pkcs11Setup() -> Element {
     let es = ui::use_spanish();
     let rows = use_signal(Vec::<(Module, Availability)>::new);
+    let detected = use_signal(Vec::<DetectedModule>::new);
     let error = use_signal(|| None::<Error>);
     let mut busy = use_signal(|| false);
     let mut name = use_signal(String::new);
@@ -52,7 +53,7 @@ pub fn Pkcs11Setup() -> Element {
     use_drop(move || on_unmount.store(true, Ordering::Release));
     let stop = cancellation.clone();
     use_future(move || async move {
-        update(rows, error, busy, None, || Ok(()));
+        update(rows, detected, error, busy, None, || Ok(()));
     });
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
@@ -67,7 +68,7 @@ pub fn Pkcs11Setup() -> Element {
                 p { role: "alert", {error_text(error, es)} }
             }
             Button { disabled: busy(),
-                onclick: move |_| update(rows, error, busy, Some((refreshing, cancellation.clone())), || Ok(())),
+                onclick: move |_| update(rows, detected, error, busy, Some((refreshing, cancellation.clone())), || Ok(())),
                 {tr(es, "Actualizar disponibilidad", "Refresh availability")}
             }
             if busy() {
@@ -78,20 +79,60 @@ pub fn Pkcs11Setup() -> Element {
                     {tr(es, "Detener actualización", "Stop refresh")}
                 }
             }
+            if !detected.read().is_empty() {
+                Card { aria_label: tr(es, "Controladores detectados", "Detected smart-card drivers"),
+                    h2 { {tr(es, "Controladores de tarjeta / DNIe detectados", "Detected smart-card / DNIe drivers")} }
+                    p { class: "supporting-text",
+                        {tr(
+                            es,
+                            "Firmica ha encontrado bibliotecas oficiales del sistema. Autoriza solo las que necesites; se fijarán por ruta y huella SHA-256 antes de cargarlas.",
+                            "Firmica found official system PKCS#11 libraries. Authorize only the ones you need; each is pinned by canonical path and SHA-256 before loading.",
+                        )}
+                    }
+                    ul { class: "stack",
+                        for candidate in detected.read().iter() {
+                            {
+                                let driver = candidate.clone();
+                                let hash = hex(&candidate.fingerprint);
+                                rsx! {
+                                    li { key: "{driver.path.display()}", class: "list-card",
+                                        h3 { "{driver.name}" }
+                                        p { class: "technical-value", "{driver.path.display()}" }
+                                        p { class: "technical-value", "SHA-256: {hash}" }
+                                        div { class: "actions",
+                                            Button {
+                                                variant: ButtonVariant::Primary,
+                                                disabled: busy(),
+                                                onclick: move |_| {
+                                                    let item = driver.clone();
+                                                    update(rows, detected, error, busy, None, move || {
+                                                        module_config::add_pinned(item.name, item.path, item.fingerprint)
+                                                    });
+                                                },
+                                                {tr(es, "Autorizar y activar", "Authorize and enable")}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ul { class: "stack",
                 for (module, availability) in rows.read().iter() {
                     ModuleRow { key: "{module.name}", module: module.clone(), availability: availability.clone(), es, busy: busy(),
-                        on_toggle: move |module: Module| update(rows, error, busy, None, move || {
+                        on_toggle: move |module: Module| update(rows, detected, error, busy, None, move || {
                             module_config::set_enabled(&module, !module.enabled)
                         }),
-                        on_remove: move |module: Module| update(rows, error, busy, None, move || {
+                        on_remove: move |module: Module| update(rows, detected, error, busy, None, move || {
                             module_config::remove(&module)
                         }),
                     }
                 }
             }
             fieldset { class: "field-group", disabled: busy(),
-                legend { {tr(es, "Añadir módulo", "Add module")} }
+                legend { {tr(es, "Añadir módulo manualmente", "Add module manually")} }
                 label { class: "field-label", {tr(es, "Nombre", "Name")}
                     Input { value: name(), maxlength: "128",
                         oninput: move |event: FormEvent| name.set(event.value()),
@@ -124,7 +165,7 @@ pub fn Pkcs11Setup() -> Element {
                         let Some(library) = path.peek().clone() else { return; };
                         let label = name.peek().clone();
                         authorized.set(false);
-                        update(rows, error, busy, None, move || module_config::add(label, library));
+                        update(rows, detected, error, busy, None, move || module_config::add(label, library));
                     },
                     {tr(es, "Autorizar módulo", "Authorize module")}
                 }
@@ -163,6 +204,7 @@ fn ModuleRow(
 
 fn update(
     mut rows: Signal<Vec<(Module, Availability)>>,
+    mut detected: Signal<Vec<DetectedModule>>,
     mut error: Signal<Option<Error>>,
     mut busy: Signal<bool>,
     probe: Option<(Signal<bool>, Arc<AtomicBool>)>,
@@ -182,15 +224,15 @@ fn update(
         let guard = cancellation.as_ref().map(|(_, current)| current.clone());
         let result = tokio::task::spawn_blocking(move || {
             edit()?;
-            Ok::<_, Error>(
-                module_config::list()?
-                    .into_iter()
-                    .map(|module| {
-                        let state = availability(&module, guard.as_deref());
-                        (module, state)
-                    })
-                    .collect(),
-            )
+            let configured: Vec<(Module, Availability)> = module_config::list()?
+                .into_iter()
+                .map(|module| {
+                    let state = availability(&module, guard.as_deref());
+                    (module, state)
+                })
+                .collect();
+            let discovered = module_config::detect_system_modules();
+            Ok::<_, Error>((configured, discovered))
         })
         .await
         .unwrap_or(Err(Error::Invalid));
@@ -200,7 +242,10 @@ fn update(
         });
         if !stopped {
             match result {
-                Ok(entries) => rows.set(entries),
+                Ok((entries, discovered)) => {
+                    rows.set(entries);
+                    detected.set(discovered);
+                }
                 Err(reason) => error.set(Some(reason)),
             }
         }
