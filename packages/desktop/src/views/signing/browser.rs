@@ -1,5 +1,5 @@
 use super::tr;
-use crate::views::home::{BrowserCompletion, BrowserOperation};
+use crate::views::home::{BrowserCompletion, BrowserOperation, BrowserRequest};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_protocol::signing::CertificateStore;
@@ -45,18 +45,27 @@ pub(super) fn BrowserConsent(
     summary: Option<RequestSummary>,
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
-    let notice = if operation == "selectcert" {
-        tr(
+    let notice = match operation {
+        "selectcert" => tr(
             spanish,
             "Si autorizas la selección, esta sesión recibirá únicamente el certificado público elegido. No se firmará ningún documento ni se usará tu clave privada. Comprueba que el origen coincide con el sitio que estás usando.",
             "If you approve, this session will receive only the public certificate you select. No document will be signed and your private key will not be used. Check that the origin matches the site you are using.",
-        )
-    } else {
-        tr(
+        ),
+        "save" => tr(
+            spanish,
+            "Si autorizas el guardado, Firmica guardará el archivo recibido donde elijas y avisará a esta sesión del navegador. Comprueba que el origen coincide con el sitio que estás usando.",
+            "If you approve, Firmica will save the received file where you choose and notify this browser session. Check that the origin matches the site you are using.",
+        ),
+        "signandsave" => tr(
+            spanish,
+            "Si autorizas la firma, Firmica guardará la copia firmada donde elijas y enviará la firma y el certificado elegido a esta sesión. Comprueba que coincide con el sitio que estás usando.",
+            "If you approve, Firmica will save the signed copy where you choose and send the signature and selected certificate to this session. Check that the origin matches the site you are using.",
+        ),
+        _ => tr(
             spanish,
             "Si autorizas la firma, esta sesión recibirá la firma y el certificado elegido. Comprueba que coincide con el sitio que estás usando.",
             "If you approve, this session will receive the signature and the selected certificate. Check that the origin matches the site you are using.",
-        )
+        ),
     };
     rsx! {
         Card {
@@ -66,16 +75,19 @@ pub(super) fn BrowserConsent(
                 dd { id: "request-origin", class: "technical-value", "{origin}" }
                 dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "{operation}" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
-                dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} } dd { id: "request-store", {store_label(store, spanish)} }
-                if filter_count > 0 {
-                    dt { {tr(spanish, "Filtro de certificado", "Certificate filter")} }
-                    dd { id: "request-filters",
-                        if filter_count == 1 {
-                            {tr(spanish, "Activo (1 regla)", "Active (1 rule)")}
-                        } else if spanish {
-                            "Activo ({filter_count} reglas)"
-                        } else {
-                            "Active ({filter_count} rules)"
+                if operation != "save" {
+                    dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} }
+                    dd { id: "request-store", {store_label(store, spanish)} }
+                    if filter_count > 0 {
+                        dt { {tr(spanish, "Filtro de certificado", "Certificate filter")} }
+                        dd { id: "request-filters",
+                            if filter_count == 1 {
+                                {tr(spanish, "Activo (1 regla)", "Active (1 rule)")}
+                            } else if spanish {
+                                "Activo ({filter_count} reglas)"
+                            } else {
+                                "Active ({filter_count} rules)"
+                            }
                         }
                     }
                 }
@@ -118,9 +130,15 @@ pub(super) fn finish_browser(
     {
         return;
     }
+    let is_sign_and_save = browser
+        .peek()
+        .as_ref()
+        .is_some_and(|current| matches!(current.request, BrowserRequest::SignAndSave(_)));
     let result = match outcome {
+        ReviewOutcome::Signed(_) if is_sign_and_save => BrowserCompletion::SignedAndSaved,
         ReviewOutcome::Signed(_) => BrowserCompletion::Sent,
         ReviewOutcome::SelectedCertificate(_) => BrowserCompletion::CertificateSent,
+        ReviewOutcome::Saved => BrowserCompletion::FileSaved,
         ReviewOutcome::Rejected => BrowserCompletion::Rejected,
         ReviewOutcome::StoreUnavailable => BrowserCompletion::StoreUnavailable,
         ReviewOutcome::NoCertificates => BrowserCompletion::NoCertificates,

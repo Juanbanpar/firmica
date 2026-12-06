@@ -18,6 +18,8 @@ pub enum ReviewOutcome {
     /// Public leaf certificate released after explicit user selection and consent,
     /// without invoking any private key.
     SelectedCertificate(firmica_protocol::signing::SelectCertResponse),
+    /// Browser-supplied file saved locally after explicit review and destination choice.
+    Saved,
 }
 
 /// An external review and an optional response path. No origin is authenticated by a URI.

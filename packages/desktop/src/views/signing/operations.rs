@@ -2,7 +2,7 @@ use super::{
     browser::{browser_reply, finish_browser},
     form::{file_dialog, Inputs},
     messages::Status,
-    tr, BrowserCompletion, BrowserOperation,
+    tr, BrowserCompletion, BrowserOperation, BrowserRequest,
 };
 use crate::signing::{Error, Prepared};
 use dioxus::prelude::*;
@@ -118,6 +118,42 @@ impl Operations {
         let reply = browser_reply(browser);
         spawn(async move {
             if external {
+                let save_info = browser.and_then(|browser| {
+                    browser
+                        .peek()
+                        .as_ref()
+                        .and_then(|operation| match &operation.request {
+                            BrowserRequest::SignAndSave(request) => Some((
+                                request.filename().map(ToOwned::to_owned),
+                                request.sign().format().extension(),
+                            )),
+                            _ => None,
+                        })
+                });
+                let save_path = if let Some((suggested_name, extension)) = save_info {
+                    let filename = suggested_name
+                        .unwrap_or_else(|| ui::signed_filename("document", extension));
+                    status.set(Status::ChoosingDestination { batch: false });
+                    let chosen = file_dialog()
+                        .set_title(tr(spanish, "Guardar firma", "Save signature"))
+                        .set_file_name(filename)
+                        .add_filter(tr(spanish, "Firma", "Signature"), &[extension])
+                        .save_file()
+                        .await
+                        .map(|file| file.path().to_owned());
+                    if reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+                        busy.set(false);
+                        return;
+                    }
+                    let Some(path) = chosen else {
+                        status.set(Status::Ready);
+                        busy.set(false);
+                        return;
+                    };
+                    Some(path)
+                } else {
+                    None
+                };
                 let pending = prepared.write().take();
                 if let Some(pending) = pending {
                     if reply.as_ref().is_none_or(|reply| reply.is_closed()) {
@@ -126,11 +162,16 @@ impl Operations {
                     status.set(Status::Signing);
                     let signing = cancellation.clone();
                     let original = reply.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        pending.sign_for_browser_if_active(&|| {
+                    let result = tokio::task::spawn_blocking(move || match save_path {
+                        Some(path) => {
+                            pending.sign_and_save_for_browser_if_active(&path, &signing, &|| {
+                                original.as_ref().is_none_or(|reply| reply.is_closed())
+                            })
+                        }
+                        None => pending.sign_for_browser_if_active(&|| {
                             signing.load(Ordering::Acquire)
                                 || original.as_ref().is_none_or(|reply| reply.is_closed())
-                        })
+                        }),
                     })
                     .await
                     .unwrap_or(Err(Error::Task));

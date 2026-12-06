@@ -23,9 +23,11 @@ mod operations;
 mod queue;
 mod result;
 pub(super) mod review;
+mod save;
 mod select_cert;
 mod selection;
 
+pub(super) use save::BrowserSave;
 pub(super) use select_cert::BrowserSelectCert;
 
 use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
@@ -141,10 +143,14 @@ pub fn LocalSigning(
     let external = browser.is_some();
     let browser_request = browser.and_then(|browser| {
         browser.read().as_ref().and_then(|operation| {
-            let BrowserRequest::Sign(request) = &operation.request else {
-                return None;
+            let (op_name, request, save_copy) = match &operation.request {
+                BrowserRequest::Sign(request) => ("sign", request.as_ref(), false),
+                BrowserRequest::SignAndSave(request) => ("signandsave", request.sign(), true),
+                BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => return None,
             };
             Some((
+                op_name,
+                save_copy,
                 operation.version,
                 operation.browser_origin.clone(),
                 RequestSummary {
@@ -160,9 +166,12 @@ pub fn LocalSigning(
             ))
         })
     });
+    let browser_save_copy = browser_request
+        .as_ref()
+        .is_some_and(|(_, save_copy, _, _, _, _)| *save_copy);
     let browser_store = browser_request
         .as_ref()
-        .map(|(_, _, _, store)| store.clone());
+        .map(|(_, _, _, _, _, store)| store.clone());
     let expected_java = browser_store
         .as_ref()
         .and_then(|request| requested_format(request.store));
@@ -516,11 +525,11 @@ pub fn LocalSigning(
     rsx! {
         main { class: "page", lang: if spanish { "es" } else { "en" },
             PageHeading { title: page_title }
-            if let Some((version, origin, summary, request)) = browser_request {
+            if let Some((op_name, _, version, origin, summary, request)) = browser_request {
                 BrowserConsent {
                     spanish,
                     busy: busy(),
-                    operation: "sign",
+                    operation: op_name,
                     version,
                     origin,
                     store: request.store,
@@ -547,7 +556,7 @@ pub fn LocalSigning(
             }
             if external {
                 if let Some(details) = details {
-                    Review { details, spanish, external, busy: busy(), acknowledged,
+                    Review { details, spanish, external, save_browser_copy: browser_save_copy, busy: busy(), acknowledged,
                         on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
                         on_cancel: on_cancel_review,
                     }
@@ -713,7 +722,7 @@ pub fn LocalSigning(
                         },
                         SigningStep::Review => rsx! {
                             if let Some(details) = details {
-                                Review { details, spanish, external, busy: busy(), acknowledged,
+                                Review { details, spanish, external, save_browser_copy: false, busy: busy(), acknowledged,
                                     on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
                                     on_cancel: on_cancel_review,
                                 }

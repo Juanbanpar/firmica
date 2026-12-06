@@ -43,10 +43,11 @@ impl ProtocolRequest {
     }
 
     /// Parses a WebSocket operation without widening native URI limits.
-    /// Only `sign` may exceed 64 KiB; its decoded Base64 `dat` field is bounded
-    /// by [`MAX_INLINE_BASE64_BYTES`], and all other encoded fields together by
-    /// [`MAX_URI_BYTES`]. Decoded document size/format and session authentication
-    /// must still be checked by the application and transport respectively.
+    /// Only `sign`, `signandsave`, and `save` may exceed 64 KiB; their decoded
+    /// Base64 `dat` field is bounded by [`MAX_INLINE_BASE64_BYTES`], and all
+    /// other encoded fields together by [`MAX_URI_BYTES`]. Decoded document
+    /// size/format and session authentication must still be checked by the
+    /// application and transport respectively.
     pub fn parse_websocket(uri: &str) -> Result<Self, ParseError> {
         Self::parse_bounded(uri, true)
     }
@@ -67,7 +68,11 @@ impl ProtocolRequest {
         let body = uri.strip_prefix("afirma://").ok_or(ParseError::Scheme)?;
         let (operation, query) = body.split_once('?').ok_or(ParseError::Syntax)?;
         let operation = operation.strip_suffix('/').unwrap_or(operation).parse()?;
-        let inline_data = websocket && operation == Operation::Sign;
+        let inline_data = websocket
+            && matches!(
+                operation,
+                Operation::Sign | Operation::SignAndSave | Operation::Save
+            );
         if !inline_data && uri.len() > MAX_URI_BYTES {
             return Err(ParseError::TooLarge);
         }

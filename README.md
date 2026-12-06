@@ -8,9 +8,9 @@ It signs and verifies **CAdES**, **PAdES** (including multi-page visible PDF mar
 
 | Platform | Local signing | Offline verification | Browser AutoFirma (`afirma://`) | Key sources |
 | --- | --- | --- | --- | --- |
-| **Linux** (`.deb`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Shared NSS, Firefox, PKCS#11, PKCS#12, Java (JKS/JCEKS), PKCS#8 |
-| **Windows** (x64 ZIP) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Current User & Local Machine stores, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
-| **macOS** (15+ `.app`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `selectcert`) | Keychain, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
+| **Linux** (`.deb`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `signandsave`, `selectcert`, `save`) | Shared NSS, Firefox, PKCS#11, PKCS#12, Java (JKS/JCEKS), PKCS#8 |
+| **Windows** (x64 ZIP) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `signandsave`, `selectcert`, `save`) | Current User & Local Machine stores, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
+| **macOS** (15+ `.app`) | Single & batch (up to 20 files) | PDF, CMS, XML | Protocol 4 / 4.1 WSS (`sign`, `signandsave`, `selectcert`, `save`) | Keychain, Firefox, PKCS#11, PKCS#12, Java, PKCS#8 |
 | **Android** (API 28+) | Single document | PDF, CMS, XML | Protocol 4 HTTPS (AutoScript 1.10.1) | System KeyChain, app-imported PKCS#12 |
 | **iOS** (14+) | Single document | PDF, CMS, XML | Protocol 4 HTTPS (AutoScript 1.10.1) | App-imported PKCS#12 (Keychain) |
 | **Web** | Review & diagnostics only | — | — | — |
@@ -97,7 +97,7 @@ firmica tls origins remove https://example.org
 | `CAdES` | `mode=explicit` (detached, default) or `mode=implicit` (attached) |
 | `PAdES` | Invisible by default. Optional `/Reason` (`signatureReason`), `/Location` (`signatureProductionCity`), and `/ContactInfo` (`contactInfo`). Visible marks accept `signaturePage` (1-based, `-1`, or `-666` for last page) or `signaturePages` (`all`, comma-separated pages/ranges/negative offsets), all four `signaturePositionOnPage*` coordinates within page bounds, optional `layer2FontFamily` (`0`/`1`/`2`), `layer2FontStyle` (`0`–`3`), `layer2FontSize` (`4`–`72`), and `layer2Text` (multiline Western European / Spanish text and `$$...$$` templates). |
 | `XAdES` | `XAdES Enveloped`, `XAdES Enveloping` (default), or `XAdES Detached`; optional `mode=implicit`. |
-| `filters` / `filters.1..N` (`sign` & `selectcert`) | Semicolon-separated AND predicates within a clause, OR across numbered clauses: `nonexpired:`, `signingcert:`, `subject.contains:`, `issuer.contains:`, `policyid:`, `keyusage.<bit>:true\|false\|null`, and `thumbprint:sha-256:<hex>`. Unsupported filters fail closed. |
+| `filters` / `filters.1..N` (`sign`, `signandsave`, `selectcert`) | Semicolon-separated AND predicates within a clause, OR across numbered clauses: `nonexpired:`, `signingcert:`, `subject.contains:`, `issuer.contains:`, `policyid:`, `keyusage.<bit>:true\|false\|null`, and `thumbprint:sha-256:<hex>`. Unsupported filters fail closed. |
 
 Bare `afirma://sign` desktop invocations without a live browser reply support review and cancellation only. Mobile browser signing uses AutoScript 1.10.1 HTTPS servlets with explicit endpoint authorization and AES-256-CBC (DES-only requests, remote document URLs, and sticky certificates are rejected).
 

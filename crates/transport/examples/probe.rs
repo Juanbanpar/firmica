@@ -1,6 +1,9 @@
 //! Headless conformance peer. Delayed cancellation exercises AutoScript result polling.
 use firmica_protocol::{
-    signing::{RequestError, SelectCertRequest, SelectCertResponse, SignRequest},
+    signing::{
+        RequestError, SaveRequest, SelectCertRequest, SelectCertResponse, SignAndSaveRequest,
+        SignRequest, SignResponse,
+    },
     Operation, ProtocolRequest, WebSocketBootstrap,
 };
 use firmica_transport::{load_tls, Decision, Server};
@@ -22,6 +25,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let decision = match pending.request.operation {
                 Operation::Sign => match SignRequest::decode(&pending.request) {
                     Ok(_) => Decision::Reject,
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                Operation::SignAndSave => match SignAndSaveRequest::decode(&pending.request) {
+                    Ok(req) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
+                        Some(path) => match fs::read(path)
+                            .ok()
+                            .and_then(|der| SignResponse::new(&der, req.sign().document()).ok())
+                        {
+                            Some(response) => Decision::Signed(response),
+                            None => Decision::Failed,
+                        },
+                        None => Decision::Reject,
+                    },
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                Operation::Save => match SaveRequest::decode(&pending.request) {
+                    Ok(_) => {
+                        if std::env::var_os("FIRMICA_PROBE_APPROVE_SAVE").is_some() {
+                            Decision::Saved
+                        } else {
+                            Decision::Reject
+                        }
+                    }
                     Err(RequestError::Unsupported) => Decision::Unsupported,
                     Err(RequestError::Invalid) => Decision::InvalidParameters,
                 },

@@ -20,8 +20,30 @@ fn websocket_documents_have_separate_size_and_metadata_limits() {
         signing::SignRequest::decode(&request).unwrap().document(),
         document
     );
+    let save_uri = format!("afirma://save?ver=4&dat={encoded}");
+    assert_eq!(ProtocolRequest::parse(&save_uri), Err(ParseError::TooLarge));
+    let save_request = ProtocolRequest::parse_websocket(&save_uri).unwrap();
     assert_eq!(
-        ProtocolRequest::parse_websocket(&uri.replacen("sign?", "save?", 1)),
+        signing::SaveRequest::decode(&save_request).unwrap().data(),
+        document
+    );
+    let sign_and_save_uri = format!(
+        "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat={encoded}"
+    );
+    assert_eq!(
+        ProtocolRequest::parse(&sign_and_save_uri),
+        Err(ParseError::TooLarge)
+    );
+    let sign_and_save_request = ProtocolRequest::parse_websocket(&sign_and_save_uri).unwrap();
+    assert_eq!(
+        signing::SignAndSaveRequest::decode(&sign_and_save_request)
+            .unwrap()
+            .sign()
+            .document(),
+        document
+    );
+    assert_eq!(
+        ProtocolRequest::parse_websocket(&uri.replacen("sign?", "cosign?", 1)),
         Err(ParseError::TooLarge)
     );
     assert_eq!(
@@ -56,10 +78,10 @@ fn oversized_base64_is_rejected_before_document_decoding() {
         ProtocolRequest::parse_websocket(&"x".repeat(MAX_WEBSOCKET_REQUEST_BYTES + 1)),
         Err(ParseError::TooLarge)
     );
-    // Non-sign operations retain the whole-URI limit, including their prefix.
+    // Operations without inline data payloads retain the whole-URI limit, including their prefix.
     assert_eq!(
         ProtocolRequest::parse_websocket(&format!(
-            "afirma://save?dat={}",
+            "afirma://cosign?dat={}",
             "A".repeat(MAX_URI_BYTES - "dat=".len())
         )),
         Err(ParseError::TooLarge)

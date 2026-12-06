@@ -320,6 +320,7 @@ async fn forward_review(mut pending: PendingRequest, inbox: Inbox) {
                 Ok(ReviewOutcome::SelectedCertificate(result)) => {
                     Decision::SelectedCertificate(result)
                 }
+                Ok(ReviewOutcome::Saved) => Decision::Saved,
                 _ => Decision::Reject,
             };
             let _ = pending.reply.send(decision);
@@ -439,6 +440,7 @@ mod tests {
                     firmica_protocol::signing::SelectCertResponse::new(&[1, 2]).unwrap(),
                 ),
             ),
+            (ReviewOutcome::Saved, Decision::Saved),
         ] {
             let inbox = Inbox::default();
             let (pending, response) = pending();
