@@ -108,6 +108,7 @@ impl CertificateSource {
             Self::Java => tr(spanish, "Almacén Java", "Java keystore"),
             Self::Pkcs8 => "PKCS#8",
             Self::ChooseNative => tr(spanish, "Origen local", "Local source"),
+            Self::Native(NativeSource::AllLocal) => tr(spanish, "Todos", "All stores"),
             Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / DNIe", "Smart card"),
             Self::Native(NativeSource::Firefox) => "Firefox",
             Self::Native(source) => source_label(source, spanish),

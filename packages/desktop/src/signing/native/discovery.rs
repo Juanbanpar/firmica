@@ -119,7 +119,7 @@ impl Sources {
             NativeSource::WindowsPersonal => {
                 unreachable!("aggregate is expanded before registration")
             }
-            NativeSource::MozillaWithOs => {
+            NativeSource::AllLocal | NativeSource::MozillaWithOs => {
                 unreachable!("aggregate is expanded before registration")
             }
         }
@@ -373,6 +373,22 @@ mod tests {
         assert!(browser_allows_file(Pkcs12));
         assert!(NativeSource::for_browser(Pkcs12).is_empty());
         assert_eq!(NativeSource::for_browser(Default), NativeSource::ALL);
+        assert_eq!(NativeSource::ALL[0], NativeSource::AllLocal);
+        assert_eq!(
+            NativeSource::AllLocal.sources(),
+            [
+                #[cfg(windows)]
+                NativeSource::CurrentUser,
+                #[cfg(windows)]
+                NativeSource::LocalMachine,
+                #[cfg(target_os = "macos")]
+                NativeSource::Keychain,
+                #[cfg(target_os = "linux")]
+                NativeSource::SharedNss,
+                NativeSource::Firefox,
+                NativeSource::Pkcs11,
+            ]
+        );
         for store in [Java, JavaCaseExact, Jceks] {
             assert!(browser_allows_file(store));
             assert!(NativeSource::for_browser(store).is_empty());
