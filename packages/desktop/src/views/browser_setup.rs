@@ -11,8 +11,10 @@ use ui::{
 };
 
 enum Change {
+    Ensure,
     Refresh,
     Initialize(Option<String>),
+    Renew,
     Add(String),
     Remove(String),
     SelfTest,
@@ -21,6 +23,7 @@ enum Change {
 
 enum Notice {
     SelfTestPassed,
+    Renewed,
     Exported(PathBuf),
     Copied,
 }
@@ -29,11 +32,13 @@ impl Change {
     fn apply(self) -> Result<(Option<ProfileStatus>, Option<Notice>), local_tls::Error> {
         let profiles = Profiles::system()?;
         match self {
+            Self::Ensure => Ok((Some(profiles.ensure_initialized()?.status()?), None)),
             Self::Refresh => Ok((profiles.status()?, None)),
             Self::Initialize(origin) => Ok((
                 Some(profiles.initialize_profile(origin.as_deref())?.status()?),
                 None,
             )),
+            Self::Renew => Ok((Some(profiles.renew()?.status()?), Some(Notice::Renewed))),
             Self::Add(origin) => Ok((Some(profiles.update_origin(origin, true)?), None)),
             Self::Remove(origin) => Ok((Some(profiles.update_origin(origin, false)?), None)),
             Self::SelfTest => Ok((Some(profiles.self_test()?), Some(Notice::SelfTestPassed))),
@@ -58,7 +63,7 @@ pub fn BrowserSetup() -> Element {
             return;
         }
         busy.set(true);
-        let refresh = matches!(change, Change::Refresh);
+        let refresh = matches!(change, Change::Refresh | Change::Ensure);
         let clear_origin = matches!(change, Change::Initialize(_) | Change::Add(_));
         spawn(async move {
             let result = tokio::task::spawn_blocking(move || change.apply())
@@ -89,7 +94,7 @@ pub fn BrowserSetup() -> Element {
             busy.set(false);
         });
     };
-    use_future(move || async move { apply(Change::Refresh) });
+    use_future(move || async move { apply(Change::Ensure) });
 
     let es = ui::use_spanish();
     let t = |es_text, en_text| if es { es_text } else { en_text };
@@ -156,7 +161,21 @@ pub fn BrowserSetup() -> Element {
             }
             if let Some(error) = error.read().as_ref() {
                 Alert { id: "browser-tls-error".to_owned(), variant: AlertVariant::Destructive,
-                    {error_text(error, es)}
+                    div { class: "stack",
+                        p { {error_text(error, es)} }
+                        if matches!(error, local_tls::Error::Invalid) {
+                            div { class: "actions",
+                                Button {
+                                    id: "browser-tls-renew-expired",
+                                    variant: ButtonVariant::Primary,
+                                    size: ButtonSize::Small,
+                                    disabled: busy(),
+                                    onclick: move |_| apply(Change::Renew),
+                                    {t("Renovar certificado local", "Renew local certificate")}
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(feedback) = notice.read().as_ref() {
@@ -166,6 +185,12 @@ pub fn BrowserSetup() -> Element {
                             {t(
                                 "Comprobación correcta: el certificado local, la clave privada y 127.0.0.1 están listos.",
                                 "Self-test passed: the local certificate, private key, and 127.0.0.1 listener are ready.",
+                            )}
+                        },
+                        Notice::Renewed => rsx! {
+                            {t(
+                                "Certificado local renovado conservando los sitios autorizados. Actualiza la confianza del navegador con el nuevo certificado.",
+                                "Local certificate renewed while keeping authorized websites. Update browser trust with the new certificate.",
                             )}
                         },
                         Notice::Exported(path) => rsx! {
@@ -180,6 +205,28 @@ pub fn BrowserSetup() -> Element {
             }
 
             if let Some(status) = profile.as_ref() {
+                if status.expires_soon {
+                    Alert { id: "browser-tls-expiring".to_owned(), variant: AlertVariant::Warning,
+                        div { class: "stack",
+                            p {
+                                {t(
+                                    "Tu certificado local de navegador caduca pronto. Renuévalo para evitar interrupciones al firmar.",
+                                    "Your local browser certificate expires soon. Renew it to avoid interruptions when signing.",
+                                )}
+                            }
+                            div { class: "actions",
+                                Button {
+                                    id: "browser-tls-renew-soon",
+                                    variant: ButtonVariant::Primary,
+                                    size: ButtonSize::Small,
+                                    disabled: busy(),
+                                    onclick: move |_| apply(Change::Renew),
+                                    {t("Renovar ahora", "Renew now")}
+                                }
+                            }
+                        }
+                    }
+                }
                 Card {
                     h2 { {t("1. Certificado de confianza local", "1. Local trust certificate")} }
                     p { class: "supporting-text",
@@ -238,6 +285,15 @@ pub fn BrowserSetup() -> Element {
                                     {t("Copiar SHA-256", "Copy SHA-256")}
                                 }
                             }
+                        }
+                        Button {
+                            id: "browser-tls-renew",
+                            variant: ButtonVariant::Ghost,
+                            size: ButtonSize::Small,
+                            disabled: busy(),
+                            onclick: move |_| apply(Change::Renew),
+                            AppIcon { icon: Icon::Refresh }
+                            {t("Renovar certificado", "Renew certificate")}
                         }
                     }
                 }
