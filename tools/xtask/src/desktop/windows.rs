@@ -10,7 +10,12 @@ const BINARIES: [&str; 4] = [
     "libcrypto-3-x64.dll",
     "libssl-3-x64.dll",
 ];
-const NOTICES: [&str; 3] = ["handler.ps1", "LICENSE", "OpenSSL-LICENSE.txt"];
+const NOTICES: [&str; 4] = [
+    "handler.ps1",
+    "install.cmd",
+    "LICENSE",
+    "OpenSSL-LICENSE.txt",
+];
 
 #[cfg(windows)]
 pub(super) fn stage(
@@ -23,6 +28,7 @@ pub(super) fn stage(
     for (source, name) in [
         ("LICENSE", "LICENSE"),
         ("tools/windows/handler.ps1", "handler.ps1"),
+        ("tools/windows/install.cmd", "install.cmd"),
     ] {
         fs::copy(root.join(source), application.join(name))?;
     }
@@ -190,5 +196,42 @@ mod tests {
         assert!(validate_pe(&mut Cursor::new(bytes), false).is_err());
         bytes[68..70].copy_from_slice(&0xaa64u16.to_le_bytes());
         assert!(validate_pe(&mut Cursor::new(bytes), true).is_err());
+    }
+
+    #[test]
+    fn windows_registration_scripts_preserve_security_and_zero_config_invariants() {
+        let handler = include_str!("../../../../tools/windows/handler.ps1");
+        for required in [
+            "tls ensure",
+            "ReparsePoint",
+            "DoNotExpandEnvironmentNames",
+            "LocalMachine",
+            "FirmicaExecutable",
+            "Test-StaleFirmicaOwner",
+            "CurrentVersion\\Uninstall\\Firmica",
+            "Firmica.lnk",
+            "SHChangeNotify",
+        ] {
+            assert!(
+                handler.contains(required),
+                "handler.ps1 missing required invariant {required}"
+            );
+        }
+        assert!(
+            !handler.contains("Arguments = 'tls status'"),
+            "handler.ps1 should initialize/validate via `tls ensure` instead of failing on missing profile"
+        );
+
+        let installer = include_str!("../../../../tools/windows/install.cmd");
+        for required in [
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "\"%~dp0handler.ps1\" -Action Install",
+            "\"%~dp0firmica.exe\"",
+        ] {
+            assert!(
+                installer.contains(required),
+                "install.cmd missing required directive {required}"
+            );
+        }
     }
 }
