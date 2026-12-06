@@ -13,7 +13,7 @@ use base64::{
     Engine,
 };
 use firmica_signing::{format::Format, limits::MAX_CONTENT_BYTES, SignatureAlgorithm};
-use properties::{decode_format, properties};
+use properties::{consume_select_cert_advisory, decode_format, properties};
 use thiserror::Error;
 
 pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit};
@@ -53,16 +53,33 @@ pub enum CertificateStore {
 }
 
 impl CertificateStore {
-    fn decode(value: Option<&str>) -> Result<Self, RequestError> {
-        let Some(value) = value else {
-            return Ok(Self::Default);
+    fn decode_pair(ksb64: Option<&str>, keystore: Option<&str>) -> Result<Self, RequestError> {
+        let from_b64 = match ksb64 {
+            Some(value) => Some(Self::decode_base64(value)?),
+            None => None,
         };
+        let from_plain = match keystore {
+            Some(value) => Some(Self::decode_name(value)?),
+            None => None,
+        };
+        match (from_b64, from_plain) {
+            (Some(a), Some(b)) if a != b => Err(RequestError::Invalid),
+            (Some(store), _) | (None, Some(store)) => Ok(store),
+            (None, None) => Ok(Self::Default),
+        }
+    }
+
+    fn decode_base64(value: &str) -> Result<Self, RequestError> {
         if value.len() > 64 {
             return Err(RequestError::Invalid);
         }
         let decoded = decode(value)?;
         let store = std::str::from_utf8(&decoded).map_err(|_| RequestError::Invalid)?;
-        if store.is_empty() || store.chars().any(char::is_control) {
+        Self::decode_name(store)
+    }
+
+    fn decode_name(store: &str) -> Result<Self, RequestError> {
+        if store.is_empty() || store.len() > 64 || store.chars().any(char::is_control) {
             return Err(RequestError::Invalid);
         }
         match store {
@@ -90,18 +107,25 @@ pub struct SignRequest {
     format: Format,
     store: CertificateStore,
     filters: CertificateFilters,
+    sticky: bool,
 }
 
 impl SignRequest {
-    /// Accepts protocol 4.x `sign`, inline Base64, SHA-256 RSA/P-256 and the
-    /// documented CAdES/PAdES/XAdES format choices. CAdES defaults to detached;
-    /// XAdES defaults to enveloping, matching the pinned upstream signer.
+    /// Accepts protocol 4.x `sign`, inline Base64, RSA/ECDSA SHA-256/384/512
+    /// and the documented CAdES/PAdES/XAdES/`AUTO` format choices. CAdES
+    /// defaults to detached; XAdES defaults to enveloping; `AUTO` resolves
+    /// deterministically from document bytes (`%PDF-` -> PAdES, UTF-8 XML ->
+    /// XAdES Enveloped, otherwise CAdES).
+    ///
     /// UTF-8 properties accept comments, standard Java property separators,
-    /// line continuations, and bounded Java escapes (`\n`, `\r`, `\t`, `\f`,
-    /// `\\`, `\=`, `\:`, `\ `, `\#`, `\!`, `\uXXXX`). Duplicate keys, malformed
-    /// escapes, unknown fields/properties, sticky certificates, keystore
-    /// arguments, prehashes, policies, remote data and other operations are
-    /// rejected, never ignored.
+    /// line continuations, bounded Java escapes, certificate filters, and an
+    /// explicit allowlist of benign advisory hints. Security-altering
+    /// unimplemented options (policies, prehashes, external detached, timestamp
+    /// profiles), duplicate keys, malformed escapes, keystore arguments, remote
+    /// data, and unknown parameters are rejected, never ignored.
+    ///
+    /// `sticky=true` is exposed via [`Self::sticky`] only as a non-authorizing
+    /// hint; explicit per-document user consent remains mandatory.
     /// Session authentication remains the transport's responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
         if request.operation != Operation::Sign || request.version.major != 4 {
@@ -117,9 +141,13 @@ impl SignRequest {
                     | "dat"
                     | "properties"
                     | "ksb64"
+                    | "keystore"
                     | "sticky"
                     | "resetsticky"
                     | "appname"
+                    | "mcv"
+                    | "servicetimeout"
+                    | "dlgload"
             ) {
                 return Err(RequestError::Unsupported);
             }
@@ -131,27 +159,17 @@ impl SignRequest {
     }
 
     fn decode_shared(request: &ProtocolRequest) -> Result<Self, RequestError> {
-        if request
-            .parameter("resetsticky")
-            .is_some_and(|value| !matches!(value, "true" | "false"))
-        {
+        validate_common_params(request)?;
+        let sticky = parse_sticky(request.parameter("sticky"))?;
+        let store = CertificateStore::decode_pair(
+            request.parameter("ksb64"),
+            request.parameter("keystore"),
+        )?;
+        let algorithm = parse_algorithm(request.parameter("algorithm"))?;
+        let document = decode(request.parameter("dat").ok_or(RequestError::Invalid)?)?;
+        if document.len() > MAX_CONTENT_BYTES {
             return Err(RequestError::Invalid);
         }
-        match request.parameter("sticky") {
-            None | Some("false") => {}
-            Some("true") => return Err(RequestError::Unsupported),
-            Some(_) => return Err(RequestError::Invalid),
-        }
-        let store = CertificateStore::decode(request.parameter("ksb64"))?;
-        let algorithm = match request.parameter("algorithm") {
-            Some("SHA256withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha256,
-            Some("SHA384withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha384,
-            Some("SHA512withRSA") => SignatureAlgorithm::RsaPkcs1v15Sha512,
-            Some("SHA256withECDSA") => SignatureAlgorithm::EcdsaP256Sha256,
-            Some("SHA384withECDSA") => SignatureAlgorithm::EcdsaP384Sha384,
-            None | Some("") => return Err(RequestError::Invalid),
-            Some(_) => return Err(RequestError::Unsupported),
-        };
         let mut props = properties(request.parameter("properties"))?;
         let filters = filters::take_filters(&mut props)?;
         let format = decode_format(
@@ -160,17 +178,15 @@ impl SignRequest {
                 .filter(|value| !value.is_empty())
                 .ok_or(RequestError::Invalid)?,
             props,
+            &document,
         )?;
-        let document = decode(request.parameter("dat").ok_or(RequestError::Invalid)?)?;
-        if document.len() > MAX_CONTENT_BYTES {
-            return Err(RequestError::Invalid);
-        }
         Ok(Self {
             document,
             algorithm,
             format,
             store,
             filters,
+            sticky,
         })
     }
 
@@ -190,6 +206,11 @@ impl SignRequest {
     pub fn filters(&self) -> &CertificateFilters {
         &self.filters
     }
+    /// Whether the browser asked to remember the certificate choice (`sticky=true`).
+    /// Never authorizes signing without fresh user review and consent.
+    pub fn sticky(&self) -> bool {
+        self.sticky
+    }
     /// Exact inline document, retained for a retry after an incorrect password.
     pub fn document(&self) -> &[u8] {
         &self.document
@@ -201,19 +222,21 @@ impl SignRequest {
 }
 
 /// A decoded certificate-selection request. Carries only the requested store
-/// family and optional certificate filters; no paths, URLs, document bytes, or credentials.
+/// family, sticky hint, and optional certificate filters; no paths, URLs,
+/// document bytes, or credentials.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectCertRequest {
     store: CertificateStore,
     filters: CertificateFilters,
+    sticky: bool,
 }
 
 impl SelectCertRequest {
-    /// Accepts protocol 4.x `selectcert` with an optional store family (`ksb64`)
-    /// and optional AutoFirma `filters` / `filters.1..N` properties. Unknown fields,
-    /// unsupported filter types, sticky certificates, keystore arguments, and other
-    /// operations are rejected, never ignored. Session authentication remains the
-    /// transport's responsibility.
+    /// Accepts protocol 4.x `selectcert` with an optional store family (`ksb64` /
+    /// `keystore`), AutoFirma `filters` / `filters.1..N`, and benign advisory
+    /// properties. Unknown fields, unsupported filter types, keystore arguments,
+    /// and other operations are rejected, never ignored.
+    /// Session authentication remains the transport's responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
         if request.operation != Operation::SelectCert || request.version.major != 4 {
             return Err(RequestError::Unsupported);
@@ -225,9 +248,13 @@ impl SelectCertRequest {
                     | "ver"
                     | "properties"
                     | "ksb64"
+                    | "keystore"
                     | "sticky"
                     | "resetsticky"
                     | "appname"
+                    | "mcv"
+                    | "servicetimeout"
+                    | "dlgload"
             ) {
                 return Err(RequestError::Unsupported);
             }
@@ -235,24 +262,26 @@ impl SelectCertRequest {
         if request
             .parameter("op")
             .is_some_and(|value| value != "selectcert")
-            || request
-                .parameter("resetsticky")
-                .is_some_and(|value| !matches!(value, "true" | "false"))
         {
             return Err(RequestError::Invalid);
         }
-        match request.parameter("sticky") {
-            None | Some("false") => {}
-            Some("true") => return Err(RequestError::Unsupported),
-            Some(_) => return Err(RequestError::Invalid),
-        }
-        let store = CertificateStore::decode(request.parameter("ksb64"))?;
+        validate_common_params(request)?;
+        let sticky = parse_sticky(request.parameter("sticky"))?;
+        let store = CertificateStore::decode_pair(
+            request.parameter("ksb64"),
+            request.parameter("keystore"),
+        )?;
         let mut props = properties(request.parameter("properties"))?;
         let filters = filters::take_filters(&mut props)?;
+        consume_select_cert_advisory(&mut props)?;
         if !props.is_empty() {
             return Err(RequestError::Unsupported);
         }
-        Ok(Self { store, filters })
+        Ok(Self {
+            store,
+            filters,
+            sticky,
+        })
     }
 
     /// Browser-requested store family. No local selector or credentials are carried.
@@ -263,6 +292,11 @@ impl SelectCertRequest {
     /// Optional AutoFirma certificate selection filters (`filters` / `filters.1..N`).
     pub fn filters(&self) -> &CertificateFilters {
         &self.filters
+    }
+
+    /// Whether the browser asked to remember the certificate choice (`sticky=true`).
+    pub fn sticky(&self) -> bool {
+        self.sticky
     }
 }
 
@@ -294,9 +328,13 @@ impl SignAndSaveRequest {
                     | "properties"
                     | "filename"
                     | "ksb64"
+                    | "keystore"
                     | "sticky"
                     | "resetsticky"
                     | "appname"
+                    | "mcv"
+                    | "servicetimeout"
+                    | "dlgload"
             ) {
                 return Err(RequestError::Unsupported);
             }
@@ -350,7 +388,15 @@ impl SaveRequest {
         for key in request.parameters.keys() {
             if !matches!(
                 key.as_str(),
-                "op" | "idsession" | "ver" | "dat" | "title" | "filename" | "exts" | "desc"
+                "op" | "idsession"
+                    | "ver"
+                    | "dat"
+                    | "title"
+                    | "filename"
+                    | "exts"
+                    | "desc"
+                    | "mcv"
+                    | "dlgload"
             ) {
                 return Err(RequestError::Unsupported);
             }
@@ -358,6 +404,8 @@ impl SaveRequest {
         if request.parameter("op").is_some_and(|value| value != "save") {
             return Err(RequestError::Invalid);
         }
+        validate_mcv(request.parameter("mcv"))?;
+        validate_optional_bool(request.parameter("dlgload"))?;
         let title = parse_display_text(request.parameter("title"))?;
         let filename = parse_leaf_filename(request.parameter("filename"))?;
         let extensions = parse_extensions(request.parameter("exts"))?;
@@ -445,7 +493,11 @@ fn parse_extensions(raw: Option<&str>) -> Result<Vec<String>, RequestError> {
     }
     let mut extensions = Vec::new();
     for token in trimmed.split(',') {
-        let ext = token.trim().trim_start_matches('.');
+        let token = token.trim();
+        let ext = token
+            .strip_prefix("*.")
+            .unwrap_or(token)
+            .trim_start_matches('.');
         if ext.is_empty()
             || ext.len() > 16
             || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -456,6 +508,87 @@ fn parse_extensions(raw: Option<&str>) -> Result<Vec<String>, RequestError> {
         extensions.push(ext.to_ascii_lowercase());
     }
     Ok(extensions)
+}
+
+fn validate_common_params(request: &ProtocolRequest) -> Result<(), RequestError> {
+    validate_optional_bool(request.parameter("resetsticky"))?;
+    validate_optional_bool(request.parameter("dlgload"))?;
+    validate_mcv(request.parameter("mcv"))?;
+    validate_service_timeout(request.parameter("servicetimeout"))?;
+    Ok(())
+}
+
+fn validate_optional_bool(value: Option<&str>) -> Result<(), RequestError> {
+    if value.is_some_and(|raw| !matches!(raw, "true" | "false")) {
+        return Err(RequestError::Invalid);
+    }
+    Ok(())
+}
+
+fn parse_sticky(value: Option<&str>) -> Result<bool, RequestError> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(RequestError::Invalid),
+    }
+}
+
+fn validate_mcv(value: Option<&str>) -> Result<(), RequestError> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(RequestError::Invalid);
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(RequestError::Invalid);
+    }
+    let mut parsed = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RequestError::Invalid);
+        }
+        let number = part.parse::<u16>().map_err(|_| RequestError::Invalid)?;
+        parsed.push(number);
+    }
+    // Advertise compatibility with AutoFirma 1.x requests up to 1.9.x.
+    let major = parsed[0];
+    let minor = parsed.get(1).copied().unwrap_or(0);
+    if major > 1 || (major == 1 && minor > 9) {
+        return Err(RequestError::Unsupported);
+    }
+    Ok(())
+}
+
+fn validate_service_timeout(value: Option<&str>) -> Result<(), RequestError> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let parsed = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| RequestError::Invalid)?;
+    if parsed > 3600 {
+        return Err(RequestError::Unsupported);
+    }
+    Ok(())
+}
+
+fn parse_algorithm(raw: Option<&str>) -> Result<SignatureAlgorithm, RequestError> {
+    let value = raw.map(str::trim).filter(|v| !v.is_empty());
+    let Some(value) = value else {
+        return Err(RequestError::Invalid);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "sha256withrsa" | "sha-256withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
+        "sha384withrsa" | "sha-384withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha384),
+        "sha512withrsa" | "sha-512withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha512),
+        "sha256withecdsa" | "sha-256withecdsa" => Ok(SignatureAlgorithm::EcdsaP256Sha256),
+        "sha384withecdsa" | "sha-384withecdsa" => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+        _ => Err(RequestError::Unsupported),
+    }
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, RequestError> {

@@ -62,8 +62,7 @@ impl CertificateSelectionReview {
             None => assess_document_signing(&certificate_der, SystemTime::now())
                 .map_err(|_| firmica_providers::Error::NotSigningIdentity)?,
         };
-        if !assessment.permits_local_signing() || !matches_certificate_filters(&assessment, filters)
-        {
+        if !matches_certificate_filters(&assessment, filters) {
             return Err(firmica_providers::Error::NotSigningIdentity.into());
         }
         SelectCertResponse::new(&certificate_der)
@@ -101,7 +100,7 @@ pub(crate) fn BrowserSelectCert(
     let mut certificate = use_signal(|| None::<PathBuf>);
     let mut password = use_signal(SecretString::default);
     let mut password_generation = use_signal(|| 0_u64);
-    let native_certificates = use_signal(|| native::Picker::for_source(None));
+    let native_certificates = use_signal(|| native::Picker::for_selection(None));
     let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut selected_review = use_signal(|| None::<CertificateSelectionReview>);
     let mut acknowledged = use_signal(|| false);
@@ -258,12 +257,11 @@ pub(crate) fn BrowserSelectCert(
                     closing.close()?;
                     return Ok(None);
                 }
-                KeyStoreSelection::load_filtered(
+                KeyStoreSelection::load_for_selection(
                     &packaged_worker()?,
                     &path,
                     secret,
                     file_type,
-                    None,
                     Some(&filters),
                     &|| {
                         opening.load(Ordering::Acquire)

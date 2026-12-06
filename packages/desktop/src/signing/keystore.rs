@@ -64,6 +64,37 @@ impl KeyStoreSelection {
         filters: Option<&CertificateFilters>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
+        Self::load_inner(
+            worker, path, password, file_type, algorithm, filters, false, cancelled,
+        )
+    }
+
+    /// Loads a keystore for certificate-only selection (`afirma://selectcert`),
+    /// allowing valid non-signing/authentication certificates unless excluded by `filters`.
+    pub fn load_for_selection(
+        worker: &Path,
+        path: &Path,
+        password: SecretString,
+        file_type: FileType,
+        filters: Option<&CertificateFilters>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::load_inner(
+            worker, path, password, file_type, None, filters, true, cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner(
+        worker: &Path,
+        path: &Path,
+        password: SecretString,
+        file_type: FileType,
+        algorithm: Option<SignatureAlgorithm>,
+        filters: Option<&CertificateFilters>,
+        selection_only: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         let (format, expected, limit) = match file_type {
             FileType::Java(expected) => (
                 KeyStoreFormat::Java(expected.unwrap_or(JavaFormat::Jks)),
@@ -100,14 +131,18 @@ impl KeyStoreSelection {
                             .as_ref()
                             .is_some_and(|a| matches_certificate_filters(a, f))
                 });
-                let eligible = !filtered_out
-                    && candidate.availability() != Availability::PublicOnly
-                    && candidate.capabilities().iter().any(|capability| {
-                        algorithm.is_none_or(|algorithm| capability.algorithm == algorithm)
-                    })
-                    && assessment
-                        .as_ref()
-                        .is_some_and(CertificateAssessment::permits_local_signing);
+                let eligible = if selection_only {
+                    !filtered_out && assessment.is_some()
+                } else {
+                    !filtered_out
+                        && candidate.availability() != Availability::PublicOnly
+                        && candidate.capabilities().iter().any(|capability| {
+                            algorithm.is_none_or(|algorithm| capability.algorithm == algorithm)
+                        })
+                        && assessment
+                            .as_ref()
+                            .is_some_and(CertificateAssessment::permits_local_signing)
+                };
                 KeyStoreEntry {
                     alias,
                     candidate,

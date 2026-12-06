@@ -214,7 +214,8 @@ fn refuses_unimplemented_semantics_and_malformed_data() {
         "&key=secret",
         "&op=cosign",
         "&unknown=x",
-        "&servicetimeout=1",
+        "&servicetimeout=99999",
+        "&mcv=2.0",
     ] {
         assert!(SignRequest::decode(&request(extra)).is_err());
     }
@@ -254,6 +255,9 @@ fn distinguishes_malformed_sign_requests_from_unsupported_options() {
         "&op=cosign",
         "&sticky=maybe",
         "&resetsticky=",
+        "&dlgload=maybe",
+        "&mcv=1.abc",
+        "&servicetimeout=-1",
         "&properties=%25",
     ] {
         assert_eq!(
@@ -268,8 +272,11 @@ fn distinguishes_malformed_sign_requests_from_unsupported_options() {
             Some(RequestError::Invalid)
         );
     }
+    // sticky=true is accepted as a non-authorizing hint, while unsupported mcv/profile fail closed.
+    let sticky_req = SignRequest::decode(&request("&sticky=true")).unwrap();
+    assert!(sticky_req.sticky());
     assert_eq!(
-        SignRequest::decode(&request("&sticky=true")).err(),
+        SignRequest::decode(&request("&mcv=2.0")).err(),
         Some(RequestError::Unsupported)
     );
 }
@@ -499,10 +506,6 @@ fn decodes_select_cert_requests_and_rejects_unsupported_options() {
         ("afirma://selectcert?ver=3", RequestError::Unsupported),
         ("afirma://sign?ver=4", RequestError::Unsupported),
         (
-            "afirma://selectcert?ver=4&sticky=true",
-            RequestError::Unsupported,
-        ),
-        (
             "afirma://selectcert?ver=4&unknown=1",
             RequestError::Unsupported,
         ),
@@ -520,7 +523,7 @@ fn decodes_select_cert_requests_and_rejects_unsupported_options() {
         (
             &format!(
                 "afirma://selectcert?ver=4&properties={}",
-                URL_SAFE.encode("headless=true")
+                URL_SAFE.encode("unknownProp=true")
             ),
             RequestError::Unsupported,
         ),
@@ -702,9 +705,10 @@ fn decodes_save_and_sign_and_save_requests_and_rejects_unsafe_inputs() {
             RequestError::Invalid,
         ),
         (
-            "afirma://save?ver=4&dat=AA==&exts=pdf%2C*.exe",
+            "afirma://save?ver=4&dat=AA==&exts=pdf%2Cbad*ext",
             RequestError::Invalid,
         ),
+        ("afirma://save?ver=4&dat=AA==&exts=*", RequestError::Invalid),
         (
             "afirma://save?ver=4&dat=AA==&exts=a,b,c,d,e,f,g,h,i",
             RequestError::Invalid,
@@ -774,7 +778,7 @@ fn decodes_save_and_sign_and_save_requests_and_rejects_unsafe_inputs() {
             RequestError::Unsupported,
         ),
         (
-            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&sticky=true",
+            "afirma://signandsave?ver=4&cop=sign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&mcv=2.0",
             RequestError::Unsupported,
         ),
         (
@@ -805,4 +809,157 @@ fn decodes_save_and_sign_and_save_requests_and_rejects_unsafe_inputs() {
             "{uri}"
         );
     }
+}
+
+#[test]
+fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params() {
+    // 1. format=AUTO resolves deterministically by magic bytes.
+    let pdf_auto = request_with(&[
+        ("format", Some("AUTO")),
+        ("dat", Some(&URL_SAFE.encode(b"%PDF-1.7\n"))),
+    ]);
+    assert_eq!(
+        SignRequest::decode(&pdf_auto).unwrap().format(),
+        &Format::Pades(PdfOptions::default())
+    );
+    let xml_auto = request_with(&[
+        ("format", Some("auto")),
+        (
+            "dat",
+            Some(&URL_SAFE.encode(b"  <?xml version=\"1.0\"?><doc/>")),
+        ),
+    ]);
+    assert_eq!(
+        SignRequest::decode(&xml_auto).unwrap().format(),
+        &Format::Xades(XmlMode::Enveloped)
+    );
+    let bin_auto = request_with(&[
+        ("format", Some("AUTO")),
+        ("dat", Some(&URL_SAFE.encode(b"plain document bytes"))),
+    ]);
+    assert_eq!(
+        SignRequest::decode(&bin_auto).unwrap().format(),
+        &Format::Cades(ContentMode::Detached)
+    );
+
+    // 2. Case-insensitive formats, algorithms, and standard AutoFirma aliases.
+    for (format, algorithm, expected_format, expected_alg) in [
+        (
+            "CADES",
+            "sha256withrsa",
+            Format::Cades(ContentMode::Detached),
+            SignatureAlgorithm::RsaPkcs1v15Sha256,
+        ),
+        (
+            "CAdES Attached",
+            "SHA-384withRSA",
+            Format::Cades(ContentMode::Attached),
+            SignatureAlgorithm::RsaPkcs1v15Sha384,
+        ),
+        (
+            "Adobe PDF",
+            "SHA-256withECDSA",
+            Format::Pades(PdfOptions::default()),
+            SignatureAlgorithm::EcdsaP256Sha256,
+        ),
+        (
+            "XAdES Internally Detached",
+            "sha-384withecdsa",
+            Format::Xades(XmlMode::Detached),
+            SignatureAlgorithm::EcdsaP384Sha384,
+        ),
+    ] {
+        let req = request_with(&[("format", Some(format)), ("algorithm", Some(algorithm))]);
+        let decoded = SignRequest::decode(&req).unwrap();
+        assert_eq!(decoded.format(), &expected_format);
+        assert_eq!(decoded.algorithm(), expected_alg);
+    }
+
+    // 3. Standard AutoScript URI params (mcv, servicetimeout, dlgload, keystore, sticky)
+    //    and benign extraParams + LDAP DN comma/semicolon escapes.
+    let props = URL_SAFE.encode(concat!(
+        "headless=true\n",
+        "expPolicy=SignPolicy\n",
+        "profile=B-B\n",
+        "signingCertificateV2=true\n",
+        "checkSignatures=false\n",
+        "includeOnlySignningCertificate=true\n",
+        "showExpiredCertificates=false\n",
+        "disableOpeningExternalStores=true\n",
+        "signatureSubFilter=ETSI.CAdES.detached\n",
+        "signatureReason=Resoluci\\u00f3n\\, secci\\u00f3n A\\; ref\n",
+    ));
+    let portal_req = request_with(&[
+        ("format", Some("PAdES")),
+        ("mcv", Some("1.8.2")),
+        ("servicetimeout", Some("120")),
+        ("dlgload", Some("false")),
+        ("keystore", Some("PKCS11")),
+        ("sticky", Some("true")),
+        ("properties", Some(&props)),
+    ]);
+    let decoded = SignRequest::decode(&portal_req).unwrap();
+    assert_eq!(decoded.store(), CertificateStore::Pkcs11);
+    assert!(decoded.sticky());
+    assert_eq!(
+        decoded.format(),
+        &Format::Pades(PdfOptions {
+            reason: Some("Resolución, sección A; ref".into()),
+            ..Default::default()
+        })
+    );
+
+    // 4. Security-altering values in allowlisted keys MUST still fail closed.
+    for (format, bad_prop, expected) in [
+        ("CAdES", "profile=B-T", RequestError::Unsupported),
+        ("CAdES", "profile=B-LTA", RequestError::Unsupported),
+        (
+            "CAdES",
+            "signingCertificateV2=false",
+            RequestError::Unsupported,
+        ),
+        (
+            "PAdES",
+            "signatureSubFilter=adbe.pkcs7.detached",
+            RequestError::Unsupported,
+        ),
+        ("CAdES", "headless=maybe", RequestError::Invalid),
+        ("CAdES", "expPolicy=", RequestError::Invalid),
+    ] {
+        let encoded = URL_SAFE.encode(bad_prop);
+        let req = request_with(&[("format", Some(format)), ("properties", Some(&encoded))]);
+        assert_eq!(
+            SignRequest::decode(&req).err(),
+            Some(expected),
+            "{bad_prop}"
+        );
+    }
+
+    // Conflicting ksb64 and keystore fail closed.
+    let conflict = request_with(&[
+        ("ksb64", Some(&URL_SAFE.encode("PKCS11"))),
+        ("keystore", Some("PKCS12")),
+    ]);
+    assert_eq!(
+        SignRequest::decode(&conflict).err(),
+        Some(RequestError::Invalid)
+    );
+
+    // selectcert accepts sticky=true, mcv, headless=true, and keystore.
+    let select_uri = ProtocolRequest::parse(&format!(
+        "afirma://selectcert?ver=4&op=selectcert&sticky=true&mcv=1.8&dlgload=false&keystore=WINDOWS&properties={}",
+        URL_SAFE.encode("headless=true\nexpPolicy=SignPolicy\n")
+    ))
+    .unwrap();
+    let select = SelectCertRequest::decode(&select_uri).unwrap();
+    assert_eq!(select.store(), CertificateStore::Windows);
+    assert!(select.sticky());
+
+    // save accepts leading *. in exts and mcv/dlgload.
+    let save_uri = ProtocolRequest::parse(
+        "afirma://save?ver=4&op=save&mcv=1.8&dlgload=false&exts=*.PDF,csig&dat=AP8%3D",
+    )
+    .unwrap();
+    let save = SaveRequest::decode(&save_uri).unwrap();
+    assert_eq!(save.extensions(), ["pdf", "csig"]);
 }
