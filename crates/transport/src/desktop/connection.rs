@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex, Notify},
     time::timeout,
 };
 use tokio_rustls::{rustls, TlsAcceptor};
@@ -24,9 +24,10 @@ use tokio_tungstenite::{
 pub(super) async fn handle(
     stream: TcpStream,
     tls: Arc<rustls::ServerConfig>,
-    origins: Arc<BTreeSet<String>>,
+    origins: watch::Receiver<Arc<BTreeSet<String>>>,
     rejected_origins: Option<mpsc::Sender<String>>,
     session: Arc<Mutex<Session>>,
+    activity_reset: Arc<Notify>,
     requests: mpsc::Sender<PendingRequest>,
 ) -> Result<(), TransportError> {
     let expected_host = stream.local_addr()?.to_string();
@@ -52,9 +53,10 @@ pub(super) async fn handle(
         let host_ok = request.headers().get("host").and_then(|v| v.to_str().ok())
             == Some(expected_host.as_str());
         let valid_target = host_ok && request.uri().path() == "/";
+        let allowed = origins.borrow();
         if let Some(authorized) = single_origin
             .filter(|_| valid_target)
-            .and_then(|value| origins.get(value))
+            .and_then(|value| allowed.get(value).cloned())
         {
             origin = Some(authorized);
             Ok(response)
@@ -114,24 +116,25 @@ pub(super) async fn handle(
             Some(Ok(request)) => request.parameter("idsession") == Some(state.bootstrap.session()),
             _ => state.authenticated(&message),
         };
-        let response = if !authenticated || !state.accept_origin(origin) {
+        let origin_allowed = origins.borrow().contains(origin.as_str());
+        let response = if !authenticated || !origin_allowed || !state.accept_origin(&origin) {
             ProtocolError::Session.wire(version)
         } else if message.starts_with("echo=-idsession=") {
             "OK".into()
         } else if message.starts_with("getresult?") {
             match state.result.as_mut().map(oneshot::Receiver::try_recv) {
                 Some(Ok(decision)) => {
-                    state.result = None;
+                    state.finish_operation();
                     decision_wire(decision, version)
                 }
                 Some(Err(oneshot::error::TryRecvError::Empty)) => "#wait".into(),
                 Some(Err(oneshot::error::TryRecvError::Closed)) => {
-                    state.result = None;
+                    state.finish_operation();
                     ProtocolError::Cancelled.wire(version)
                 }
                 None => ProtocolError::Unsupported.wire(version),
             }
-        } else if state.used {
+        } else if !state.can_admit() {
             ProtocolError::Unsupported.wire(version)
         } else {
             match request.unwrap_or(Err(ParseError::Scheme)) {
@@ -150,23 +153,24 @@ pub(super) async fn handle(
                         .is_err()
                     {
                         ProtocolError::Unsupported.wire(version)
+                    } else if state.bootstrap.asynchronous {
+                        state.begin_operation(Some(result));
+                        activity_reset.notify_one();
+                        "#wait".into()
                     } else {
-                        state.used = true;
-                        if state.bootstrap.asynchronous {
-                            state.result = Some(result);
-                            "#wait".into()
-                        } else {
-                            drop(state);
-                            let decision = timeout(Duration::from_secs(60), result)
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .unwrap_or(Decision::Reject);
-                            socket
-                                .send(Message::Text(decision_wire(decision, version).into()))
-                                .await?;
-                            continue;
-                        }
+                        state.begin_operation(None);
+                        activity_reset.notify_one();
+                        drop(state);
+                        let decision = timeout(Duration::from_secs(60), result)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(Decision::Reject);
+                        session.lock().await.finish_operation();
+                        socket
+                            .send(Message::Text(decision_wire(decision, version).into()))
+                            .await?;
+                        continue;
                     }
                 }
                 Err(ParseError::Operation) => ProtocolError::Unsupported.wire(version),

@@ -79,10 +79,18 @@ fn DesktopNavbar() -> Element {
 fn DesktopSidebarLayout() -> Element {
     let es = ui::use_spanish();
     let route = use_route::<Route>();
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let mut current_route = use_signal(|| route.clone());
     let sidebar = use_sidebar();
-    use_effect(use_reactive((&route,), move |_| {
+    use_effect(use_reactive((&route,), move |(current,)| {
         sidebar.close_mobile();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        current_route.set(current);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let _ = current;
     }));
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    views::use_browser_dispatcher(current_route);
 
     let verifying = matches!(route, Route::Verify {});
     let signing = matches!(route, Route::Home {});

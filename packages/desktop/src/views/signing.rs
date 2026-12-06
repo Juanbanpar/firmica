@@ -47,6 +47,7 @@ use ui::{
 pub(crate) struct SigningDrafts {
     documents: Signal<Vec<QueuedDocument>>,
     reading: Signal<bool>,
+    local_busy: Signal<bool>,
 }
 
 impl SigningDrafts {
@@ -54,11 +55,15 @@ impl SigningDrafts {
         Self {
             documents: Signal::new(Vec::new()),
             reading: Signal::new(false),
+            local_busy: Signal::new(false),
         }
     }
 
-    pub(super) fn is_active(self) -> bool {
-        !self.documents.peek().is_empty() || *self.reading.peek()
+    /// True only while a local read, key preparation, review, or signing
+    /// operation is actively in progress. Idle queued documents do not block
+    /// incoming browser requests.
+    pub(super) fn is_local_review_active(self) -> bool {
+        *self.reading.peek() || *self.local_busy.peek()
     }
 }
 
@@ -108,7 +113,22 @@ pub fn LocalSigning(
     let mut status = use_signal(|| Status::Idle);
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let on_unmount = cancelled.clone();
-    use_drop(move || on_unmount.store(true, Ordering::Release));
+    let unmount_external = browser.is_some();
+    use_drop(move || {
+        on_unmount.store(true, Ordering::Release);
+        if !unmount_external {
+            drafts.local_busy.set(false);
+        }
+    });
+    let effect_external = browser.is_some();
+    use_effect(move || {
+        if !effect_external {
+            let active = busy() || prepared.read().is_some();
+            if *drafts.local_busy.peek() != active {
+                drafts.local_busy.set(active);
+            }
+        }
+    });
     let expiry_cancellation = cancelled.clone();
     use_future(move || {
         let expiry_cancellation = expiry_cancellation.clone();

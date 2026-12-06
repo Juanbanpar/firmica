@@ -1,23 +1,52 @@
 use super::Decision;
 use firmica_protocol::{parse_query, WebSocketBootstrap};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::oneshot;
 
-/// One bootstrap permits one reviewed operation, including across reconnects.
+/// Maximum sequential operations permitted on a single authenticated bootstrap session.
+pub(super) const MAX_OPERATIONS: usize = 32;
+
+/// One bootstrap permits bounded sequential reviewed operations, at most one
+/// in-flight at a time, pinned to the first authenticated browser origin.
 pub(super) struct Session {
     pub(super) bootstrap: WebSocketBootstrap,
-    pub(super) used: bool,
+    pub(super) in_flight: bool,
+    pub(super) operations: usize,
     pub(super) result: Option<oneshot::Receiver<Decision>>,
     origin: Option<String>,
+    busy: Arc<AtomicBool>,
 }
 
 impl Session {
-    pub(super) fn new(bootstrap: WebSocketBootstrap) -> Self {
+    pub(super) fn new(bootstrap: WebSocketBootstrap, busy: Arc<AtomicBool>) -> Self {
         Self {
             bootstrap,
-            used: false,
+            in_flight: false,
+            operations: 0,
             result: None,
             origin: None,
+            busy,
         }
+    }
+
+    pub(super) fn can_admit(&self) -> bool {
+        !self.in_flight && self.result.is_none() && self.operations < MAX_OPERATIONS
+    }
+
+    pub(super) fn begin_operation(&mut self, async_result: Option<oneshot::Receiver<Decision>>) {
+        self.in_flight = true;
+        self.operations += 1;
+        self.result = async_result;
+        self.busy.store(true, Ordering::Release);
+    }
+
+    pub(super) fn finish_operation(&mut self) {
+        self.in_flight = false;
+        self.result = None;
+        self.busy.store(false, Ordering::Release);
     }
 
     pub(super) fn accept_origin(&mut self, origin: &str) -> bool {
@@ -48,7 +77,10 @@ mod tests {
         let request =
             ProtocolRequest::parse("afirma://websocket?v=4&ports=49152&idsession=0123456789abcdef")
                 .unwrap();
-        let state = Session::new(WebSocketBootstrap::from_request(&request).unwrap());
+        let state = Session::new(
+            WebSocketBootstrap::from_request(&request).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
         for text in [
             "echo=-idsession=0123456789abcdef@EOF",
             "getresult?idsession=0123456789abcdef",

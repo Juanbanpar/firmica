@@ -2,7 +2,7 @@
 
 use super::session::Session;
 use firmica_protocol::{ProtocolRequest, WebSocketBootstrap};
-use std::sync::LazyLock;
+use std::sync::{atomic::AtomicBool, Arc, LazyLock};
 
 /// Exercises control-message authentication and parsing of document-bearing messages.
 pub fn authenticates_message(message: &str) -> bool {
@@ -13,7 +13,7 @@ pub fn authenticates_message(message: &str) -> bool {
         .unwrap();
         WebSocketBootstrap::from_request(&request).unwrap()
     });
-    let session = Session::new(BOOTSTRAP.clone());
+    let session = Session::new(BOOTSTRAP.clone(), Arc::new(AtomicBool::new(false)));
     let parsed = message
         .starts_with("afirma://")
         .then(|| ProtocolRequest::parse_websocket(message));

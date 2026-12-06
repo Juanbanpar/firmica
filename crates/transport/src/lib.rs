@@ -20,5 +20,5 @@ pub use desktop::fuzzing;
 #[cfg(feature = "desktop")]
 pub use desktop::{
     load_tls, validate_origin, Decision, PendingRequest, ProtocolError, Server, ServerConfig,
-    TransportError,
+    ServerControl, TransportError,
 };
