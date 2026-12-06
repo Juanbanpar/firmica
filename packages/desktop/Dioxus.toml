@@ -13,7 +13,7 @@ schemes = ["afirma"]
 
 [bundle.deb]
 desktop_template = "assets/firmica.desktop.hbs"
-recommends = ["xdg-desktop-portal", "zenity", "libnss3 (>= 2:3.98)"]
+recommends = ["xdg-desktop-portal", "zenity", "libnss3 (>= 2:3.98)", "libnss3-tools"]
 
 [bundle.deb.files]
 "/usr/share/doc/firmica/copyright" = "debian/copyright"

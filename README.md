@@ -39,7 +39,7 @@ For UI-only hot reload without the staged key worker, run `cargo xtask preview` 
   ```sh
   cargo xtask bundle
   ```
-  Produces a `.deb` containing `firmica`, `firmica-key-worker`, the `afirma://` desktop entry, icon, and license. File dialogs use the desktop portal or `zenity`.
+  Produces a `.deb` containing `firmica`, `firmica-key-worker`, the `afirma://` desktop entry, icon, and license. File dialogs use the desktop portal or `zenity`; `libnss3-tools` is recommended for one-click per-user browser trust.
 
 - **Windows (x64 MSVC, WebView2 Runtime, patched shared OpenSSL 3):**
   ```powershell
@@ -48,7 +48,7 @@ For UI-only hot reload without the staged key worker, run `cargo xtask preview` 
   $env:OPENSSL_STATIC = '0'
   cargo xtask bundle
   ```
-  Produces a portable ZIP under `target/dx/firmica/bundle/windows/` with both executables, OpenSSL DLLs, assets, and `handler.ps1`. Register per-user `afirma://` handling with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\handler.ps1 -Action Install`.
+  Produces a portable ZIP under `target/dx/firmica/bundle/windows/` with both executables, OpenSSL DLLs, assets, `install.cmd`, and `handler.ps1`. Run `install.cmd` (or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\handler.ps1 -Action Install`) to initialize the private browser TLS profile, register per-user `afirma://` handling, add a Start Menu shortcut, and register per-user uninstall.
 
 - **macOS (15+, Apple Silicon or Intel, Xcode CLI tools + Homebrew OpenSSL 3):**
   ```sh
@@ -81,16 +81,18 @@ Open **Verify** (or click **Verify file** after signing) to check CAdES, PAdES, 
 
 ### Browser signing (`afirma://`)
 
-Desktop protocol 4 / 4.1 WSS signing requires a per-user loopback TLS profile (`127.0.0.1`) and explicit website origin allowlisting. Configure it in **Settings → Browser signing** (or authorize a blocked portal in one click from Firmica's prompt) or from the CLI:
+Desktop protocol 4 / 4.1 WSS signing uses a per-user loopback TLS profile (`127.0.0.1`) and explicit website origin allowlisting. On startup (and in **Settings → Browser signing**), Firmica automatically provisions a 365-day loopback TLS profile signed by a one-time CA constrained via `critical NameConstraints` to `localhost`/`127.0.0.1` (discarding the CA key immediately), alerts 30 days before expiry with one-click renewal, inspects `afirma://` handler status, and provides one-click per-user browser trust installation (Linux NSS/Firefox via `certutil`, Windows `CurrentUser\ROOT`, macOS login Keychain) plus manual `ca.pem` export. Blocked portals can also be authorized in one click directly from Firmica's prompt. The same profile can be managed from the CLI:
 
 ```sh
+firmica tls ensure                     # create profile if missing, or verify existing profile
 firmica tls init                       # or: firmica tls init --origin https://example.org
+firmica tls renew                      # rotate loopback TLS identity while preserving origins
 firmica tls status
 firmica tls origins add https://signing.example.org
 firmica tls origins remove https://example.org
 ```
 
-`tls init` generates a 365-day loopback server certificate signed by a one-time CA constrained to `localhost`/`127.0.0.1` (discarding the CA key immediately) and prints the `ca.pem` path and SHA-256 fingerprint for manual browser import. Explicit `--tls-cert`, `--tls-key`, and `--origin` flags override the saved profile.
+Explicit `--tls-cert`, `--tls-key`, and `--origin` flags override the saved profile.
 
 | Request format | Supported browser properties |
 | --- | --- |
