@@ -50,6 +50,8 @@ pub(super) fn decision_wire(decision: Decision, version: ProtocolVersion) -> Str
         Decision::Signed(result) => result.into_wire(),
         Decision::SelectedCertificate(result) => result.into_wire(),
         Decision::Saved => "OK".into(),
+        Decision::Loaded(result) => result.into_wire(),
+        Decision::Batched(result) => result.into_wire(),
     }
 }
 
@@ -118,5 +120,26 @@ mod tests {
         );
         assert_eq!(decision_wire(Decision::Saved, v4), "OK");
         assert_eq!(decision_wire(Decision::Saved, v41), "OK");
+        assert_eq!(
+            decision_wire(
+                Decision::Loaded(
+                    firmica_protocol::signing::LoadResponse::new(&[("a.txt", b"hi")], false)
+                        .unwrap()
+                ),
+                v41
+            ),
+            "a.txt:aGk="
+        );
+        let batch = firmica_protocol::signing::BatchResponse::new(
+            &[firmica_protocol::signing::BatchItemResult {
+                id: "1".into(),
+                status: firmica_protocol::signing::BatchItemStatus::DoneAndSaved,
+                signature: Some(vec![1]),
+                description: None,
+            }],
+            Some(&[255]),
+        )
+        .unwrap();
+        assert!(decision_wire(Decision::Batched(batch), v41).ends_with("|_w=="));
     }
 }

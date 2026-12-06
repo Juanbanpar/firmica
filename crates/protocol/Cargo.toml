@@ -13,8 +13,6 @@ mobile = [
     "dep:aes",
     "dep:cbc",
     "dep:roxmltree",
-    "dep:serde",
-    "dep:serde_json",
     "dep:url",
     "dep:zeroize",
 ]
@@ -29,10 +27,10 @@ percent-encoding.workspace = true
 base64.workspace = true
 firmica-signing.workspace = true
 png = { version = "0.18", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 cbc = { version = "0.2", features = ["alloc", "zeroize"], optional = true }
 roxmltree = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }

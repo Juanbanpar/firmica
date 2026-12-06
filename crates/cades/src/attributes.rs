@@ -1,8 +1,8 @@
 use crate::{
-    CadesError, CONTENT_TYPE, DATA, ID_AT_TITLE, MESSAGE_DIGEST, SHA1, SHA256, SHA384, SHA512,
-    SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID, SPQ_ETS_URI,
+    CadesError, CONTENT_TYPE, COUNTERSIGNATURE, DATA, ID_AT_TITLE, MESSAGE_DIGEST, SHA1, SHA256,
+    SHA384, SHA512, SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID, SPQ_ETS_URI,
 };
-use cms::signed_data::SignedAttributes;
+use cms::signed_data::{SignedAttributes, SignerInfo};
 use der::{
     asn1::{
         GeneralizedTime, Ia5String, ObjectIdentifier, OctetString, SetOfVec, UtcTime, Utf8StringRef,
@@ -62,6 +62,7 @@ pub(super) fn signed_attributes(
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
+    include_content_type: bool,
 ) -> Result<SignedAttributes, CadesError> {
     let time = signing_time
         .map(|time| {
@@ -82,14 +83,18 @@ pub(super) fn signed_attributes(
             cert_hash: OctetString::new(certificate_fingerprint(certificate).to_vec())?,
         }],
     };
-    let mut attributes = vec![
-        attribute(CONTENT_TYPE, Any::encode_from(&DATA)?)?,
-        attribute(
-            MESSAGE_DIGEST,
-            Any::encode_from(&OctetString::new(content_digest.to_vec())?)?,
-        )?,
-        attribute(SIGNING_CERTIFICATE_V2, Any::encode_from(&binding)?)?,
-    ];
+    let mut attributes = Vec::with_capacity(6);
+    if include_content_type {
+        attributes.push(attribute(CONTENT_TYPE, Any::encode_from(&DATA)?)?);
+    }
+    attributes.push(attribute(
+        MESSAGE_DIGEST,
+        Any::encode_from(&OctetString::new(content_digest.to_vec())?)?,
+    )?);
+    attributes.push(attribute(
+        SIGNING_CERTIFICATE_V2,
+        Any::encode_from(&binding)?,
+    )?);
     if let Some(time) = time {
         attributes.push(attribute(SIGNING_TIME, Any::encode_from(&time)?)?);
     }
@@ -102,6 +107,12 @@ pub(super) fn signed_attributes(
         attributes.push(attribute(SIGNER_ATTR, Any::encode_from(&encoded)?)?);
     }
     Ok(SignedAttributes::try_from(attributes)?)
+}
+
+pub(super) fn countersignature_attribute(
+    signer_info: &SignerInfo,
+) -> Result<Attribute, CadesError> {
+    Ok(attribute(COUNTERSIGNATURE, Any::encode_from(signer_info)?)?)
 }
 
 fn encode_policy(policy: &SignaturePolicy) -> Result<SignaturePolicyId, CadesError> {

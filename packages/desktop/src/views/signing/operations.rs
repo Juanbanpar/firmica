@@ -118,6 +118,67 @@ impl Operations {
         let reply = browser_reply(browser);
         spawn(async move {
             if external {
+                let batch_info = browser.and_then(|browser| {
+                    browser
+                        .peek()
+                        .as_ref()
+                        .and_then(|operation| match &operation.request {
+                            BrowserRequest::Batch(request) => Some((
+                                request
+                                    .items()
+                                    .iter()
+                                    .map(|item| item.id().to_owned())
+                                    .collect::<Vec<_>>(),
+                                request.stop_on_error(),
+                                request.need_cert(),
+                            )),
+                            _ => None,
+                        })
+                });
+                if let Some((item_ids, stop_on_error, need_cert)) = batch_info {
+                    let pending = prepared.write().take();
+                    if let Some(pending) = pending {
+                        if reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+                            cancellation.store(true, Ordering::Release);
+                        }
+                        status.set(Status::Signing);
+                        let signing = cancellation.clone();
+                        let original = reply.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            pending.sign_batch_for_browser_if_active(
+                                item_ids,
+                                stop_on_error,
+                                need_cert,
+                                &|| {
+                                    signing.load(Ordering::Acquire)
+                                        || original.as_ref().is_none_or(|reply| reply.is_closed())
+                                },
+                            )
+                        })
+                        .await
+                        .unwrap_or(Err(Error::Task));
+                        match result {
+                            Ok(_) if cancellation.load(Ordering::Acquire) => {
+                                finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
+                            }
+                            Ok(result) => finish_browser(
+                                browser,
+                                completion,
+                                reply,
+                                ReviewOutcome::Batched(result),
+                            ),
+                            Err(Error::Cancelled) => {
+                                finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
+                            }
+                            Err(error) => {
+                                status.set(Status::Failed(error));
+                                finish_browser(browser, completion, reply, ReviewOutcome::Failed);
+                            }
+                        }
+                    }
+                    busy.set(false);
+                    return;
+                }
                 let save_info = browser.and_then(|browser| {
                     browser
                         .peek()

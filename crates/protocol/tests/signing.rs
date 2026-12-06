@@ -769,11 +769,11 @@ fn decodes_save_and_sign_and_save_requests_and_rejects_unsafe_inputs() {
             RequestError::Unsupported,
         ),
         (
-            "afirma://signandsave?ver=4&cop=cosign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            "afirma://signandsave?ver=4&cop=unknown&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
             RequestError::Unsupported,
         ),
         (
-            "afirma://signandsave?ver=4&cop=countersign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+            "afirma://signandsave?ver=4&cop=countersign&format=PAdES&algorithm=SHA256withRSA&dat=AA==",
             RequestError::Unsupported,
         ),
         (
@@ -986,6 +986,7 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
             decoded.format(),
             &Format::Cades(CadesOptions {
                 mode: ContentMode::Detached,
+                operation: firmica_signing::format::SignOperation::Sign,
                 policy: Some(expected),
                 claimed_roles: vec!["Apoderado".into(), "Representante".into()],
             })
@@ -1276,4 +1277,243 @@ fn wave_3c_extended_certificate_filters_and_dniejava() {
         let req = request_with(&[("properties", Some(&encoded))]);
         assert!(SignRequest::decode(&req).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn decodes_cosign_countersign_and_optional_dat_deferred_requests() {
+    use firmica_protocol::signing::{SignAndSaveInput, SignInput};
+    use firmica_signing::format::{CadesOptions, SignOperation};
+
+    // 1. CAdES & PAdES cosign + CAdES countersign.
+    let cades_cosign = ProtocolRequest::parse(
+        "afirma://cosign?ver=4&op=cosign&format=CAdES&algorithm=SHA256withRSA&dat=AA==",
+    )
+    .unwrap();
+    let decoded = SignRequest::decode(&cades_cosign).unwrap();
+    assert_eq!(decoded.operation(), SignOperation::Cosign);
+    assert_eq!(
+        decoded.format(),
+        &Format::Cades(CadesOptions {
+            mode: ContentMode::Attached,
+            operation: SignOperation::Cosign,
+            policy: None,
+            claimed_roles: Vec::new(),
+        })
+    );
+
+    let pades_cosign = ProtocolRequest::parse(&format!(
+        "afirma://cosign?ver=4&op=cosign&format=AUTO&algorithm=SHA256withRSA&dat={}",
+        URL_SAFE.encode(b"%PDF-1.4\n")
+    ))
+    .unwrap();
+    let decoded_pades = SignRequest::decode(&pades_cosign).unwrap();
+    assert_eq!(decoded_pades.operation(), SignOperation::Cosign);
+    assert!(matches!(decoded_pades.format(), Format::Pades(_)));
+
+    let cades_countersign = ProtocolRequest::parse(&format!(
+        "afirma://countersign?ver=4&op=countersign&format=CAdES&algorithm=SHA256withECDSA&dat=AA==&properties={}",
+        URL_SAFE.encode("target=leafs\n")
+    ))
+    .unwrap();
+    let decoded_cs = SignRequest::decode(&cades_countersign).unwrap();
+    assert_eq!(decoded_cs.operation(), SignOperation::Countersign);
+    assert!(matches!(
+        decoded_cs.format(),
+        Format::Cades(opts) if opts.operation == SignOperation::Countersign
+    ));
+
+    // SignAndSave with cop=cosign and cop=countersign.
+    let sas_cosign = ProtocolRequest::parse(
+        "afirma://signandsave?ver=4&cop=cosign&format=CAdES&algorithm=SHA256withRSA&dat=AA==&filename=out.csig",
+    )
+    .unwrap();
+    let decoded_sas = SignAndSaveRequest::decode(&sas_cosign).unwrap();
+    assert_eq!(decoded_sas.sign().operation(), SignOperation::Cosign);
+    assert_eq!(decoded_sas.filename(), Some("out.csig"));
+
+    // Fail-closed unsupported combinations.
+    for uri in [
+        "afirma://cosign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://cosign?ver=4&format=CAdES%20detached&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://countersign?ver=4&format=PAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://countersign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://countersign?ver=4&format=CAdES&algorithm=SHA256withRSA&dat=AA==&properties=dGFyZ2V0PXNpZ25lcnM=",
+    ] {
+        let req = ProtocolRequest::parse(uri).unwrap();
+        assert_eq!(
+            SignRequest::decode(&req).err(),
+            Some(RequestError::Unsupported),
+            "{uri}"
+        );
+    }
+
+    // 2. Optional `dat` deferred signing resolves AUTO on local file bytes.
+    let no_dat =
+        ProtocolRequest::parse("afirma://sign?ver=4&op=sign&format=AUTO&algorithm=SHA256withRSA")
+            .unwrap();
+    assert_eq!(
+        SignRequest::decode(&no_dat).err(),
+        Some(RequestError::Invalid)
+    );
+    let SignInput::NeedsDocument(deferred) = SignRequest::decode_or_defer(&no_dat).unwrap() else {
+        panic!("expected deferred sign request");
+    };
+    assert_eq!(deferred.format_name(), "AUTO");
+    let resolved = deferred.with_document(b"%PDF-1.7\n".to_vec()).unwrap();
+    assert!(matches!(resolved.format(), Format::Pades(_)));
+
+    let sas_no_dat = ProtocolRequest::parse(
+        "afirma://signandsave?ver=4&cop=sign&format=AUTO&algorithm=SHA256withRSA&filename=signed.xml",
+    )
+    .unwrap();
+    let SignAndSaveInput::NeedsDocument(deferred_sas) =
+        SignAndSaveRequest::decode_or_defer(&sas_no_dat).unwrap()
+    else {
+        panic!("expected deferred signandsave");
+    };
+    let resolved_sas = deferred_sas.with_document(b"<doc/>".to_vec()).unwrap();
+    assert!(matches!(resolved_sas.sign().format(), Format::Xades(_)));
+    assert_eq!(resolved_sas.filename(), Some("signed.xml"));
+}
+
+#[test]
+fn decodes_load_requests_and_encodes_sanitized_load_responses() {
+    use firmica_protocol::signing::{LoadRequest, LoadResponse};
+
+    let req = ProtocolRequest::parse(
+        "afirma://load?ver=4&op=load&title=Elegir%20PDF&exts=pdf,xml&desc=Documentos&filePath=/etc/passwd&multiload=true",
+    )
+    .unwrap();
+    let load = LoadRequest::decode(&req).unwrap();
+    assert_eq!(load.title(), Some("Elegir PDF"));
+    assert_eq!(load.extensions(), &["pdf", "xml"]);
+    assert_eq!(load.description(), Some("Documentos"));
+    assert!(load.multiload());
+
+    // Single response sanitizes directory paths and wire delimiters.
+    let single = LoadResponse::new(&[("/tmp/a:b|c.pdf", b"hello")], false).unwrap();
+    assert_eq!(
+        single.into_wire(),
+        format!("abc.pdf:{}", URL_SAFE.encode(b"hello"))
+    );
+
+    // Multi response joins entries with `|`.
+    let multi = LoadResponse::new(&[("one.pdf", b"1"), ("two.xml", b"2")], true).unwrap();
+    assert_eq!(
+        multi.into_wire(),
+        format!(
+            "one.pdf:{}|two.xml:{}",
+            URL_SAFE.encode(b"1"),
+            URL_SAFE.encode(b"2")
+        )
+    );
+
+    // Multiple files rejected when multiload=false; empty rejected always.
+    assert!(LoadResponse::new(&[("a", b"1"), ("b", b"2")], false).is_err());
+    assert!(LoadResponse::new(&[], true).is_err());
+}
+
+#[test]
+fn decodes_local_json_batch_and_encodes_wire_response() {
+    use base64::engine::general_purpose::STANDARD;
+    use firmica_protocol::signing::{
+        BatchItemResult, BatchItemStatus, BatchRequest, BatchResponse,
+    };
+    use firmica_signing::format::SignOperation;
+
+    let batch_json = serde_json::json!({
+        "algorithm": "SHA256withRSA",
+        "format": "AUTO",
+        "suboperation": "sign",
+        "extraparams": STANDARD.encode("mode=implicit\n"),
+        "stoponerror": true,
+        "singlesigns": [
+            {
+                "id": "doc-1",
+                "datareference": STANDARD.encode(b"%PDF-1.4\n"),
+                "format": "PAdES",
+                "extraparams": STANDARD.encode("signatureReason=Batch test\n")
+            },
+            {
+                "id": "doc-2",
+                "datareference": STANDARD.encode(b"plain binary"),
+                "format": "CAdES",
+                "suboperation": "cosign"
+            }
+        ]
+    });
+    let dat = URL_SAFE.encode(serde_json::to_vec(&batch_json).unwrap());
+    let props = URL_SAFE.encode("filters=nonexpired:\n");
+    let uri = format!(
+        "afirma://batch?ver=4&op=batch&idsession=abc&jsonbatch=true&localBatchProcess=true&needcert=true&properties={props}&dat={dat}"
+    );
+    let parsed = ProtocolRequest::parse_websocket(&uri).unwrap();
+    let batch = BatchRequest::decode(&parsed).unwrap();
+    assert_eq!(batch.algorithm(), SignatureAlgorithm::RsaPkcs1v15Sha256);
+    assert!(batch.stop_on_error());
+    assert!(batch.need_cert());
+    assert_eq!(batch.filters().clause_count(), 1);
+    assert_eq!(batch.items().len(), 2);
+    assert_eq!(batch.items()[0].id(), "doc-1");
+    assert!(matches!(
+        batch.items()[0].format(),
+        Format::Pades(opts) if opts.reason.as_deref() == Some("Batch test")
+    ));
+    assert_eq!(batch.items()[1].id(), "doc-2");
+    assert_eq!(batch.items()[1].operation(), SignOperation::Cosign);
+
+    // Remote batch URLs and non-local batch fail closed.
+    for bad_extra in [
+        "&batchpresignerurl=https://example.invalid/pre",
+        "&batchpostsignerurl=https://example.invalid/post",
+    ] {
+        let bad_uri = format!("{uri}{bad_extra}");
+        let req = ProtocolRequest::parse_websocket(&bad_uri).unwrap();
+        assert_eq!(
+            BatchRequest::decode(&req).err(),
+            Some(RequestError::Unsupported)
+        );
+    }
+    let xml_batch =
+        ProtocolRequest::parse("afirma://batch?ver=4&op=batch&dat=AA==&localBatchProcess=true")
+            .unwrap();
+    assert_eq!(
+        BatchRequest::decode(&xml_batch).err(),
+        Some(RequestError::Unsupported)
+    );
+
+    // BatchResponse wire order is <b64url(json)>|<b64url(cert)> (result FIRST, cert SECOND).
+    let response = BatchResponse::new(
+        &[
+            BatchItemResult {
+                id: "doc-1".into(),
+                status: BatchItemStatus::DoneAndSaved,
+                signature: Some(b"sig1".to_vec()),
+                description: None,
+            },
+            BatchItemResult {
+                id: "doc-2".into(),
+                status: BatchItemStatus::Skipped,
+                signature: None,
+                description: Some("Stopped on earlier error".into()),
+            },
+        ],
+        Some(b"CERT"),
+    )
+    .unwrap();
+    let wire = response.into_wire();
+    let (json_b64, cert_b64) = wire.split_once('|').unwrap();
+    assert_eq!(URL_SAFE.decode(cert_b64).unwrap(), b"CERT");
+    let decoded_json: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE.decode(json_b64).unwrap()).unwrap();
+    assert_eq!(decoded_json["signs"][0]["id"], "doc-1");
+    assert_eq!(decoded_json["signs"][0]["result"], "DONE_AND_SAVED");
+    assert_eq!(
+        STANDARD
+            .decode(decoded_json["signs"][0]["signature"].as_str().unwrap())
+            .unwrap(),
+        b"sig1"
+    );
+    assert_eq!(decoded_json["signs"][1]["result"], "SKIPPED");
+    assert!(decoded_json["signs"][1].get("signature").is_none());
 }

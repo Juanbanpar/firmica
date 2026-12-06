@@ -4,7 +4,7 @@ use firmica_signing::format::{
     is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
     supports_appearance_text, Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle,
     CadesOptions, ContentMode, Format, PageTarget, PdfOptions, PolicyDigestAlgorithm,
-    SignaturePlacement, SignaturePolicy, SignatureTemplate, XadesOptions, XmlMode,
+    SignOperation, SignaturePlacement, SignaturePolicy, SignatureTemplate, XadesOptions, XmlMode,
     MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MAX_CLAIMED_ROLES,
     MIN_APPEARANCE_FONT_SIZE,
 };
@@ -434,10 +434,33 @@ fn detect_auto_format(document: &[u8]) -> &'static str {
     "cades"
 }
 
+pub(super) fn validate_deferred_format(
+    name: &str,
+    properties: &BTreeMap<String, String>,
+    operation: SignOperation,
+) -> Result<(), RequestError> {
+    if name.trim().eq_ignore_ascii_case("auto") {
+        // Defer exact format resolution until the local file is picked, but still
+        // fail closed now if the properties are invalid for every AUTO candidate.
+        let candidates: [&[u8]; 3] = [b"%PDF-1.4", b"<root/>", b"binary"];
+        let mut first_err = RequestError::Unsupported;
+        for sample in candidates {
+            match decode_format("auto", properties.clone(), sample, operation) {
+                Ok(_) => return Ok(()),
+                Err(RequestError::Invalid) => first_err = RequestError::Invalid,
+                Err(RequestError::Unsupported) => {}
+            }
+        }
+        return Err(first_err);
+    }
+    decode_format(name, properties.clone(), &[], operation).map(|_| ())
+}
+
 pub(super) fn decode_format(
     name: &str,
     mut properties: BTreeMap<String, String>,
     document: &[u8],
+    operation: SignOperation,
 ) -> Result<Format, RequestError> {
     let normalized = name.trim().to_ascii_lowercase();
     let effective = if normalized == "auto" {
@@ -458,24 +481,55 @@ pub(super) fn decode_format(
             | "facturae 3.2"
             | "facturae322"
     );
+    match operation {
+        SignOperation::Sign => {}
+        SignOperation::Cosign => {
+            if is_xades_like {
+                return Err(RequestError::Unsupported);
+            }
+        }
+        SignOperation::Countersign => {
+            if is_pades || is_xades_like {
+                return Err(RequestError::Unsupported);
+            }
+            if let Some(target) = properties.remove("target") {
+                let normalized_target = target.trim().to_ascii_lowercase();
+                if !matches!(normalized_target.as_str(), "leafs" | "tree") {
+                    return Err(RequestError::Unsupported);
+                }
+            }
+        }
+    }
     consume_sign_advisory(&mut properties, is_pades)?;
     let policy = take_policy(&mut properties, !is_xades_like)?;
     let claimed_roles = take_claimed_roles(&mut properties)?;
     let format = match effective {
         "cades" => {
             let mode = match properties.remove("mode") {
-                None => ContentMode::Detached,
-                Some(mode) if mode.eq_ignore_ascii_case("explicit") => ContentMode::Detached,
+                None => match operation {
+                    SignOperation::Cosign => ContentMode::Attached,
+                    SignOperation::Sign | SignOperation::Countersign => ContentMode::Detached,
+                },
+                Some(mode) if mode.eq_ignore_ascii_case("explicit") => {
+                    if operation == SignOperation::Cosign {
+                        return Err(RequestError::Unsupported);
+                    }
+                    ContentMode::Detached
+                }
                 Some(mode) if mode.eq_ignore_ascii_case("implicit") => ContentMode::Attached,
                 _ => return Err(RequestError::Unsupported),
             };
             Format::Cades(CadesOptions {
                 mode,
+                operation,
                 policy,
                 claimed_roles,
             })
         }
         "cades detached" | "cades explicit" => {
+            if operation == SignOperation::Cosign {
+                return Err(RequestError::Unsupported);
+            }
             if properties
                 .remove("mode")
                 .is_some_and(|mode| !mode.eq_ignore_ascii_case("explicit"))
@@ -484,6 +538,7 @@ pub(super) fn decode_format(
             }
             Format::Cades(CadesOptions {
                 mode: ContentMode::Detached,
+                operation,
                 policy,
                 claimed_roles,
             })
@@ -497,11 +552,18 @@ pub(super) fn decode_format(
             }
             Format::Cades(CadesOptions {
                 mode: ContentMode::Attached,
+                operation,
                 policy,
                 claimed_roles,
             })
         }
         "pades" | "adobe pdf" | "adobe pdf signed" => {
+            if properties
+                .remove("mode")
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("implicit"))
+            {
+                return Err(RequestError::Unsupported);
+            }
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;

@@ -1,7 +1,7 @@
 use crate::{
-    CONTENT_TYPE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES, MESSAGE_DIGEST,
-    RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, SIGNED_DATA,
-    SIGNING_CERTIFICATE_V2,
+    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES,
+    MESSAGE_DIGEST, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512,
+    SIGNED_DATA, SIGNING_CERTIFICATE_V2,
 };
 use cms::{
     cert::CertificateChoices,
@@ -145,11 +145,31 @@ fn check(
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
 ) -> Vec<SignatureCheck> {
-    data.signer_infos
-        .0
-        .iter()
-        .map(|signer| check_signer(data, signer, content_digest, etsi).unwrap_or_else(Into::into))
-        .collect()
+    let mut results = Vec::new();
+    for signer in data.signer_infos.0.iter() {
+        results.push(
+            check_signer(data, signer, content_digest, etsi, true).unwrap_or_else(Into::into),
+        );
+        if let Some(unsigned) = &signer.unsigned_attrs {
+            for attr in unsigned.iter().filter(|a| a.oid == COUNTERSIGNATURE) {
+                for value in attr.values.iter().take(32) {
+                    let check = match value.decode_as::<SignerInfo>() {
+                        Ok(counter) => check_signer(
+                            data,
+                            &counter,
+                            &|alg| Ok(alg.digest(signer.signature.as_bytes())),
+                            etsi,
+                            false,
+                        )
+                        .unwrap_or_else(Into::into),
+                        Err(_) => SignatureCheck::from(Integrity::Invalid),
+                    };
+                    results.push(check);
+                }
+            }
+        }
+    }
+    results
 }
 
 fn check_signer(
@@ -157,6 +177,7 @@ fn check_signer(
     signer: &SignerInfo,
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
+    expect_content_type: bool,
 ) -> Result<SignatureCheck, Integrity> {
     let digest_alg = digest_algorithm(signer.digest_alg.oid).ok_or(Integrity::Unsupported)?;
     if !data
@@ -211,7 +232,13 @@ fn check_signer(
         attribute(CONTENT_TYPE)?.and_then(|v| v.decode_as::<ObjectIdentifier>().ok());
     let message_digest = attribute(MESSAGE_DIGEST)?.and_then(|v| v.decode_as::<OctetString>().ok());
     let expected_digest = content_digest(digest_alg)?;
-    if content_type != Some(DATA)
+    let content_type_ok = if expect_content_type {
+        content_type == Some(DATA)
+    } else {
+        // RFC 5652 §11.4: countersignature signedAttrs MUST NOT contain content-type.
+        attribute(CONTENT_TYPE)?.is_none()
+    };
+    if !content_type_ok
         || message_digest.as_ref().map(OctetString::as_bytes) != Some(expected_digest.as_slice())
     {
         return Err(Integrity::Invalid);

@@ -378,6 +378,8 @@ async fn forward_review(mut pending: PendingRequest, inbox: Inbox) {
                     Decision::SelectedCertificate(result)
                 }
                 Ok(ReviewOutcome::Saved) => Decision::Saved,
+                Ok(ReviewOutcome::Loaded(result)) => Decision::Loaded(result),
+                Ok(ReviewOutcome::Batched(result)) => Decision::Batched(result),
                 _ => Decision::Reject,
             };
             let _ = pending.reply.send(decision);
@@ -500,6 +502,42 @@ mod tests {
                 ),
             ),
             (ReviewOutcome::Saved, Decision::Saved),
+            (
+                ReviewOutcome::Loaded(
+                    firmica_protocol::signing::LoadResponse::new(&[("a.txt", b"ok")], false)
+                        .unwrap(),
+                ),
+                Decision::Loaded(
+                    firmica_protocol::signing::LoadResponse::new(&[("a.txt", b"ok")], false)
+                        .unwrap(),
+                ),
+            ),
+            (
+                ReviewOutcome::Batched(
+                    firmica_protocol::signing::BatchResponse::new(
+                        &[firmica_protocol::signing::BatchItemResult {
+                            id: "1".into(),
+                            status: firmica_protocol::signing::BatchItemStatus::DoneAndSaved,
+                            signature: Some(vec![1]),
+                            description: None,
+                        }],
+                        Some(&[2]),
+                    )
+                    .unwrap(),
+                ),
+                Decision::Batched(
+                    firmica_protocol::signing::BatchResponse::new(
+                        &[firmica_protocol::signing::BatchItemResult {
+                            id: "1".into(),
+                            status: firmica_protocol::signing::BatchItemStatus::DoneAndSaved,
+                            signature: Some(vec![1]),
+                            description: None,
+                        }],
+                        Some(&[2]),
+                    )
+                    .unwrap(),
+                ),
+            ),
         ] {
             let inbox = Inbox::default();
             let (pending, response) = pending();

@@ -39,7 +39,7 @@ pub(super) async fn handle(
         .max_message_size(Some(MAX_WEBSOCKET_REQUEST_BYTES))
         .max_frame_size(Some(MAX_WEBSOCKET_REQUEST_BYTES))
         .max_write_buffer_size(
-            firmica_protocol::signing::MAX_SIGN_RESPONSE_BYTES + 128 * 1024 + 14,
+            firmica_protocol::signing::MAX_WEBSOCKET_RESPONSE_BYTES + 128 * 1024 + 14,
         );
     let mut origin = None;
     // Tungstenite requires its concrete HTTP ErrorResponse as the callback error type.

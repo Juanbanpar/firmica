@@ -2,7 +2,7 @@
 //! run off the main thread. Browser data must first pass operation-specific decoding.
 
 use firmica_core::signing::{ApprovalError, SigningReview};
-use firmica_protocol::signing::SignResponse;
+use firmica_protocol::signing::{BatchItemResult, BatchItemStatus, BatchResponse, SignResponse};
 use firmica_providers::SigningSession;
 use firmica_signing::format::Format;
 use firmica_signing::limits::MAX_CONTENT_BYTES;
@@ -305,6 +305,90 @@ impl Prepared {
         }
         save_new(path, &signature, cancelled)?;
         Ok(response)
+    }
+
+    /// Sign every reviewed document in a browser local JSON batch, confirm provider
+    /// cleanup before returning any output, and encode the bounded [`BatchResponse`].
+    pub fn sign_batch_for_browser_if_active(
+        mut self,
+        item_ids: Vec<String>,
+        stop_on_error: bool,
+        need_cert: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BatchResponse, Error> {
+        if self.reviews.is_empty() || self.reviews.len() != item_ids.len() {
+            self.cancel()?;
+            return Err(Error::Response);
+        }
+        let native_deadline = self
+            .native_source
+            .filter(|source| *source != native::NativeSource::Pkcs11)
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(120));
+        let expired = || native_deadline.is_some_and(|end| std::time::Instant::now() >= end);
+        let inactive = || cancelled() || expired();
+        let mut session = self.session.take().expect("live session");
+        let certificate = session.identity().certificate_der.clone();
+        let reviews = std::mem::take(&mut self.reviews);
+        let execution = if cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            let mut results = Vec::with_capacity(reviews.len());
+            let mut aborted: Option<Error> = None;
+            let mut stopped = false;
+            for (id, review) in item_ids.into_iter().zip(reviews) {
+                if stopped {
+                    results.push(BatchItemResult {
+                        id,
+                        status: BatchItemStatus::Skipped,
+                        signature: None,
+                        description: Some("Skipped after earlier error".into()),
+                    });
+                    continue;
+                }
+                if inactive() {
+                    aborted = Some(if cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::AuthorizationTimedOut
+                    });
+                    break;
+                }
+                match review
+                    .approve()
+                    .sign(&mut session.cancellable_with(inactive))
+                {
+                    Ok(signed) => results.push(BatchItemResult {
+                        id,
+                        status: BatchItemStatus::DoneAndSaved,
+                        signature: Some(signed),
+                        description: None,
+                    }),
+                    Err(_) => {
+                        results.push(BatchItemResult {
+                            id,
+                            status: BatchItemStatus::ErrorPost,
+                            signature: None,
+                            description: Some("Signing failed".into()),
+                        });
+                        if stop_on_error {
+                            stopped = true;
+                        }
+                    }
+                }
+            }
+            match aborted {
+                Some(error) => Err(error),
+                None => Ok(results),
+            }
+        };
+        let cleanup = session.close().map_err(Error::Provider);
+        cleanup?;
+        let results = execution?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        BatchResponse::new(&results, need_cert.then_some(certificate.as_slice()))
+            .map_err(|_| Error::Response)
     }
 
     fn sign_all_bytes(

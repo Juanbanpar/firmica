@@ -42,8 +42,15 @@ fn websocket_documents_have_separate_size_and_metadata_limits() {
             .document(),
         document
     );
+    assert!(ProtocolRequest::parse_websocket(&uri.replacen("sign?", "cosign?", 1)).is_ok());
+    assert!(ProtocolRequest::parse_websocket(&uri.replacen("sign?", "countersign?", 1)).is_ok());
+    assert!(ProtocolRequest::parse_websocket(&uri.replacen("sign?", "batch?", 1)).is_ok());
     assert_eq!(
-        ProtocolRequest::parse_websocket(&uri.replacen("sign?", "cosign?", 1)),
+        ProtocolRequest::parse_websocket(&uri.replacen("sign?", "selectcert?", 1)),
+        Err(ParseError::TooLarge)
+    );
+    assert_eq!(
+        ProtocolRequest::parse_websocket(&uri.replacen("sign?", "load?", 1)),
         Err(ParseError::TooLarge)
     );
     assert_eq!(
@@ -81,7 +88,7 @@ fn oversized_base64_is_rejected_before_document_decoding() {
     // Operations without inline data payloads retain the whole-URI limit, including their prefix.
     assert_eq!(
         ProtocolRequest::parse_websocket(&format!(
-            "afirma://cosign?dat={}",
+            "afirma://selectcert?dat={}",
             "A".repeat(MAX_URI_BYTES - "dat=".len())
         )),
         Err(ParseError::TooLarge)

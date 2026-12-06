@@ -444,3 +444,118 @@ test('unmodified AutoScript: sequential selectCertificate → sign reuses one We
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('unmodified AutoScript: getMultiFileNameContentBase64, coSign, counterSign, and local JSON signBatchJSON', { timeout: 60000 }, async () => {
+  const script = await autoscript();
+  const dir = await mkdtemp(path.join(tmpdir(), 'firmica-wave3d-'));
+  const cert = path.join(dir, 'cert.pem');
+  const key = path.join(dir, 'key.pem');
+  const leafDer = path.join(dir, 'leaf.der');
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+  execFileSync('openssl', ['x509','-in',cert,'-outform','DER','-out',leafDer], { stdio: 'ignore' });
+  const expectedCertB64 = (await readFile(leafDer)).toString('base64');
+  const pin = createHash('sha256').update(execFileSync('openssl',
+    ['pkey','-pubin','-outform','DER'], {input:execFileSync('openssl',['x509','-in',cert,'-pubkey','-noout'])})).digest('base64');
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>AutoScript Wave 3D test</title>
+    <button id="run">Run Wave 3D ops</button>
+    <script src="/autoscript.js"></script><script>
+    AutoScript.enableProgressDialog(false);
+    AutoScript.setPortRange(49167, 49169);
+    AutoScript.cargarAppAfirma();
+    document.querySelector('#run').onclick = () => {
+      const results = {};
+      const fail = (stage) => (type, message, code) => { window.operationResult = { ok: false, stage, type, message, code }; };
+      AutoScript.getMultiFileNameContentBase64('Select files', 'pdf,xml', 'Docs', '/ignored/path',
+        (filenames, datasB64) => {
+          results.load = { filenames, datasB64 };
+          AutoScript.coSign('c3ludGhldGlj', null, 'SHA256withRSA', 'CAdES', '',
+            (sig, certB64) => {
+              results.cosign = { sig, certB64 };
+              AutoScript.counterSign('c3ludGhldGlj', 'SHA256withRSA', 'CAdES', 'target=leafs',
+                (csig, ccert) => {
+                  results.countersign = { sig: csig, certB64: ccert };
+                  AutoScript.setLocalBatchProcess(true);
+                  AutoScript.createBatch('SHA256withRSA', 'CAdES', 'sign', 'mode=implicit');
+                  AutoScript.addDocumentToBatch('item-1', 'Zmlyc3Q=', 'CAdES', 'sign', '');
+                  AutoScript.addDocumentToBatch('item-2', 'c2Vjb25k', 'AUTO', 'sign', '');
+                  AutoScript.signBatchProcess(true, null, null, 'filters=nonexpired:',
+                    (batchRes, batchCert) => {
+                      results.batch = { batchRes, batchCert };
+                      window.operationResult = { ok: true, results };
+                    }, fail('batch'));
+                }, fail('countersign'));
+            }, fail('cosign'));
+        }, fail('load'));
+    };
+    </script></html>`;
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/autoscript.js' ? 'text/javascript' : 'text/html');
+    res.end(req.url === '/autoscript.js' ? script : html);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let browser, probe;
+  try {
+    browser = await chromium.launch({ args: [`--ignore-certificate-errors-spki-list=${pin}`] });
+    const page = await browser.newPage();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Page.enable');
+    const frames = [];
+    const pageErrors = [];
+    page.on('pageerror', err => pageErrors.push(String(err)));
+    page.on('console', msg => { if (msg.type() === 'error') pageErrors.push(msg.text()); });
+    page.on('websocket', ws => {
+      ws.on('framesent', frame => frames.push({ direction: 'sent', data: frame.payload }));
+      ws.on('framereceived', frame => frames.push({ direction: 'received', data: frame.payload }));
+    });
+    let bootstrapCount = 0;
+    const invoked = new Promise((resolve, reject) => {
+      cdp.on('Page.frameRequestedNavigation', async event => {
+        if (!event.url.startsWith('afirma://')) return;
+        bootstrapCount += 1;
+        if (bootstrapCount > 1) return;
+        try {
+          const binary = process.env.FIRMICA_PROBE || path.join(root, 'target/debug/examples/probe');
+          probe = spawn(binary, [cert, key, origin, event.url], {
+            stdio: ['ignore', 'pipe', 'inherit'],
+            env: { ...process.env, FIRMICA_PROBE_CERT_DER: leafDer, FIRMICA_PROBE_APPROVE_LOAD: '1' },
+          });
+          probe.once('error', reject);
+          await waitReady(probe);
+          resolve();
+        } catch (error) { reject(error); }
+      });
+    });
+    await page.goto(origin);
+    await Promise.all([page.locator('#run').click(), invoked]);
+    try {
+      await page.waitForFunction(() => window.operationResult, undefined, { timeout: 45000 });
+    } catch (err) {
+      throw new Error(`${err.message}\npageErrors=${JSON.stringify(pageErrors)}\nframes=${JSON.stringify(frames)}`);
+    }
+    const out = await page.evaluate(() => window.operationResult);
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.deepEqual(out.results.load.filenames, ['alpha.pdf', 'beta.xml']);
+    assert.deepEqual(out.results.load.datasB64, [
+      Buffer.from('first').toString('base64'),
+      Buffer.from('second').toString('base64'),
+    ]);
+    assert.equal(out.results.cosign.certB64, expectedCertB64);
+    assert.equal(out.results.cosign.sig, 'c3ludGhldGlj');
+    assert.equal(out.results.countersign.certB64, expectedCertB64);
+    assert.equal(out.results.countersign.sig, 'c3ludGhldGlj');
+    assert.equal(out.results.batch.batchCert, expectedCertB64);
+    assert.equal(out.results.batch.batchRes.signs.length, 2);
+    assert.equal(out.results.batch.batchRes.signs[0].id, 'item-1');
+    assert.equal(out.results.batch.batchRes.signs[0].result, 'DONE_AND_SAVED');
+    assert.equal(out.results.batch.batchRes.signs[0].signature, 'Zmlyc3Q=');
+    assert.equal(out.results.batch.batchRes.signs[1].id, 'item-2');
+    assert.equal(out.results.batch.batchRes.signs[1].result, 'DONE_AND_SAVED');
+    assert.equal(out.results.batch.batchRes.signs[1].signature, 'c2Vjb25k');
+  } finally {
+    probe?.kill('SIGTERM');
+    await browser?.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

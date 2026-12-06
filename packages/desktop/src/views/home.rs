@@ -11,8 +11,10 @@ pub fn Home() -> Element {
 pub enum BrowserCompletion {
     Sent,
     SignedAndSaved,
+    BatchSent,
     CertificateSent,
     FileSaved,
+    FilesLoaded,
     Rejected,
     Failed,
     Expired,
@@ -23,9 +25,13 @@ pub enum BrowserCompletion {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub enum BrowserRequest {
     Sign(Box<firmica_protocol::signing::SignRequest>),
+    DeferredSign(Box<firmica_protocol::signing::DeferredSignRequest>),
     SignAndSave(Box<firmica_protocol::signing::SignAndSaveRequest>),
+    DeferredSignAndSave(Box<firmica_protocol::signing::DeferredSignAndSaveRequest>),
+    Batch(Box<firmica_protocol::signing::BatchRequest>),
     SelectCert(firmica_protocol::signing::SelectCertRequest),
     Save(Box<firmica_protocol::signing::SaveRequest>),
+    Load(Box<firmica_protocol::signing::LoadRequest>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -70,7 +76,8 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
     use crate::Route;
     use firmica_core::{Inbox, ReviewOutcome};
     use firmica_protocol::signing::{
-        RequestError, SaveRequest, SelectCertRequest, SignAndSaveRequest, SignRequest,
+        BatchRequest, LoadRequest, RequestError, SaveRequest, SelectCertRequest, SignAndSaveInput,
+        SignAndSaveRequest, SignInput, SignRequest,
     };
     use firmica_protocol::Operation;
 
@@ -140,19 +147,41 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
                         continue;
                     }
                     let decoded = match incoming.request.operation {
-                        Operation::Sign => SignRequest::decode(&incoming.request).map(|request| {
-                            (
-                                Some(request.store()),
-                                BrowserRequest::Sign(Box::new(request)),
-                            )
-                        }),
-                        Operation::SignAndSave => SignAndSaveRequest::decode(&incoming.request)
-                            .map(|request| {
+                        Operation::Sign | Operation::Cosign | Operation::Countersign => {
+                            SignRequest::decode_or_defer(&incoming.request).map(|input| match input
+                            {
+                                SignInput::Inline(request) => (
+                                    Some(request.store()),
+                                    BrowserRequest::Sign(Box::new(request)),
+                                ),
+                                SignInput::NeedsDocument(request) => (
+                                    Some(request.store()),
+                                    BrowserRequest::DeferredSign(Box::new(request)),
+                                ),
+                            })
+                        }
+                        Operation::SignAndSave => {
+                            SignAndSaveRequest::decode_or_defer(&incoming.request).map(|input| {
+                                match input {
+                                    SignAndSaveInput::Inline(request) => (
+                                        Some(request.sign().store()),
+                                        BrowserRequest::SignAndSave(Box::new(request)),
+                                    ),
+                                    SignAndSaveInput::NeedsDocument(request) => (
+                                        Some(request.sign().store()),
+                                        BrowserRequest::DeferredSignAndSave(Box::new(request)),
+                                    ),
+                                }
+                            })
+                        }
+                        Operation::Batch => {
+                            BatchRequest::decode(&incoming.request).map(|request| {
                                 (
-                                    Some(request.sign().store()),
-                                    BrowserRequest::SignAndSave(Box::new(request)),
+                                    Some(request.store()),
+                                    BrowserRequest::Batch(Box::new(request)),
                                 )
-                            }),
+                            })
+                        }
                         Operation::SelectCert => {
                             SelectCertRequest::decode(&incoming.request).map(|request| {
                                 (Some(request.store()), BrowserRequest::SelectCert(request))
@@ -160,6 +189,8 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
                         }
                         Operation::Save => SaveRequest::decode(&incoming.request)
                             .map(|request| (None, BrowserRequest::Save(Box::new(request)))),
+                        Operation::Load => LoadRequest::decode(&incoming.request)
+                            .map(|request| (None, BrowserRequest::Load(Box::new(request)))),
                         _ => Err(RequestError::Unsupported),
                     };
                     match decoded {
@@ -198,9 +229,13 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
                             if matches!(
                                 incoming.request.operation,
                                 Operation::Sign
+                                    | Operation::Cosign
+                                    | Operation::Countersign
                                     | Operation::SignAndSave
+                                    | Operation::Batch
                                     | Operation::SelectCert
                                     | Operation::Save
+                                    | Operation::Load
                             ) =>
                         {
                             let _ = reply.try_send(ReviewOutcome::Unsupported);
@@ -244,14 +279,22 @@ pub fn Home() -> Element {
     #[derive(Clone, Copy, PartialEq)]
     enum ActiveBrowserKind {
         Sign,
+        PickDocument,
         SelectCert,
         Save,
+        Load,
     }
     let active_browser = browser.read().as_ref().map(|operation| {
         let kind = match operation.request {
-            BrowserRequest::Sign(_) | BrowserRequest::SignAndSave(_) => ActiveBrowserKind::Sign,
+            BrowserRequest::Sign(_) | BrowserRequest::SignAndSave(_) | BrowserRequest::Batch(_) => {
+                ActiveBrowserKind::Sign
+            }
+            BrowserRequest::DeferredSign(_) | BrowserRequest::DeferredSignAndSave(_) => {
+                ActiveBrowserKind::PickDocument
+            }
             BrowserRequest::SelectCert(_) => ActiveBrowserKind::SelectCert,
             BrowserRequest::Save(_) => ActiveBrowserKind::Save,
+            BrowserRequest::Load(_) => ActiveBrowserKind::Load,
         };
         (operation.generation, kind)
     });
@@ -268,6 +311,12 @@ pub fn Home() -> Element {
                     },
                     ActiveBrowserKind::Save => rsx! {
                         super::signing::BrowserSave { key: "browser-save-{generation}", browser, completion }
+                    },
+                    ActiveBrowserKind::Load => rsx! {
+                        super::signing::BrowserLoad { key: "browser-load-{generation}", browser, completion }
+                    },
+                    ActiveBrowserKind::PickDocument => rsx! {
+                        super::signing::BrowserPickDocument { key: "browser-pick-{generation}", browser, completion }
                     },
                     ActiveBrowserKind::Sign => rsx! {
                         super::signing::LocalSigning { key: "browser-{generation}", browser: Some(browser), completion: Some(completion) }
@@ -449,8 +498,10 @@ pub fn Home() -> Element {
                     variant: match result {
                         BrowserCompletion::Sent
                         | BrowserCompletion::SignedAndSaved
+                        | BrowserCompletion::BatchSent
                         | BrowserCompletion::CertificateSent
-                        | BrowserCompletion::FileSaved => ui::AlertVariant::Success,
+                        | BrowserCompletion::FileSaved
+                        | BrowserCompletion::FilesLoaded => ui::AlertVariant::Success,
                         BrowserCompletion::Failed
                         | BrowserCompletion::StoreUnavailable
                         | BrowserCompletion::NoCertificates => ui::AlertVariant::Destructive,
@@ -459,8 +510,10 @@ pub fn Home() -> Element {
                     match result {
                         BrowserCompletion::Sent => ui::tr(es, "Firma enviada. Comprueba el resultado en el navegador.", "Signature sent. Check the result in your browser."),
                         BrowserCompletion::SignedAndSaved => ui::tr(es, "Documento firmado y guardado. Comprueba el resultado en el navegador.", "Document signed and saved. Check the result in your browser."),
+                        BrowserCompletion::BatchSent => ui::tr(es, "Lote firmado y enviado. Comprueba el resultado en el navegador.", "Batch signed and sent. Check the result in your browser."),
                         BrowserCompletion::CertificateSent => ui::tr(es, "Certificado enviado. Comprueba el resultado en el navegador.", "Certificate sent. Check the result in your browser."),
                         BrowserCompletion::FileSaved => ui::tr(es, "Archivo guardado. Comprueba el resultado en el navegador.", "File saved. Check the result in your browser."),
+                        BrowserCompletion::FilesLoaded => ui::tr(es, "Archivo(s) enviado(s) al navegador.", "File(s) sent to your browser."),
                         BrowserCompletion::Rejected => ui::tr(es, "Solicitud rechazada.", "Request rejected."),
                         BrowserCompletion::Failed => ui::tr(es, "No se pudo completar la operación.", "The operation failed. No result was sent."),
                         BrowserCompletion::Expired => ui::tr(es, "La solicitud ha caducado. Inicia una nueva desde el navegador.", "The request expired. Start a new one from your browser."),

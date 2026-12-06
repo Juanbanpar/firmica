@@ -1,6 +1,7 @@
 use crate::{
-    attributes::signed_attributes, CadesError, ContentMode, DATA, ECDSA_SHA256, ECDSA_SHA384,
-    MAX_CONTENT_BYTES, RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
+    attributes::{countersignature_attribute, signed_attributes},
+    CadesError, ContentMode, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES,
+    RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
 };
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
@@ -11,8 +12,8 @@ use cms::{
     },
 };
 use der::{
-    asn1::{OctetString, SetOfVec},
-    Any, Decode, Encode,
+    asn1::{OctetString, OctetStringRef, SetOfVec},
+    Any, Decode, Encode, Reader, SliceReader,
 };
 use firmica_signing::{
     format::SignaturePolicy, DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError,
@@ -22,6 +23,10 @@ use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
 
 const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+const MAX_EXISTING_CMS_BYTES: usize = MAX_CONTENT_BYTES + 5 * 1024 * 1024;
+const MAX_COSIGNERS: usize = 32;
+const MAX_COUNTERSIGN_TARGETS: usize = 16;
+const MAX_MERGED_CERTIFICATES: usize = 64;
 
 /// Explicit choices for one signing operation; no algorithm or clock defaults.
 #[derive(Clone, Debug)]
@@ -71,6 +76,151 @@ pub fn sign(
         options.policy.as_ref(),
         &options.claimed_roles,
     )
+}
+
+/// Validate an existing attached CMS `SignedData` container before cosigning.
+///
+/// Rejects malformed DER, detached containers without encapsulated content,
+/// oversized payloads, or containers already at the signer count bound.
+pub fn preflight_cosign(existing: &[u8]) -> Result<(), CadesError> {
+    let data = parse_existing_signed_data(existing)?;
+    if data.signer_infos.0.len() >= MAX_COSIGNERS {
+        return Err(CadesError::InputTooLarge);
+    }
+    let content = extract_attached_content(&data)?;
+    if content.len() > MAX_CONTENT_BYTES {
+        return Err(CadesError::InputTooLarge);
+    }
+    Ok(())
+}
+
+/// Add a parallel CAdES cosignature (`SignerInfo`) to an existing attached CMS `SignedData`.
+///
+/// Computes the content digest from the existing encapsulated `id-data` payload,
+/// invokes the key once, merges the new digest algorithm and signer certificates,
+/// and re-encodes canonical DER `ContentInfo`.
+pub fn cosign(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    options: SigningOptions,
+) -> Result<Vec<u8>, CadesError> {
+    let mut data = parse_existing_signed_data(existing)?;
+    if data.signer_infos.0.len() >= MAX_COSIGNERS {
+        return Err(CadesError::InputTooLarge);
+    }
+    let content = extract_attached_content(&data)?;
+    if content.len() > MAX_CONTENT_BYTES {
+        return Err(CadesError::InputTooLarge);
+    }
+    let content_digest = options.algorithm.digest().digest(&content);
+    let (signer_info, digest_algorithm, new_certs) = build_signer_info(
+        key,
+        &content_digest,
+        options.algorithm,
+        Some(options.signing_time),
+        options.policy.as_ref(),
+        &options.claimed_roles,
+        true,
+    )?;
+    merge_digest_algorithm(&mut data, digest_algorithm)?;
+    merge_certificates(&mut data, new_certs)?;
+    let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
+    infos.push(signer_info);
+    data.signer_infos = SignerInfos::try_from(infos)?;
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&data)?,
+    }
+    .to_der()?)
+}
+
+/// Validate an existing CMS `SignedData` container before countersigning.
+///
+/// Works on both attached and detached CMS containers (RFC 5652 §11.4).
+pub fn preflight_countersign(existing: &[u8]) -> Result<(), CadesError> {
+    let data = parse_existing_signed_data(existing)?;
+    if data.signer_infos.0.len() > MAX_COUNTERSIGN_TARGETS {
+        return Err(CadesError::InputTooLarge);
+    }
+    if data
+        .signer_infos
+        .0
+        .iter()
+        .any(|si| si.signature.as_bytes().is_empty())
+    {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    Ok(())
+}
+
+/// Add RFC 5652 §11.4 `id-countersignature` unsigned attributes over every top-level
+/// `SignerInfo` in an existing attached or detached CMS `SignedData` container.
+///
+/// Omits `content-type` from the countersignature's `signedAttrs` per RFC 5652 §11.4,
+/// binds the leaf certificate via `SigningCertificateV2`, and merges the countersigner's
+/// digest algorithm and certificates into `SignedData`.
+pub fn countersign(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    options: SigningOptions,
+) -> Result<Vec<u8>, CadesError> {
+    let mut data = parse_existing_signed_data(existing)?;
+    if data.signer_infos.0.len() > MAX_COUNTERSIGN_TARGETS {
+        return Err(CadesError::InputTooLarge);
+    }
+    if data
+        .signer_infos
+        .0
+        .iter()
+        .any(|si| si.signature.as_bytes().is_empty())
+    {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
+    let mut merged_digest_alg = None;
+    let mut merged_certs = Vec::new();
+    for target in &mut infos {
+        let sig_digest = options
+            .algorithm
+            .digest()
+            .digest(target.signature.as_bytes());
+        let (counter_si, digest_algorithm, new_certs) = build_signer_info(
+            key,
+            &sig_digest,
+            options.algorithm,
+            Some(options.signing_time),
+            options.policy.as_ref(),
+            &options.claimed_roles,
+            false,
+        )?;
+        merged_digest_alg = Some(digest_algorithm);
+        if merged_certs.is_empty() {
+            merged_certs = new_certs;
+        }
+        let mut unsigned: Vec<x509_cert::attr::Attribute> = target
+            .unsigned_attrs
+            .as_ref()
+            .map(|attrs| attrs.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(existing_attr) = unsigned.iter_mut().find(|a| a.oid == COUNTERSIGNATURE) {
+            let mut values: Vec<Any> = existing_attr.values.iter().cloned().collect();
+            values.push(Any::encode_from(&counter_si)?);
+            existing_attr.values = SetOfVec::try_from(values)?;
+        } else {
+            unsigned.push(countersignature_attribute(&counter_si)?);
+        }
+        target.unsigned_attrs = Some(SetOfVec::try_from(unsigned)?);
+    }
+    if let Some(digest_alg) = merged_digest_alg {
+        merge_digest_algorithm(&mut data, digest_alg)?;
+    }
+    merge_certificates(&mut data, merged_certs)?;
+    data.signer_infos = SignerInfos::try_from(infos)?;
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&data)?,
+    }
+    .to_der()?)
 }
 
 /// Encode the detached CMS value for a PDF signature's ByteRange digest.
@@ -123,6 +273,55 @@ fn encode(
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
 ) -> Result<Vec<u8>, CadesError> {
+    // Prepare the potentially large content encoding before touching the private key.
+    let econtent = match mode {
+        ContentMode::Attached => Some(Any::encode_from(&OctetString::new(content)?)?),
+        ContentMode::Detached => None,
+    };
+    let (signer_info, digest_algorithm, certificates) = build_signer_info(
+        key,
+        content_digest,
+        algorithm,
+        signing_time,
+        policy,
+        claimed_roles,
+        true,
+    )?;
+    let signed_data = SignedData {
+        version: CmsVersion::V1,
+        digest_algorithms: SetOfVec::try_from(vec![digest_algorithm])?,
+        encap_content_info: EncapsulatedContentInfo {
+            econtent_type: DATA,
+            econtent,
+        },
+        certificates: Some(CertificateSet::try_from(certificates)?),
+        crls: None,
+        signer_infos: SignerInfos::try_from(vec![signer_info])?,
+    };
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&signed_data)?,
+    }
+    .to_der()?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signer_info(
+    key: &mut dyn SigningKey,
+    content_digest: &[u8],
+    algorithm: SignatureAlgorithm,
+    signing_time: Option<SystemTime>,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
+    include_content_type: bool,
+) -> Result<
+    (
+        SignerInfo,
+        AlgorithmIdentifierOwned,
+        Vec<CertificateChoices>,
+    ),
+    CadesError,
+> {
     let identity = key.identity();
     if !identity.within_limits() {
         return Err(CadesError::InputTooLarge);
@@ -141,20 +340,15 @@ fn encode(
             certificates.push(certificate);
         }
     }
-    let certificates = Some(CertificateSet::try_from(certificates)?);
     let attrs = signed_attributes(
         &identity.certificate_der,
         content_digest,
         signing_time,
         policy,
         claimed_roles,
+        include_content_type,
     )?;
     let signed_bytes = attrs.to_der()?;
-    // Prepare the potentially large content encoding before touching the private key.
-    let econtent = match mode {
-        ContentMode::Attached => Some(Any::encode_from(&OctetString::new(content)?)?),
-        ContentMode::Detached => None,
-    };
     let signature = input_kind.sign_message(key, algorithm, &signed_bytes)?;
     if signature.algorithm != algorithm
         || signature.value.is_empty()
@@ -186,30 +380,93 @@ fn encode(
             parameters: None,
         },
     };
-    let signed_data = SignedData {
+    let signer_info = SignerInfo {
         version: CmsVersion::V1,
-        digest_algorithms: SetOfVec::try_from(vec![digest_algorithm.clone()])?,
-        encap_content_info: EncapsulatedContentInfo {
-            econtent_type: DATA,
-            econtent,
-        },
-        certificates,
-        crls: None,
-        signer_infos: SignerInfos::try_from(vec![SignerInfo {
-            version: CmsVersion::V1,
-            sid,
-            digest_alg: digest_algorithm,
-            signed_attrs: Some(attrs),
-            signature_algorithm,
-            signature: OctetString::new(signature.value)?,
-            unsigned_attrs: None,
-        }])?,
+        sid,
+        digest_alg: digest_algorithm.clone(),
+        signed_attrs: Some(attrs),
+        signature_algorithm,
+        signature: OctetString::new(signature.value)?,
+        unsigned_attrs: None,
     };
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&signed_data)?,
+    Ok((signer_info, digest_algorithm, certificates))
+}
+
+fn parse_existing_signed_data(existing: &[u8]) -> Result<SignedData, CadesError> {
+    if existing.len() > MAX_EXISTING_CMS_BYTES {
+        return Err(CadesError::InputTooLarge);
     }
-    .to_der()?)
+    let mut reader =
+        SliceReader::new(existing).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let content =
+        ContentInfo::decode(&mut reader).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let pos =
+        usize::try_from(reader.position()).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if pos != existing.len() || content.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let data: SignedData = content
+        .content
+        .decode_as()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    if data.encap_content_info.econtent_type != DATA || data.signer_infos.0.is_empty() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    Ok(data)
+}
+
+fn extract_attached_content(data: &SignedData) -> Result<Vec<u8>, CadesError> {
+    let econtent = data
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    let bytes = econtent
+        .decode_as::<OctetStringRef<'_>>()
+        .map_err(|_| CadesError::InvalidExistingSignature)?
+        .as_bytes()
+        .to_vec();
+    Ok(bytes)
+}
+
+fn merge_digest_algorithm(
+    data: &mut SignedData,
+    digest_algorithm: AlgorithmIdentifierOwned,
+) -> Result<(), CadesError> {
+    if !data
+        .digest_algorithms
+        .iter()
+        .any(|existing| existing.oid == digest_algorithm.oid)
+    {
+        let mut algs: Vec<AlgorithmIdentifierOwned> =
+            data.digest_algorithms.iter().cloned().collect();
+        algs.push(digest_algorithm);
+        data.digest_algorithms = SetOfVec::try_from(algs)?;
+    }
+    Ok(())
+}
+
+fn merge_certificates(
+    data: &mut SignedData,
+    new_certs: Vec<CertificateChoices>,
+) -> Result<(), CadesError> {
+    let mut certs: Vec<CertificateChoices> = data
+        .certificates
+        .as_ref()
+        .map(|set| set.0.iter().cloned().collect())
+        .unwrap_or_default();
+    for cert in new_certs {
+        if !certs.contains(&cert) {
+            if certs.len() >= MAX_MERGED_CERTIFICATES {
+                return Err(CadesError::InputTooLarge);
+            }
+            certs.push(cert);
+        }
+    }
+    if !certs.is_empty() {
+        data.certificates = Some(CertificateSet::try_from(certs)?);
+    }
+    Ok(())
 }
 
 fn decode_certificate(encoded: &[u8]) -> Result<Certificate, CadesError> {

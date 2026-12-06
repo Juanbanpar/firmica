@@ -177,16 +177,41 @@ impl Operations {
                 .filter(|operation| !operation.reply.is_closed())
                 .and_then(|operation| match &operation.request {
                     BrowserRequest::Sign(request) => Some((
-                        request.document().to_vec(),
+                        vec![DocumentInput {
+                            name: "Browser document / Documento del navegador".into(),
+                            bytes: request.document().to_vec(),
+                            format: request.format().clone(),
+                        }],
                         request.algorithm(),
-                        request.format().clone(),
                     )),
                     BrowserRequest::SignAndSave(request) => Some((
-                        request.sign().document().to_vec(),
+                        vec![DocumentInput {
+                            name: request
+                                .filename()
+                                .unwrap_or("Browser document / Documento del navegador")
+                                .to_owned(),
+                            bytes: request.sign().document().to_vec(),
+                            format: request.sign().format().clone(),
+                        }],
                         request.sign().algorithm(),
-                        request.sign().format().clone(),
                     )),
-                    BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => None,
+                    BrowserRequest::Batch(request) => Some((
+                        request
+                            .items()
+                            .iter()
+                            .map(|item| DocumentInput {
+                                name: item.id().to_owned(),
+                                bytes: item.document().to_vec(),
+                                format: item.format().clone(),
+                            })
+                            .collect(),
+                        request.algorithm(),
+                    )),
+                    BrowserRequest::DeferredSign(_)
+                    | BrowserRequest::DeferredSignAndSave(_)
+                    | BrowserRequest::SelectCert(_)
+                    | BrowserRequest::Save(_)
+                    | BrowserRequest::Load(_) => None,
                 })
         });
         if external && inline.is_none() {
@@ -284,35 +309,19 @@ impl Operations {
                         &invalidated,
                     ),
                     CertificateInput::KeyStore(keystore, secret) => {
-                        let (documents, algorithm) =
-                            if let Some((document, algorithm, format)) = inline {
-                                (
-                                    vec![DocumentInput {
-                                        name: "Browser document / Documento del navegador".into(),
-                                        bytes: document,
-                                        format,
-                                    }],
-                                    Some(algorithm),
-                                )
-                            } else {
-                                (local_batch()?, None)
-                            };
+                        let (documents, algorithm) = if let Some((documents, algorithm)) = inline {
+                            (documents, Some(algorithm))
+                        } else {
+                            (local_batch()?, None)
+                        };
                         keystore.prepare_batch(documents, secret, algorithm, &invalidated)
                     }
                     CertificateInput::Native(source, candidate, credentials) => {
-                        let (documents, algorithm) =
-                            if let Some((document, algorithm, format)) = inline {
-                                (
-                                    vec![DocumentInput {
-                                        name: "Browser document / Documento del navegador".into(),
-                                        bytes: document,
-                                        format,
-                                    }],
-                                    Some(algorithm),
-                                )
-                            } else {
-                                (local_batch()?, None)
-                            };
+                        let (documents, algorithm) = if let Some((documents, algorithm)) = inline {
+                            (documents, Some(algorithm))
+                        } else {
+                            (local_batch()?, None)
+                        };
                         let (source, registry) = source.resolve(&candidate, &invalidated)?;
                         Prepared::open_native_batch(
                             documents,

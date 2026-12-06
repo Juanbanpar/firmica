@@ -40,17 +40,26 @@ impl ApprovedSignature {
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
         Ok(match review.format {
-            Format::Cades(options) => firmica_cades::sign(
-                key,
-                &review.document,
-                SigningOptions {
+            Format::Cades(options) => {
+                let signing_options = SigningOptions {
                     algorithm: review.algorithm,
                     mode: options.mode,
                     signing_time: assessment.assessed_at(),
                     policy: options.policy,
                     claimed_roles: options.claimed_roles,
-                },
-            )?,
+                };
+                match options.operation {
+                    firmica_signing::format::SignOperation::Sign => {
+                        firmica_cades::sign(key, &review.document, signing_options)?
+                    }
+                    firmica_signing::format::SignOperation::Cosign => {
+                        firmica_cades::cosign(key, &review.document, signing_options)?
+                    }
+                    firmica_signing::format::SignOperation::Countersign => {
+                        firmica_cades::countersign(key, &review.document, signing_options)?
+                    }
+                }
+            }
             Format::Pades(options) => firmica_pades::sign(
                 key,
                 &review.document,

@@ -57,6 +57,16 @@ pub(super) fn BrowserConsent(
             "Si autorizas el guardado, Firmica guardará el archivo recibido donde elijas y avisará a esta sesión del navegador. Comprueba que el origen coincide con el sitio que estás usando.",
             "If you approve, Firmica will save the received file where you choose and notify this browser session. Check that the origin matches the site you are using.",
         ),
+        "load" => tr(
+            spanish,
+            "Si autorizas la carga, Firmica enviará el contenido completo de los archivos locales que elijas a esta sesión del navegador. No se usará tu clave privada. Comprueba que el origen coincide con el sitio que estás usando.",
+            "If you approve, Firmica will send the complete contents of the local file(s) you select to this browser session. Your private key will not be used. Check that the origin matches the site you are using.",
+        ),
+        "batch" => tr(
+            spanish,
+            "Si autorizas el lote, Firmica firmará todos los documentos revisados con el certificado elegido y devolverá el lote firmado a esta sesión. Comprueba que coincide con el sitio que estás usando.",
+            "If you approve, Firmica will sign all reviewed documents with the selected certificate and return the signed batch to this session. Check that the origin matches the site you are using.",
+        ),
         "signandsave" => tr(
             spanish,
             "Si autorizas la firma, Firmica guardará la copia firmada donde elijas y enviará la firma y el certificado elegido a esta sesión. Comprueba que coincide con el sitio que estás usando.",
@@ -76,7 +86,7 @@ pub(super) fn BrowserConsent(
                 dd { id: "request-origin", class: "technical-value", "{origin}" }
                 dt { {tr(spanish, "Operación", "Operation")} } dd { id: "request-operation", "{operation}" }
                 dt { {tr(spanish, "Versión del protocolo", "Protocol version")} } dd { id: "request-version", "{version}" }
-                if operation != "save" {
+                if !matches!(operation, "save" | "load") {
                     dt { {tr(spanish, "Almacén solicitado", "Requested certificate store")} }
                     dd { id: "request-store", {store_label(store, spanish)} }
                     if filter_count > 0 {
@@ -138,8 +148,10 @@ pub(super) fn finish_browser(
     let result = match outcome {
         ReviewOutcome::Signed(_) if is_sign_and_save => BrowserCompletion::SignedAndSaved,
         ReviewOutcome::Signed(_) => BrowserCompletion::Sent,
+        ReviewOutcome::Batched(_) => BrowserCompletion::BatchSent,
         ReviewOutcome::SelectedCertificate(_) => BrowserCompletion::CertificateSent,
         ReviewOutcome::Saved => BrowserCompletion::FileSaved,
+        ReviewOutcome::Loaded(_) => BrowserCompletion::FilesLoaded,
         ReviewOutcome::Rejected => BrowserCompletion::Rejected,
         ReviewOutcome::StoreUnavailable => BrowserCompletion::StoreUnavailable,
         ReviewOutcome::NoCertificates => BrowserCompletion::NoCertificates,
