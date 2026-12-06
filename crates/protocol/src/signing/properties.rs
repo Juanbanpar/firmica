@@ -135,6 +135,11 @@ fn unescape_property(raw: &str) -> Result<String, RequestError> {
             ' ' => out.push(' '),
             '#' => out.push('#'),
             '!' => out.push('!'),
+            ',' => out.push(','),
+            ';' => out.push(';'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            '/' => out.push('/'),
             'u' => {
                 let mut hex = String::with_capacity(4);
                 for _ in 0..4 {
@@ -169,12 +174,113 @@ fn take_pdf_metadata(
     Ok(Some(value))
 }
 
+pub(super) fn consume_select_cert_advisory(
+    properties: &mut BTreeMap<String, String>,
+) -> Result<(), RequestError> {
+    consume_common_advisory(properties)
+}
+
+fn consume_common_advisory(properties: &mut BTreeMap<String, String>) -> Result<(), RequestError> {
+    for key in [
+        "headless",
+        "showExpiredCertificates",
+        "disableOpeningExternalStores",
+    ] {
+        if let Some(value) = properties.remove(key) {
+            if !is_bool_str(&value) {
+                return Err(RequestError::Invalid);
+            }
+        }
+    }
+    if let Some(value) = properties.remove("expPolicy") {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(RequestError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn consume_sign_advisory(
+    properties: &mut BTreeMap<String, String>,
+    is_pades: bool,
+) -> Result<(), RequestError> {
+    consume_common_advisory(properties)?;
+    for key in [
+        "checkSignatures",
+        "includeOnlySignningCertificate",
+        "includeOnlySigningCertificate",
+    ] {
+        if let Some(value) = properties.remove(key) {
+            if !is_bool_str(&value) {
+                return Err(RequestError::Invalid);
+            }
+        }
+    }
+    if let Some(value) = properties.remove("signingCertificateV2") {
+        if value.eq_ignore_ascii_case("true") {
+            // Firmica always emits SigningCertificateV2.
+        } else if value.eq_ignore_ascii_case("false") {
+            return Err(RequestError::Unsupported);
+        } else {
+            return Err(RequestError::Invalid);
+        }
+    }
+    if let Some(value) = properties.remove("profile") {
+        let normalized = value.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "b-b" | "baseline-b" | "6.2.1") {
+            return Err(RequestError::Unsupported);
+        }
+    }
+    if is_pades {
+        if let Some(value) = properties.remove("signatureSubFilter") {
+            if !value.trim().eq_ignore_ascii_case("ETSI.CAdES.detached") {
+                return Err(RequestError::Unsupported);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_bool_str(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false")
+}
+
+/// Deterministic `format=AUTO` resolution matching AutoFirma's `SIGN_FORMAT_AUTO`
+/// mapping: PDF -> PAdES, UTF-8 XML -> XAdES Enveloped, everything else -> CAdES.
+fn detect_auto_format(document: &[u8]) -> &'static str {
+    if document.starts_with(b"%PDF-") {
+        return "pades";
+    }
+    let body = document
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(document);
+    let trimmed = body.trim_ascii_start();
+    if trimmed.starts_with(b"<") && std::str::from_utf8(body).is_ok() {
+        return "xades enveloped";
+    }
+    "cades"
+}
+
 pub(super) fn decode_format(
     name: &str,
     mut properties: BTreeMap<String, String>,
+    document: &[u8],
 ) -> Result<Format, RequestError> {
-    let format = match name {
-        "CAdES" => {
+    let normalized = name.trim().to_ascii_lowercase();
+    let effective = if normalized == "auto" {
+        detect_auto_format(document)
+    } else {
+        normalized.as_str()
+    };
+    let is_pades = matches!(effective, "pades" | "adobe pdf" | "adobe pdf signed");
+    consume_sign_advisory(&mut properties, is_pades)?;
+    let format = match effective {
+        "cades" => {
             let mode = match properties.remove("mode") {
                 None => ContentMode::Detached,
                 Some(mode) if mode.eq_ignore_ascii_case("explicit") => ContentMode::Detached,
@@ -183,7 +289,25 @@ pub(super) fn decode_format(
             };
             Format::Cades(mode)
         }
-        "PAdES" => {
+        "cades detached" | "cades explicit" => {
+            if properties
+                .remove("mode")
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("explicit"))
+            {
+                return Err(RequestError::Unsupported);
+            }
+            Format::Cades(ContentMode::Detached)
+        }
+        "cades attached" | "cades implicit" => {
+            if properties
+                .remove("mode")
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("implicit"))
+            {
+                return Err(RequestError::Unsupported);
+            }
+            Format::Cades(ContentMode::Attached)
+        }
+        "pades" | "adobe pdf" | "adobe pdf signed" => {
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;
@@ -275,21 +399,33 @@ pub(super) fn decode_format(
                 contact_info,
             })
         }
-        "XAdES" | "XAdES Enveloped" | "XAdES Enveloping" | "XAdES Detached" => {
-            let placement = properties.remove("format");
-            if name != "XAdES" && placement.as_ref().is_some_and(|value| value != name) {
-                return Err(RequestError::Unsupported);
-            }
-            let placement = placement.as_deref().unwrap_or(if name == "XAdES" {
-                "XAdES Enveloping"
-            } else {
-                name
-            });
-            let mode = match placement {
-                "XAdES Enveloped" => XmlMode::Enveloped,
-                "XAdES Enveloping" => XmlMode::Enveloping,
-                "XAdES Detached" => XmlMode::Detached,
-                _ => return Err(RequestError::Unsupported),
+        "xades"
+        | "xades enveloped"
+        | "xades enveloping"
+        | "xades detached"
+        | "xades internally detached" => {
+            let explicit_mode = match effective {
+                "xades enveloped" => Some(XmlMode::Enveloped),
+                "xades enveloping" => Some(XmlMode::Enveloping),
+                "xades detached" | "xades internally detached" => Some(XmlMode::Detached),
+                _ => None,
+            };
+            let property_mode = match properties.remove("format") {
+                None => None,
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "xades enveloped" => Some(XmlMode::Enveloped),
+                    "xades enveloping" => Some(XmlMode::Enveloping),
+                    "xades detached" | "xades internally detached" => Some(XmlMode::Detached),
+                    _ => return Err(RequestError::Unsupported),
+                },
+            };
+            let mode = match (explicit_mode, property_mode) {
+                (Some(a), Some(b)) if a != b && normalized != "auto" => {
+                    return Err(RequestError::Unsupported);
+                }
+                (_, Some(prop)) => prop,
+                (Some(explicit), None) => explicit,
+                (None, None) => XmlMode::Enveloping,
             };
             // Explicit XML mode can request caller-provided digests upstream.
             if properties

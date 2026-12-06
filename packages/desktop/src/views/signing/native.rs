@@ -24,6 +24,7 @@ use ui::{hex_lower as hex, Alert, AlertVariant, AppIcon, Button, ButtonSize, But
 #[derive(Default)]
 pub(super) struct Picker {
     source: Option<NativeSource>,
+    selection_only: bool,
     generation: u64,
     entries: Vec<Entry>,
     selected: Option<usize>,
@@ -41,7 +42,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn selectable(&self) -> bool {
+    fn selectable(&self, selection_only: bool) -> bool {
+        if selection_only {
+            return !self.duplicate && !self.filtered_out && self.assessment.is_some();
+        }
         !self.duplicate
             && !self.filtered_out
             && matches!(
@@ -85,6 +89,14 @@ impl Picker {
         }
     }
 
+    pub(super) fn for_selection(source: Option<NativeSource>) -> Self {
+        Self {
+            source,
+            selection_only: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn source(&self) -> Option<NativeSource> {
         self.source
     }
@@ -97,7 +109,7 @@ impl Picker {
         let source = self.source?;
         let entry = self.entries.get(self.selected?)?;
         entry
-            .selectable()
+            .selectable(self.selection_only)
             .then(|| (source, entry.candidate.clone()))
     }
 
@@ -107,7 +119,7 @@ impl Picker {
     ) -> Option<(Vec<u8>, &'static str, Option<String>)> {
         let fallback = self.source?;
         let entry = self.entries.get(self.selected?)?;
-        if !entry.selectable() {
+        if !entry.selectable(self.selection_only) {
             return None;
         }
         let source = source_label(entry.source(fallback), spanish);
@@ -127,7 +139,7 @@ impl Picker {
     pub(super) fn selected_template_fields(&self) -> Option<TemplateFields> {
         let entry = self.entries.get(self.selected?)?;
         entry
-            .selectable()
+            .selectable(self.selection_only)
             .then(|| {
                 entry
                     .assessment
@@ -139,7 +151,7 @@ impl Picker {
 
     pub(super) fn selected_holder(&self, spanish: bool) -> Option<String> {
         let entry = self.entries.get(self.selected?)?;
-        entry.selectable().then(|| {
+        entry.selectable(self.selection_only).then(|| {
             holder_display(
                 entry.assessment.as_ref(),
                 tr(spanish, "Certificado seleccionado", "Selected certificate"),
@@ -150,14 +162,14 @@ impl Picker {
     pub(super) fn has_selection(&self) -> bool {
         self.selected
             .and_then(|index| self.entries.get(index))
-            .is_some_and(Entry::selectable)
+            .is_some_and(|entry| entry.selectable(self.selection_only))
     }
 
     pub(super) fn authentication(&self) -> Option<Authentication> {
         Some(
             self.entries
                 .get(self.selected?)
-                .filter(|entry| entry.selectable())?
+                .filter(|entry| entry.selectable(self.selection_only))?
                 .candidate
                 .authentication(),
         )
@@ -167,7 +179,7 @@ impl Picker {
     pub(super) fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
             .get(self.selected?)
-            .filter(|entry| entry.selectable())?
+            .filter(|entry| entry.selectable(self.selection_only))?
             .algorithm()
     }
 
@@ -239,15 +251,28 @@ pub(super) fn CertificatePicker(
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
+    let selection_only = state.selection_only;
     let store_unavailable = state.load_error.is_some()
-        || (!state.unavailable.is_empty() && state.entries.iter().all(|entry| !entry.selectable()));
-    let selectable_count = state.entries.iter().filter(|e| e.selectable()).count();
+        || (!state.unavailable.is_empty()
+            && state
+                .entries
+                .iter()
+                .all(|entry| !entry.selectable(selection_only)));
+    let selectable_count = state
+        .entries
+        .iter()
+        .filter(|e| e.selectable(selection_only))
+        .count();
     let unavailable_count = state.entries.len().saturating_sub(selectable_count);
     let no_certificates = state.loaded && selectable_count == 0;
 
     // Detect duplicate display names among selectable certs so we add a short fingerprint suffix only when needed.
     let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for entry in state.entries.iter().filter(|e| e.selectable()) {
+    for entry in state
+        .entries
+        .iter()
+        .filter(|e| e.selectable(selection_only))
+    {
         let name = holder_display(
             entry.assessment.as_ref(),
             tr(spanish, "Certificado", "Certificate"),
@@ -318,7 +343,7 @@ pub(super) fn CertificatePicker(
                 div { id: "sign-native-certificate", class: "cert-list", role: "group",
                     aria_label: tr(spanish, "Certificados disponibles", "Available certificates"),
                     for (index, entry) in state.entries.iter().enumerate() {
-                        if entry.selectable() {
+                        if entry.selectable(selection_only) {
                             {
                                 let holder = holder_display(
                                     entry.assessment.as_ref(),
@@ -396,7 +421,7 @@ pub(super) fn CertificatePicker(
                 if show_unavailable() {
                     div { class: "cert-list cert-list-muted",
                         for (index, entry) in state.entries.iter().enumerate() {
-                            if !entry.selectable() {
+                            if !entry.selectable(selection_only) {
                                 {
                                     let holder = holder_display(
                                         entry.assessment.as_ref(),
@@ -496,9 +521,11 @@ pub(super) fn load(
     use super::messages::Status;
     use std::sync::atomic::Ordering;
 
+    let selection_only = picker.peek().selection_only;
     let generation = picker.peek().generation.wrapping_add(1);
     picker.set(Picker {
         source,
+        selection_only,
         generation,
         ..Default::default()
     });
@@ -570,10 +597,11 @@ pub(super) fn load(
                 outcome = Some(ReviewOutcome::Rejected);
             }
             Ok((entries, unavailable)) => {
+                let selection_only = state.selection_only;
                 let selectable_indices: Vec<usize> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, entry)| entry.selectable())
+                    .filter(|(_, entry)| entry.selectable(selection_only))
                     .map(|(idx, _)| idx)
                     .collect();
                 if selectable_indices.is_empty() {
@@ -791,5 +819,66 @@ mod tests {
         assert!(picker.entries[0].filtered_out);
         assert!(!picker.has_selection());
         assert!(picker.selected().is_none());
+    }
+
+    #[test]
+    fn picker_for_selection_allows_non_signing_certificates_unless_filtered() {
+        use base64::{engine::general_purpose::URL_SAFE, Engine};
+        use firmica_protocol::{signing::SelectCertRequest, ProtocolRequest};
+
+        // Far-future timestamp makes `permits_local_signing()` false (expired) while
+        // keeping the parsed X.509 assessment valid.
+        let expired_time = UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+
+        // Signing picker rejects public-only / expired certificates.
+        let mut signing_picker = Picker {
+            source: Some(NativeSource::ALL[0]),
+            entries: entries(
+                vec![candidate(1, false)],
+                &HashMap::new(),
+                expired_time,
+                &CertificateFilters::default(),
+            ),
+            ..Default::default()
+        };
+        signing_picker.select_index(0, 0);
+        assert!(!signing_picker.has_selection());
+
+        // Selection-only picker (`selectcert`) allows them when unfiltered.
+        let mut select_picker = Picker {
+            source: Some(NativeSource::ALL[0]),
+            selection_only: true,
+            entries: entries(
+                vec![candidate(1, false)],
+                &HashMap::new(),
+                expired_time,
+                &CertificateFilters::default(),
+            ),
+            ..Default::default()
+        };
+        select_picker.select_index(0, 0);
+        assert!(select_picker.has_selection());
+        assert!(select_picker.selected_public_certificate(false).is_some());
+
+        // If the portal explicitly asks for `filters=signingcert:`, selection-only respects it.
+        let encoded = URL_SAFE.encode("filters=signingcert:");
+        let uri =
+            ProtocolRequest::parse(&format!("afirma://selectcert?ver=4&properties={encoded}"))
+                .unwrap();
+        let filters = SelectCertRequest::decode(&uri).unwrap().filters().clone();
+        let mut filtered_select = Picker {
+            source: Some(NativeSource::ALL[0]),
+            selection_only: true,
+            entries: entries(
+                vec![candidate(1, false)],
+                &HashMap::new(),
+                expired_time,
+                &filters,
+            ),
+            ..Default::default()
+        };
+        filtered_select.select_index(0, 0);
+        assert!(filtered_select.entries[0].filtered_out);
+        assert!(!filtered_select.has_selection());
     }
 }
