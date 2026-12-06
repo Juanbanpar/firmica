@@ -17,9 +17,11 @@ use std::{
 
 mod browser;
 pub(super) mod form;
+mod load;
 mod messages;
 mod native;
 mod operations;
+mod pick_document;
 mod queue;
 mod result;
 pub(super) mod review;
@@ -27,6 +29,8 @@ mod save;
 mod select_cert;
 mod selection;
 
+pub(super) use load::BrowserLoad;
+pub(super) use pick_document::BrowserPickDocument;
 pub(super) use save::BrowserSave;
 pub(super) use select_cert::BrowserSelectCert;
 
@@ -101,7 +105,12 @@ pub fn LocalSigning(
                 .and_then(|operation| match &operation.request {
                     BrowserRequest::Sign(request) => Some(request.store()),
                     BrowserRequest::SignAndSave(request) => Some(request.sign().store()),
-                    BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => None,
+                    BrowserRequest::Batch(request) => Some(request.store()),
+                    BrowserRequest::DeferredSign(_)
+                    | BrowserRequest::DeferredSignAndSave(_)
+                    | BrowserRequest::SelectCert(_)
+                    | BrowserRequest::Save(_)
+                    | BrowserRequest::Load(_) => None,
                 })
         })
         .map_or(
@@ -172,29 +181,80 @@ pub fn LocalSigning(
     let spanish = ui::use_spanish();
     let external = browser.is_some();
     let browser_request = browser.and_then(|browser| {
-        browser.read().as_ref().and_then(|operation| {
-            let (op_name, request, save_copy) = match &operation.request {
-                BrowserRequest::Sign(request) => ("sign", request.as_ref(), false),
-                BrowserRequest::SignAndSave(request) => ("signandsave", request.sign(), true),
-                BrowserRequest::SelectCert(_) | BrowserRequest::Save(_) => return None,
-            };
-            Some((
-                op_name,
-                save_copy,
-                operation.version,
-                operation.browser_origin.clone(),
-                RequestSummary {
-                    size: request.document().len(),
-                    algorithm: algorithm_name(request.algorithm()),
-                    format: request.format().label(),
-                },
-                native::BrowserStore {
-                    store: request.store(),
-                    algorithm: Some(request.algorithm()),
-                    filters: request.filters().clone(),
-                },
-            ))
-        })
+        browser
+            .read()
+            .as_ref()
+            .and_then(|operation| match &operation.request {
+                BrowserRequest::Sign(request) => {
+                    let op_name = match request.operation() {
+                        firmica_signing::format::SignOperation::Sign => "sign",
+                        firmica_signing::format::SignOperation::Cosign => "cosign",
+                        firmica_signing::format::SignOperation::Countersign => "countersign",
+                    };
+                    Some((
+                        op_name,
+                        false,
+                        operation.version,
+                        operation.browser_origin.clone(),
+                        RequestSummary {
+                            size: request.document().len(),
+                            algorithm: algorithm_name(request.algorithm()),
+                            format: request.format().label(),
+                        },
+                        native::BrowserStore {
+                            store: request.store(),
+                            algorithm: Some(request.algorithm()),
+                            filters: request.filters().clone(),
+                        },
+                    ))
+                }
+                BrowserRequest::SignAndSave(request) => Some((
+                    "signandsave",
+                    true,
+                    operation.version,
+                    operation.browser_origin.clone(),
+                    RequestSummary {
+                        size: request.sign().document().len(),
+                        algorithm: algorithm_name(request.sign().algorithm()),
+                        format: request.sign().format().label(),
+                    },
+                    native::BrowserStore {
+                        store: request.sign().store(),
+                        algorithm: Some(request.sign().algorithm()),
+                        filters: request.sign().filters().clone(),
+                    },
+                )),
+                BrowserRequest::Batch(request) => {
+                    let total_size: usize =
+                        request.items().iter().map(|i| i.document().len()).sum();
+                    let format_label = if request.items().len() == 1 {
+                        request.items()[0].format().label()
+                    } else {
+                        "Batch (JSON)"
+                    };
+                    Some((
+                        "batch",
+                        false,
+                        operation.version,
+                        operation.browser_origin.clone(),
+                        RequestSummary {
+                            size: total_size,
+                            algorithm: algorithm_name(request.algorithm()),
+                            format: format_label,
+                        },
+                        native::BrowserStore {
+                            store: request.store(),
+                            algorithm: Some(request.algorithm()),
+                            filters: request.filters().clone(),
+                        },
+                    ))
+                }
+                BrowserRequest::DeferredSign(_)
+                | BrowserRequest::DeferredSignAndSave(_)
+                | BrowserRequest::SelectCert(_)
+                | BrowserRequest::Save(_)
+                | BrowserRequest::Load(_) => None,
+            })
     });
     let browser_save_copy = browser_request
         .as_ref()

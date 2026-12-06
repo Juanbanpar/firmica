@@ -24,6 +24,10 @@ pub enum Decision {
     SelectedCertificate(firmica_protocol::signing::SelectCertResponse),
     /// Browser-supplied file saved locally after explicit review and destination choice.
     Saved,
+    /// User-selected local file(s) loaded for `afirma://load` after explicit consent.
+    Loaded(firmica_protocol::signing::LoadResponse),
+    /// Local JSON batch result released after explicit approval and key cleanup.
+    Batched(firmica_protocol::signing::BatchResponse),
 }
 
 /// A bounded handoff to the application. Dropping the reply cancels the request.

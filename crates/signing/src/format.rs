@@ -673,11 +673,25 @@ pub fn render_signature_template(
         .join("\n")
 }
 
-/// CAdES signature options including optional EPES policy and claimed roles.
+/// Signature operation kind (initial signature, parallel cosignature, or countersignature).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignOperation {
+    /// Initial signature over document bytes.
+    #[default]
+    Sign,
+    /// Parallel cosignature over an already-signed container.
+    Cosign,
+    /// Countersignature over existing signature values (RFC 5652 §11.4).
+    Countersign,
+}
+
+/// CAdES signature options including optional EPES policy, claimed roles, and operation kind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CadesOptions {
     /// Whether signed content is embedded or detached.
     pub mode: ContentMode,
+    /// Initial signature, parallel cosignature, or countersignature.
+    pub operation: SignOperation,
     /// Optional explicit signature policy (`id-aa-ets-sigPolicyId`).
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles (`id-aa-ets-signerAttr`).
@@ -689,6 +703,7 @@ impl CadesOptions {
     pub const fn new(mode: ContentMode) -> Self {
         Self {
             mode,
+            operation: SignOperation::Sign,
             policy: None,
             claimed_roles: Vec::new(),
         }
@@ -839,9 +854,13 @@ impl Format {
     /// Display label for the format and content placement.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Cades(options) => match options.mode {
-                ContentMode::Attached => "CAdES (attached)",
-                ContentMode::Detached => "CAdES (detached)",
+            Self::Cades(options) => match options.operation {
+                SignOperation::Cosign => "CAdES (cosign)",
+                SignOperation::Countersign => "CAdES (countersign)",
+                SignOperation::Sign => match options.mode {
+                    ContentMode::Attached => "CAdES (attached)",
+                    ContentMode::Detached => "CAdES (detached)",
+                },
             },
             Self::Pades(_) => "PAdES",
             Self::Xades(options) if options.facturae => "FacturaE (XAdES)",

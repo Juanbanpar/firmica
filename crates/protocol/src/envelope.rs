@@ -46,7 +46,8 @@ impl ProtocolRequest {
     }
 
     /// Parses a WebSocket operation without widening native URI limits.
-    /// Only `sign`, `signandsave`, and `save` may exceed 64 KiB; their decoded
+    /// Only document-bearing operations (`sign`, `cosign`, `countersign`,
+    /// `signandsave`, `save`, and `batch`) may exceed 64 KiB; their decoded
     /// Base64 `dat` field is bounded by [`MAX_INLINE_BASE64_BYTES`], and all
     /// other encoded fields together by [`MAX_URI_BYTES`]. Decoded document
     /// size/format and session authentication must still be checked by the
@@ -74,7 +75,12 @@ impl ProtocolRequest {
         let inline_data = websocket
             && matches!(
                 operation,
-                Operation::Sign | Operation::SignAndSave | Operation::Save
+                Operation::Sign
+                    | Operation::Cosign
+                    | Operation::Countersign
+                    | Operation::SignAndSave
+                    | Operation::Save
+                    | Operation::Batch
             );
         if !inline_data && uri.len() > MAX_URI_BYTES {
             return Err(ParseError::TooLarge);

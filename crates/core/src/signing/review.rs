@@ -94,7 +94,18 @@ impl SigningReview {
                 firmica_xades::preflight(&document, options.mode)?;
                 None
             }
-            Format::Cades(_) => None,
+            Format::Cades(options) => {
+                match options.operation {
+                    firmica_signing::format::SignOperation::Sign => {}
+                    firmica_signing::format::SignOperation::Cosign => {
+                        firmica_cades::preflight_cosign(&document)?;
+                    }
+                    firmica_signing::format::SignOperation::Countersign => {
+                        firmica_cades::preflight_countersign(&document)?;
+                    }
+                }
+                None
+            }
         };
         Ok(Self {
             name,

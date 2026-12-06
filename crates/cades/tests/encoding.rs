@@ -65,6 +65,10 @@ struct Fixture {
 }
 
 fn fixture(algorithm: SignatureAlgorithm) -> Fixture {
+    fixture_with_identity(algorithm, "Firmica synthetic CAdES test", 7)
+}
+
+fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -> Fixture {
     let private = match algorithm {
         RSA | RSA384 | RSA512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
         EC => PKey::from_ec_key(
@@ -77,13 +81,12 @@ fn fixture(algorithm: SignatureAlgorithm) -> Fixture {
         .unwrap(),
     };
     let mut name = X509Name::builder().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "Firmica synthetic CAdES test")
-        .unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
     let name = name.build();
     let mut certificate = X509::builder().unwrap();
     certificate.set_version(2).unwrap();
     certificate
-        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(7).unwrap()).unwrap())
+        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(serial).unwrap()).unwrap())
         .unwrap();
     certificate.set_subject_name(&name).unwrap();
     certificate.set_issuer_name(&name).unwrap();
@@ -770,5 +773,122 @@ fn cades_epes_encodes_age_policy_and_claimed_roles_and_verifies() {
     assert_eq!(
         sign(&mut fixture.provider, MESSAGE, bad_opts).err(),
         Some(CadesError::InvalidPolicy)
+    );
+}
+
+#[test]
+fn cades_cosign_appends_second_signer_and_verifies_in_firmica_and_openssl() {
+    let mut first = fixture_with_identity(RSA, "Firmica Signer 1", 11);
+    let mut second = fixture_with_identity(EC, "Firmica Signer 2", 22);
+    let initial = sign(
+        &mut first.provider,
+        MESSAGE,
+        options(RSA, ContentMode::Attached),
+    )
+    .unwrap();
+    firmica_cades::preflight_cosign(&initial).unwrap();
+
+    let cosigned = firmica_cades::cosign(
+        &mut second.provider,
+        &initial,
+        options(EC, ContentMode::Attached),
+    )
+    .unwrap();
+    let firmica_cades::Verification::Signatures(sigs) =
+        firmica_cades::verify(&cosigned, None).unwrap()
+    else {
+        panic!("expected verified signatures");
+    };
+    assert_eq!(sigs.len(), 2);
+    assert!(sigs
+        .iter()
+        .all(|sig| sig.status == firmica_signing::verification::Integrity::Valid));
+
+    // OpenSSL verifies both SignerInfos against the combined cert store.
+    let data = parse(&cosigned);
+    assert_eq!(data.signer_infos.0.len(), 2);
+    assert!(data.certificates.as_ref().unwrap().0.len() >= 2);
+
+    // Detached CAdES fails closed for cosign because original content is absent.
+    let detached = sign(
+        &mut first.provider,
+        MESSAGE,
+        options(RSA, ContentMode::Detached),
+    )
+    .unwrap();
+    assert_eq!(
+        firmica_cades::preflight_cosign(&detached).err(),
+        Some(CadesError::InvalidExistingSignature)
+    );
+    assert_eq!(
+        firmica_cades::cosign(
+            &mut second.provider,
+            &detached,
+            options(EC, ContentMode::Attached)
+        )
+        .err(),
+        Some(CadesError::InvalidExistingSignature)
+    );
+    assert_eq!(
+        firmica_cades::preflight_cosign(b"not a cms").err(),
+        Some(CadesError::InvalidExistingSignature)
+    );
+}
+
+#[test]
+fn cades_countersign_adds_rfc5652_countersignature_and_verifies() {
+    let mut first = fixture_with_identity(RSA, "Firmica Signer 1", 31);
+    let mut second = fixture_with_identity(EC, "Firmica Countersigner", 32);
+    for mode in [ContentMode::Attached, ContentMode::Detached] {
+        let initial = sign(&mut first.provider, MESSAGE, options(RSA, mode)).unwrap();
+        firmica_cades::preflight_countersign(&initial).unwrap();
+
+        let countersigned =
+            firmica_cades::countersign(&mut second.provider, &initial, options(EC, mode)).unwrap();
+        let original = (mode == ContentMode::Detached).then_some(MESSAGE);
+
+        // OpenSSL still verifies the primary SignerInfo cleanly.
+        assert_eq!(
+            verify(&countersigned, &first.certificate, original, true).unwrap(),
+            MESSAGE
+        );
+
+        // Firmica verifies BOTH the primary SignerInfo and the RFC 5652 §11.4 countersignature.
+        let firmica_cades::Verification::Signatures(sigs) =
+            firmica_cades::verify(&countersigned, original).unwrap()
+        else {
+            panic!("expected verified signatures");
+        };
+        assert_eq!(sigs.len(), 2);
+        assert!(sigs
+            .iter()
+            .all(|sig| sig.status == firmica_signing::verification::Integrity::Valid));
+
+        // Inspect unsigned attribute OID 1.2.840.113549.1.9.6 and confirm no content-type in countersig.
+        let data = parse(&countersigned);
+        let unsigned = data
+            .signer_infos
+            .0
+            .get(0)
+            .unwrap()
+            .unsigned_attrs
+            .as_ref()
+            .unwrap();
+        let cs_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.6");
+        let ct_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
+        let cs_attr = unsigned.iter().find(|a| a.oid == cs_oid).unwrap();
+        let counter_si: cms::signed_data::SignerInfo =
+            cs_attr.values.get(0).unwrap().decode_as().unwrap();
+        assert!(counter_si
+            .signed_attrs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|a| a.oid != ct_oid));
+    }
+
+    assert_eq!(
+        firmica_cades::preflight_countersign(b"garbage").err(),
+        Some(CadesError::InvalidExistingSignature)
     );
 }

@@ -1,6 +1,7 @@
 //! Headless conformance peer. Delayed cancellation exercises AutoScript result polling.
 use firmica_protocol::{
     signing::{
+        BatchItemResult, BatchItemStatus, BatchRequest, BatchResponse, LoadRequest, LoadResponse,
         RequestError, SaveRequest, SelectCertRequest, SelectCertResponse, SignAndSaveRequest,
         SignRequest, SignResponse,
     },
@@ -28,6 +29,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(RequestError::Unsupported) => Decision::Unsupported,
                     Err(RequestError::Invalid) => Decision::InvalidParameters,
                 },
+                Operation::Cosign | Operation::Countersign => {
+                    match SignRequest::decode(&pending.request) {
+                        Ok(req) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
+                            Some(path) => match fs::read(path)
+                                .ok()
+                                .and_then(|der| SignResponse::new(&der, req.document()).ok())
+                            {
+                                Some(response) => Decision::Signed(response),
+                                None => Decision::Failed,
+                            },
+                            None => Decision::Reject,
+                        },
+                        Err(RequestError::Unsupported) => Decision::Unsupported,
+                        Err(RequestError::Invalid) => Decision::InvalidParameters,
+                    }
+                }
                 Operation::SignAndSave => match SignAndSaveRequest::decode(&pending.request) {
                     Ok(req) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
                         Some(path) => match fs::read(path)
@@ -50,6 +67,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Decision::Reject
                         }
                     }
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                Operation::Load => match LoadRequest::decode(&pending.request) {
+                    Ok(req) => {
+                        if std::env::var_os("FIRMICA_PROBE_APPROVE_LOAD").is_some() {
+                            let files: &[(&str, &[u8])] = if req.multiload() {
+                                &[("alpha.pdf", b"first"), ("beta.xml", b"second")]
+                            } else {
+                                &[("single.pdf", b"only-one")]
+                            };
+                            match LoadResponse::new(files, req.multiload()) {
+                                Ok(response) => Decision::Loaded(response),
+                                Err(_) => Decision::Failed,
+                            }
+                        } else {
+                            Decision::Reject
+                        }
+                    }
+                    Err(RequestError::Unsupported) => Decision::Unsupported,
+                    Err(RequestError::Invalid) => Decision::InvalidParameters,
+                },
+                Operation::Batch => match BatchRequest::decode(&pending.request) {
+                    Ok(req) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
+                        Some(path) => match fs::read(path).ok().and_then(|der| {
+                            let results: Vec<BatchItemResult> = req
+                                .items()
+                                .iter()
+                                .map(|item| BatchItemResult {
+                                    id: item.id().to_owned(),
+                                    status: BatchItemStatus::DoneAndSaved,
+                                    signature: Some(item.document().to_vec()),
+                                    description: None,
+                                })
+                                .collect();
+                            BatchResponse::new(&results, req.need_cert().then_some(der.as_slice()))
+                                .ok()
+                        }) {
+                            Some(response) => Decision::Batched(response),
+                            None => Decision::Failed,
+                        },
+                        None => Decision::Reject,
+                    },
                     Err(RequestError::Unsupported) => Decision::Unsupported,
                     Err(RequestError::Invalid) => Decision::InvalidParameters,
                 },

@@ -15,6 +15,9 @@ pub enum CadesError {
     /// A supplied signature policy or claimed role is invalid for CAdES.
     #[error("invalid CAdES signature policy or claimed role")]
     InvalidPolicy,
+    /// Existing CMS container for cosign/countersign is malformed, detached, or unsupported.
+    #[error("invalid or unsupported existing CMS signature")]
+    InvalidExistingSignature,
     /// The provider rejected the operation or returned invalid output.
     #[error(transparent)]
     Signing(#[from] SigningError),

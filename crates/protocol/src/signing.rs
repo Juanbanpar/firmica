@@ -3,7 +3,9 @@
 //! The wire format follows AutoScript 1.10.1 at clienteafirma revision
 //! `0d7f3cf01fb65d2be5b245622d2c8f490f36e718`. Decoding is not consent.
 
+mod batch;
 mod filters;
+mod load;
 mod properties;
 mod response;
 mod rubric;
@@ -13,13 +15,24 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE},
     Engine,
 };
-use firmica_signing::{format::Format, limits::MAX_CONTENT_BYTES, SignatureAlgorithm};
-use properties::{consume_select_cert_advisory, decode_format, properties};
+use firmica_signing::{
+    format::{Format, SignOperation},
+    limits::MAX_CONTENT_BYTES,
+    SignatureAlgorithm,
+};
+use properties::{
+    consume_select_cert_advisory, decode_format, properties, validate_deferred_format,
+};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub use batch::{BatchItem, BatchRequest};
 pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit, Rfc2254Expr};
+pub use load::LoadRequest;
 pub use response::{
-    SelectCertResponse, SignResponse, MAX_SIGNATURE_BYTES, MAX_SIGN_RESPONSE_BYTES,
+    BatchItemResult, BatchItemStatus, BatchResponse, LoadResponse, SelectCertResponse,
+    SignResponse, MAX_BATCH_JSON_BYTES, MAX_LOAD_FILES, MAX_SIGNATURE_BYTES,
+    MAX_SIGN_RESPONSE_BYTES, MAX_WEBSOCKET_RESPONSE_BYTES,
 };
 
 /// A certificate store family requested by AutoScript. The application selects
@@ -106,6 +119,7 @@ impl CertificateStore {
 /// A decoded document and fixed signing choices. No paths, URLs or credentials.
 /// No Debug implementation: document contents must not enter diagnostics.
 pub struct SignRequest {
+    operation: SignOperation,
     document: Vec<u8>,
     algorithm: SignatureAlgorithm,
     format: Format,
@@ -114,25 +128,107 @@ pub struct SignRequest {
     sticky: bool,
 }
 
+/// A validated browser signing request whose `dat` parameter was omitted, requiring
+/// the user to pick a local document before format resolution and consent review.
+pub struct DeferredSignRequest {
+    operation: SignOperation,
+    algorithm: SignatureAlgorithm,
+    format_name: String,
+    properties: BTreeMap<String, String>,
+    store: CertificateStore,
+    filters: CertificateFilters,
+    sticky: bool,
+}
+
+impl DeferredSignRequest {
+    /// Requested signing operation (`sign`, `cosign`, or `countersign`).
+    pub fn operation(&self) -> SignOperation {
+        self.operation
+    }
+
+    /// Signing algorithm fixed by the browser request.
+    pub fn algorithm(&self) -> SignatureAlgorithm {
+        self.algorithm
+    }
+
+    /// Raw browser format string (e.g. `AUTO`, `PAdES`, `CAdES`, `XAdES`).
+    pub fn format_name(&self) -> &str {
+        &self.format_name
+    }
+
+    /// Browser-requested certificate store family.
+    pub fn store(&self) -> CertificateStore {
+        self.store
+    }
+
+    /// Optional AutoFirma certificate selection filters.
+    pub fn filters(&self) -> &CertificateFilters {
+        &self.filters
+    }
+
+    /// Non-authorizing sticky hint.
+    pub fn sticky(&self) -> bool {
+        self.sticky
+    }
+
+    /// Bind user-selected local file bytes to this request and resolve its final [`Format`].
+    pub fn with_document(self, document: Vec<u8>) -> Result<SignRequest, RequestError> {
+        if document.len() > MAX_CONTENT_BYTES {
+            return Err(RequestError::Invalid);
+        }
+        let format = decode_format(
+            &self.format_name,
+            self.properties,
+            &document,
+            self.operation,
+        )?;
+        Ok(SignRequest {
+            operation: self.operation,
+            document,
+            algorithm: self.algorithm,
+            format,
+            store: self.store,
+            filters: self.filters,
+            sticky: self.sticky,
+        })
+    }
+}
+
+/// Outcome of decoding a browser `sign`/`cosign`/`countersign` request that may omit `dat`.
+// Held transiently at decode boundaries; keeping SignRequest unboxed avoids indirection.
+#[allow(clippy::large_enum_variant)]
+pub enum SignInput {
+    /// Inline `dat` bytes were provided and format resolution is complete.
+    Inline(SignRequest),
+    /// `dat` was omitted; prompt the user to select a local file first.
+    NeedsDocument(DeferredSignRequest),
+}
+
 impl SignRequest {
-    /// Accepts protocol 4.x `sign`, inline Base64, RSA/ECDSA SHA-256/384/512
-    /// and the documented CAdES/PAdES/XAdES/`AUTO` format choices. CAdES
-    /// defaults to detached; XAdES defaults to enveloping; `AUTO` resolves
-    /// deterministically from document bytes (`%PDF-` -> PAdES, UTF-8 XML ->
-    /// XAdES Enveloped, otherwise CAdES).
+    /// Accepts protocol 4.x `sign`, `cosign`, or `countersign` with inline Base64 `dat`,
+    /// RSA/ECDSA SHA-256/384/512, and documented CAdES/PAdES/XAdES/`AUTO` format choices.
     ///
-    /// UTF-8 properties accept comments, standard Java property separators,
-    /// line continuations, bounded Java escapes, certificate filters, and an
-    /// explicit allowlist of benign advisory hints. Security-altering
-    /// unimplemented options (policies, prehashes, external detached, timestamp
-    /// profiles), duplicate keys, malformed escapes, keystore arguments, remote
-    /// data, and unknown parameters are rejected, never ignored.
-    ///
-    /// `sticky=true` is exposed via [`Self::sticky`] only as a non-authorizing
-    /// hint; explicit per-document user consent remains mandatory.
-    /// Session authentication remains the transport's responsibility.
+    /// Rejects missing `dat` (use [`Self::decode_or_defer`] when local file selection
+    /// is supported by the host UI). Session authentication remains the transport's
+    /// responsibility.
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
-        if request.operation != Operation::Sign || request.version.major != 4 {
+        match Self::decode_or_defer(request)? {
+            SignInput::Inline(sign) => Ok(sign),
+            SignInput::NeedsDocument(_) => Err(RequestError::Invalid),
+        }
+    }
+
+    /// Decodes protocol 4.x `sign`, `cosign`, or `countersign`, returning
+    /// [`SignInput::NeedsDocument`] when the browser intentionally omitted `dat`
+    /// so the user can choose a local file before review and consent.
+    pub fn decode_or_defer(request: &ProtocolRequest) -> Result<SignInput, RequestError> {
+        let (expected_op, operation) = match request.operation {
+            Operation::Sign => ("sign", SignOperation::Sign),
+            Operation::Cosign => ("cosign", SignOperation::Cosign),
+            Operation::Countersign => ("countersign", SignOperation::Countersign),
+            _ => return Err(RequestError::Unsupported),
+        };
+        if request.version.major != 4 {
             return Err(RequestError::Unsupported);
         }
         for key in request.parameters.keys() {
@@ -156,13 +252,19 @@ impl SignRequest {
                 return Err(RequestError::Unsupported);
             }
         }
-        if request.parameter("op").is_some_and(|value| value != "sign") {
+        if request
+            .parameter("op")
+            .is_some_and(|value| value != expected_op)
+        {
             return Err(RequestError::Invalid);
         }
-        Self::decode_shared(request)
+        Self::decode_shared_or_defer(request, operation)
     }
 
-    fn decode_shared(request: &ProtocolRequest) -> Result<Self, RequestError> {
+    fn decode_shared_or_defer(
+        request: &ProtocolRequest,
+        operation: SignOperation,
+    ) -> Result<SignInput, RequestError> {
         validate_common_params(request)?;
         let sticky = parse_sticky(request.parameter("sticky"))?;
         let store = CertificateStore::decode_pair(
@@ -170,28 +272,49 @@ impl SignRequest {
             request.parameter("keystore"),
         )?;
         let algorithm = parse_algorithm(request.parameter("algorithm"))?;
-        let document = decode(request.parameter("dat").ok_or(RequestError::Invalid)?)?;
-        if document.len() > MAX_CONTENT_BYTES {
-            return Err(RequestError::Invalid);
-        }
+        let format_name = request
+            .parameter("format")
+            .filter(|value| !value.is_empty())
+            .ok_or(RequestError::Invalid)?
+            .to_owned();
         let mut props = properties(request.parameter("properties"))?;
         let filters = filters::take_filters(&mut props)?;
-        let format = decode_format(
-            request
-                .parameter("format")
-                .filter(|value| !value.is_empty())
-                .ok_or(RequestError::Invalid)?,
-            props,
-            &document,
-        )?;
-        Ok(Self {
-            document,
-            algorithm,
-            format,
-            store,
-            filters,
-            sticky,
-        })
+
+        match request.parameter("dat") {
+            Some(raw_dat) => {
+                let document = decode(raw_dat)?;
+                if document.len() > MAX_CONTENT_BYTES {
+                    return Err(RequestError::Invalid);
+                }
+                let format = decode_format(&format_name, props, &document, operation)?;
+                Ok(SignInput::Inline(Self {
+                    operation,
+                    document,
+                    algorithm,
+                    format,
+                    store,
+                    filters,
+                    sticky,
+                }))
+            }
+            None => {
+                validate_deferred_format(&format_name, &props, operation)?;
+                Ok(SignInput::NeedsDocument(DeferredSignRequest {
+                    operation,
+                    algorithm,
+                    format_name,
+                    properties: props,
+                    store,
+                    filters,
+                    sticky,
+                }))
+            }
+        }
+    }
+
+    /// Signature operation kind (`sign`, `cosign`, or `countersign`).
+    pub fn operation(&self) -> SignOperation {
+        self.operation
     }
 
     /// Signing algorithm fixed by the browser request.
@@ -304,19 +427,64 @@ impl SelectCertRequest {
     }
 }
 
-/// A decoded browser `afirma://signandsave` request (`cop=sign`).
+/// A decoded browser `afirma://signandsave` request (`cop=sign|cosign|countersign`).
 /// No `Debug` implementation: document contents must not enter diagnostics.
 pub struct SignAndSaveRequest {
     sign: SignRequest,
     filename: Option<String>,
 }
 
+/// A validated browser `afirma://signandsave` request whose `dat` parameter was omitted.
+pub struct DeferredSignAndSaveRequest {
+    sign: DeferredSignRequest,
+    filename: Option<String>,
+}
+
+impl DeferredSignAndSaveRequest {
+    /// Underlying deferred signing parameters.
+    pub fn sign(&self) -> &DeferredSignRequest {
+        &self.sign
+    }
+
+    /// Optional sanitized leaf filename suggested by the browser for the Save dialog.
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Bind user-selected local file bytes and resolve the final [`SignAndSaveRequest`].
+    pub fn with_document(self, document: Vec<u8>) -> Result<SignAndSaveRequest, RequestError> {
+        let sign = self.sign.with_document(document)?;
+        Ok(SignAndSaveRequest {
+            sign,
+            filename: self.filename,
+        })
+    }
+}
+
+/// Outcome of decoding a browser `afirma://signandsave` request that may omit `dat`.
+// Held transiently at decode boundaries; keeping SignAndSaveRequest unboxed avoids indirection.
+#[allow(clippy::large_enum_variant)]
+pub enum SignAndSaveInput {
+    /// Inline `dat` bytes were provided and format resolution is complete.
+    Inline(SignAndSaveRequest),
+    /// `dat` was omitted; prompt the user to select a local file first.
+    NeedsDocument(DeferredSignAndSaveRequest),
+}
+
 impl SignAndSaveRequest {
-    /// Accepts protocol 4.x `signandsave` with `cop=sign`, inline Base64 document,
-    /// an optional safe leaf `filename`, and the same algorithms, formats, and
-    /// properties supported by [`SignRequest::decode`]. `cosign`, `countersign`,
-    /// path separators in `filename`, and unknown parameters fail closed.
+    /// Accepts protocol 4.x `signandsave` with `cop=sign|cosign|countersign`, inline
+    /// Base64 document, an optional safe leaf `filename`, and the same algorithms,
+    /// formats, and properties supported by [`SignRequest::decode`].
     pub fn decode(request: &ProtocolRequest) -> Result<Self, RequestError> {
+        match Self::decode_or_defer(request)? {
+            SignAndSaveInput::Inline(req) => Ok(req),
+            SignAndSaveInput::NeedsDocument(_) => Err(RequestError::Invalid),
+        }
+    }
+
+    /// Decodes protocol 4.x `signandsave`, returning [`SignAndSaveInput::NeedsDocument`]
+    /// when `dat` is omitted so the user can choose a local file before review and save.
+    pub fn decode_or_defer(request: &ProtocolRequest) -> Result<SignAndSaveInput, RequestError> {
         if request.operation != Operation::SignAndSave || request.version.major != 4 {
             return Err(RequestError::Unsupported);
         }
@@ -349,14 +517,20 @@ impl SignAndSaveRequest {
         {
             return Err(RequestError::Invalid);
         }
-        match request.parameter("cop") {
-            Some("sign") => {}
+        let operation = match request.parameter("cop") {
+            Some("sign") => SignOperation::Sign,
+            Some("cosign") => SignOperation::Cosign,
+            Some("countersign") => SignOperation::Countersign,
             None | Some("") => return Err(RequestError::Invalid),
             Some(_) => return Err(RequestError::Unsupported),
-        }
+        };
         let filename = parse_leaf_filename(request.parameter("filename"))?;
-        let sign = SignRequest::decode_shared(request)?;
-        Ok(Self { sign, filename })
+        match SignRequest::decode_shared_or_defer(request, operation)? {
+            SignInput::Inline(sign) => Ok(SignAndSaveInput::Inline(Self { sign, filename })),
+            SignInput::NeedsDocument(sign) => Ok(SignAndSaveInput::NeedsDocument(
+                DeferredSignAndSaveRequest { sign, filename },
+            )),
+        }
     }
 
     /// Underlying signing parameters and document bytes.
