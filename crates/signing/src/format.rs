@@ -395,6 +395,8 @@ pub struct AppearanceStyle {
     pub font_style: AppearanceFontStyle,
     /// Optional maximum font size in points (`4..=72`); still clamped to fit the box.
     pub font_size: Option<u8>,
+    /// Optional RGB text color (`layer2FontColor`, 0..=255 per channel); defaults to black.
+    pub font_color: Option<[u8; 3]>,
 }
 
 /// Deferred page selection for browser PAdES `signaturePage` / `signaturePages`
