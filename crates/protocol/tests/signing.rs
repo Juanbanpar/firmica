@@ -122,16 +122,16 @@ fn decodes_only_safe_autoscript_store_families() {
 fn decodes_format_specific_placement_and_pdf_appearance_without_ignoring_options() {
     for (name, property, expected) in [
         ("PAdES", "", Format::Pades(PdfOptions::default())),
-        ("XAdES", "", Format::Xades(XmlMode::Enveloping)),
+        ("XAdES", "", Format::xades(XmlMode::Enveloping)),
         (
             "XAdES",
             "format=XAdES Enveloped",
-            Format::Xades(XmlMode::Enveloped),
+            Format::xades(XmlMode::Enveloped),
         ),
         (
             "XAdES Detached",
             "mode=implicit",
-            Format::Xades(XmlMode::Detached),
+            Format::xades(XmlMode::Detached),
         ),
     ] {
         let encoded = URL_SAFE.encode(property);
@@ -193,7 +193,7 @@ fn decodes_binary_data_and_fixed_choices() {
         .unwrap();
         assert_eq!(parsed.store(), CertificateStore::Pkcs12);
         assert_eq!(parsed.algorithm(), SignatureAlgorithm::RsaPkcs1v15Sha256);
-        assert_eq!(parsed.format(), &Format::Cades(expected));
+        assert_eq!(parsed.format(), &Format::cades(expected));
         assert_eq!(parsed.into_document(), [0, 255]);
     }
     for (wire, expected) in [
@@ -348,6 +348,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
             reason: Some("Aprobación de resolución".into()),
             location: Some("A Coruña".into()),
             contact_info: Some("soporte@ejemplo.es".into()),
+            ..PdfOptions::default()
         })
     );
 
@@ -395,6 +396,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
             reason: None,
             location: None,
             contact_info: None,
+            ..PdfOptions::default()
         })
     );
 
@@ -437,6 +439,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
             reason: Some("Trámite electrónico".into()),
             location: None,
             contact_info: None,
+            ..PdfOptions::default()
         })
     );
 
@@ -831,7 +834,7 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
     ]);
     assert_eq!(
         SignRequest::decode(&xml_auto).unwrap().format(),
-        &Format::Xades(XmlMode::Enveloped)
+        &Format::xades(XmlMode::Enveloped)
     );
     let bin_auto = request_with(&[
         ("format", Some("AUTO")),
@@ -839,7 +842,7 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
     ]);
     assert_eq!(
         SignRequest::decode(&bin_auto).unwrap().format(),
-        &Format::Cades(ContentMode::Detached)
+        &Format::cades(ContentMode::Detached)
     );
 
     // 2. Case-insensitive formats, algorithms, and standard AutoFirma aliases.
@@ -847,13 +850,13 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
         (
             "CADES",
             "sha256withrsa",
-            Format::Cades(ContentMode::Detached),
+            Format::cades(ContentMode::Detached),
             SignatureAlgorithm::RsaPkcs1v15Sha256,
         ),
         (
             "CAdES Attached",
             "SHA-384withRSA",
-            Format::Cades(ContentMode::Attached),
+            Format::cades(ContentMode::Attached),
             SignatureAlgorithm::RsaPkcs1v15Sha384,
         ),
         (
@@ -865,7 +868,7 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
         (
             "XAdES Internally Detached",
             "sha-384withecdsa",
-            Format::Xades(XmlMode::Detached),
+            Format::xades(XmlMode::Detached),
             SignatureAlgorithm::EcdsaP384Sha384,
         ),
     ] {
@@ -879,8 +882,8 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
     //    and benign extraParams + LDAP DN comma/semicolon escapes.
     let props = URL_SAFE.encode(concat!(
         "headless=true\n",
-        "expPolicy=SignPolicy\n",
-        "profile=B-B\n",
+        "expPolicy=FirmaAGE\n",
+        "profile=B-EPES\n",
         "signingCertificateV2=true\n",
         "checkSignatures=false\n",
         "includeOnlySignningCertificate=true\n",
@@ -905,6 +908,7 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
         decoded.format(),
         &Format::Pades(PdfOptions {
             reason: Some("Resolución, sección A; ref".into()),
+            policy: Some(firmica_signing::format::SignaturePolicy::age_19()),
             ..Default::default()
         })
     );
@@ -962,4 +966,130 @@ fn decodes_auto_format_portal_aliases_benign_extraparams_and_standard_uri_params
     .unwrap();
     let save = SaveRequest::decode(&save_uri).unwrap();
     assert_eq!(save.extensions(), ["pdf", "csig"]);
+}
+
+#[test]
+fn wave_3a_policies_claimed_roles_and_facturae() {
+    use base64::engine::general_purpose::STANDARD;
+    use firmica_signing::format::{
+        CadesOptions, PolicyDigestAlgorithm, SignaturePolicy, XadesOptions,
+    };
+
+    // 1. expPolicy=FirmaAGE / FirmaAGE19 / FirmaAGE18 expand offline.
+    for (exp, expected) in [
+        ("FirmaAGE", SignaturePolicy::age_19()),
+        ("FirmaAGE19", SignaturePolicy::age_19()),
+        ("FirmaAGE18", SignaturePolicy::age_18()),
+    ] {
+        let props = URL_SAFE.encode(format!(
+            "expPolicy={exp}\nsignerClaimedRoles=Apoderado|Representante\n"
+        ));
+        let req = request_with(&[("format", Some("CAdES")), ("properties", Some(&props))]);
+        let decoded = SignRequest::decode(&req).unwrap();
+        assert_eq!(
+            decoded.format(),
+            &Format::Cades(CadesOptions {
+                mode: ContentMode::Detached,
+                policy: Some(expected),
+                claimed_roles: vec!["Apoderado".into(), "Representante".into()],
+            })
+        );
+    }
+
+    // 2. Explicit SHA-256 policy properties (no network fetch).
+    let hash_bytes = [0xABu8; 32];
+    let explicit_props = URL_SAFE.encode(format!(
+        "policyIdentifier=urn:oid:2.16.724.1.3.1.1.2.1.9\n\
+         policyIdentifierHash={}\n\
+         policyIdentifierHashAlgorithm=http://www.w3.org/2001/04/xmlenc#sha256\n\
+         policyQualifier=https://sede.administracion.gob.es/politica.pdf\n\
+         policyDescription=Política personalizada\n\
+         profile=B-EPES\n",
+        STANDARD.encode(hash_bytes)
+    ));
+    let req = request_with(&[
+        ("format", Some("XAdES Enveloped")),
+        ("properties", Some(&explicit_props)),
+    ]);
+    let decoded = SignRequest::decode(&req).unwrap();
+    assert_eq!(
+        decoded.format(),
+        &Format::Xades(XadesOptions {
+            mode: XmlMode::Enveloped,
+            policy: Some(SignaturePolicy {
+                identifier: "urn:oid:2.16.724.1.3.1.1.2.1.9".into(),
+                hash: hash_bytes.to_vec(),
+                hash_algorithm: PolicyDigestAlgorithm::Sha256,
+                qualifier: Some("https://sede.administracion.gob.es/politica.pdf".into()),
+                description: Some("Política personalizada".into()),
+            }),
+            claimed_roles: Vec::new(),
+            facturae: false,
+        })
+    );
+
+    // 3. format=FacturaE defaults to FacturaE 3.1 + emisor role, and honors custom role.
+    let fe_req = request_with(&[("format", Some("FacturaE"))]);
+    assert_eq!(
+        SignRequest::decode(&fe_req).unwrap().format(),
+        &Format::Xades(XadesOptions::facturae())
+    );
+    let fe_custom_role = request_with(&[
+        ("format", Some("FacturaE32")),
+        (
+            "properties",
+            Some(&URL_SAFE.encode("signerClaimedRoles=receptor")),
+        ),
+    ]);
+    assert_eq!(
+        SignRequest::decode(&fe_custom_role).unwrap().format(),
+        &Format::Xades(XadesOptions {
+            mode: XmlMode::Enveloped,
+            policy: Some(SignaturePolicy::facturae_31()),
+            claimed_roles: vec!["receptor".into()],
+            facturae: true,
+        })
+    );
+
+    // 4. Fail-closed checks: unknown expPolicy, missing hash, wrong hash length, non-OID CAdES policy,
+    //    javascript: qualifier, conflicting expPolicy + policyIdentifier, empty role.
+    for (format, bad, expected) in [
+        ("CAdES", "expPolicy=UnknownPolicy", RequestError::Unsupported),
+        (
+            "CAdES",
+            "policyIdentifier=2.16.724.1.3.1.1.2.1.9",
+            RequestError::Unsupported,
+        ),
+        (
+            "CAdES",
+            &format!(
+                "policyIdentifier=2.16.724.1.3.1.1.2.1.9\npolicyIdentifierHash={}\npolicyIdentifierHashAlgorithm=SHA-256",
+                STANDARD.encode([0u8; 20])
+            ),
+            RequestError::Invalid,
+        ),
+        (
+            "CAdES",
+            "expPolicy=FacturaE",
+            RequestError::Unsupported,
+        ),
+        (
+            "XAdES",
+            &format!(
+                "policyIdentifier=2.16.724.1.3.1.1.2.1.9\npolicyIdentifierHash={}\npolicyIdentifierHashAlgorithm=SHA-256\npolicyQualifier=javascript:alert(1)",
+                STANDARD.encode([0u8; 32])
+            ),
+            RequestError::Invalid,
+        ),
+        (
+            "CAdES",
+            "expPolicy=FirmaAGE\npolicyIdentifier=2.16.724.1.3.1.1.2.1.9",
+            RequestError::Invalid,
+        ),
+        ("CAdES", "signerClaimedRoles=|", RequestError::Invalid),
+    ] {
+        let encoded = URL_SAFE.encode(bad);
+        let req = request_with(&[("format", Some(format)), ("properties", Some(&encoded))]);
+        assert_eq!(SignRequest::decode(&req).err(), Some(expected), "{bad}");
+    }
 }

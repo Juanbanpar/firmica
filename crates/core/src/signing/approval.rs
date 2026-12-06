@@ -40,13 +40,15 @@ impl ApprovedSignature {
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
         Ok(match review.format {
-            Format::Cades(mode) => firmica_cades::sign(
+            Format::Cades(options) => firmica_cades::sign(
                 key,
                 &review.document,
                 SigningOptions {
                     algorithm: review.algorithm,
-                    mode,
+                    mode: options.mode,
                     signing_time: assessment.assessed_at(),
+                    policy: options.policy,
+                    claimed_roles: options.claimed_roles,
                 },
             )?,
             Format::Pades(options) => firmica_pades::sign(
@@ -56,11 +58,11 @@ impl ApprovedSignature {
                 &options,
                 assessment.assessed_at(),
             )?,
-            Format::Xades(mode) => firmica_xades::sign(
+            Format::Xades(options) => firmica_xades::sign(
                 key,
                 &review.document,
                 review.algorithm,
-                mode,
+                options,
                 assessment.assessed_at(),
             )?,
         })

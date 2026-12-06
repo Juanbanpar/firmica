@@ -580,6 +580,7 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
         deferred_pages: Vec::new(),
+        ..PdfOptions::default()
     };
     let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
     fs::write(temp.path().join("multi.pdf"), &signed).unwrap();
@@ -620,6 +621,7 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
         reason: Some("Aprobación de resolución".into()),
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
+        ..PdfOptions::default()
     };
     resolve_pages(&original, &mut options).unwrap();
     assert!(options.deferred_pages.is_empty());
@@ -773,4 +775,35 @@ fn appearance_text_support_matches_windows_1252_across_bmp() {
             "mismatch for U+{code:04X}"
         );
     }
+}
+
+#[test]
+fn pades_epes_age_policy_and_claimed_roles_verify_and_reject_non_oid_policy() {
+    use firmica_signing::format::SignaturePolicy;
+
+    let original = two_page_pdf();
+    let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
+    let mut key = key(algorithm);
+    let options = PdfOptions {
+        policy: Some(SignaturePolicy::age_19()),
+        claimed_roles: vec!["Funcionario".into()],
+        ..Default::default()
+    };
+    let signed = sign(&mut key, &original, algorithm, &options, SystemTime::now()).unwrap();
+    let verified = firmica_pades::verify(&signed).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(
+        verified[0].signature.status,
+        firmica_signing::verification::Integrity::Valid
+    );
+
+    // Non-OID URL policy fails preflight cleanly.
+    let bad = PdfOptions {
+        policy: Some(SignaturePolicy::facturae_31()),
+        ..Default::default()
+    };
+    assert_eq!(
+        preflight(&original, &bad),
+        Err(PadesError::InvalidAppearance)
+    );
 }

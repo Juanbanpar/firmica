@@ -126,6 +126,7 @@ pub(super) fn apply_to_all_pdfs(
                         reason,
                         location,
                         contact_info,
+                        ..PdfOptions::default()
                     });
                     item.visible_incomplete = false;
                     if index != active_index {
@@ -141,6 +142,7 @@ pub(super) fn apply_to_all_pdfs(
                     reason,
                     location,
                     contact_info,
+                    ..PdfOptions::default()
                 });
                 item.visible_incomplete = false;
                 if index != active_index {

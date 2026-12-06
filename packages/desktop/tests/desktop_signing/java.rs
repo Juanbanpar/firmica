@@ -68,9 +68,9 @@ fn java_store_selection_freezes_file_and_signs_with_separate_entry_password() {
         rejected.close().unwrap();
         let before = children();
         for (signature_format, document) in [
-            (Format::Cades(ContentMode::Detached), DOCUMENT),
+            (Format::cades(ContentMode::Detached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), PDF),
-            (Format::Xades(XmlMode::Enveloped), b"<doc/>".as_slice()),
+            (Format::xades(XmlMode::Enveloped), b"<doc/>".as_slice()),
         ] {
             fs::write(&path, &bytes).unwrap();
             let mut store = load(format, Some(algorithm)).unwrap();

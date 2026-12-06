@@ -15,6 +15,9 @@ pub enum XadesError {
     /// Claimed time cannot be encoded.
     #[error("unsupported XML signing time")]
     InvalidTime,
+    /// A supplied signature policy, claimed role, or FacturaE combination is invalid.
+    #[error("invalid XAdES signature policy or claimed role")]
+    InvalidPolicy,
     /// Canonicalization, serialization or signature encoding failed.
     #[error("XML signature encoding failed")]
     Encoding,

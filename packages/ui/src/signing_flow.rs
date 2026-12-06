@@ -44,7 +44,7 @@ impl SelectedDocument {
         if self.is_pdf() {
             Format::Pades(PdfOptions::default())
         } else {
-            Format::Cades(ContentMode::Attached)
+            Format::cades(ContentMode::Attached)
         }
     }
 
@@ -295,23 +295,27 @@ pub fn SignatureStep(
     let choose = move |event: FormEvent| {
         let next = match event.value().as_str() {
             "pades" => Format::Pades(PdfOptions::default()),
-            "detached" => Format::Cades(ContentMode::Detached),
-            "xml" => Format::Xades(XmlMode::Enveloped),
-            "enveloping" if desktop => Format::Xades(XmlMode::Enveloping),
-            "internal" if desktop => Format::Xades(XmlMode::Detached),
-            _ => Format::Cades(ContentMode::Attached),
+            "detached" => Format::cades(ContentMode::Detached),
+            "xml" => Format::xades(XmlMode::Enveloped),
+            "facturae" if desktop => {
+                Format::Xades(firmica_signing::format::XadesOptions::facturae())
+            }
+            "enveloping" if desktop => Format::xades(XmlMode::Enveloping),
+            "internal" if desktop => Format::xades(XmlMode::Detached),
+            _ => Format::cades(ContentMode::Attached),
         };
         visible.set(false);
         blueprint.set(None);
         emit_format(format, on_format_change, next, false);
     };
-    let format_value = match current {
+    let format_value = match &current {
         Format::Pades(_) => "pades",
-        Format::Cades(ContentMode::Attached) => "attached",
-        Format::Cades(ContentMode::Detached) => "detached",
-        Format::Xades(XmlMode::Enveloped) => "xml",
-        Format::Xades(XmlMode::Enveloping) => "enveloping",
-        Format::Xades(XmlMode::Detached) => "internal",
+        Format::Cades(opts) if opts.mode == ContentMode::Attached => "attached",
+        Format::Cades(_) => "detached",
+        Format::Xades(opts) if opts.facturae => "facturae",
+        Format::Xades(opts) if opts.mode == XmlMode::Enveloped => "xml",
+        Format::Xades(opts) if opts.mode == XmlMode::Enveloping => "enveloping",
+        Format::Xades(_) => "internal",
     };
     let visible_description = if visible() {
         tr(
@@ -452,6 +456,7 @@ pub fn SignatureStep(
                         option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado (.csig)", "Detached CAdES (.csig)")} }
                         option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
                         if desktop {
+                            option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE 3.1 (XAdES, .xsig)", "FacturaE 3.1 (XAdES, .xsig)")} }
                             option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
                             option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
                         }
@@ -567,7 +572,7 @@ mod tests {
             assert_eq!(input.bytes(), bytes);
         }
         let input = SelectedDocument::new("document.xml".into(), b"<doc/>".to_vec());
-        assert_eq!(input.default_format(), Format::Cades(ContentMode::Attached));
+        assert_eq!(input.default_format(), Format::cades(ContentMode::Attached));
     }
 
     #[test]

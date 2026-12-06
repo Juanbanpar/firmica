@@ -1,9 +1,11 @@
 use super::{decode, RequestError};
 use firmica_signing::format::{
-    is_valid_pdf_metadata, supports_appearance_text, Appearance, AppearanceFont,
-    AppearanceFontStyle, AppearanceStyle, ContentMode, Format, PageTarget, PdfOptions,
-    SignaturePlacement, SignatureTemplate, XmlMode, MAX_APPEARANCE_FONT_SIZE,
-    MAX_APPEARANCE_PLACEMENTS, MIN_APPEARANCE_FONT_SIZE,
+    is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
+    supports_appearance_text, Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle,
+    CadesOptions, ContentMode, Format, PageTarget, PdfOptions, PolicyDigestAlgorithm,
+    SignaturePlacement, SignaturePolicy, SignatureTemplate, XadesOptions, XmlMode,
+    MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MAX_CLAIMED_ROLES,
+    MIN_APPEARANCE_FONT_SIZE,
 };
 use std::collections::BTreeMap;
 
@@ -177,7 +179,17 @@ fn take_pdf_metadata(
 pub(super) fn consume_select_cert_advisory(
     properties: &mut BTreeMap<String, String>,
 ) -> Result<(), RequestError> {
-    consume_common_advisory(properties)
+    consume_common_advisory(properties)?;
+    if let Some(value) = properties.remove("expPolicy") {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(RequestError::Invalid);
+        }
+    }
+    Ok(())
 }
 
 fn consume_common_advisory(properties: &mut BTreeMap<String, String>) -> Result<(), RequestError> {
@@ -190,15 +202,6 @@ fn consume_common_advisory(properties: &mut BTreeMap<String, String>) -> Result<
             if !is_bool_str(&value) {
                 return Err(RequestError::Invalid);
             }
-        }
-    }
-    if let Some(value) = properties.remove("expPolicy") {
-        let trimmed = value.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 64
-            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return Err(RequestError::Invalid);
         }
     }
     Ok(())
@@ -231,7 +234,10 @@ fn consume_sign_advisory(
     }
     if let Some(value) = properties.remove("profile") {
         let normalized = value.trim().to_ascii_lowercase();
-        if !matches!(normalized.as_str(), "b-b" | "baseline-b" | "6.2.1") {
+        if !matches!(
+            normalized.as_str(),
+            "b-b" | "baseline-b" | "6.2.1" | "b-epes" | "epes"
+        ) {
             return Err(RequestError::Unsupported);
         }
     }
@@ -243,6 +249,159 @@ fn consume_sign_advisory(
         }
     }
     Ok(())
+}
+
+fn take_policy(
+    properties: &mut BTreeMap<String, String>,
+    require_oid: bool,
+) -> Result<Option<SignaturePolicy>, RequestError> {
+    let exp = properties.remove("expPolicy");
+    let identifier = properties.remove("policyIdentifier");
+    let hash_b64 = properties.remove("policyIdentifierHash");
+    let hash_alg = properties.remove("policyIdentifierHashAlgorithm");
+    let qualifier = properties.remove("policyQualifier");
+    let description = properties.remove("policyDescription");
+
+    let has_explicit = identifier.is_some()
+        || hash_b64.is_some()
+        || hash_alg.is_some()
+        || qualifier.is_some()
+        || description.is_some();
+
+    let policy = match (exp, has_explicit) {
+        (Some(_), true) => return Err(RequestError::Invalid),
+        (Some(raw_exp), false) => {
+            let trimmed = raw_exp.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(RequestError::Invalid);
+            }
+            match trimmed.to_ascii_lowercase().as_str() {
+                "firmaage" | "firmaage19" => Some(SignaturePolicy::age_19()),
+                "firmaage18" => Some(SignaturePolicy::age_18()),
+                "facturae" | "facturae31" => Some(SignaturePolicy::facturae_31()),
+                _ => return Err(RequestError::Unsupported),
+            }
+        }
+        (None, false) => None,
+        (None, true) => {
+            let id = identifier.ok_or(RequestError::Invalid)?;
+            let id = id.trim().to_owned();
+            if !is_valid_policy_text(&id) {
+                return Err(RequestError::Invalid);
+            }
+            // Policy hash must be supplied explicitly; Firmica never fetches policy URIs.
+            let hash_b64 = hash_b64.ok_or(RequestError::Unsupported)?;
+            let hash_alg = hash_alg.ok_or(RequestError::Unsupported)?;
+            let hash_algorithm = parse_policy_digest_algorithm(&hash_alg)?;
+            let hash = decode(hash_b64.trim())?;
+            if hash.len() != hash_algorithm.digest_len() {
+                return Err(RequestError::Invalid);
+            }
+            let qualifier = match qualifier {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    if !is_http_url(&trimmed) {
+                        return Err(RequestError::Invalid);
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            let description = match description {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    if !is_valid_policy_text(&trimmed) {
+                        return Err(RequestError::Invalid);
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            let valid_id = if let Some(oid) = id
+                .strip_prefix("urn:oid:")
+                .or_else(|| id.strip_prefix("URN:OID:"))
+            {
+                is_valid_oid(oid)
+            } else {
+                is_valid_oid(&id) || is_http_url(&id)
+            };
+            if !valid_id {
+                return Err(RequestError::Invalid);
+            }
+            Some(SignaturePolicy {
+                identifier: id,
+                hash,
+                hash_algorithm,
+                qualifier,
+                description,
+            })
+        }
+    };
+
+    if let Some(ref policy) = policy {
+        if !policy.is_valid() {
+            return Err(RequestError::Invalid);
+        }
+        if require_oid && policy.oid().is_none() {
+            return Err(RequestError::Unsupported);
+        }
+    }
+    Ok(policy)
+}
+
+fn is_http_url(value: &str) -> bool {
+    is_valid_policy_text(value)
+        && value.is_ascii()
+        && !value.bytes().any(|b| b.is_ascii_whitespace())
+        && (value.starts_with("https://") || value.starts_with("http://"))
+        && value.len() > "http://a".len()
+}
+
+fn parse_policy_digest_algorithm(raw: &str) -> Result<PolicyDigestAlgorithm, RequestError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sha1" | "sha-1" | "1.3.14.3.2.26" | "http://www.w3.org/2000/09/xmldsig#sha1" => {
+            Ok(PolicyDigestAlgorithm::Sha1)
+        }
+        "sha256"
+        | "sha-256"
+        | "2.16.840.1.101.3.4.2.1"
+        | "http://www.w3.org/2001/04/xmlenc#sha256" => Ok(PolicyDigestAlgorithm::Sha256),
+        "sha384"
+        | "sha-384"
+        | "2.16.840.1.101.3.4.2.2"
+        | "http://www.w3.org/2001/04/xmldsig-more#sha384" => Ok(PolicyDigestAlgorithm::Sha384),
+        "sha512"
+        | "sha-512"
+        | "2.16.840.1.101.3.4.2.3"
+        | "http://www.w3.org/2001/04/xmlenc#sha512" => Ok(PolicyDigestAlgorithm::Sha512),
+        _ => Err(RequestError::Unsupported),
+    }
+}
+
+fn take_claimed_roles(
+    properties: &mut BTreeMap<String, String>,
+) -> Result<Vec<String>, RequestError> {
+    let Some(raw) = properties.remove("signerClaimedRoles") else {
+        return Ok(Vec::new());
+    };
+    let mut roles = Vec::new();
+    for part in raw.split('|') {
+        let trimmed = part.trim();
+        if !is_valid_claimed_role(trimmed) {
+            return Err(RequestError::Invalid);
+        }
+        roles.push(trimmed.to_owned());
+        if roles.len() > MAX_CLAIMED_ROLES {
+            return Err(RequestError::Invalid);
+        }
+    }
+    if roles.is_empty() {
+        return Err(RequestError::Invalid);
+    }
+    Ok(roles)
 }
 
 fn is_bool_str(value: &str) -> bool {
@@ -278,7 +437,21 @@ pub(super) fn decode_format(
         normalized.as_str()
     };
     let is_pades = matches!(effective, "pades" | "adobe pdf" | "adobe pdf signed");
+    let is_xades_like = matches!(
+        effective,
+        "xades"
+            | "xades enveloped"
+            | "xades enveloping"
+            | "xades detached"
+            | "xades internally detached"
+            | "facturae"
+            | "facturae32"
+            | "facturae 3.2"
+            | "facturae322"
+    );
     consume_sign_advisory(&mut properties, is_pades)?;
+    let policy = take_policy(&mut properties, !is_xades_like)?;
+    let claimed_roles = take_claimed_roles(&mut properties)?;
     let format = match effective {
         "cades" => {
             let mode = match properties.remove("mode") {
@@ -287,7 +460,11 @@ pub(super) fn decode_format(
                 Some(mode) if mode.eq_ignore_ascii_case("implicit") => ContentMode::Attached,
                 _ => return Err(RequestError::Unsupported),
             };
-            Format::Cades(mode)
+            Format::Cades(CadesOptions {
+                mode,
+                policy,
+                claimed_roles,
+            })
         }
         "cades detached" | "cades explicit" => {
             if properties
@@ -296,7 +473,11 @@ pub(super) fn decode_format(
             {
                 return Err(RequestError::Unsupported);
             }
-            Format::Cades(ContentMode::Detached)
+            Format::Cades(CadesOptions {
+                mode: ContentMode::Detached,
+                policy,
+                claimed_roles,
+            })
         }
         "cades attached" | "cades implicit" => {
             if properties
@@ -305,7 +486,11 @@ pub(super) fn decode_format(
             {
                 return Err(RequestError::Unsupported);
             }
-            Format::Cades(ContentMode::Attached)
+            Format::Cades(CadesOptions {
+                mode: ContentMode::Attached,
+                policy,
+                claimed_roles,
+            })
         }
         "pades" | "adobe pdf" | "adobe pdf signed" => {
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
@@ -397,6 +582,26 @@ pub(super) fn decode_format(
                 reason,
                 location,
                 contact_info,
+                policy,
+                claimed_roles,
+            })
+        }
+        "facturae" | "facturae32" | "facturae 3.2" | "facturae322" => {
+            if properties
+                .remove("mode")
+                .is_some_and(|m| !m.eq_ignore_ascii_case("implicit"))
+            {
+                return Err(RequestError::Unsupported);
+            }
+            Format::Xades(XadesOptions {
+                mode: XmlMode::Enveloped,
+                policy: Some(policy.unwrap_or_else(SignaturePolicy::facturae_31)),
+                claimed_roles: if claimed_roles.is_empty() {
+                    vec!["emisor".to_owned()]
+                } else {
+                    claimed_roles
+                },
+                facturae: true,
             })
         }
         "xades"
@@ -434,7 +639,12 @@ pub(super) fn decode_format(
             {
                 return Err(RequestError::Unsupported);
             }
-            Format::Xades(mode)
+            Format::Xades(XadesOptions {
+                mode,
+                policy,
+                claimed_roles,
+                facturae: false,
+            })
         }
         _ => return Err(RequestError::Unsupported),
     };

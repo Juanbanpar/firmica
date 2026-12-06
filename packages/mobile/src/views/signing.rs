@@ -31,7 +31,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let mut draft = use_signal(|| None::<LocalDraft>);
     let mut key = use_signal(|| None::<AndroidKey>);
     let mut review = use_signal(|| None::<(SigningReview, AndroidKey)>);
-    let mut format = use_signal(|| Format::Cades(ContentMode::Attached));
+    let mut format = use_signal(|| Format::cades(ContentMode::Attached));
     let mut operation = use_signal(|| None::<(Task, Arc<AtomicBool>)>);
     let mut acknowledged = use_signal(|| false);
     let mut preview_ready = use_signal(|| false);

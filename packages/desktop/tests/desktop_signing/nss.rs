@@ -70,7 +70,7 @@ fn nss_signs_all_desktop_formats_after_review() {
                 source,
                 &candidate,
                 credentials(),
-                (Some(algorithm), Format::Cades(ContentMode::Detached)),
+                (Some(algorithm), Format::cades(ContentMode::Detached)),
                 setup_registry().0,
                 cancelled,
             )
@@ -121,9 +121,9 @@ fn nss_signs_all_desktop_formats_after_review() {
 
         let path = temp.path().join("input");
         for (index, (format, input)) in [
-            (Format::Cades(ContentMode::Detached), DOCUMENT),
+            (Format::cades(ContentMode::Detached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), PDF),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+            (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
         ]
         .into_iter()
         .enumerate()
@@ -153,7 +153,7 @@ fn nss_signs_all_desktop_formats_after_review() {
                 .unwrap();
             assert_eq!(children(), before);
             let signed = fs::read(output).unwrap();
-            if format == Format::Cades(ContentMode::Detached) {
+            if format == Format::cades(ContentMode::Detached) {
                 let mut cms = CmsContentInfo::from_der(&signed).unwrap();
                 let mut verified = Vec::new();
                 cms.verify(

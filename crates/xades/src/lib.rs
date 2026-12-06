@@ -1,14 +1,13 @@
-//! XAdES B-B encoding and offline verification with local references.
+//! XAdES B-B / B-EPES (including Spanish AGE and FacturaE) encoding and offline verification.
 //!
-//! Uses W3C XMLDSig, exclusive C14N without comments, SHA-256, `SigningTime`,
-//! and `SigningCertificateV2` per ETSI EN 319 132-1 §6.3. Enveloped signatures
-//! cover the canonical XML document (comments excluded) and reject existing XML
-//! signatures or ambiguous IDs; enveloping and internally detached modes cover
-//! exact binary bytes via a base64 transform.
+//! Uses W3C XMLDSig, exclusive C14N without comments, SHA-256/384/512, `SigningTime`,
+//! `SigningCertificateV2`, and optional `SignaturePolicyIdentifier` / `SignerRole`
+//! per ETSI EN 319 132-1 §6.3. Enveloped signatures cover the canonical XML document
+//! (comments excluded) and reject existing XML signatures or ambiguous IDs; enveloping
+//! and internally detached modes cover exact binary bytes via a base64 transform.
 //!
 //! Scope limits: never resolves external entities, files, URLs, XPath, or XSLT.
-//! Does not perform certificate trust/revocation checks or add timestamps or
-//! signature policies.
+//! Does not perform certificate trust/revocation checks or add timestamps.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,7 +21,7 @@ mod verification;
 
 pub use encoding::sign;
 pub use error::XadesError;
-pub use firmica_signing::format::XmlMode;
+pub use firmica_signing::format::{SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
 pub use verification::{verify, VerificationError};
@@ -30,6 +29,7 @@ pub use verification::{verify, VerificationError};
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
 const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
+const SHA1: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 const SHA512: &str = "http://www.w3.org/2001/04/xmlenc#sha512";

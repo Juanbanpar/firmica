@@ -50,15 +50,15 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
     let input = temp.path().join("document");
     let no_output = temp.path().join("must-not-exist");
     let cancelled = AtomicBool::new(false);
-    let format = Format::Cades(ContentMode::Attached);
+    let format = Format::cades(ContentMode::Attached);
     for (id, algorithm, context) in [(1, RSA, Some(PIN)), (2, EC, None)] {
         let candidate = find(&candidates, id);
         assert!(candidate.capabilities().is_empty());
         for (index, (format, document)) in [
             (format.clone(), DOCUMENT),
-            (Format::Cades(ContentMode::Detached), DOCUMENT),
+            (Format::cades(ContentMode::Detached), DOCUMENT),
             (Format::Pades(PdfOptions::default()), PDF),
-            (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+            (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
         ]
         .into_iter()
         .enumerate()
@@ -84,8 +84,8 @@ fn pkcs11_review_sign_and_save_with_nonexportable_keys() {
                 .unwrap_or_else(|error| panic!("{algorithm:?} {format:?}: {error:?}"));
             assert_eq!(children(), before);
             let bytes = fs::read(target).unwrap();
-            if let Format::Cades(mode) = format {
-                let detached = (mode == ContentMode::Detached).then_some(DOCUMENT);
+            if let Format::Cades(cades) = format {
+                let detached = (cades.mode == ContentMode::Detached).then_some(DOCUMENT);
                 let mut cms = CmsContentInfo::from_der(&bytes).unwrap();
                 let mut verified = Vec::new();
                 cms.verify(

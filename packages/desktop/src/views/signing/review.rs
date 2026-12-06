@@ -99,7 +99,7 @@ pub(super) fn Review(
     let total_size: usize = documents.iter().map(|doc| doc.size).sum();
     let has_enveloped_xml = documents
         .iter()
-        .any(|doc| doc.format == Format::Xades(XmlMode::Enveloped));
+        .any(|doc| matches!(&doc.format, Format::Xades(opts) if opts.mode == XmlMode::Enveloped));
     let has_previews: Vec<bool> = documents
         .iter()
         .map(|doc| doc.pdf_preview.is_some())
@@ -169,6 +169,18 @@ pub(super) fn Review(
                         if let Some(contact_info) = &options.contact_info {
                             dt { {tr(spanish, "Contacto", "Contact")} }
                             dd { class: "wrap-value", "{contact_info}" }
+                        }
+                    }
+                    if let Some(policy) = active.format.policy() {
+                        dt { {tr(spanish, "Política de firma", "Signature policy")} }
+                        dd { id: "sign-review-policy", class: "wrap-value",
+                            "{policy.description.as_deref().unwrap_or(&policy.identifier)}"
+                        }
+                    }
+                    if !active.format.claimed_roles().is_empty() {
+                        dt { {tr(spanish, "Rol declarado", "Claimed role")} }
+                        dd { id: "sign-review-roles", class: "wrap-value",
+                            {active.format.claimed_roles().join(", ")}
                         }
                     }
                 }

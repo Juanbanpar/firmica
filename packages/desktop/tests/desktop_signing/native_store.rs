@@ -32,9 +32,9 @@ pub(super) fn exercise(
     let input = directory.path().join("document");
     let cancelled = AtomicBool::new(false);
     for (format, document) in [
-        (Format::Cades(ContentMode::Attached), DOCUMENT),
+        (Format::cades(ContentMode::Attached), DOCUMENT),
         (Format::Pades(PdfOptions::default()), PDF),
-        (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+        (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
     ] {
         fs::write(&input, document).unwrap();
         let pending = open_configured(
@@ -88,7 +88,7 @@ pub(super) fn exercise(
     }
 
     let cancelled_output = directory.path().join("cancelled.csig");
-    let format = Format::Cades(ContentMode::Attached);
+    let format = Format::cades(ContentMode::Attached);
     assert!(matches!(
         open_configured(
             &input,

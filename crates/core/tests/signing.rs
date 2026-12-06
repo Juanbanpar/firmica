@@ -22,9 +22,9 @@ fn formats_remain_bound_to_review_and_share_one_use_certificate_checks() {
     let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf");
     for (format, document) in [
         (Format::Pades(PdfOptions::default()), pdf.as_slice()),
-        (Format::Xades(XmlMode::Enveloped), b"<document/>".as_slice()),
-        (Format::Xades(XmlMode::Enveloping), DOCUMENT),
-        (Format::Xades(XmlMode::Detached), DOCUMENT),
+        (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
+        (Format::xades(XmlMode::Enveloping), DOCUMENT),
+        (Format::xades(XmlMode::Detached), DOCUMENT),
     ] {
         let mut key = CountingKey::new();
         let pending = SigningReview::prepare(
@@ -78,7 +78,7 @@ fn formats_remain_bound_to_review_and_share_one_use_certificate_checks() {
             key.identity(),
             key.capabilities(),
             EC,
-            Format::Xades(XmlMode::Enveloped)
+            Format::xades(XmlMode::Enveloped)
         ),
         Err(ApprovalError::Xades(_))
     ));
@@ -123,7 +123,7 @@ fn prepares_review_from_public_metadata() {
         &<[u8; 32]>::from(Sha256::digest(DOCUMENT))
     );
     assert_eq!(pending.algorithm(), EC);
-    assert_eq!(pending.format(), &Format::Cades(ContentMode::Detached));
+    assert_eq!(pending.format(), &Format::cades(ContentMode::Detached));
     assert_eq!(
         pending.certificate().fingerprint(),
         &<[u8; 32]>::from(Sha256::digest(CERTIFICATE))
@@ -317,6 +317,7 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
         reason: Some("Aprobación".into()),
         location: Some("A Coruña".into()),
         contact_info: Some("soporte@ejemplo.es".into()),
+        ..PdfOptions::default()
     };
     let prepared = SigningReview::prepare(
         "doc.pdf".into(),

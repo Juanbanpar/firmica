@@ -90,8 +90,8 @@ impl SigningReview {
                 firmica_pades::resolve_pages(&document, options)?;
                 firmica_pades::preview(&document, options)?.map(Arc::from)
             }
-            Format::Xades(mode) => {
-                firmica_xades::preflight(&document, *mode)?;
+            Format::Xades(options) => {
+                firmica_xades::preflight(&document, options.mode)?;
                 None
             }
             Format::Cades(_) => None,

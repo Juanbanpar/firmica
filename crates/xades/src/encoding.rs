@@ -1,8 +1,8 @@
 use crate::{
     canonical::{self, digest, subtree},
     markup::{reference, signed_properties, transform, EnvelopeSplit},
-    preflight, XadesError, XmlMode, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ENVELOPED, EXC,
-    MAX_SIGNATURE_BYTES, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
+    preflight, XadesError, XadesOptions, XmlMode, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384,
+    ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::UintRef, Decode, Encode, Sequence};
@@ -21,9 +21,11 @@ pub fn sign(
     key: &mut dyn SigningKey,
     content: &[u8],
     algorithm: SignatureAlgorithm,
-    mode: XmlMode,
+    options: impl Into<XadesOptions>,
     signing_time: SystemTime,
 ) -> Result<Vec<u8>, XadesError> {
+    let options = options.into();
+    let mode = options.mode;
     let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
         .ok_or(SigningError::UnsupportedOperation)?;
     let envelope = if mode == XmlMode::Enveloped {
@@ -63,7 +65,12 @@ pub fn sign(
         ));
     }
     let digest_alg = algorithm.digest();
-    let properties = signed_properties(&identity.certificate_der, digest_alg, mode, signing_time)?;
+    let properties = signed_properties(
+        &identity.certificate_der,
+        digest_alg,
+        &options,
+        signing_time,
+    )?;
     let (uri, transforms, content_hash) = if mode == XmlMode::Enveloped {
         let text = std::str::from_utf8(content).map_err(|_| XadesError::InvalidXml)?;
         let canonical = canonical::document(text)?;

@@ -15,7 +15,8 @@ use der::{
     Any, Decode, Encode,
 };
 use firmica_signing::{
-    DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
+    format::SignaturePolicy, DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError,
+    SigningKey,
 };
 use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
@@ -23,7 +24,7 @@ use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
 const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 
 /// Explicit choices for one signing operation; no algorithm or clock defaults.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SigningOptions {
     /// Required algorithm, as advertised by the selected key.
     pub algorithm: SignatureAlgorithm,
@@ -32,6 +33,10 @@ pub struct SigningOptions {
     /// Claimed time, truncated to whole seconds. Supported range is 1970 through 9999.
     /// Uses UTCTime through 2049 and GeneralizedTime from 2050, per RFC 5652 §11.3.
     pub signing_time: SystemTime,
+    /// Optional explicit signature policy (`id-aa-ets-sigPolicyId`).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signer roles (`id-aa-ets-signerAttr`).
+    pub claimed_roles: Vec<String>,
 }
 
 /// Encode a CAdES signature, invoking the key exactly once after validating inputs.
@@ -63,6 +68,8 @@ pub fn sign(
         options.algorithm,
         options.mode,
         Some(options.signing_time),
+        options.policy.as_ref(),
+        &options.claimed_roles,
     )
 }
 
@@ -78,12 +85,34 @@ pub fn sign_pdf_digest(
     digest: &[u8],
     algorithm: SignatureAlgorithm,
 ) -> Result<Vec<u8>, CadesError> {
+    sign_pdf_digest_with_options(key, digest, algorithm, None, &[])
+}
+
+/// Encode the detached CMS value for a PDF signature's ByteRange digest with optional
+/// signature policy and claimed signer roles.
+pub fn sign_pdf_digest_with_options(
+    key: &mut dyn SigningKey,
+    digest: &[u8],
+    algorithm: SignatureAlgorithm,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
+) -> Result<Vec<u8>, CadesError> {
     if digest.len() != algorithm.digest().digest_len() {
         return Err(SigningError::UnsupportedOperation.into());
     }
-    encode(key, &[], digest, algorithm, ContentMode::Detached, None)
+    encode(
+        key,
+        &[],
+        digest,
+        algorithm,
+        ContentMode::Detached,
+        None,
+        policy,
+        claimed_roles,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode(
     key: &mut dyn SigningKey,
     content: &[u8],
@@ -91,6 +120,8 @@ fn encode(
     algorithm: SignatureAlgorithm,
     mode: ContentMode,
     signing_time: Option<SystemTime>,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
 ) -> Result<Vec<u8>, CadesError> {
     let identity = key.identity();
     if !identity.within_limits() {
@@ -111,7 +142,13 @@ fn encode(
         }
     }
     let certificates = Some(CertificateSet::try_from(certificates)?);
-    let attrs = signed_attributes(&identity.certificate_der, content_digest, signing_time)?;
+    let attrs = signed_attributes(
+        &identity.certificate_der,
+        content_digest,
+        signing_time,
+        policy,
+        claimed_roles,
+    )?;
     let signed_bytes = attrs.to_der()?;
     // Prepare the potentially large content encoding before touching the private key.
     let econtent = match mode {

@@ -113,6 +113,8 @@ impl Retrieval {
 }
 
 /// A complete inline request or instructions for authorized retrieval.
+// Held once per invocation; keeping SignRequest unboxed avoids indirection at call sites.
+#[allow(clippy::large_enum_variant)]
 pub enum SigningPayload {
     /// These signing parameters came in the invocation.
     Inline(SignRequest),

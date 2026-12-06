@@ -12,6 +12,9 @@ pub enum CadesError {
     /// Claimed time is outside the encoder's supported range.
     #[error("unsupported signing time")]
     InvalidTime,
+    /// A supplied signature policy or claimed role is invalid for CAdES.
+    #[error("invalid CAdES signature policy or claimed role")]
+    InvalidPolicy,
     /// The provider rejected the operation or returned invalid output.
     #[error(transparent)]
     Signing(#[from] SigningError),
