@@ -250,6 +250,25 @@ pub(super) fn CertificatePicker(
     on_refresh: EventHandler<MouseEvent>,
 ) -> Element {
     let mut show_unavailable = use_signal(|| false);
+    let mut detected_drivers = use_signal(Vec::<crate::module_config::DetectedModule>::new);
+    let mut authorizing_driver = use_signal(|| false);
+    use_effect(move || {
+        let state = picker.read();
+        let needs_pkcs11_driver =
+            state.source == Some(NativeSource::Pkcs11) && state.loaded && state.entries.is_empty();
+        drop(state);
+        if needs_pkcs11_driver {
+            spawn(async move {
+                let found =
+                    tokio::task::spawn_blocking(crate::module_config::detect_system_modules)
+                        .await
+                        .unwrap_or_default();
+                detected_drivers.set(found);
+            });
+        } else if !detected_drivers.peek().is_empty() {
+            detected_drivers.write().clear();
+        }
+    });
     let state = picker.read();
     let source = state.source;
     let generation = state.generation;
@@ -340,6 +359,60 @@ pub(super) fn CertificatePicker(
                     {tr(spanish,
                         "No hay certificados aptos para firmar aquí. Prueba con otro origen o importa un archivo .p12.",
                         "No signing certificates found here. Try another source or choose a .p12 file.")}
+                }
+            }
+            if source == NativeSource::Pkcs11 && !detected_drivers.read().is_empty() {
+                Alert { variant: AlertVariant::Info,
+                    div { class: "stack",
+                        p {
+                            {tr(
+                                spanish,
+                                "Se han detectado controladores de tarjeta / DNIe instalados en el sistema:",
+                                "System smart-card / DNIe drivers were detected:",
+                            )}
+                        }
+                        for driver in detected_drivers.read().iter() {
+                            {
+                                let item = driver.clone();
+                                let hash = hex(&driver.fingerprint);
+                                rsx! {
+                                    div { key: "inline-p11-{item.path.display()}", class: "actions",
+                                        span { class: "technical-value", "{item.name} · SHA-256: {&hash[..16]}…" }
+                                        Button {
+                                            size: ButtonSize::Small,
+                                            variant: ButtonVariant::Primary,
+                                            disabled: busy() || authorizing_driver(),
+                                            onclick: move |event| {
+                                                if busy() || authorizing_driver() {
+                                                    return;
+                                                }
+                                                authorizing_driver.set(true);
+                                                let target = item.clone();
+                                                spawn(async move {
+                                                    let ok = tokio::task::spawn_blocking(move || {
+                                                        crate::module_config::add_pinned(
+                                                            target.name,
+                                                            target.path,
+                                                            target.fingerprint,
+                                                        )
+                                                        .is_ok()
+                                                    })
+                                                    .await
+                                                    .unwrap_or(false);
+                                                    authorizing_driver.set(false);
+                                                    if ok {
+                                                        detected_drivers.write().clear();
+                                                        on_refresh.call(event);
+                                                    }
+                                                });
+                                            },
+                                            {tr(spanish, "Autorizar y cargar", "Authorize and load")}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -588,52 +661,64 @@ pub(super) fn load(
             || browser
                 .as_ref()
                 .is_some_and(|browser| browser.reply.is_closed());
-        let mut state = picker.write();
-        state.loaded = true;
         let mut outcome = None;
-        match entries {
-            Err(error @ Error::Provider(ProviderError::Cleanup)) => {
-                status.set(Status::Failed(error));
-                outcome = Some(ReviewOutcome::Failed);
-            }
-            _ if stopped => {
-                status.set(Status::Cancelled);
-                outcome = Some(ReviewOutcome::Rejected);
-            }
-            Ok((entries, unavailable)) => {
-                let selection_only = state.selection_only;
-                let selectable_indices: Vec<usize> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.selectable(selection_only))
-                    .map(|(idx, _)| idx)
-                    .collect();
-                if selectable_indices.is_empty() {
-                    outcome = Some(if !unavailable.is_empty() {
-                        ReviewOutcome::StoreUnavailable
-                    } else {
-                        ReviewOutcome::NoCertificates
-                    });
-                } else if !is_browser && selectable_indices.len() == 1 {
-                    // For local signing with a single usable certificate, pre-select it to save a click.
-                    state.selected = Some(selectable_indices[0]);
+        {
+            let mut state = picker.write();
+            state.loaded = true;
+            match entries {
+                Err(error @ Error::Provider(ProviderError::Cleanup)) => {
+                    status.set(Status::Failed(error));
+                    outcome = Some(ReviewOutcome::Failed);
                 }
-                state.entries = entries;
-                state.unavailable = unavailable;
-                status.set(Status::Idle);
-            }
-            Err(error) => {
-                state.load_error = Some(error);
-                outcome = Some(ReviewOutcome::StoreUnavailable);
-                status.set(Status::Idle);
+                _ if stopped => {
+                    status.set(Status::Cancelled);
+                    outcome = Some(ReviewOutcome::Rejected);
+                }
+                Ok((entries, unavailable)) => {
+                    let selection_only = state.selection_only;
+                    let selectable_indices: Vec<usize> = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.selectable(selection_only))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if selectable_indices.is_empty() {
+                        outcome = Some(if !unavailable.is_empty() {
+                            ReviewOutcome::StoreUnavailable
+                        } else {
+                            ReviewOutcome::NoCertificates
+                        });
+                    } else if !is_browser && selectable_indices.len() == 1 {
+                        // For local signing with a single usable certificate, pre-select it to save a click.
+                        state.selected = Some(selectable_indices[0]);
+                    }
+                    state.entries = entries;
+                    state.unavailable = unavailable;
+                    status.set(Status::Idle);
+                }
+                Err(error) => {
+                    state.load_error = Some(error);
+                    outcome = Some(ReviewOutcome::StoreUnavailable);
+                    status.set(Status::Idle);
+                }
             }
         }
-        drop(state);
         busy.set(false);
         if let (Some(browser), Some(outcome)) = (browser, outcome) {
             let store = browser.requested.store;
-            let alternatives =
+            let mut alternatives =
                 browser_allows_file(store) || NativeSource::for_browser(store).len() > 1;
+            if !alternatives
+                && source == NativeSource::Pkcs11
+                && outcome == ReviewOutcome::StoreUnavailable
+            {
+                // Keep the signing view open when an official system smart-card driver is
+                // installed so the user can authorize and pin it in one click.
+                alternatives =
+                    tokio::task::spawn_blocking(crate::module_config::detect_system_modules)
+                        .await
+                        .is_ok_and(|drivers| !drivers.is_empty());
+            }
             if !alternatives || matches!(outcome, ReviewOutcome::Rejected | ReviewOutcome::Failed) {
                 browser.on_outcome.call(outcome);
             }
