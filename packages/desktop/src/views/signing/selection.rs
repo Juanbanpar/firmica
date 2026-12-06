@@ -4,7 +4,10 @@ use super::{
     review::{date, short_date},
     tr,
 };
-use crate::signing::{keystore::requested_format, native::NativeSource};
+use crate::signing::{
+    keystore::requested_format,
+    native::{browser_allows_file, NativeSource},
+};
 use dioxus::prelude::*;
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{Authentication, Availability, CertificateCandidate};
@@ -14,7 +17,7 @@ use ui::{
     Collapsible,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CertificateSource {
     Pkcs12,
     Java,
@@ -24,6 +27,23 @@ pub(super) enum CertificateSource {
 }
 
 impl CertificateSource {
+    /// Smart initial certificate source for a browser request: selects the
+    /// requested store family (or the platform's primary native store on
+    /// `CertificateStore::Default`) so citizens see their certificates right away.
+    pub(super) fn default_for_browser(store: CertificateStore) -> Self {
+        if requested_format(store).is_some() {
+            Self::Java
+        } else if store == CertificateStore::Pkcs12 {
+            Self::Pkcs12
+        } else if let Some(&native) = NativeSource::for_browser(store).first() {
+            Self::Native(native)
+        } else if browser_allows_file(store) {
+            Self::Pkcs12
+        } else {
+            Self::ChooseNative
+        }
+    }
+
     pub(super) fn native(self) -> Option<NativeSource> {
         match self {
             Self::Native(source) => Some(source),
@@ -419,5 +439,19 @@ mod tests {
         assert!(CertificateSource::options(Some(Pkcs12Store)).eq([Pkcs12]));
         assert!(CertificateSource::options(Some(Pkcs11))
             .eq([CertificateSource::Native(NativeSource::Pkcs11)]));
+        assert_eq!(
+            CertificateSource::default_for_browser(Default),
+            CertificateSource::Native(NativeSource::ALL[0])
+        );
+        assert_eq!(CertificateSource::default_for_browser(Jceks), Java);
+        assert_eq!(CertificateSource::default_for_browser(Pkcs12Store), Pkcs12);
+        assert_eq!(
+            CertificateSource::default_for_browser(Pkcs11),
+            CertificateSource::Native(NativeSource::Pkcs11)
+        );
+        assert_eq!(
+            CertificateSource::default_for_browser(CertificateStore::Mozilla),
+            CertificateSource::Native(NativeSource::MozillaWithOs)
+        );
     }
 }

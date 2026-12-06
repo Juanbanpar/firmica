@@ -203,6 +203,30 @@ impl Prepared {
         save_new(path, &signature, cancelled)
     }
 
+    /// Checks whether `path` is free to receive a new output file without
+    /// consuming this prepared session (allowing non-destructive Save retries).
+    /// Atomic no-clobber checks still run during final publication.
+    pub fn check_destination(&self, path: &Path) -> Result<(), Error> {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(Error::DestinationExists);
+        }
+        match path.try_exists() {
+            Ok(true) => Err(Error::DestinationExists),
+            Err(_) => Err(Error::Save),
+            Ok(false) => Ok(()),
+        }
+    }
+
+    /// Checks whether all batch output paths in `directory` are free without
+    /// consuming this prepared session.
+    pub fn check_batch_destinations(&self, directory: &Path) -> Result<(), Error> {
+        let destinations = batch_output_paths(directory, &self.reviews)?;
+        for path in &destinations {
+            self.check_destination(path)?;
+        }
+        Ok(())
+    }
+
     /// Sign every reviewed document in the batch, confirm worker/provider cleanup,
     /// and then publish all signed files into `directory` without overwriting any existing file.
     pub fn sign_batch_and_save(

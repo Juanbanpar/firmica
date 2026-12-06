@@ -253,6 +253,20 @@ fn cancellation_policy_import_and_destination_failures_leave_no_output_or_worker
         DOCUMENT
     );
     assert_eq!(children(), before);
+    // Non-destructive pre-check rejects existing files without closing the prepared session,
+    // allowing an immediate retry to a fresh destination.
+    let pending = open(temp.path(), EC, ContentMode::Attached).unwrap();
+    assert!(matches!(
+        pending.check_destination(&temp.path().join("document.bin")),
+        Err(Error::DestinationExists)
+    ));
+    let retry_output = temp.path().join("retry-ok.csig");
+    assert!(pending.check_destination(&retry_output).is_ok());
+    pending
+        .sign_and_save(&retry_output, &AtomicBool::new(false))
+        .unwrap();
+    assert!(retry_output.exists());
+    assert_eq!(children(), before);
     assert!(matches!(
         prepare_pkcs12(
             read_document(&temp.path().join("document.bin")).unwrap(),

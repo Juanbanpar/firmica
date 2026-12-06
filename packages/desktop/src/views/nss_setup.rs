@@ -30,6 +30,10 @@ pub fn NssSetup() -> Element {
                     Alert { variant: AlertVariant::Destructive,
                         {tr(spanish, "El perfil guardado ya no está disponible.", "The saved profile is no longer available.")}
                     }
+                } else if let Ok(Some(auto)) = nss_config::active_profile() {
+                    Alert { variant: AlertVariant::Info,
+                        {tr(spanish, "Perfil predeterminado detectado automáticamente:", "Auto-detected default profile:")} " {auto.display()}"
+                    }
                 }
                 label { class: "field-label", {tr(spanish, "Perfiles detectados", "Detected profiles")}
                     select { class: "dx-input", disabled: busy(),
@@ -45,6 +49,7 @@ pub fn NssSetup() -> Element {
                         for (index, profile) in profiles.read().iter().enumerate() {
                             option { value: "{index}", disabled: !profile.available,
                                 "{profile.name} · {profile.path.display()}"
+                                if profile.is_default { " · " {tr(spanish, "predeterminado", "default")} }
                                 if !profile.available { " · " {tr(spanish, "no disponible", "unavailable")} }
                             }
                         }
