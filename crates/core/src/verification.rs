@@ -146,12 +146,18 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
         .unwrap_or(bytes)
         .trim_ascii_start();
     if text.starts_with(b"<") {
-        return match firmica_xades::verify_all(bytes) {
+        return match firmica_xades::verify_all_with_timestamps(bytes) {
             Ok(signatures) if signatures.is_empty() => Verification::Unsigned,
             Ok(signatures) => Verification::Signatures(
                 signatures
                     .into_iter()
-                    .map(|check| {
+                    .map(|(mut check, raw_ts)| {
+                        if let Some(ts) = raw_ts {
+                            check.timestamp = Some(firmica_cades::verify_timestamp_token(
+                                &ts.token_der,
+                                &[&ts.target_bytes],
+                            ));
+                        }
                         let certificate = check
                             .certificate_der
                             .as_deref()

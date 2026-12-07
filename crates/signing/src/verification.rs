@@ -3,6 +3,40 @@ use der::{asn1::ObjectIdentifier, Encode};
 use ring::signature;
 use x509_cert::Certificate;
 
+/// Offline cryptographic check of an embedded RFC 3161 `TimeStampToken`.
+///
+/// Verifies the TSA CMS signature over `TSTInfo` and that `TSTInfo.messageImprint`
+/// matches the timestamped signature or document bytes. Does not verify TSA
+/// certificate-chain trust, revocation, or legal qualification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimestampCheck {
+    /// Cryptographic integrity of the token and its message-imprint binding.
+    pub status: Integrity,
+    /// Generation time (`TSTInfo.genTime`) in ISO-8601 UTC, when verified.
+    pub gen_time: Option<String>,
+    /// Subject claimed by the TSA certificate whose public key verified the token.
+    pub tsa_subject: Option<String>,
+    /// Issuer claimed by that TSA certificate.
+    pub tsa_issuer: Option<String>,
+    /// Policy OID declared in `TSTInfo.policy`, when verified.
+    pub policy_oid: Option<String>,
+    /// DER-encoded TSA signing certificate, when verified.
+    pub certificate_der: Option<Vec<u8>>,
+}
+
+impl From<Integrity> for TimestampCheck {
+    fn from(status: Integrity) -> Self {
+        Self {
+            status,
+            gen_time: None,
+            tsa_subject: None,
+            tsa_issuer: None,
+            policy_oid: None,
+            certificate_der: None,
+        }
+    }
+}
+
 /// A cryptographic check of one signature, independent of certificate trust.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureCheck {
@@ -22,6 +56,10 @@ pub struct SignatureCheck {
     pub claimed_roles: Vec<String>,
     /// True when this record is an RFC 5652 countersignature over another signature.
     pub is_countersignature: bool,
+    /// True when this record is a PDF `/SubFilter /ETSI.RFC3161` document timestamp.
+    pub is_document_timestamp: bool,
+    /// Embedded RFC 3161 signature or document timestamp check, when present.
+    pub timestamp: Option<TimestampCheck>,
     /// DER-encoded signing certificate matched to this signature, when verified.
     pub certificate_der: Option<Vec<u8>>,
 }
@@ -48,6 +86,8 @@ impl From<Integrity> for SignatureCheck {
             policy: None,
             claimed_roles: Vec::new(),
             is_countersignature: false,
+            is_document_timestamp: false,
+            timestamp: None,
             certificate_der: None,
         }
     }
@@ -122,6 +162,8 @@ pub fn check_signature(
         policy: None,
         claimed_roles: Vec::new(),
         is_countersignature: false,
+        is_document_timestamp: false,
+        timestamp: None,
         certificate_der: certificate.to_der().ok(),
     }
 }

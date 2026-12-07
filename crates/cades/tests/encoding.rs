@@ -908,3 +908,226 @@ fn cades_countersign_adds_rfc5652_countersignature_and_verifies() {
         Some(CadesError::InvalidExistingSignature)
     );
 }
+
+#[test]
+fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
+    use cms::{
+        cert::CertificateChoices,
+        content_info::{CmsVersion, ContentInfo},
+        signed_data::{
+            EncapsulatedContentInfo, SignedAttributes, SignedData, SignerIdentifier, SignerInfo,
+            SignerInfos, UnsignedAttributes,
+        },
+    };
+    use der::{
+        asn1::{GeneralizedTime, OctetString, SetOfVec},
+        Any, Sequence,
+    };
+    use firmica_signing::{
+        verification::Integrity, DigestAlgorithm, SigningCapability, SigningKey,
+    };
+    use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned, Certificate};
+
+    #[derive(Sequence)]
+    struct MsgImprint {
+        hash_alg: AlgorithmIdentifierOwned,
+        digest: OctetString,
+    }
+    #[derive(Sequence)]
+    struct TstInfo {
+        version: u8,
+        policy: ObjectIdentifier,
+        imprint: MsgImprint,
+        serial: u64,
+        gen_time: GeneralizedTime,
+        nonce: u64,
+    }
+
+    let mut tsa = fixture_with_identity(RSA, "Firmica Test TSA", 99);
+    let tsa_cert = Certificate::from_der(&tsa.provider.identity().certificate_der).unwrap();
+    let sha256_oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+    let rsa_sha256_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+    let signed_data_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+    let tst_info_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
+    let ct_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
+    let md_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+    let sig_ts_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
+    let tsa_policy_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.6");
+
+    let build_tst_token = |tsa_key: &mut dyn SigningKey, target: &[u8]| -> Vec<u8> {
+        let digest_bytes = DigestAlgorithm::Sha256.digest(target);
+        let gen_time =
+            GeneralizedTime::from_date_time(der::DateTime::new(2026, 12, 7, 12, 34, 56).unwrap());
+        let tst_info = TstInfo {
+            version: 1,
+            policy: tsa_policy_oid,
+            imprint: MsgImprint {
+                hash_alg: AlgorithmIdentifierOwned {
+                    oid: sha256_oid,
+                    parameters: None,
+                },
+                digest: OctetString::new(digest_bytes).unwrap(),
+            },
+            serial: 0x0102,
+            gen_time,
+            nonce: 0x4243,
+        };
+        let tst_der = tst_info.to_der().unwrap();
+        let tst_hash = DigestAlgorithm::Sha256.digest(&tst_der);
+        let signed_attrs = SignedAttributes::try_from(vec![
+            Attribute {
+                oid: ct_oid,
+                values: SetOfVec::try_from(vec![Any::encode_from(&tst_info_oid).unwrap()]).unwrap(),
+            },
+            Attribute {
+                oid: md_oid,
+                values: SetOfVec::try_from(vec![Any::encode_from(
+                    &OctetString::new(tst_hash).unwrap(),
+                )
+                .unwrap()])
+                .unwrap(),
+            },
+        ])
+        .unwrap();
+        let to_sign = signed_attrs.to_der().unwrap();
+        let input_kind = SigningCapability::preferred_input(tsa_key.capabilities(), RSA).unwrap();
+        let sig = input_kind.sign_message(tsa_key, RSA, &to_sign).unwrap();
+        let sid = SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
+            issuer: tsa_cert.tbs_certificate.issuer.clone(),
+            serial_number: tsa_cert.tbs_certificate.serial_number.clone(),
+        });
+        let signer_info = SignerInfo {
+            version: CmsVersion::V1,
+            sid,
+            digest_alg: AlgorithmIdentifierOwned {
+                oid: sha256_oid,
+                parameters: None,
+            },
+            signed_attrs: Some(signed_attrs),
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: rsa_sha256_oid,
+                parameters: Some(Any::null()),
+            },
+            signature: OctetString::new(sig.value).unwrap(),
+            unsigned_attrs: None,
+        };
+        let sd = SignedData {
+            version: CmsVersion::V3,
+            digest_algorithms: SetOfVec::try_from(vec![AlgorithmIdentifierOwned {
+                oid: sha256_oid,
+                parameters: None,
+            }])
+            .unwrap(),
+            encap_content_info: EncapsulatedContentInfo {
+                econtent_type: tst_info_oid,
+                econtent: Some(Any::encode_from(&OctetString::new(tst_der).unwrap()).unwrap()),
+            },
+            certificates: Some(cms::signed_data::CertificateSet(
+                SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())])
+                    .unwrap(),
+            )),
+            crls: None,
+            signer_infos: SignerInfos(SetOfVec::try_from(vec![signer_info]).unwrap()),
+        };
+        ContentInfo {
+            content_type: signed_data_oid,
+            content: Any::encode_from(&sd).unwrap(),
+        }
+        .to_der()
+        .unwrap()
+    };
+
+    // 1. Direct TimeStampToken verification (unpadded + PDF zero-padded + wrong data).
+    let direct_token = build_tst_token(&mut tsa.provider, b"hello-rfc3161");
+    let ts_check = firmica_cades::verify_timestamp_token(&direct_token, &[b"hello-", b"rfc3161"]);
+    assert_eq!(ts_check.status, Integrity::Valid);
+    assert_eq!(ts_check.gen_time.as_deref(), Some("2026-12-07T12:34:56Z"));
+    assert_eq!(ts_check.policy_oid.as_deref(), Some("1.2.3.4.5.6"));
+    assert!(ts_check
+        .tsa_subject
+        .as_deref()
+        .is_some_and(|s| s.contains("Firmica Test TSA")));
+
+    let mut padded = direct_token.clone();
+    padded.extend_from_slice(&[0u8; 32]);
+    assert_eq!(
+        firmica_cades::verify_pdf_timestamp_slices(&padded, &[b"hello-rfc3161"]).status,
+        Integrity::Valid
+    );
+    assert_eq!(
+        firmica_cades::verify_timestamp_token(&direct_token, &[b"tampered"]).status,
+        Integrity::Invalid
+    );
+
+    // 2. Embed TimeStampToken into a CAdES signature's unsignedAttrs -> CAdES-T!
+    let mut signer = fixture_with_identity(EC, "Firmica CAdES-T Signer", 42);
+    let base_cades = sign(
+        &mut signer.provider,
+        MESSAGE,
+        options(EC, ContentMode::Attached),
+    )
+    .unwrap();
+    let mut sd = parse(&base_cades);
+    let mut infos: Vec<SignerInfo> = sd.signer_infos.0.as_slice().to_vec();
+    let sig_val_bytes = infos[0].signature.as_bytes().to_vec();
+    let cades_ts_token = build_tst_token(&mut tsa.provider, &sig_val_bytes);
+    infos[0].unsigned_attrs = Some(
+        UnsignedAttributes::try_from(vec![Attribute {
+            oid: sig_ts_oid,
+            values: SetOfVec::try_from(vec![Any::from_der(&cades_ts_token).unwrap()]).unwrap(),
+        }])
+        .unwrap(),
+    );
+    sd.signer_infos = SignerInfos(SetOfVec::try_from(infos).unwrap());
+    let cades_t = ContentInfo {
+        content_type: signed_data_oid,
+        content: Any::encode_from(&sd).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+
+    let firmica_cades::Verification::Signatures(sigs) =
+        firmica_cades::verify(&cades_t, None).unwrap()
+    else {
+        panic!("expected verified CAdES-T signature");
+    };
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].status, Integrity::Valid);
+    let embedded_ts = sigs[0]
+        .timestamp
+        .as_ref()
+        .expect("expected RFC 3161 timestamp");
+    assert_eq!(embedded_ts.status, Integrity::Valid);
+    assert_eq!(
+        embedded_ts.gen_time.as_deref(),
+        Some("2026-12-07T12:34:56Z")
+    );
+
+    // 3. Embedding a timestamp covering the WRONG bytes marks timestamp Invalid while signature itself stays Valid.
+    let mut bad_sd = parse(&base_cades);
+    let mut bad_infos: Vec<SignerInfo> = bad_sd.signer_infos.0.as_slice().to_vec();
+    bad_infos[0].unsigned_attrs = Some(
+        UnsignedAttributes::try_from(vec![Attribute {
+            oid: sig_ts_oid,
+            values: SetOfVec::try_from(vec![Any::from_der(&direct_token).unwrap()]).unwrap(),
+        }])
+        .unwrap(),
+    );
+    bad_sd.signer_infos = SignerInfos(SetOfVec::try_from(bad_infos).unwrap());
+    let bad_cades_t = ContentInfo {
+        content_type: signed_data_oid,
+        content: Any::encode_from(&bad_sd).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let firmica_cades::Verification::Signatures(bad_sigs) =
+        firmica_cades::verify(&bad_cades_t, None).unwrap()
+    else {
+        panic!("expected signatures");
+    };
+    assert_eq!(bad_sigs[0].status, Integrity::Valid);
+    assert_eq!(
+        bad_sigs[0].timestamp.as_ref().unwrap().status,
+        Integrity::Invalid
+    );
+}
