@@ -1,7 +1,7 @@
 use crate::{
     CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES,
     MESSAGE_DIGEST, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512,
-    SIGNED_DATA, SIGNING_CERTIFICATE_V2,
+    SIGNED_DATA, SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
 };
 use cms::{
     cert::CertificateChoices,
@@ -9,14 +9,21 @@ use cms::{
     signed_data::{SignedData, SignerIdentifier, SignerInfo},
 };
 use der::{
-    asn1::{ObjectIdentifier, OctetString},
+    asn1::{
+        GeneralizedTime, Ia5StringRef, ObjectIdentifier, OctetString, PrintableStringRef, UtcTime,
+        Utf8StringRef,
+    },
     Decode, Encode, Reader, Sequence, SliceReader,
 };
 use firmica_signing::{
+    format::{MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES},
     verification::{check_signature, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
-use x509_cert::{ext::pkix::SubjectKeyIdentifier, spki::AlgorithmIdentifierOwned, Certificate};
+use x509_cert::{
+    attr::Attribute, ext::pkix::SubjectKeyIdentifier, spki::AlgorithmIdentifierOwned, time::Time,
+    Certificate,
+};
 
 /// Result of inspecting a CMS SignedData container.
 #[derive(Debug)]
@@ -153,7 +160,7 @@ fn check(
         if let Some(unsigned) = &signer.unsigned_attrs {
             for attr in unsigned.iter().filter(|a| a.oid == COUNTERSIGNATURE) {
                 for value in attr.values.iter().take(32) {
-                    let check = match value.decode_as::<SignerInfo>() {
+                    let mut check = match value.decode_as::<SignerInfo>() {
                         Ok(counter) => check_signer(
                             data,
                             &counter,
@@ -164,6 +171,7 @@ fn check(
                         .unwrap_or_else(Into::into),
                         Err(_) => SignatureCheck::from(Integrity::Invalid),
                     };
+                    check.is_countersignature = true;
                     results.push(check);
                 }
             }
@@ -280,13 +288,103 @@ fn check_signer(
         None => (),
     }
     let signed = attrs.to_der().map_err(|_| Integrity::Invalid)?;
-    Ok(check_signature(
+    let mut check = check_signature(
         certificate,
         algorithm,
         &signed,
         signer.signature.as_bytes(),
         false,
+    );
+    check.is_countersignature = !expect_content_type;
+    if check.status == Integrity::Valid {
+        check.claimed_signing_time = attribute(SIGNING_TIME)
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.decode_as::<UtcTime>()
+                    .map(Time::UtcTime)
+                    .or_else(|_| v.decode_as::<GeneralizedTime>().map(Time::GeneralTime))
+                    .ok()
+            })
+            .and_then(format_cms_time);
+        check.policy = attribute(SIG_POLICY_ID)
+            .ok()
+            .flatten()
+            .and_then(|v| v.decode_as::<SignaturePolicyIdRef>().ok())
+            .map(|policy| policy.sig_policy_id.to_string());
+        check.claimed_roles = attribute(SIGNER_ATTR)
+            .ok()
+            .flatten()
+            .and_then(|v| v.decode_as::<SignerAttributeRef>().ok())
+            .map(extract_claimed_roles)
+            .unwrap_or_default();
+    }
+    Ok(check)
+}
+
+fn format_cms_time(time: Time) -> Option<String> {
+    let dt = match time {
+        Time::UtcTime(utc) => utc.to_date_time(),
+        Time::GeneralTime(gen) => gen.to_date_time(),
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minutes(),
+        dt.seconds()
     ))
+}
+
+fn extract_claimed_roles(attr: SignerAttributeRef) -> Vec<String> {
+    let mut roles = Vec::new();
+    for claimed in attr.claimed_attributes {
+        for value in claimed.values.iter() {
+            if roles.len() >= MAX_CLAIMED_ROLES {
+                return roles;
+            }
+            let text = value
+                .decode_as::<Utf8StringRef<'_>>()
+                .map(|s| s.as_str().to_owned())
+                .or_else(|_| {
+                    value
+                        .decode_as::<PrintableStringRef<'_>>()
+                        .map(|s| s.as_str().to_owned())
+                })
+                .or_else(|_| {
+                    value
+                        .decode_as::<Ia5StringRef<'_>>()
+                        .map(|s| s.as_str().to_owned())
+                });
+            if let Ok(raw) = text {
+                let clean: String = raw
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(MAX_CLAIMED_ROLE_BYTES)
+                    .collect();
+                if !clean.is_empty() && !roles.contains(&clean) {
+                    roles.push(clean);
+                }
+            }
+        }
+    }
+    roles
+}
+
+#[derive(Sequence)]
+struct SignaturePolicyIdRef {
+    sig_policy_id: ObjectIdentifier,
+    _sig_policy_hash: der::Any,
+    _sig_policy_qualifiers: Option<der::Any>,
+}
+
+#[derive(Sequence)]
+struct SignerAttributeRef {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
+    claimed_attributes: Vec<Attribute>,
 }
 
 fn matches_certificate(sid: &SignerIdentifier, cert: &Certificate) -> bool {

@@ -24,7 +24,7 @@ pub use error::XadesError;
 pub use firmica_signing::format::{SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::preflight;
-pub use verification::{verify, VerificationError};
+pub use verification::{verify, verify_all, VerificationError};
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";

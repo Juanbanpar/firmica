@@ -736,6 +736,18 @@ fn cades_epes_encodes_age_policy_and_claimed_roles_and_verifies() {
         sigs[0].status,
         firmica_signing::verification::Integrity::Valid
     );
+    assert_eq!(sigs[0].algorithm, Some(RSA));
+    assert!(sigs[0].claimed_signing_time.is_some());
+    assert_eq!(sigs[0].policy.as_deref(), Some("2.16.724.1.3.1.1.2.1.9"));
+    assert_eq!(
+        sigs[0].claimed_roles,
+        vec!["Apoderado".to_owned(), "Representante".to_owned()]
+    );
+    assert!(!sigs[0].is_countersignature);
+    assert_eq!(
+        sigs[0].certificate_der.as_deref(),
+        Some(fixture.certificate.to_der().unwrap().as_slice())
+    );
 
     // Inspect exact DER signed attributes: id-aa-ets-sigPolicyId & id-aa-ets-signerAttr.
     let data = parse(&signed);
@@ -863,6 +875,10 @@ fn cades_countersign_adds_rfc5652_countersignature_and_verifies() {
         assert!(sigs
             .iter()
             .all(|sig| sig.status == firmica_signing::verification::Integrity::Valid));
+        assert!(!sigs[0].is_countersignature);
+        assert!(sigs[1].is_countersignature);
+        assert_eq!(sigs[0].algorithm, Some(RSA));
+        assert_eq!(sigs[1].algorithm, Some(EC));
 
         // Inspect unsigned attribute OID 1.2.840.113549.1.9.6 and confirm no content-type in countersig.
         let data = parse(&countersigned);

@@ -5,12 +5,15 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::Decode;
 use firmica_signing::{
+    format::{MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES, MAX_POLICY_TEXT_BYTES},
     verification::{check_signature, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
 use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
 use x509_cert::Certificate;
+
+const MAX_XML_SIGNATURES: usize = 32;
 
 /// Failure to read an XML signature document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -24,10 +27,24 @@ pub enum VerificationError {
 }
 
 /// Check a single XAdES signature using Firmica's local-reference profile.
-/// Supports SHA-256, exclusive canonicalization, an enveloped document or a
-/// base64 object, and the SigningCertificateV2 digest. Returns None for unsigned
-/// XML. Never resolves a file or remote URI and never treats embedded identity as trusted.
+/// Returns `Ok(None)` for unsigned XML and `Err(Unsupported)` when more than one
+/// `<ds:Signature>` is present; use [`verify_all`] to inspect co-signed XML documents.
 pub fn verify(bytes: &[u8]) -> Result<Option<SignatureCheck>, VerificationError> {
+    let checks = verify_all(bytes)?;
+    match checks.len() {
+        0 => Ok(None),
+        1 => Ok(checks.into_iter().next()),
+        _ => Err(VerificationError::Unsupported),
+    }
+}
+
+/// Check all XAdES signatures (1..=32) in an XML document using Firmica's
+/// local-reference profile. Supports SHA-256/384/512, exclusive canonicalization,
+/// single or co-signed enveloped documents, base64 enveloping/detached objects,
+/// and `SigningCertificateV2`. Returns an empty vector for unsigned XML.
+/// Never resolves external entities, files, or remote URIs, and never treats
+/// embedded identity as trusted.
+pub fn verify_all(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError> {
     if bytes.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
@@ -42,6 +59,8 @@ pub fn verify(bytes: &[u8]) -> Result<Option<SignatureCheck>, VerificationError>
     .map_err(|_| VerificationError::Invalid)?;
     let mut ids = BTreeMap::new();
     let mut signatures = Vec::new();
+    let mut signed_infos = Vec::new();
+    let mut signed_props = Vec::new();
     for node in doc.descendants().filter(Node::is_element) {
         if node.ancestors().take(130).count() > 129 {
             return Err(VerificationError::Unsupported);
@@ -59,20 +78,54 @@ pub fn verify(bytes: &[u8]) -> Result<Option<SignatureCheck>, VerificationError>
         }
         if node.has_tag_name((DS, "Signature")) {
             signatures.push(node);
+        } else if node.has_tag_name((DS, "SignedInfo")) {
+            signed_infos.push(node.id());
+        } else if node.has_tag_name((XADES, "SignedProperties")) {
+            signed_props.push(node.id());
         }
     }
-    let signature = match signatures.as_slice() {
-        [] => return Ok(None),
-        [node] => *node,
-        _ => return Err(VerificationError::Unsupported),
-    };
-    Ok(Some(check(xml, signature, &ids).unwrap_or_else(Into::into)))
+    if signatures.is_empty() {
+        return Ok(Vec::new());
+    }
+    if signatures.len() > MAX_XML_SIGNATURES {
+        return Err(VerificationError::Unsupported);
+    }
+    // Reject nested or overlapping <ds:Signature> elements fail-closed.
+    let mut ranges: Vec<std::ops::Range<usize>> =
+        signatures.iter().map(|sig| sig.range()).collect();
+    ranges.sort_by_key(|range| range.start);
+    for pair in ranges.windows(2) {
+        if pair[0].end > pair[1].start {
+            return Err(VerificationError::Unsupported);
+        }
+    }
+    let mut results = Vec::with_capacity(signatures.len());
+    for signature in signatures {
+        let checked = check(xml, signature, &ids, &ranges, &signed_infos, &signed_props)
+            .unwrap_or_else(Into::into);
+        results.push(checked);
+    }
+    Ok(results)
+}
+
+fn strip_ranges(xml: &str, sorted_ranges: &[std::ops::Range<usize>]) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for range in sorted_ranges {
+        out.push_str(&xml[cursor..range.start]);
+        cursor = range.end;
+    }
+    out.push_str(&xml[cursor..]);
+    out
 }
 
 fn check<'a, 'i>(
     xml: &str,
     signature: Node<'a, 'i>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
+    all_sig_ranges: &[std::ops::Range<usize>],
+    signed_infos: &[roxmltree::NodeId],
+    signed_props: &[roxmltree::NodeId],
 ) -> Result<SignatureCheck, Integrity> {
     let info = child(signature, DS, "SignedInfo")?;
     let c14n = child(info, DS, "CanonicalizationMethod")?;
@@ -122,16 +175,19 @@ fn check<'a, 'i>(
     {
         return Err(Integrity::Unsupported);
     }
-    let props =
-        canonical::subtree(xml, XADES, "SignedProperties").map_err(|_| Integrity::Unsupported)?;
+    let props_idx = signed_props
+        .iter()
+        .position(|&id| id == properties.id())
+        .ok_or(Integrity::Unsupported)?;
+    let props = canonical::subtree_at(xml, XADES, "SignedProperties", props_idx)
+        .map_err(|_| Integrity::Unsupported)?;
     verify_digest(props_ref, &props)?;
 
     let content = match uri(document_ref)? {
         "" if transforms(document_ref)? == [ENVELOPED, EXC]
             && signature.parent_element().is_some() =>
         {
-            let at = signature.range();
-            let outside = format!("{}{}", &xml[..at.start], &xml[at.end..]);
+            let outside = strip_ranges(xml, all_sig_ranges);
             canonical::document(&outside).map_err(|_| Integrity::Invalid)?
         }
         value if transforms(document_ref)? == [BASE64] => {
@@ -173,14 +229,73 @@ fn check<'a, 'i>(
     let der = matching.ok_or(Integrity::Invalid)?;
     let certificate = Certificate::from_der(&der).map_err(|_| Integrity::Invalid)?;
     let value = decode_text(child(signature, DS, "SignatureValue")?)?;
-    let info = canonical::subtree(xml, DS, "SignedInfo").map_err(|_| Integrity::Unsupported)?;
-    Ok(check_signature(
-        &certificate,
-        algorithm,
-        &info,
-        &value,
-        true,
-    ))
+    let info_idx = signed_infos
+        .iter()
+        .position(|&id| id == info.id())
+        .ok_or(Integrity::Unsupported)?;
+    let info_bytes = canonical::subtree_at(xml, DS, "SignedInfo", info_idx)
+        .map_err(|_| Integrity::Unsupported)?;
+    let mut result = check_signature(&certificate, algorithm, &info_bytes, &value, true);
+    if result.status == Integrity::Valid {
+        result.claimed_signing_time = child(signed, XADES, "SigningTime")
+            .ok()
+            .and_then(|node| clean_text(node, 64));
+        result.policy = extract_policy(signed);
+        result.claimed_roles = extract_roles(signed);
+    }
+    Ok(result)
+}
+
+fn clean_text(node: Node<'_, '_>, max_len: usize) -> Option<String> {
+    if node.children().any(|n| n.is_element()) {
+        return None;
+    }
+    let raw: String = node
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+        .collect();
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_len)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn extract_policy(signed: Node<'_, '_>) -> Option<String> {
+    let policy_identifier = child(signed, XADES, "SignaturePolicyIdentifier").ok()?;
+    let policy_id = child(policy_identifier, XADES, "SignaturePolicyId").ok()?;
+    let sig_policy_id = child(policy_id, XADES, "SigPolicyId").ok()?;
+    let identifier = child(sig_policy_id, XADES, "Identifier").ok()?;
+    clean_text(identifier, MAX_POLICY_TEXT_BYTES)
+}
+
+fn extract_roles(signed: Node<'_, '_>) -> Vec<String> {
+    let mut roles = Vec::new();
+    for container_name in ["SignerRole", "SignerRoleV2"] {
+        let Ok(role_node) = child(signed, XADES, container_name) else {
+            continue;
+        };
+        let Ok(claimed_roles) = child(role_node, XADES, "ClaimedRoles") else {
+            continue;
+        };
+        for role in claimed_roles
+            .children()
+            .filter(|n| n.has_tag_name((XADES, "ClaimedRole")))
+        {
+            if roles.len() >= MAX_CLAIMED_ROLES {
+                return roles;
+            }
+            if let Some(text) = clean_text(role, MAX_CLAIMED_ROLE_BYTES) {
+                if !roles.contains(&text) {
+                    roles.push(text);
+                }
+            }
+        }
+    }
+    roles
 }
 
 fn child<'a, 'i>(node: Node<'a, 'i>, ns: &str, name: &str) -> Result<Node<'a, 'i>, Integrity> {

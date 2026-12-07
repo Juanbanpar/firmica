@@ -1,10 +1,11 @@
 use crate::{
-    tr, use_spanish, Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonVariant, Card, Icon,
-    Item, PageHeading, SelectedDocument,
+    algorithm_name, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button,
+    ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item, PageHeading, SelectedDocument,
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{self, DocumentSignature, Verification};
 use firmica_signing::verification::Integrity;
+use std::fmt::Write as _;
 
 /// One-shot handoff of the signed copy from the result screen to Verify.
 #[derive(Clone, Copy)]
@@ -34,9 +35,11 @@ pub fn VerificationPage(
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| false);
     let mut drop_active = use_signal(|| false);
+    let mut copied = use_signal(|| false);
     let mut start = move |input: SelectedDocument, original: Option<SelectedDocument>| {
         busy.set(true);
         error.set(false);
+        copied.set(false);
         result.set(None);
         if original.is_none() {
             detached.set(false);
@@ -207,25 +210,81 @@ pub fn VerificationPage(
                 Some(Verification::Unsupported) => rsx! {
                     Alert { variant: AlertVariant::Warning, {tr(es, "Formato no compatible con la verificación local.", "Unsupported format for local verification.")} }
                 },
-                Some(Verification::Signatures(checks)) => rsx! {
-                    section { class: "verification-results", aria_live: "polite",
-                        for (index, signature) in checks.iter().enumerate() {
-                            SignatureResult { key: "{index}", es, signature: signature.clone() }
-                        }
-                        Alert { variant: AlertVariant::Info,
-                            {tr(es, "Comprobación local de integridad: no verifica cadena de confianza, revocación ni sello de tiempo.", "Local integrity check only: certificate trust chain, revocation and timestamps are not checked.")}
+                Some(Verification::Signatures(checks)) => {
+                    let report = format_verification_summary(
+                        current.as_ref().map(|file| file.name()).unwrap_or(""),
+                        checks,
+                        es,
+                    );
+                    rsx! {
+                        section { class: "verification-results", aria_live: "polite",
+                            div { class: "actions",
+                                Button {
+                                    variant: ButtonVariant::Outline,
+                                    size: ButtonSize::Small,
+                                    onclick: move |_| {
+                                        let script = format!(
+                                            "navigator.clipboard?.writeText({})",
+                                            js_string_literal(&report)
+                                        );
+                                        let _ = document::eval(&script);
+                                        copied.set(true);
+                                    },
+                                    AppIcon { icon: Icon::Copy }
+                                    if copied() {
+                                        {tr(es, "Resumen copiado", "Summary copied")}
+                                    } else {
+                                        {tr(es, "Copiar resumen", "Copy summary")}
+                                    }
+                                }
+                            }
+                            for (index, signature) in checks.iter().enumerate() {
+                                SignatureResult { key: "{index}", es, signature: signature.clone() }
+                            }
+                            Alert { variant: AlertVariant::Info,
+                                {tr(es, "Comprobación local de integridad: no verifica cadena de confianza, revocación ni sello de tiempo.", "Local integrity check only: certificate trust chain, revocation and timestamps are not checked.")}
+                            }
                         }
                     }
-                },
+                }
                 Some(Verification::NeedsOriginal) | None => VNode::empty(),
             }
         }
     }
 }
 
-#[component]
-fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
-    let (status, badge_variant) = match (signature.check.status, signature.later_pdf_revision) {
+fn policy_display(raw: &str, es: bool) -> String {
+    let normalized = raw
+        .strip_prefix("urn:oid:")
+        .or_else(|| raw.strip_prefix("URN:OID:"))
+        .unwrap_or(raw);
+    match normalized {
+        "2.16.724.1.3.1.1.2.1.9" => tr(
+            es,
+            "Política de Firma AGE v1.9 (2.16.724.1.3.1.1.2.1.9)",
+            "Spanish AGE Signature Policy v1.9 (2.16.724.1.3.1.1.2.1.9)",
+        )
+        .to_owned(),
+        "2.16.724.1.3.1.1.2.1.8" => tr(
+            es,
+            "Política de Firma AGE v1.8 (2.16.724.1.3.1.1.2.1.8)",
+            "Spanish AGE Signature Policy v1.8 (2.16.724.1.3.1.1.2.1.8)",
+        )
+        .to_owned(),
+        "http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf" => {
+            tr(
+                es,
+                "Política de Firma FacturaE v3.1",
+                "FacturaE v3.1 Signature Policy",
+            )
+            .to_owned()
+        }
+        _ => raw.to_owned(),
+    }
+}
+
+fn status_label(signature: &DocumentSignature, es: bool) -> (&'static str, BadgeVariant) {
+    match (signature.check.status, signature.later_pdf_revision) {
         (Integrity::Valid, Some(true)) => (
             tr(
                 es,
@@ -246,16 +305,79 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
             tr(es, "Firma no compatible", "Unsupported signature"),
             BadgeVariant::Secondary,
         ),
-    };
+    }
+}
+
+#[component]
+fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
+    let (status, badge_variant) = status_label(&signature, es);
+    let holder = signature
+        .certificate
+        .as_ref()
+        .and_then(|c| c.holder_name.as_deref())
+        .or(signature.check.subject.as_deref())
+        .map(ToOwned::to_owned);
+    let issuer = signature
+        .certificate
+        .as_ref()
+        .and_then(|c| c.issuer_name.as_deref())
+        .or(signature.check.issuer.as_deref())
+        .map(ToOwned::to_owned);
+    let policy = signature
+        .check
+        .policy
+        .as_deref()
+        .map(|raw| policy_display(raw, es));
+    let roles = (!signature.check.claimed_roles.is_empty())
+        .then(|| signature.check.claimed_roles.join(", "));
+    let has_technical = signature.check.algorithm.is_some()
+        || signature.check.subject.is_some()
+        || signature.certificate.is_some();
     rsx! {
         Card { class: "verification-signature",
             div { class: "card-header-row",
                 h2 { "{status}" }
-                Badge { variant: badge_variant, "{status}" }
+                div { class: "chip-row",
+                    Badge { variant: badge_variant, "{status}" }
+                    Badge { variant: BadgeVariant::Outline, {signature.format.label()} }
+                    if signature.check.is_countersignature {
+                        Badge { variant: BadgeVariant::Secondary, {tr(es, "Contrafirma", "Countersignature")} }
+                    }
+                }
             }
             dl { class: "details",
-                if let Some(subject) = signature.check.subject { dt { {tr(es, "Titular", "Holder")} } dd { class: "wrap-value", "{subject}" } }
-                if let Some(issuer) = signature.check.issuer { dt { {tr(es, "Emisor", "Issuer")} } dd { class: "wrap-value", "{issuer}" } }
+                if let Some(holder) = holder {
+                    dt { {tr(es, "Titular", "Holder")} }
+                    dd { class: "wrap-value", "{holder}" }
+                }
+                if let Some(issuer) = issuer {
+                    dt { {tr(es, "Emisor", "Issuer")} }
+                    dd { class: "wrap-value", "{issuer}" }
+                }
+                if let Some(time) = &signature.check.claimed_signing_time {
+                    dt { {tr(es, "Fecha declarada", "Claimed signing time")} }
+                    dd { "{time} · " {tr(es, "sin sello de tiempo", "untrusted clock")} }
+                }
+                if let Some(policy) = policy {
+                    dt { {tr(es, "Política de firma", "Signature policy")} }
+                    dd { class: "wrap-value", "{policy}" }
+                }
+                if let Some(roles) = roles {
+                    dt { {tr(es, "Rol declarado", "Claimed role")} }
+                    dd { class: "wrap-value", "{roles}" }
+                }
+                if let Some(reason) = &signature.pdf_reason {
+                    dt { {tr(es, "Motivo", "Reason")} }
+                    dd { class: "wrap-value", "{reason}" }
+                }
+                if let Some(location) = &signature.pdf_location {
+                    dt { {tr(es, "Ubicación", "Location")} }
+                    dd { class: "wrap-value", "{location}" }
+                }
+                if let Some(contact) = &signature.pdf_contact_info {
+                    dt { {tr(es, "Contacto", "Contact")} }
+                    dd { class: "wrap-value", "{contact}" }
+                }
                 if let Some(later) = signature.later_pdf_revision {
                     dt { {tr(es, "Cobertura", "Coverage")} }
                     dd {
@@ -263,7 +385,205 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                         else { {tr(es, "Cubre la versión actual del PDF.", "Covers the current PDF version.")} }
                     }
                 }
+                if let Some(cert) = &signature.certificate {
+                    dt { {tr(es, "Validez del certificado", "Certificate validity")} }
+                    dd {
+                        "{cert.not_before} – {cert.not_after}"
+                        if cert.expired_now {
+                            " · "
+                            {tr(es, "caducado actualmente", "currently expired")}
+                        }
+                    }
+                    if cert.claims_qualified || cert.claims_qscd {
+                        dt { {tr(es, "Declaraciones eIDAS", "eIDAS certificate claims")} }
+                        dd {
+                            if cert.claims_qualified && cert.claims_qscd {
+                                {tr(es, "Declara certificado cualificado y dispositivo QSCD (sin validar frente a listas de confianza).", "Declares qualified certificate and QSCD (not verified against trusted lists).")}
+                            } else if cert.claims_qualified {
+                                {tr(es, "Declara certificado cualificado (sin validar frente a listas de confianza).", "Declares qualified certificate (not verified against trusted lists).")}
+                            } else {
+                                {tr(es, "Declara dispositivo QSCD (sin validar frente a listas de confianza).", "Declares QSCD (not verified against trusted lists).")}
+                            }
+                        }
+                    }
+                }
+            }
+            if has_technical {
+                Collapsible { title: tr(es, "Detalles técnicos", "Technical details").to_owned(),
+                    dl { class: "details",
+                        if let Some(algorithm) = signature.check.algorithm {
+                            dt { {tr(es, "Algoritmo", "Algorithm")} }
+                            dd { {algorithm_name(algorithm)} }
+                        }
+                        if let Some(subject) = &signature.check.subject {
+                            dt { {tr(es, "Titular (DN)", "Subject (DN)")} }
+                            dd { class: "wrap-value", "{subject}" }
+                        }
+                        if let Some(issuer) = &signature.check.issuer {
+                            dt { {tr(es, "Emisor (DN)", "Issuer (DN)")} }
+                            dd { class: "wrap-value", "{issuer}" }
+                        }
+                        if let Some(cert) = &signature.certificate {
+                            dt { {tr(es, "Número de serie", "Serial number")} }
+                            dd { class: "technical-value", "{cert.serial_hex}" }
+                            dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }
+                            dd { class: "technical-value", "{cert.fingerprint_hex}" }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+fn format_verification_summary(filename: &str, checks: &[DocumentSignature], es: bool) -> String {
+    let mut out = String::new();
+    if !filename.is_empty() {
+        let _ = writeln!(out, "{}: {filename}", tr(es, "Archivo", "File"));
+    }
+    for (idx, sig) in checks.iter().enumerate() {
+        let (status, _) = status_label(sig, es);
+        let role_tag = if sig.check.is_countersignature {
+            tr(es, " [Contrafirma]", " [Countersignature]")
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{} #{}: {} ({}){}",
+            tr(es, "Firma", "Signature"),
+            idx + 1,
+            status,
+            sig.format.label(),
+            role_tag
+        );
+        if let Some(holder) = sig
+            .certificate
+            .as_ref()
+            .and_then(|c| c.holder_name.as_deref())
+            .or(sig.check.subject.as_deref())
+        {
+            let _ = writeln!(out, "  {}: {holder}", tr(es, "Titular", "Holder"));
+        }
+        if let Some(issuer) = sig
+            .certificate
+            .as_ref()
+            .and_then(|c| c.issuer_name.as_deref())
+            .or(sig.check.issuer.as_deref())
+        {
+            let _ = writeln!(out, "  {}: {issuer}", tr(es, "Emisor", "Issuer"));
+        }
+        if let Some(time) = &sig.check.claimed_signing_time {
+            let _ = writeln!(
+                out,
+                "  {}: {time} ({})",
+                tr(es, "Fecha declarada", "Claimed signing time"),
+                tr(es, "sin sello de tiempo", "untrusted clock")
+            );
+        }
+        if let Some(policy) = &sig.check.policy {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Política", "Policy"),
+                policy_display(policy, es)
+            );
+        }
+        if !sig.check.claimed_roles.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Rol declarado", "Claimed role"),
+                sig.check.claimed_roles.join(", ")
+            );
+        }
+        if let Some(algorithm) = sig.check.algorithm {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Algoritmo", "Algorithm"),
+                algorithm_name(algorithm)
+            );
+        }
+        if let Some(cert) = &sig.certificate {
+            let _ = writeln!(out, "  SHA-256: {}", cert.fingerprint_hex);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        tr(
+            es,
+            "Nota: comprobación local de integridad únicamente (sin cadena de confianza, revocación ni sello de tiempo).",
+            "Note: local cryptographic integrity check only (no trust chain, revocation, or timestamp verification)."
+        )
+    );
+    out
+}
+
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firmica_core::verification::SignatureFormat;
+    use firmica_signing::{verification::SignatureCheck, SignatureAlgorithm};
+
+    #[test]
+    fn formats_bilingual_verification_summary_with_policy_roles_and_disclaimer() {
+        let sig = DocumentSignature {
+            format: SignatureFormat::Xades,
+            check: SignatureCheck {
+                subject: Some("CN=Ana Prueba".into()),
+                issuer: Some("CN=AC Prueba".into()),
+                status: Integrity::Valid,
+                algorithm: Some(SignatureAlgorithm::RsaPkcs1v15Sha256),
+                claimed_signing_time: Some("2026-12-07T10:00:00Z".into()),
+                policy: Some("urn:oid:2.16.724.1.3.1.1.2.1.9".into()),
+                claimed_roles: vec!["emisor".into()],
+                is_countersignature: false,
+                certificate_der: None,
+            },
+            certificate: None,
+            later_pdf_revision: None,
+            pdf_reason: None,
+            pdf_location: None,
+            pdf_contact_info: None,
+        };
+        let summary = format_verification_summary("factura.xsig", &[sig], true);
+        assert!(summary.contains("Archivo: factura.xsig"));
+        assert!(summary.contains("Firma #1: Firma íntegra (XAdES)"));
+        assert!(summary.contains("Política de Firma AGE v1.9"));
+        assert!(summary.contains("Rol declarado: emisor"));
+        assert!(summary.contains("sin sello de tiempo"));
+        assert!(summary.contains("sin cadena de confianza"));
+    }
+
+    #[test]
+    fn escapes_js_string_literals_safely() {
+        assert_eq!(
+            js_string_literal("a\"b\\c\nd\u{2028}"),
+            "\"a\\\"b\\\\c\\nd\\u2028\""
+        );
     }
 }

@@ -22,3 +22,17 @@ pub(super) fn subtree(xml: &str, ns: &str, name: &str) -> Result<Vec<u8>, XadesE
     canonicalize_doc::<&str>(&doc, C14nMode::Exclusive, Some(&nodes), &[])
         .map_err(|_| XadesError::Encoding)
 }
+
+pub(super) fn subtree_at(
+    xml: &str,
+    ns: &str,
+    name: &str,
+    index: usize,
+) -> Result<Vec<u8>, XadesError> {
+    let doc = bergshamra_xml::uppsala::parse(xml).map_err(|_| XadesError::Encoding)?;
+    let elements = XmlDocument::find_elements(&doc, ns, name);
+    let &target = elements.get(index).ok_or(XadesError::Encoding)?;
+    let nodes = NodeSet::tree_without_comments(target, &doc);
+    canonicalize_doc::<&str>(&doc, C14nMode::Exclusive, Some(&nodes), &[])
+        .map_err(|_| XadesError::Encoding)
+}

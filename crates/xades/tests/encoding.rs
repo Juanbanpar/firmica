@@ -351,10 +351,18 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         SystemTime::now(),
     )
     .unwrap();
+    let age_check = firmica_xades::verify(&signed_age).unwrap().unwrap();
+    assert_eq!(age_check.status, Integrity::Valid);
     assert_eq!(
-        firmica_xades::verify(&signed_age).unwrap().unwrap().status,
-        Integrity::Valid
+        age_check.algorithm,
+        Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
     );
+    assert!(age_check.claimed_signing_time.is_some());
+    assert_eq!(
+        age_check.policy.as_deref(),
+        Some("urn:oid:2.16.724.1.3.1.1.2.1.9")
+    );
+    assert_eq!(age_check.claimed_roles, vec!["A & <B> \"C\"".to_owned()]);
     let age_xml = String::from_utf8(signed_age).unwrap();
     assert!(age_xml.contains("<xades:SignaturePolicyIdentifier>"));
     assert!(age_xml
@@ -383,10 +391,13 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         SystemTime::now(),
     )
     .unwrap();
+    let fe_check = firmica_xades::verify(&signed_fe).unwrap().unwrap();
+    assert_eq!(fe_check.status, Integrity::Valid);
     assert_eq!(
-        firmica_xades::verify(&signed_fe).unwrap().unwrap().status,
-        Integrity::Valid
+        fe_check.policy.as_deref(),
+        Some("http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf")
     );
+    assert_eq!(fe_check.claimed_roles, vec!["emisor".to_owned()]);
     let fe_xml = String::from_utf8(signed_fe).unwrap();
     assert!(fe_xml.contains("<xades:Identifier>http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf</xades:Identifier>"));
     assert!(fe_xml.contains("<ds:DigestValue>Ohixl6upD6av8N7pEvDABhEL6hM=</ds:DigestValue>"));

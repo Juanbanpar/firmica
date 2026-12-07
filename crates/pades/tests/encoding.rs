@@ -791,6 +791,9 @@ fn pades_epes_age_policy_and_claimed_roles_verify_and_reject_non_oid_policy() {
     let algorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
     let mut key = key(algorithm);
     let options = PdfOptions {
+        reason: Some("Aprobación expediente".into()),
+        location: Some("Madrid".into()),
+        contact_info: Some("firma@ejemplo.es".into()),
         policy: Some(SignaturePolicy::age_19()),
         claimed_roles: vec!["Funcionario".into()],
         ..Default::default()
@@ -801,6 +804,22 @@ fn pades_epes_age_policy_and_claimed_roles_verify_and_reject_non_oid_policy() {
     assert_eq!(
         verified[0].signature.status,
         firmica_signing::verification::Integrity::Valid
+    );
+    assert_eq!(verified[0].signature.algorithm, Some(algorithm));
+    assert!(verified[0].signature.claimed_signing_time.is_some());
+    assert_eq!(
+        verified[0].signature.policy.as_deref(),
+        Some("2.16.724.1.3.1.1.2.1.9")
+    );
+    assert_eq!(
+        verified[0].signature.claimed_roles,
+        vec!["Funcionario".to_owned()]
+    );
+    assert_eq!(verified[0].reason.as_deref(), Some("Aprobación expediente"));
+    assert_eq!(verified[0].location.as_deref(), Some("Madrid"));
+    assert_eq!(
+        verified[0].contact_info.as_deref(),
+        Some("firma@ejemplo.es")
     );
 
     // Non-OID URL policy fails preflight cleanly.
