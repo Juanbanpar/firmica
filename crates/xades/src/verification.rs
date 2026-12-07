@@ -15,6 +15,16 @@ use x509_cert::Certificate;
 
 const MAX_XML_SIGNATURES: usize = 32;
 
+/// Raw RFC 3161 `TimeStampToken` extracted from `<xades:SignatureTimeStamp>`
+/// together with the canonicalized `<ds:SignatureValue>` bytes it covers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractedTimestamp {
+    /// DER-encoded RFC 3161 `TimeStampToken` from `<xades:EncapsulatedTimeStamp>`.
+    pub token_der: Vec<u8>,
+    /// Canonicalized `<ds:SignatureValue>` bytes covered by `TSTInfo.messageImprint`.
+    pub target_bytes: Vec<u8>,
+}
+
 /// Failure to read an XML signature document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VerificationError {
@@ -45,6 +55,16 @@ pub fn verify(bytes: &[u8]) -> Result<Option<SignatureCheck>, VerificationError>
 /// Never resolves external entities, files, or remote URIs, and never treats
 /// embedded identity as trusted.
 pub fn verify_all(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError> {
+    verify_all_with_timestamps(bytes)
+        .map(|items| items.into_iter().map(|(check, _)| check).collect())
+}
+
+/// Check all XAdES signatures (1..=32) and also extract any embedded
+/// `<xades:SignatureTimeStamp>` DER tokens alongside the canonicalized
+/// `<ds:SignatureValue>` bytes they cover for RFC 3161 verification.
+pub fn verify_all_with_timestamps(
+    bytes: &[u8],
+) -> Result<Vec<(SignatureCheck, Option<ExtractedTimestamp>)>, VerificationError> {
     if bytes.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
@@ -61,6 +81,7 @@ pub fn verify_all(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError
     let mut signatures = Vec::new();
     let mut signed_infos = Vec::new();
     let mut signed_props = Vec::new();
+    let mut sig_values = Vec::new();
     for node in doc.descendants().filter(Node::is_element) {
         if node.ancestors().take(130).count() > 129 {
             return Err(VerificationError::Unsupported);
@@ -82,6 +103,8 @@ pub fn verify_all(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError
             signed_infos.push(node.id());
         } else if node.has_tag_name((XADES, "SignedProperties")) {
             signed_props.push(node.id());
+        } else if node.has_tag_name((DS, "SignatureValue")) {
+            sig_values.push(node.id());
         }
     }
     if signatures.is_empty() {
@@ -101,8 +124,16 @@ pub fn verify_all(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError
     }
     let mut results = Vec::with_capacity(signatures.len());
     for signature in signatures {
-        let checked = check(xml, signature, &ids, &ranges, &signed_infos, &signed_props)
-            .unwrap_or_else(Into::into);
+        let checked = check(
+            xml,
+            signature,
+            &ids,
+            &ranges,
+            &signed_infos,
+            &signed_props,
+            &sig_values,
+        )
+        .unwrap_or_else(|status| (SignatureCheck::from(status), None));
         results.push(checked);
     }
     Ok(results)
@@ -126,7 +157,8 @@ fn check<'a, 'i>(
     all_sig_ranges: &[std::ops::Range<usize>],
     signed_infos: &[roxmltree::NodeId],
     signed_props: &[roxmltree::NodeId],
-) -> Result<SignatureCheck, Integrity> {
+    sig_values: &[roxmltree::NodeId],
+) -> Result<(SignatureCheck, Option<ExtractedTimestamp>), Integrity> {
     let info = child(signature, DS, "SignedInfo")?;
     let c14n = child(info, DS, "CanonicalizationMethod")?;
     if c14n.attribute("Algorithm") != Some(EXC) || c14n.children().any(|n| n.is_element()) {
@@ -228,7 +260,8 @@ fn check<'a, 'i>(
     }
     let der = matching.ok_or(Integrity::Invalid)?;
     let certificate = Certificate::from_der(&der).map_err(|_| Integrity::Invalid)?;
-    let value = decode_text(child(signature, DS, "SignatureValue")?)?;
+    let sig_val_node = child(signature, DS, "SignatureValue")?;
+    let value = decode_text(sig_val_node)?;
     let info_idx = signed_infos
         .iter()
         .position(|&id| id == info.id())
@@ -236,14 +269,43 @@ fn check<'a, 'i>(
     let info_bytes = canonical::subtree_at(xml, DS, "SignedInfo", info_idx)
         .map_err(|_| Integrity::Unsupported)?;
     let mut result = check_signature(&certificate, algorithm, &info_bytes, &value, true);
+    let mut timestamp = None;
     if result.status == Integrity::Valid {
         result.claimed_signing_time = child(signed, XADES, "SigningTime")
             .ok()
             .and_then(|node| clean_text(node, 64));
         result.policy = extract_policy(signed);
         result.claimed_roles = extract_roles(signed);
+        timestamp = extract_signature_timestamp(xml, qualifying, sig_val_node, sig_values);
     }
-    Ok(result)
+    Ok((result, timestamp))
+}
+
+fn extract_signature_timestamp(
+    xml: &str,
+    qualifying: Node<'_, '_>,
+    sig_val_node: Node<'_, '_>,
+    sig_values: &[roxmltree::NodeId],
+) -> Option<ExtractedTimestamp> {
+    let unsigned = child(qualifying, XADES, "UnsignedProperties").ok()?;
+    let unsigned_sig = child(unsigned, XADES, "UnsignedSignatureProperties").ok()?;
+    let ts_node = unsigned_sig
+        .children()
+        .find(|n| n.has_tag_name((XADES, "SignatureTimeStamp")))?;
+    let encapsulated = child(ts_node, XADES, "EncapsulatedTimeStamp").ok()?;
+    let token_der = decode_text(encapsulated).ok()?;
+    // Respect explicit CanonicalizationMethod when present (require exclusive C14N or omitted default).
+    if let Ok(c14n) = child(ts_node, DS, "CanonicalizationMethod") {
+        if c14n.attribute("Algorithm") != Some(EXC) {
+            return None;
+        }
+    }
+    let val_idx = sig_values.iter().position(|&id| id == sig_val_node.id())?;
+    let target_bytes = canonical::subtree_at(xml, DS, "SignatureValue", val_idx).ok()?;
+    Some(ExtractedTimestamp {
+        token_der,
+        target_bytes,
+    })
 }
 
 fn clean_text(node: Node<'_, '_>, max_len: usize) -> Option<String> {

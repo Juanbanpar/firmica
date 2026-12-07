@@ -242,7 +242,7 @@ pub fn VerificationPage(
                                 SignatureResult { key: "{index}", es, signature: signature.clone() }
                             }
                             Alert { variant: AlertVariant::Info,
-                                {tr(es, "Comprobación local de integridad: no verifica cadena de confianza, revocación ni sello de tiempo.", "Local integrity check only: certificate trust chain, revocation and timestamps are not checked.")}
+                                {tr(es, "Comprobación local de integridad: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.", "Local integrity check only: certificate/TSA trust chain, revocation and legal qualification are not checked.")}
                             }
                         }
                     }
@@ -343,16 +343,43 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                     if signature.check.is_countersignature {
                         Badge { variant: BadgeVariant::Secondary, {tr(es, "Contrafirma", "Countersignature")} }
                     }
+                    if signature.check.is_document_timestamp {
+                        Badge { variant: BadgeVariant::Secondary, {tr(es, "Sello de tiempo", "Document timestamp")} }
+                    }
                 }
             }
             dl { class: "details",
                 if let Some(holder) = holder {
-                    dt { {tr(es, "Titular", "Holder")} }
+                    dt {
+                        if signature.check.is_document_timestamp {
+                            {tr(es, "Autoridad de sellado (TSA)", "Timestamp authority (TSA)")}
+                        } else {
+                            {tr(es, "Titular", "Holder")}
+                        }
+                    }
                     dd { class: "wrap-value", "{holder}" }
                 }
                 if let Some(issuer) = issuer {
                     dt { {tr(es, "Emisor", "Issuer")} }
                     dd { class: "wrap-value", "{issuer}" }
+                }
+                if let Some(ts) = &signature.check.timestamp {
+                    dt { {tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")} }
+                    dd { class: "wrap-value",
+                        match ts.status {
+                            Integrity::Valid => {
+                                let time = ts.gen_time.as_deref().unwrap_or("");
+                                let tsa = ts.tsa_subject.as_deref().unwrap_or("");
+                                if tsa.is_empty() {
+                                    format!("{time} · {}", tr(es, "íntegro (cadena TSA no verificada)", "intact (TSA chain not verified)"))
+                                } else {
+                                    format!("{time} · {} ({tsa}; {})", tr(es, "íntegro", "intact"), tr(es, "cadena TSA no verificada", "TSA chain not verified"))
+                                }
+                            }
+                            Integrity::Invalid => tr(es, "Sello de tiempo no válido", "Invalid timestamp").to_owned(),
+                            Integrity::Unsupported => tr(es, "Presente (formato o algoritmo no compatible)", "Present (unsupported format or algorithm)").to_owned(),
+                        }
+                    }
                 }
                 if let Some(time) = &signature.check.claimed_signing_time {
                     dt { {tr(es, "Fecha declarada", "Claimed signing time")} }
@@ -473,6 +500,26 @@ fn format_verification_summary(filename: &str, checks: &[DocumentSignature], es:
         {
             let _ = writeln!(out, "  {}: {issuer}", tr(es, "Emisor", "Issuer"));
         }
+        if let Some(ts) = &sig.check.timestamp {
+            let ts_desc = match ts.status {
+                Integrity::Valid => format!(
+                    "{} ({})",
+                    ts.gen_time.as_deref().unwrap_or(""),
+                    tr(
+                        es,
+                        "íntegro, cadena TSA no verificada",
+                        "intact, TSA chain not verified"
+                    )
+                ),
+                Integrity::Invalid => tr(es, "no válido", "invalid").to_owned(),
+                Integrity::Unsupported => tr(es, "no compatible", "unsupported").to_owned(),
+            };
+            let _ = writeln!(
+                out,
+                "  {}: {ts_desc}",
+                tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")
+            );
+        }
         if let Some(time) = &sig.check.claimed_signing_time {
             let _ = writeln!(
                 out,
@@ -562,6 +609,8 @@ mod tests {
                 policy: Some("urn:oid:2.16.724.1.3.1.1.2.1.9".into()),
                 claimed_roles: vec!["emisor".into()],
                 is_countersignature: false,
+                is_document_timestamp: false,
+                timestamp: None,
                 certificate_der: None,
             },
             certificate: None,

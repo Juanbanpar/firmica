@@ -39,6 +39,7 @@
 mod attributes;
 mod encoding;
 mod error;
+mod timestamp;
 mod verification;
 
 use der::asn1::ObjectIdentifier;
@@ -50,6 +51,9 @@ pub use encoding::{
 pub use error::CadesError;
 pub use firmica_signing::format::{ContentMode, SignaturePolicy};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
+pub use timestamp::{
+    verify_pdf_timestamp_slices, verify_timestamp_token, MAX_TIMESTAMP_TOKEN_BYTES,
+};
 pub use verification::{
     verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,
 };
@@ -64,6 +68,9 @@ const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113
 const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
 const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
 const COUNTERSIGNATURE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.6");
+const ID_CT_TST_INFO: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
+const ID_AA_SIGNATURE_TIMESTAMP_TOKEN: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 const SIG_POLICY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.15");
 const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.18");
 const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");

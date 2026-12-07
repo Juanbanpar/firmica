@@ -262,7 +262,10 @@ fn check_pdf(
         .get(b"SubFilter")
         .and_then(Object::as_name)
         .map_err(|_| Integrity::Unsupported)?;
-    if !matches!(subfilter, b"ETSI.CAdES.detached" | b"adbe.pkcs7.detached") {
+    if !matches!(
+        subfilter,
+        b"ETSI.CAdES.detached" | b"adbe.pkcs7.detached" | b"ETSI.RFC3161"
+    ) {
         return Err(Integrity::Unsupported);
     }
     let revision = pdf.get(..size).ok_or(Integrity::Invalid)?;
@@ -346,16 +349,36 @@ fn check_pdf(
     {
         return Err(Integrity::Invalid);
     }
-    let checks = firmica_cades::verify_pdf_slices(
-        &raw_contents,
-        &[&revision[..start], &revision[end..]],
-        subfilter == b"ETSI.CAdES.detached",
-    )
-    .map_err(|error| match error {
-        firmica_cades::VerificationError::Invalid => Integrity::Invalid,
-        firmica_cades::VerificationError::Unsupported => Integrity::Unsupported,
-    })?;
-    let signature = checks.into_iter().next().ok_or(Integrity::Invalid)?;
+    let signature = if subfilter == b"ETSI.RFC3161" {
+        let ts = firmica_cades::verify_pdf_timestamp_slices(
+            &raw_contents,
+            &[&revision[..start], &revision[end..]],
+        );
+        SignatureCheck {
+            subject: ts.tsa_subject.clone(),
+            issuer: ts.tsa_issuer.clone(),
+            status: ts.status,
+            algorithm: None,
+            claimed_signing_time: None,
+            policy: ts.policy_oid.clone(),
+            claimed_roles: Vec::new(),
+            is_countersignature: false,
+            is_document_timestamp: true,
+            certificate_der: ts.certificate_der.clone(),
+            timestamp: Some(ts),
+        }
+    } else {
+        let checks = firmica_cades::verify_pdf_slices(
+            &raw_contents,
+            &[&revision[..start], &revision[end..]],
+            subfilter == b"ETSI.CAdES.detached",
+        )
+        .map_err(|error| match error {
+            firmica_cades::VerificationError::Invalid => Integrity::Invalid,
+            firmica_cades::VerificationError::Unsupported => Integrity::Unsupported,
+        })?;
+        checks.into_iter().next().ok_or(Integrity::Invalid)?
+    };
     let later = signature.status == Integrity::Valid && !pdf[size..].trim_ascii().is_empty();
     Ok((signature, later))
 }

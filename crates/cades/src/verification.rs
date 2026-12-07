@@ -138,7 +138,7 @@ fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError>
     Ok(data)
 }
 
-fn digest_algorithm(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
+pub(crate) fn digest_algorithm(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
     match oid {
         SHA256 => Some(DigestAlgorithm::Sha256),
         SHA384 => Some(DigestAlgorithm::Sha384),
@@ -186,6 +186,22 @@ fn check_signer(
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
     expect_content_type: bool,
+) -> Result<SignatureCheck, Integrity> {
+    let expected_ct = expect_content_type.then_some(DATA);
+    let mut check = check_signed_data_signer(data, signer, content_digest, expected_ct, etsi)?;
+    check.is_countersignature = !expect_content_type;
+    if check.status == Integrity::Valid {
+        check.timestamp = crate::timestamp::verify_cades_timestamp(signer);
+    }
+    Ok(check)
+}
+
+pub(crate) fn check_signed_data_signer(
+    data: &SignedData,
+    signer: &SignerInfo,
+    content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
+    expected_content_type: Option<ObjectIdentifier>,
+    etsi: bool,
 ) -> Result<SignatureCheck, Integrity> {
     let digest_alg = digest_algorithm(signer.digest_alg.oid).ok_or(Integrity::Unsupported)?;
     if !data
@@ -240,11 +256,10 @@ fn check_signer(
         attribute(CONTENT_TYPE)?.and_then(|v| v.decode_as::<ObjectIdentifier>().ok());
     let message_digest = attribute(MESSAGE_DIGEST)?.and_then(|v| v.decode_as::<OctetString>().ok());
     let expected_digest = content_digest(digest_alg)?;
-    let content_type_ok = if expect_content_type {
-        content_type == Some(DATA)
-    } else {
+    let content_type_ok = match expected_content_type {
+        Some(expected) => content_type == Some(expected),
         // RFC 5652 §11.4: countersignature signedAttrs MUST NOT contain content-type.
-        attribute(CONTENT_TYPE)?.is_none()
+        None => attribute(CONTENT_TYPE)?.is_none(),
     };
     if !content_type_ok
         || message_digest.as_ref().map(OctetString::as_bytes) != Some(expected_digest.as_slice())
@@ -295,7 +310,6 @@ fn check_signer(
         signer.signature.as_bytes(),
         false,
     );
-    check.is_countersignature = !expect_content_type;
     if check.status == Integrity::Valid {
         check.claimed_signing_time = attribute(SIGNING_TIME)
             .ok()
