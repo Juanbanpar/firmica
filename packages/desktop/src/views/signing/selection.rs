@@ -130,6 +130,26 @@ pub(super) fn holder_display(assessment: Option<&CertificateAssessment>, fallbac
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+const EXPIRING_SOON_DAYS: u64 = 30;
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Returns remaining whole days (`0..=30`) when a currently valid certificate expires soon.
+pub(super) fn days_until_expiry(
+    assessment: &CertificateAssessment,
+    now: std::time::SystemTime,
+) -> Option<u64> {
+    if assessment.restrictions().contains(&Restriction::Expired)
+        || assessment
+            .restrictions()
+            .contains(&Restriction::NotYetValid)
+    {
+        return None;
+    }
+    let remaining = assessment.not_after().duration_since(now).ok()?;
+    let days = remaining.as_secs() / SECONDS_PER_DAY;
+    (days <= EXPIRING_SOON_DAYS).then_some(days)
+}
+
 /// Short human-readable status badge for a certificate candidate.
 pub(super) fn candidate_badge(
     candidate: &CertificateCandidate,
@@ -143,14 +163,29 @@ pub(super) fn candidate_badge(
         return (tr(spanish, "Duplicado", "Duplicate"), BadgeVariant::Warning);
     }
     if eligible {
+        let expiring = assessment
+            .and_then(|a| days_until_expiry(a, std::time::SystemTime::now()))
+            .is_some();
         return match candidate.authentication() {
             Authentication::Pin => (
                 tr(spanish, "Requiere PIN", "PIN required"),
-                BadgeVariant::Secondary,
+                if expiring {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Secondary
+                },
             ),
             Authentication::Password => (
                 tr(spanish, "Con contraseña", "Password required"),
-                BadgeVariant::Secondary,
+                if expiring {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Secondary
+                },
+            ),
+            _ if expiring => (
+                tr(spanish, "Caduca pronto", "Expires soon"),
+                BadgeVariant::Warning,
             ),
             _ => (tr(spanish, "Disponible", "Ready"), BadgeVariant::Success),
         };
@@ -202,6 +237,17 @@ pub(super) fn validity_summary(
     let until = short_date(assessment.not_after(), spanish);
     if assessment.restrictions().contains(&Restriction::Expired) {
         Some(format!("{} {until}", tr(spanish, "Caducó el", "Expired")))
+    } else if let Some(days) = days_until_expiry(assessment, std::time::SystemTime::now()) {
+        let suffix = match days {
+            0 => tr(spanish, "caduca hoy", "expires today").to_owned(),
+            1 => tr(spanish, "caduca mañana", "expires tomorrow").to_owned(),
+            n if spanish => format!("caduca en {n} días"),
+            n => format!("expires in {n} days"),
+        };
+        Some(format!(
+            "{} {until} ({suffix})",
+            tr(spanish, "Válido hasta", "Valid until")
+        ))
     } else {
         Some(format!(
             "{} {until}",

@@ -50,6 +50,7 @@ pub struct BatchRequest {
     store: CertificateStore,
     filters: CertificateFilters,
     sticky: bool,
+    reset_sticky: bool,
     stop_on_error: bool,
     need_cert: bool,
     items: Vec<BatchItem>,
@@ -151,6 +152,7 @@ impl BatchRequest {
             Some(_) => return Err(RequestError::Invalid),
         };
         let sticky = parse_sticky(request.parameter("sticky"))?;
+        let reset_sticky = parse_sticky(request.parameter("resetsticky"))?;
         let store = CertificateStore::decode_pair(
             request.parameter("ksb64"),
             request.parameter("keystore"),
@@ -250,6 +252,7 @@ impl BatchRequest {
             store,
             filters: cert_filters,
             sticky,
+            reset_sticky,
             stop_on_error,
             need_cert,
             items,
@@ -274,6 +277,11 @@ impl BatchRequest {
     /// Non-authorizing sticky hint.
     pub fn sticky(&self) -> bool {
         self.sticky
+    }
+
+    /// Whether the browser asked to clear any remembered certificate choice (`resetsticky=true`).
+    pub fn reset_sticky(&self) -> bool {
+        self.reset_sticky
     }
 
     /// Whether signing stops on the first failing item and marks remaining items `SKIPPED`.

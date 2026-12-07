@@ -272,9 +272,13 @@ fn distinguishes_malformed_sign_requests_from_unsupported_options() {
             Some(RequestError::Invalid)
         );
     }
-    // sticky=true is accepted as a non-authorizing hint, while unsupported mcv/profile fail closed.
-    let sticky_req = SignRequest::decode(&request("&sticky=true")).unwrap();
+    // sticky=true and resetsticky=true are accepted as non-authorizing hints, while unsupported mcv fails closed.
+    let sticky_req = SignRequest::decode(&request("&sticky=true&resetsticky=true")).unwrap();
     assert!(sticky_req.sticky());
+    assert!(sticky_req.reset_sticky());
+    let plain_req = SignRequest::decode(&request("")).unwrap();
+    assert!(!plain_req.sticky());
+    assert!(!plain_req.reset_sticky());
     assert_eq!(
         SignRequest::decode(&request("&mcv=2.0")).err(),
         Some(RequestError::Unsupported)
