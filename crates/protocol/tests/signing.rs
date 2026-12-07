@@ -1577,10 +1577,30 @@ fn wave_4d_portal_polish_font_color_certification_level_and_facturae_role() {
         assert_eq!(opts.claimed_roles, vec!["receptor".to_owned()]);
     }
 
-    // Fail-closed checks: certificationLevel=1, signatureRotation=90, non-UTF-8 encoding, invalid hex color.
+    // signatureRotation=90/180/270 decodes onto AppearanceStyle.rotation.
+    for angle in [90_u16, 180, 270] {
+        let rot_props = URL_SAFE.encode(format!(
+            "signaturePage=1\n\
+             signaturePositionOnPageLowerLeftX=10\n\
+             signaturePositionOnPageLowerLeftY=10\n\
+             signaturePositionOnPageUpperRightX=60\n\
+             signaturePositionOnPageUpperRightY=210\n\
+             signatureRotation={angle}\n"
+        ));
+        let rot_req = request_with(&[("format", Some("PAdES")), ("properties", Some(&rot_props))]);
+        let Format::Pades(rot_opts) = SignRequest::decode(&rot_req).unwrap().format().clone()
+        else {
+            panic!("expected PAdES");
+        };
+        assert_eq!(rot_opts.appearance.as_ref().unwrap().style.rotation, angle);
+    }
+
+    // Fail-closed checks: certificationLevel=1, non-zero signatureRotation without placement,
+    // invalid rotation angle, non-UTF-8 encoding, invalid hex color.
     for (fmt, prop) in [
         ("PAdES", "certificationLevel=1\n"),
         ("PAdES", "signatureRotation=90\n"),
+        ("PAdES", "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=100\nsignaturePositionOnPageUpperRightY=50\nsignatureRotation=45\n"),
         ("PAdES", "signaturePage=1\nsignaturePositionOnPageLowerLeftX=10\nsignaturePositionOnPageLowerLeftY=10\nsignaturePositionOnPageUpperRightX=100\nsignaturePositionOnPageUpperRightY=50\nlayer2FontColor=#ZZZ\n"),
         ("FacturaE", "encoding=ISO-8859-1\n"),
         ("FacturaE", "role=unknown\n"),

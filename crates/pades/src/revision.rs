@@ -1,9 +1,9 @@
 use crate::{
-    appearance::{self, add_font, add_rubric_image},
+    appearance::{self, add_font, add_rubric_image, normalized_rotate},
     byte_range::embed,
     preflight::{
         appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
-        resolve_placements,
+        resolve_placements, resolve_rotate,
     },
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
@@ -97,15 +97,22 @@ pub fn sign(
     };
 
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
+    let mut page_rotations: BTreeMap<ObjectId, u16> = BTreeMap::new();
     let mut register_page = |page_id: ObjectId| -> Result<(), PadesError> {
         if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
             let page = doc.get_dictionary(page_id)?.clone();
             let annotations = array_value(&doc, &page, b"Annots")?;
             slot.insert((page, annotations));
+            page_rotations.insert(page_id, normalized_rotate(resolve_rotate(&doc, page_id)?));
         }
         Ok(())
     };
-    if existing_field.is_none() {
+    if let Some(field) = &existing_field {
+        page_rotations.insert(
+            field.page_id,
+            normalized_rotate(resolve_rotate(&doc, field.page_id)?),
+        );
+    } else {
         let primary_page = placements.first().map_or(1, |placement| placement.page);
         if let Some(&primary_page_id) = page_map.get(&primary_page) {
             register_page(primary_page_id)?;
@@ -129,6 +136,7 @@ pub fn sign(
         let (new_page_id, new_page_dict) = append_blank_page(&mut update, media_box)?;
         page_map.insert(next_page_num, new_page_id);
         touched_pages.insert(new_page_id, (new_page_dict, Vec::new()));
+        page_rotations.insert(new_page_id, 0);
     }
 
     let sig = {
@@ -179,10 +187,12 @@ pub fn sign(
             .get_dictionary(field.field_id)?
             .clone();
         field_dict.set("V", sig);
+        let field_rotate = page_rotations.get(&field.page_id).copied().unwrap_or(0);
         let stream = match (&options.appearance, placements.first()) {
             (Some(appearance), Some(primary)) => Some(appearance::add(
                 &mut update.new_document,
                 primary.rectangle,
+                field_rotate,
                 &appearance.text,
                 &appearance.drawing,
                 rubric,
@@ -222,9 +232,11 @@ pub fn sign(
             "F" => 132,
         };
         if let (Some(appearance), Some(primary)) = (&options.appearance, placements.first()) {
+            let primary_rotate = page_rotations.get(&primary_page_id).copied().unwrap_or(0);
             let stream = appearance::add(
                 &mut update.new_document,
                 primary.rectangle,
+                primary_rotate,
                 &appearance.text,
                 &appearance.drawing,
                 rubric,
@@ -252,9 +264,11 @@ pub fn sign(
                 let page_id = *page_map
                     .get(&placement.page)
                     .ok_or(PadesError::InvalidAppearance)?;
+                let page_rotate = page_rotations.get(&page_id).copied().unwrap_or(0);
                 let stream = appearance::add(
                     &mut update.new_document,
                     placement.rectangle,
+                    page_rotate,
                     &appearance.text,
                     &appearance.drawing,
                     rubric,

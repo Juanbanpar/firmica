@@ -42,6 +42,7 @@ pub(super) fn valid(appearance: &Appearance) -> bool {
         && appearance.style.font_size.is_none_or(|size| {
             (MIN_APPEARANCE_FONT_SIZE..=MAX_APPEARANCE_FONT_SIZE).contains(&size)
         })
+        && matches!(appearance.style.rotation, 0 | 90 | 180 | 270)
         && count <= MAX_DRAWING_POINTS
         && appearance
             .drawing
@@ -125,12 +126,17 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
     };
 
     let mut touched_pages: BTreeMap<ObjectId, (Dictionary, Vec<Object>)> = BTreeMap::new();
+    let mut page_rotations: BTreeMap<ObjectId, u16> = BTreeMap::new();
     for placement in &placements {
         if let Some(&page_id) = page_map.get(&placement.page) {
             if let std::collections::btree_map::Entry::Vacant(slot) = touched_pages.entry(page_id) {
                 let page = parsed.get_dictionary(page_id)?.clone();
                 let annotations = crate::revision::array_value(&parsed, &page, b"Annots")?;
                 slot.insert((page, annotations));
+                page_rotations.insert(
+                    page_id,
+                    normalized_rotate(resolve_rotate(&parsed, page_id)?),
+                );
             }
         }
     }
@@ -146,6 +152,7 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
             crate::revision::append_blank_page(&mut copy, media_box)?;
         page_map.insert(next_page_num, new_page_id);
         touched_pages.insert(new_page_id, (new_page_dict, Vec::new()));
+        page_rotations.insert(new_page_id, 0);
     }
     let doc = &mut copy.new_document;
     let font = (!appearance.text.trim().is_empty()).then(|| {
@@ -164,9 +171,11 @@ pub fn preview(pdf: &[u8], options: &PdfOptions) -> Result<Option<Vec<u8>>, Pade
         let page_id = *page_map
             .get(&placement.page)
             .ok_or(PadesError::InvalidAppearance)?;
+        let page_rotate = page_rotations.get(&page_id).copied().unwrap_or(0);
         let stream = add(
             doc,
             placement.rectangle,
+            page_rotate,
             &appearance.text,
             &appearance.drawing,
             rubric,
@@ -270,10 +279,20 @@ fn flate_compress(bytes: &[u8]) -> Result<Vec<u8>, PadesError> {
     encoder.finish().map_err(|_| PadesError::Encoding)
 }
 
+pub(super) fn normalized_rotate(raw: i64) -> u16 {
+    match raw {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add(
     document: &mut Document,
     rectangle: [f32; 4],
+    page_rotate: u16,
     text: &str,
     drawing: &[Vec<[u16; 2]>],
     rubric_image: Option<(ObjectId, u32, u32)>,
@@ -281,7 +300,20 @@ pub(super) fn add(
     font: Option<ObjectId>,
 ) -> ObjectId {
     let [x0, y0, x1, y1] = rectangle;
-    let (width, height) = (x1 - x0, y1 - y0);
+    let (rect_w, rect_h) = (x1 - x0, y1 - y0);
+    // Compensate for page /Rotate (CW) and apply style.rotation (CCW) via the
+    // Form XObject /Matrix so the transformed BBox maps cleanly onto [0, 0, rect_w, rect_h].
+    let effective_ccw = (page_rotate + style.rotation) % 360;
+    let (width, height, matrix) = match effective_ccw {
+        90 => (rect_h, rect_w, Some([0.0_f32, 1.0, -1.0, 0.0, rect_w, 0.0])),
+        180 => (
+            rect_w,
+            rect_h,
+            Some([-1.0_f32, 0.0, 0.0, -1.0, rect_w, rect_h]),
+        ),
+        270 => (rect_h, rect_w, Some([0.0_f32, -1.0, 1.0, 0.0, 0.0, rect_h])),
+        _ => (rect_w, rect_h, None),
+    };
     let mut graphics = format!("q 0 0 {width:.4} {height:.4} re W n 0 g 0 G ");
     if style.border && width > 2.0 && height > 2.0 {
         let bw = 0.6_f32.min(width * 0.04).min(height * 0.04);
@@ -409,14 +441,18 @@ pub(super) fn add(
     if let Some((img_id, _, _)) = rubric_image {
         resources.set("XObject", dictionary! { "Im1" => img_id });
     }
-    document.add_object(Stream::new(
-        dictionary! {
-            "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
-            "BBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
-            "Resources" => resources,
-        },
-        graphics.into_bytes(),
-    ))
+    let mut form_dict = dictionary! {
+        "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
+        "BBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
+        "Resources" => resources,
+    };
+    if let Some(matrix) = matrix {
+        form_dict.set(
+            "Matrix",
+            matrix.into_iter().map(Object::Real).collect::<Vec<_>>(),
+        );
+    }
+    document.add_object(Stream::new(form_dict, graphics.into_bytes()))
 }
 
 fn draw_image(

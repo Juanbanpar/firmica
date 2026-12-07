@@ -1125,3 +1125,143 @@ fn pades_font_color_emits_rgb_operator_and_verifies() {
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].signature.status, Integrity::Valid);
 }
+
+#[test]
+fn pades_compensates_rotated_pages_and_supports_signature_rotation() {
+    use firmica_signing::verification::Integrity;
+
+    let algorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    let mut key = key(algorithm);
+    let base = two_page_pdf();
+
+    // Helper: inspect the Form XObject BBox and optional Matrix of the first /AP /N stream.
+    let inspect_form = |pdf_bytes: &[u8]| -> (Vec<f32>, Option<Vec<f32>>) {
+        let doc = Document::load_mem(pdf_bytes).unwrap();
+        let form = doc
+            .objects
+            .values()
+            .filter_map(|obj| obj.as_stream().ok())
+            .find(|stream| {
+                stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form")
+            })
+            .expect("expected Form XObject appearance stream");
+        let numbers = |key: &[u8]| -> Option<Vec<f32>> {
+            form.dict.get(key).ok()?.as_array().ok().map(|arr| {
+                arr.iter()
+                    .map(|v| match v {
+                        Object::Real(r) => *r,
+                        Object::Integer(i) => *i as f32,
+                        _ => panic!("expected numeric entry"),
+                    })
+                    .collect()
+            })
+        };
+        (numbers(b"BBox").unwrap(), numbers(b"Matrix"))
+    };
+
+    // 1. Page with /Rotate 90 and style.rotation=0 emits 90° CCW Form Matrix with swapped BBox.
+    let rotated_90 = {
+        let mut doc = Document::load_mem(&base).unwrap();
+        let page1 = *doc.get_pages().get(&1).unwrap();
+        doc.get_object_mut(page1)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Rotate", 90);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+    let rect = [40.0_f32, 60.0, 100.0, 260.0]; // rect_w = 60, rect_h = 200
+    let options = PdfOptions {
+        appearance: Some(Appearance::single(1, rect, "Firma vertical".into())),
+        ..Default::default()
+    };
+    let preview_bytes = firmica_pades::preview(&rotated_90, &options)
+        .unwrap()
+        .unwrap();
+    let signed_rot = sign(
+        &mut key,
+        &rotated_90,
+        algorithm,
+        &options,
+        SystemTime::now(),
+    )
+    .unwrap();
+    for bytes in [&preview_bytes, &signed_rot] {
+        let (bbox, matrix) = inspect_form(bytes);
+        assert_eq!(bbox, vec![0.0, 0.0, 200.0, 60.0]);
+        assert_eq!(matrix, Some(vec![0.0, 1.0, -1.0, 0.0, 60.0, 0.0]));
+    }
+    let checks = firmica_pades::verify(&signed_rot).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+
+    // 2. Upright page with explicit signatureRotation=90/180/270 (e.g. vertical marginal stamp).
+    for (angle, expected_bbox, expected_matrix) in [
+        (
+            90_u16,
+            vec![0.0, 0.0, 200.0, 60.0],
+            vec![0.0, 1.0, -1.0, 0.0, 60.0, 0.0],
+        ),
+        (
+            180,
+            vec![0.0, 0.0, 60.0, 200.0],
+            vec![-1.0, 0.0, 0.0, -1.0, 60.0, 200.0],
+        ),
+        (
+            270,
+            vec![0.0, 0.0, 200.0, 60.0],
+            vec![0.0, -1.0, 1.0, 0.0, 0.0, 200.0],
+        ),
+    ] {
+        let mut appearance = Appearance::single(1, rect, "Sello marginal".into());
+        appearance.style.rotation = angle;
+        let opts = PdfOptions {
+            appearance: Some(appearance),
+            ..Default::default()
+        };
+        let signed = sign(&mut key, &base, algorithm, &opts, SystemTime::now()).unwrap();
+        let (bbox, matrix) = inspect_form(&signed);
+        assert_eq!(bbox, expected_bbox, "bbox mismatch for rotation={angle}");
+        assert_eq!(
+            matrix,
+            Some(expected_matrix),
+            "matrix mismatch for rotation={angle}"
+        );
+        let checks = firmica_pades::verify(&signed).unwrap();
+        assert_eq!(checks[0].signature.status, Integrity::Valid);
+    }
+
+    // 3. Page /Rotate 90 + style.rotation=270 cancels out to 0° (no Matrix needed).
+    let mut cancel_app = Appearance::single(1, rect, "Sin rotación neta".into());
+    cancel_app.style.rotation = 270;
+    let cancel_signed = sign(
+        &mut key,
+        &rotated_90,
+        algorithm,
+        &PdfOptions {
+            appearance: Some(cancel_app),
+            ..Default::default()
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    let (bbox, matrix) = inspect_form(&cancel_signed);
+    assert_eq!(bbox, vec![0.0, 0.0, 60.0, 200.0]);
+    assert_eq!(matrix, None);
+
+    // 4. Invalid rotation angle fails closed in preflight.
+    let mut bad_app = Appearance::single(1, rect, "Bad".into());
+    bad_app.style.rotation = 45;
+    assert_eq!(
+        preflight(
+            &base,
+            &PdfOptions {
+                appearance: Some(bad_app),
+                ..Default::default()
+            }
+        ),
+        Err(PadesError::InvalidAppearance)
+    );
+}

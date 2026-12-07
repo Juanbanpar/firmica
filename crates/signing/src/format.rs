@@ -397,6 +397,9 @@ pub struct AppearanceStyle {
     pub font_size: Option<u8>,
     /// Optional RGB text color (`layer2FontColor`, 0..=255 per channel); defaults to black.
     pub font_color: Option<[u8; 3]>,
+    /// Counter-clockwise visual rotation in degrees relative to the displayed page
+    /// (`signatureRotation`: `0`, `90`, `180`, or `270`). Defaults to `0`.
+    pub rotation: u16,
 }
 
 /// Deferred page selection for browser PAdES `signaturePage` / `signaturePages`

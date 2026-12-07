@@ -574,13 +574,16 @@ pub(super) fn decode_format(
                     _ => return Err(RequestError::Invalid),
                 }
             }
-            if let Some(rotation) = properties.remove("signatureRotation") {
-                match rotation.trim() {
-                    "0" => {}
-                    "90" | "180" | "270" => return Err(RequestError::Unsupported),
+            let rotation = match properties.remove("signatureRotation") {
+                Some(raw) => match raw.trim() {
+                    "0" => 0,
+                    "90" => 90,
+                    "180" => 180,
+                    "270" => 270,
                     _ => return Err(RequestError::Invalid),
-                }
-            }
+                },
+                None => 0,
+            };
             let reason = take_pdf_metadata(&mut properties, "signatureReason")?;
             let location = take_pdf_metadata(&mut properties, "signatureProductionCity")?;
             let contact_info = take_pdf_metadata(&mut properties, "contactInfo")?;
@@ -608,12 +611,17 @@ pub(super) fn decode_format(
                 return Err(RequestError::Invalid);
             }
             let has_field_visual = signature_field.is_some()
-                && (properties.contains_key("layer2Text")
+                && (rotation != 0
+                    || properties.contains_key("layer2Text")
                     || properties.contains_key("signatureRubricImage")
                     || properties.contains_key("layer2FontFamily")
                     || properties.contains_key("layer2FontStyle")
                     || properties.contains_key("layer2FontSize")
                     || properties.contains_key("layer2FontColor"));
+
+            if rotation != 0 && !has_explicit_placement && !has_field_visual {
+                return Err(RequestError::Invalid);
+            }
 
             let (appearance, deferred_pages) = if has_explicit_placement || has_field_visual {
                 let (page, deferred_pages, rectangle) = if has_explicit_placement {
@@ -665,6 +673,7 @@ pub(super) fn decode_format(
                     font_style,
                     font_size,
                     font_color,
+                    rotation,
                     ..AppearanceStyle::default()
                 };
                 let rubric_image = properties
