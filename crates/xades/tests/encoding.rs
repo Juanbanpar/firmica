@@ -341,7 +341,7 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         mode: XmlMode::Enveloped,
         policy: Some(SignaturePolicy::age_19()),
         claimed_roles: vec!["A & <B> \"C\"".into()],
-        facturae: false,
+        ..XadesOptions::new(XmlMode::Enveloped)
     };
     let signed_age = sign(
         &mut key,
@@ -421,5 +421,88 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         )
         .err(),
         Some(firmica_xades::XadesError::InvalidPolicy)
+    );
+}
+
+#[test]
+fn xades_enveloped_cosign_appends_second_signature_and_verifies_both() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{
+        cosign, preflight_cosign, verify_all, SignaturePolicy, XadesError, XadesOptions,
+    };
+
+    let mut first = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
+    let mut second = key(SignatureAlgorithm::EcdsaP256Sha256);
+    let xml =
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><expediente><dato>123</dato></expediente>";
+
+    // Unsigned XML cannot be cosigned.
+    assert_eq!(
+        preflight_cosign(xml, XmlMode::Enveloped),
+        Err(XadesError::InvalidXml)
+    );
+
+    let first_signed = sign(
+        &mut first,
+        xml,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        XadesOptions {
+            mode: XmlMode::Enveloped,
+            policy: Some(SignaturePolicy::age_19()),
+            claimed_roles: vec!["Primero".into()],
+            ..XadesOptions::new(XmlMode::Enveloped)
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    preflight_cosign(&first_signed, XmlMode::Enveloped).unwrap();
+
+    let cosigned = cosign(
+        &mut second,
+        &first_signed,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        XadesOptions {
+            mode: XmlMode::Enveloped,
+            policy: Some(SignaturePolicy::age_19()),
+            claimed_roles: vec!["Segundo".into()],
+            ..XadesOptions::new(XmlMode::Enveloped)
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+
+    // Single-signature verify() stays fail-closed for >1 signatures; verify_all() checks both.
+    assert_eq!(
+        firmica_xades::verify(&cosigned),
+        Err(firmica_xades::VerificationError::Unsupported)
+    );
+    let checks = verify_all(&cosigned).unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].status, Integrity::Valid);
+    assert_eq!(
+        checks[0].algorithm,
+        Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
+    );
+    assert_eq!(checks[0].claimed_roles, vec!["Primero".to_owned()]);
+    assert_eq!(checks[1].status, Integrity::Valid);
+    assert_eq!(
+        checks[1].algorithm,
+        Some(SignatureAlgorithm::EcdsaP256Sha256)
+    );
+    assert_eq!(checks[1].claimed_roles, vec!["Segundo".to_owned()]);
+
+    // Tampering with document payload invalidates BOTH signatures.
+    let tampered = String::from_utf8(cosigned)
+        .unwrap()
+        .replace("<dato>123</dato>", "<dato>999</dato>");
+    let tampered_checks = verify_all(tampered.as_bytes()).unwrap();
+    assert_eq!(tampered_checks.len(), 2);
+    assert_eq!(tampered_checks[0].status, Integrity::Invalid);
+    assert_eq!(tampered_checks[1].status, Integrity::Invalid);
+
+    // Non-enveloped cosign fails closed.
+    assert_eq!(
+        preflight_cosign(&first_signed, XmlMode::Enveloping),
+        Err(XadesError::InvalidXml)
     );
 }

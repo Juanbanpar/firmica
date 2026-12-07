@@ -486,11 +486,7 @@ pub(super) fn decode_format(
     );
     match operation {
         SignOperation::Sign => {}
-        SignOperation::Cosign => {
-            if is_xades_like {
-                return Err(RequestError::Unsupported);
-            }
-        }
+        SignOperation::Cosign => {}
         SignOperation::Countersign => {
             if is_pades || is_xades_like {
                 return Err(RequestError::Unsupported);
@@ -761,6 +757,7 @@ pub(super) fn decode_format(
             };
             Format::Xades(XadesOptions {
                 mode: XmlMode::Enveloped,
+                operation,
                 policy: Some(policy.unwrap_or_else(SignaturePolicy::facturae_31)),
                 claimed_roles: facturae_roles,
                 facturae: true,
@@ -793,8 +790,14 @@ pub(super) fn decode_format(
                 }
                 (_, Some(prop)) => prop,
                 (Some(explicit), None) => explicit,
-                (None, None) => XmlMode::Enveloping,
+                (None, None) => match operation {
+                    SignOperation::Cosign => XmlMode::Enveloped,
+                    SignOperation::Sign | SignOperation::Countersign => XmlMode::Enveloping,
+                },
             };
+            if operation == SignOperation::Cosign && mode != XmlMode::Enveloped {
+                return Err(RequestError::Unsupported);
+            }
             // Explicit XML mode can request caller-provided digests upstream.
             if properties
                 .remove("mode")
@@ -804,6 +807,7 @@ pub(super) fn decode_format(
             }
             Format::Xades(XadesOptions {
                 mode,
+                operation,
                 policy,
                 claimed_roles,
                 facturae: false,
