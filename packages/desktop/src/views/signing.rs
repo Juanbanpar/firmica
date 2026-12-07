@@ -182,6 +182,7 @@ pub fn LocalSigning(
         }
     });
     let spanish = ui::use_spanish();
+    let sticky_certs = try_use_context::<super::home::StickyCertificates>();
     let external = browser.is_some();
     let browser_request = browser.and_then(|browser| {
         browser
@@ -194,6 +195,11 @@ pub fn LocalSigning(
                         firmica_signing::format::SignOperation::Cosign => "cosign",
                         firmica_signing::format::SignOperation::Countersign => "countersign",
                     };
+                    let sticky_fp = (request.sticky() && !request.reset_sticky())
+                        .then(|| {
+                            sticky_certs.and_then(|certs| certs.get(&operation.browser_origin))
+                        })
+                        .flatten();
                     Some((
                         op_name,
                         false,
@@ -208,25 +214,34 @@ pub fn LocalSigning(
                             store: request.store(),
                             algorithm: Some(request.algorithm()),
                             filters: request.filters().clone(),
+                            sticky_fingerprint: sticky_fp,
                         },
                     ))
                 }
-                BrowserRequest::SignAndSave(request) => Some((
-                    "signandsave",
-                    true,
-                    operation.version,
-                    operation.browser_origin.clone(),
-                    RequestSummary {
-                        size: request.sign().document().len(),
-                        algorithm: algorithm_name(request.sign().algorithm()),
-                        format: request.sign().format().label(),
-                    },
-                    native::BrowserStore {
-                        store: request.sign().store(),
-                        algorithm: Some(request.sign().algorithm()),
-                        filters: request.sign().filters().clone(),
-                    },
-                )),
+                BrowserRequest::SignAndSave(request) => {
+                    let sticky_fp = (request.sign().sticky() && !request.sign().reset_sticky())
+                        .then(|| {
+                            sticky_certs.and_then(|certs| certs.get(&operation.browser_origin))
+                        })
+                        .flatten();
+                    Some((
+                        "signandsave",
+                        true,
+                        operation.version,
+                        operation.browser_origin.clone(),
+                        RequestSummary {
+                            size: request.sign().document().len(),
+                            algorithm: algorithm_name(request.sign().algorithm()),
+                            format: request.sign().format().label(),
+                        },
+                        native::BrowserStore {
+                            store: request.sign().store(),
+                            algorithm: Some(request.sign().algorithm()),
+                            filters: request.sign().filters().clone(),
+                            sticky_fingerprint: sticky_fp,
+                        },
+                    ))
+                }
                 BrowserRequest::Batch(request) => {
                     let total_size: usize =
                         request.items().iter().map(|i| i.document().len()).sum();
@@ -235,6 +250,11 @@ pub fn LocalSigning(
                     } else {
                         "Batch (JSON)"
                     };
+                    let sticky_fp = (request.sticky() && !request.reset_sticky())
+                        .then(|| {
+                            sticky_certs.and_then(|certs| certs.get(&operation.browser_origin))
+                        })
+                        .flatten();
                     Some((
                         "batch",
                         false,
@@ -249,6 +269,7 @@ pub fn LocalSigning(
                             store: request.store(),
                             algorithm: Some(request.algorithm()),
                             filters: request.filters().clone(),
+                            sticky_fingerprint: sticky_fp,
                         },
                     ))
                 }

@@ -110,12 +110,26 @@ impl Operations {
             ..
         } = inputs;
         let external = browser.is_some();
+        let mut sticky_certs = try_use_context::<crate::views::home::StickyCertificates>();
         if busy() || !acknowledged() {
             return;
         }
         busy.set(true);
         let cancellation = signing_cancellation.clone();
         let reply = browser_reply(browser);
+        let sticky_origin = browser.and_then(|browser| {
+            browser
+                .peek()
+                .as_ref()
+                .filter(|operation| operation.request.sticky())
+                .map(|operation| operation.browser_origin.clone())
+        });
+        let cert_fingerprint = prepared.peek().as_ref().and_then(|pending| {
+            pending
+                .reviews()
+                .first()
+                .map(|review| *review.certificate().fingerprint())
+        });
         spawn(async move {
             if external {
                 let batch_info = browser.and_then(|browser| {
@@ -161,12 +175,21 @@ impl Operations {
                             Ok(_) if cancellation.load(Ordering::Acquire) => {
                                 finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
                             }
-                            Ok(result) => finish_browser(
-                                browser,
-                                completion,
-                                reply,
-                                ReviewOutcome::Batched(result),
-                            ),
+                            Ok(result) => {
+                                if let (Some(certs), Some(origin), Some(fp)) = (
+                                    sticky_certs.as_mut(),
+                                    sticky_origin.as_deref(),
+                                    cert_fingerprint,
+                                ) {
+                                    certs.remember(origin, fp);
+                                }
+                                finish_browser(
+                                    browser,
+                                    completion,
+                                    reply,
+                                    ReviewOutcome::Batched(result),
+                                );
+                            }
                             Err(Error::Cancelled) => {
                                 finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
                             }
@@ -249,12 +272,21 @@ impl Operations {
                         Ok(_) if cancellation.load(Ordering::Acquire) => {
                             finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
                         }
-                        Ok(result) => finish_browser(
-                            browser,
-                            completion,
-                            reply,
-                            ReviewOutcome::Signed(result),
-                        ),
+                        Ok(result) => {
+                            if let (Some(certs), Some(origin), Some(fp)) = (
+                                sticky_certs.as_mut(),
+                                sticky_origin.as_deref(),
+                                cert_fingerprint,
+                            ) {
+                                certs.remember(origin, fp);
+                            }
+                            finish_browser(
+                                browser,
+                                completion,
+                                reply,
+                                ReviewOutcome::Signed(result),
+                            );
+                        }
                         Err(Error::Cancelled) => {
                             finish_browser(browser, completion, reply, ReviewOutcome::Rejected);
                         }

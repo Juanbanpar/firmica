@@ -63,7 +63,17 @@ pub(crate) fn shared_database() -> Option<PathBuf> {
     let paths = [
         home.as_ref().map(|home| home.join(".pki/nssdb")),
         data.map(|data| data.join("pki/nssdb")),
-        home.map(|home| home.join("snap/chromium/current/.pki/nssdb")),
+        home.as_ref()
+            .map(|home| home.join(".var/app/com.google.Chrome/.pki/nssdb")),
+        home.as_ref()
+            .map(|home| home.join(".var/app/org.chromium.Chromium/.pki/nssdb")),
+        home.as_ref()
+            .map(|home| home.join(".var/app/com.brave.Browser/.pki/nssdb")),
+        home.as_ref()
+            .map(|home| home.join(".var/app/com.microsoft.Edge/.pki/nssdb")),
+        home.as_ref()
+            .map(|home| home.join("snap/chromium/current/.pki/nssdb")),
+        home.map(|home| home.join("snap/brave/current/.pki/nssdb")),
         Some(PathBuf::from("/etc/pki/nssdb")),
     ];
     paths
@@ -116,6 +126,10 @@ fn profile_roots() -> Vec<PathBuf> {
         ".var/app/org.mozilla.firefox/.mozilla/firefox",
         ".var/app/org.mozilla.firefox/config/mozilla/firefox",
         "snap/firefox/common/.mozilla/firefox",
+        ".librewolf",
+        ".var/app/io.gitlab.librewolf-community/.librewolf",
+        ".zen",
+        ".var/app/app.zen_browser.zen/.zen",
     ];
     roots
         .into_iter()

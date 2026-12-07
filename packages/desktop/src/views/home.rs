@@ -36,6 +36,70 @@ pub enum BrowserRequest {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl BrowserRequest {
+    pub(crate) fn sticky(&self) -> bool {
+        match self {
+            Self::Sign(request) => request.sticky(),
+            Self::DeferredSign(request) => request.sticky(),
+            Self::SignAndSave(request) => request.sign().sticky(),
+            Self::DeferredSignAndSave(request) => request.sign().sticky(),
+            Self::Batch(request) => request.sticky(),
+            Self::SelectCert(request) => request.sticky(),
+            Self::Save(_) | Self::Load(_) | Self::Intermediate(_) => false,
+        }
+    }
+
+    pub(crate) fn reset_sticky(&self) -> bool {
+        match self {
+            Self::Sign(request) => request.reset_sticky(),
+            Self::DeferredSign(request) => request.reset_sticky(),
+            Self::SignAndSave(request) => request.sign().reset_sticky(),
+            Self::DeferredSignAndSave(request) => request.sign().reset_sticky(),
+            Self::Batch(request) => request.reset_sticky(),
+            Self::SelectCert(request) => request.reset_sticky(),
+            Self::Save(_) | Self::Load(_) | Self::Intermediate(_) => false,
+        }
+    }
+}
+
+/// In-memory, origin-scoped last-used certificate fingerprint for AutoFirma `sticky=true`.
+/// Never persisted to disk and never authorizes signing without fresh review and consent.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Copy)]
+pub(crate) struct StickyCertificates {
+    by_origin: Signal<std::collections::HashMap<String, [u8; 32]>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl StickyCertificates {
+    const MAX_ORIGINS: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            by_origin: Signal::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get(&self, origin: &str) -> Option<[u8; 32]> {
+        self.by_origin.peek().get(origin).copied()
+    }
+
+    pub(crate) fn remember(&mut self, origin: &str, fingerprint: [u8; 32]) {
+        let mut map = self.by_origin.write();
+        if !map.contains_key(origin) && map.len() >= Self::MAX_ORIGINS {
+            if let Some(first) = map.keys().next().cloned() {
+                map.remove(&first);
+            }
+        }
+        map.insert(origin.to_owned(), fingerprint);
+    }
+
+    pub(crate) fn clear_origin(&mut self, origin: &str) {
+        self.by_origin.write().remove(origin);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub struct BrowserOperation {
     generation: u64,
     pub request: BrowserRequest,
@@ -117,6 +181,7 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
     let mut readiness = use_signal(|| None::<ReadinessBanner>);
     let readiness_busy = use_signal(|| false);
     let readiness_error = use_signal(|| false);
+    let mut sticky_certs = use_context_provider(StickyCertificates::new);
 
     use_context_provider(|| BrowserUiState {
         browser,
@@ -238,6 +303,9 @@ pub(crate) fn use_browser_dispatcher(current_route: Signal<crate::Route>) {
                                     focus_and_show_home();
                                     continue;
                                 }
+                            }
+                            if request.reset_sticky() {
+                                sticky_certs.clear_origin(browser_origin);
                             }
                             generation = generation.wrapping_add(1);
                             completion.set(None);

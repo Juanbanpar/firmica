@@ -152,21 +152,27 @@ pub(crate) fn BrowserSelectCert(
     });
 
     let spanish = ui::use_spanish();
+    let mut sticky_certs = try_use_context::<crate::views::home::StickyCertificates>();
     let browser_request = browser.read().as_ref().and_then(|operation| {
         let BrowserRequest::SelectCert(request) = &operation.request else {
             return None;
         };
+        let sticky_fp = (request.sticky() && !request.reset_sticky())
+            .then(|| sticky_certs.and_then(|certs| certs.get(&operation.browser_origin)))
+            .flatten();
         Some((
             operation.version,
             operation.browser_origin.clone(),
+            request.sticky(),
             native::BrowserStore {
                 store: request.store(),
                 algorithm: None,
                 filters: request.filters().clone(),
+                sticky_fingerprint: sticky_fp,
             },
         ))
     });
-    let Some((version, origin, browser_store)) = browser_request else {
+    let Some((version, origin, is_sticky, browser_store)) = browser_request else {
         return rsx! {};
     };
     let expected_java = requested_format(browser_store.store);
@@ -480,6 +486,7 @@ pub(crate) fn BrowserSelectCert(
     };
 
     let confirm_filters = browser_store.filters.clone();
+    let confirm_origin = origin.clone();
     let on_confirm = move |_| {
         if busy() || !acknowledged() {
             return;
@@ -495,7 +502,14 @@ pub(crate) fn BrowserSelectCert(
         let outcome = match assess_document_signing(&review.certificate_der, SystemTime::now()) {
             Ok(assessment) if matches_certificate_filters(&assessment, &confirm_filters) => {
                 match SelectCertResponse::new(&review.certificate_der) {
-                    Ok(response) => ReviewOutcome::SelectedCertificate(response),
+                    Ok(response) => {
+                        if is_sticky {
+                            if let Some(certs) = sticky_certs.as_mut() {
+                                certs.remember(&confirm_origin, *assessment.fingerprint());
+                            }
+                        }
+                        ReviewOutcome::SelectedCertificate(response)
+                    }
                     Err(_) => ReviewOutcome::Failed,
                 }
             }

@@ -126,6 +126,7 @@ pub struct SignRequest {
     store: CertificateStore,
     filters: CertificateFilters,
     sticky: bool,
+    reset_sticky: bool,
 }
 
 /// A validated browser signing request whose `dat` parameter was omitted, requiring
@@ -138,6 +139,7 @@ pub struct DeferredSignRequest {
     store: CertificateStore,
     filters: CertificateFilters,
     sticky: bool,
+    reset_sticky: bool,
 }
 
 impl DeferredSignRequest {
@@ -171,6 +173,11 @@ impl DeferredSignRequest {
         self.sticky
     }
 
+    /// Whether the browser asked to clear any remembered certificate choice (`resetsticky=true`).
+    pub fn reset_sticky(&self) -> bool {
+        self.reset_sticky
+    }
+
     /// Bind user-selected local file bytes to this request and resolve its final [`Format`].
     pub fn with_document(self, document: Vec<u8>) -> Result<SignRequest, RequestError> {
         if document.len() > MAX_CONTENT_BYTES {
@@ -190,6 +197,7 @@ impl DeferredSignRequest {
             store: self.store,
             filters: self.filters,
             sticky: self.sticky,
+            reset_sticky: self.reset_sticky,
         })
     }
 }
@@ -267,6 +275,7 @@ impl SignRequest {
     ) -> Result<SignInput, RequestError> {
         validate_common_params(request)?;
         let sticky = parse_sticky(request.parameter("sticky"))?;
+        let reset_sticky = parse_sticky(request.parameter("resetsticky"))?;
         let store = CertificateStore::decode_pair(
             request.parameter("ksb64"),
             request.parameter("keystore"),
@@ -295,6 +304,7 @@ impl SignRequest {
                     store,
                     filters,
                     sticky,
+                    reset_sticky,
                 }))
             }
             None => {
@@ -307,6 +317,7 @@ impl SignRequest {
                     store,
                     filters,
                     sticky,
+                    reset_sticky,
                 }))
             }
         }
@@ -338,6 +349,10 @@ impl SignRequest {
     pub fn sticky(&self) -> bool {
         self.sticky
     }
+    /// Whether the browser asked to clear any remembered certificate choice (`resetsticky=true`).
+    pub fn reset_sticky(&self) -> bool {
+        self.reset_sticky
+    }
     /// Exact inline document, retained for a retry after an incorrect password.
     pub fn document(&self) -> &[u8] {
         &self.document
@@ -357,6 +372,7 @@ impl SignRequest {
             store: self.store,
             filters: self.filters.clone(),
             sticky: self.sticky,
+            reset_sticky: self.reset_sticky,
         }
     }
 }
@@ -369,6 +385,7 @@ pub struct SelectCertRequest {
     store: CertificateStore,
     filters: CertificateFilters,
     sticky: bool,
+    reset_sticky: bool,
 }
 
 impl SelectCertRequest {
@@ -407,6 +424,7 @@ impl SelectCertRequest {
         }
         validate_common_params(request)?;
         let sticky = parse_sticky(request.parameter("sticky"))?;
+        let reset_sticky = parse_sticky(request.parameter("resetsticky"))?;
         let store = CertificateStore::decode_pair(
             request.parameter("ksb64"),
             request.parameter("keystore"),
@@ -421,6 +439,7 @@ impl SelectCertRequest {
             store,
             filters,
             sticky,
+            reset_sticky,
         })
     }
 
@@ -437,6 +456,11 @@ impl SelectCertRequest {
     /// Whether the browser asked to remember the certificate choice (`sticky=true`).
     pub fn sticky(&self) -> bool {
         self.sticky
+    }
+
+    /// Whether the browser asked to clear any remembered certificate choice (`resetsticky=true`).
+    pub fn reset_sticky(&self) -> bool {
+        self.reset_sticky
     }
 }
 

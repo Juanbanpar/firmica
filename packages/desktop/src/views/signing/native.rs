@@ -237,6 +237,7 @@ pub(super) struct BrowserStore {
     pub store: CertificateStore,
     pub algorithm: Option<SignatureAlgorithm>,
     pub filters: CertificateFilters,
+    pub sticky_fingerprint: Option<[u8; 32]>,
 }
 
 #[component]
@@ -623,6 +624,9 @@ pub(super) fn load(
             .as_ref()
             .map(|browser| browser.requested.filters.clone())
             .unwrap_or_default();
+        let sticky_fingerprint = browser
+            .as_ref()
+            .and_then(|browser| browser.requested.sticky_fingerprint);
         let is_browser = browser.is_some();
         let entries = tokio::task::spawn_blocking(move || {
             discover_if_active(source, &|| {
@@ -676,21 +680,21 @@ pub(super) fn load(
                 }
                 Ok((entries, unavailable)) => {
                     let selection_only = state.selection_only;
-                    let selectable_indices: Vec<usize> = entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, entry)| entry.selectable(selection_only))
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    if selectable_indices.is_empty() {
+                    let has_selectable =
+                        entries.iter().any(|entry| entry.selectable(selection_only));
+                    if !has_selectable {
                         outcome = Some(if !unavailable.is_empty() {
                             ReviewOutcome::StoreUnavailable
                         } else {
                             ReviewOutcome::NoCertificates
                         });
-                    } else if !is_browser && selectable_indices.len() == 1 {
-                        // For local signing with a single usable certificate, pre-select it to save a click.
-                        state.selected = Some(selectable_indices[0]);
+                    } else {
+                        state.selected = choose_preselected_index(
+                            &entries,
+                            selection_only,
+                            is_browser,
+                            sticky_fingerprint,
+                        );
                     }
                     state.entries = entries;
                     state.unavailable = unavailable;
@@ -724,6 +728,37 @@ pub(super) fn load(
             }
         }
     });
+}
+
+fn choose_preselected_index(
+    entries: &[Entry],
+    selection_only: bool,
+    is_browser: bool,
+    sticky_fingerprint: Option<[u8; 32]>,
+) -> Option<usize> {
+    if let Some(fp) = sticky_fingerprint {
+        let mut matches = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.selectable(selection_only) && entry.candidate.fingerprint() == &fp
+            })
+            .map(|(idx, _)| idx);
+        if let (Some(idx), None) = (matches.next(), matches.next()) {
+            return Some(idx);
+        }
+    }
+    if !is_browser {
+        let mut selectable = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.selectable(selection_only))
+            .map(|(idx, _)| idx);
+        if let (Some(idx), None) = (selectable.next(), selectable.next()) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn entries(
@@ -969,5 +1004,42 @@ mod tests {
         filtered_select.select_index(0, 0);
         assert!(filtered_select.entries[0].filtered_out);
         assert!(!filtered_select.has_selection());
+    }
+
+    #[test]
+    fn sticky_fingerprint_preselects_unique_matching_browser_certificate_only() {
+        let time = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let single = entries(
+            vec![candidate(1, true)],
+            &HashMap::new(),
+            time,
+            &CertificateFilters::default(),
+        );
+        let fp = *single[0].candidate.fingerprint();
+        // Browser request without sticky never auto-selects.
+        assert_eq!(choose_preselected_index(&single, false, true, None), None);
+        // Browser request with matching sticky fingerprint pre-selects it (non-authorizing).
+        assert_eq!(
+            choose_preselected_index(&single, false, true, Some(fp)),
+            Some(0)
+        );
+        // Non-matching sticky fingerprint leaves selection empty.
+        assert_eq!(
+            choose_preselected_index(&single, false, true, Some([0u8; 32])),
+            None
+        );
+        // Ambiguous duplicate certs with same fingerprint never auto-select.
+        let two = entries(
+            vec![candidate(1, true), candidate(2, true)],
+            &HashMap::new(),
+            time,
+            &CertificateFilters::default(),
+        );
+        assert_eq!(choose_preselected_index(&two, false, true, Some(fp)), None);
+        // Local signing with a single selectable cert still pre-selects.
+        assert_eq!(
+            choose_preselected_index(&single, false, false, None),
+            Some(0)
+        );
     }
 }

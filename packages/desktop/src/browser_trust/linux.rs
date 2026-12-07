@@ -1,4 +1,4 @@
-//! Linux per-user NSS trust management (`~/.pki/nssdb` and detected Firefox profiles).
+//! Linux per-user NSS trust management (host/Flatpak/Snap Chromium NSS and Gecko profiles).
 
 use super::{Error, StoreKind, TrustReport, TrustState, TrustTarget, VerifiedCa};
 use crate::nss_config;
@@ -19,6 +19,15 @@ const CERTUTIL_PATHS: &[&str] = &[
     "/usr/local/bin/certutil",
 ];
 
+const SANDBOXED_CHROMIUM_ROOTS: &[(&str, &str)] = &[
+    ("Chrome (Flatpak)", ".var/app/com.google.Chrome"),
+    ("Chromium (Flatpak)", ".var/app/org.chromium.Chromium"),
+    ("Brave (Flatpak)", ".var/app/com.brave.Browser"),
+    ("Edge (Flatpak)", ".var/app/com.microsoft.Edge"),
+    ("Chromium (Snap)", "snap/chromium/current"),
+    ("Brave (Snap)", "snap/brave/current"),
+];
+
 fn find_certutil() -> Option<PathBuf> {
     CERTUTIL_PATHS
         .iter()
@@ -26,34 +35,61 @@ fn find_certutil() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn chromium_nss_dir() -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
+fn chromium_targets_in(home: &Path, xdg_data_home: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let mut targets = Vec::new();
     let primary = home.join(".pki").join("nssdb");
-    if primary.join("cert9.db").is_file() {
-        return Some(primary);
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
+    let host = if primary.join("cert9.db").is_file() {
+        primary
+    } else if let Some(alt) = xdg_data_home
         .filter(|path| path.is_absolute())
+        .map(|xdg| xdg.join("pki").join("nssdb"))
+        .filter(|alt| alt.join("cert9.db").is_file())
     {
-        let alt = xdg.join("pki").join("nssdb");
-        if alt.join("cert9.db").is_file() {
-            return Some(alt);
+        alt
+    } else {
+        primary
+    };
+    targets.push(("Chrome / Chromium / Edge".to_owned(), host));
+
+    for &(label, root_rel) in SANDBOXED_CHROMIUM_ROOTS {
+        let root = home.join(root_rel);
+        if root.is_dir() {
+            targets.push((label.to_owned(), root.join(".pki").join("nssdb")));
         }
     }
-    Some(primary)
+    targets
+}
+
+fn gecko_browser_label(path: &Path, profile_name: &str) -> String {
+    let text = path.to_string_lossy();
+    let base = if text.contains("librewolf") {
+        "LibreWolf"
+    } else if text.contains(".zen") || text.contains("zen_browser") {
+        "Zen"
+    } else {
+        "Firefox"
+    };
+    if profile_name.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base} ({profile_name})")
+    }
 }
 
 fn user_targets() -> Vec<(StoreKind, String, PathBuf)> {
     let mut targets = Vec::new();
-    if let Some(chromium) = chromium_nss_dir() {
-        targets.push((
-            StoreKind::ChromiumNss,
-            "Chrome / Chromium / Edge".to_owned(),
-            chromium,
-        ));
-    }
     let mut seen = Vec::new();
+    if let Some(home) = std::env::home_dir() {
+        let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        for (label, path) in chromium_targets_in(&home, xdg.as_deref()) {
+            let dedup = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.contains(&dedup) {
+                continue;
+            }
+            seen.push(dedup);
+            targets.push((StoreKind::ChromiumNss, label, path));
+        }
+    }
     for profile in nss_config::profiles() {
         if !profile.available {
             continue;
@@ -66,11 +102,7 @@ fn user_targets() -> Vec<(StoreKind, String, PathBuf)> {
             continue;
         }
         seen.push(canonical.clone());
-        let label = if profile.name.is_empty() {
-            "Firefox".to_owned()
-        } else {
-            format!("Firefox ({})", profile.name)
-        };
+        let label = gecko_browser_label(&canonical, &profile.name);
         targets.push((StoreKind::FirefoxProfile, label, canonical));
     }
     targets
@@ -271,4 +303,50 @@ pub(super) fn remove_all(ca: &VerifiedCa) -> Result<TrustReport, Error> {
         let _ = remove_with_certutil(&certutil, &path);
     }
     Ok(inspect(ca))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_host_plus_installed_flatpak_and_snap_chromium_stores() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".var/app/com.google.Chrome")).unwrap();
+        fs::create_dir_all(home.path().join("snap/chromium/current")).unwrap();
+        let targets = chromium_targets_in(home.path(), None);
+        let labels: Vec<&str> = targets.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Chrome / Chromium / Edge",
+                "Chrome (Flatpak)",
+                "Chromium (Snap)"
+            ]
+        );
+        assert_eq!(
+            targets[1].1,
+            home.path().join(".var/app/com.google.Chrome/.pki/nssdb")
+        );
+        assert_eq!(
+            targets[2].1,
+            home.path().join("snap/chromium/current/.pki/nssdb")
+        );
+    }
+
+    #[test]
+    fn labels_firefox_librewolf_and_zen_profiles() {
+        assert_eq!(
+            gecko_browser_label(Path::new("/home/u/.mozilla/firefox/abc"), "default-release"),
+            "Firefox (default-release)"
+        );
+        assert_eq!(
+            gecko_browser_label(
+                Path::new("/home/u/.var/app/io.gitlab.librewolf-community/.librewolf/p1"),
+                "work"
+            ),
+            "LibreWolf (work)"
+        );
+        assert_eq!(gecko_browser_label(Path::new("/home/u/.zen/p1"), ""), "Zen");
+    }
 }
