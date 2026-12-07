@@ -1130,4 +1130,74 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
         bad_sigs[0].timestamp.as_ref().unwrap().status,
         Integrity::Invalid
     );
+
+    // 4. End-to-end RFC 3161 TimeStampReq / TimeStampResp codec & add_timestamp_token (CAdES-T).
+    let sig_bytes = firmica_cades::latest_signature_value(&base_cades).unwrap();
+    let nonce = 0x4243_u64;
+    let ts_req =
+        firmica_cades::build_timestamp_request(DigestAlgorithm::Sha256, &sig_bytes, nonce).unwrap();
+    // Independently verify our TimeStampReq DER parses cleanly with OpenSSL `ts -query -text`.
+    let tmp = tempfile::tempdir().unwrap();
+    let req_path = tmp.path().join("req.tsq");
+    std::fs::write(&req_path, &ts_req).unwrap();
+    let openssl_out = std::process::Command::new("openssl")
+        .args(["ts", "-query", "-text", "-in"])
+        .arg(&req_path)
+        .output()
+        .unwrap();
+    assert!(openssl_out.status.success());
+    let req_text = String::from_utf8_lossy(&openssl_out.stdout);
+    assert!(req_text.contains("Version: 1"));
+    assert!(req_text.contains("Hash Algorithm: sha256"));
+    assert!(req_text.contains("Nonce: 0x4243"));
+    assert!(req_text.contains("Certificate required: yes"));
+
+    // Wrap the TimeStampToken inside an RFC 3161 TimeStampResp SEQUENCE { PKIStatusInfo(0), token }.
+    #[derive(Sequence)]
+    struct PkiStatusInfo {
+        status: u8,
+    }
+    #[derive(Sequence)]
+    struct TsResp {
+        status: PkiStatusInfo,
+        token: Any,
+    }
+    let resp_der = TsResp {
+        status: PkiStatusInfo { status: 0 },
+        token: Any::from_der(&cades_ts_token).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+
+    // Wrong nonce and denied status fail closed.
+    assert!(
+        firmica_cades::extract_verified_timestamp_token(&resp_der, &sig_bytes, 0x9999).is_err()
+    );
+    let denied_der = TsResp {
+        status: PkiStatusInfo { status: 2 },
+        token: Any::from_der(&cades_ts_token).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    assert!(
+        firmica_cades::extract_verified_timestamp_token(&denied_der, &sig_bytes, nonce).is_err()
+    );
+
+    let verified_token =
+        firmica_cades::extract_verified_timestamp_token(&resp_der, &sig_bytes, nonce).unwrap();
+    let upgraded_cades_t =
+        firmica_cades::add_timestamp_token(&base_cades, &verified_token).unwrap();
+    let firmica_cades::Verification::Signatures(upgraded_sigs) =
+        firmica_cades::verify(&upgraded_cades_t, None).unwrap()
+    else {
+        panic!("expected upgraded CAdES-T");
+    };
+    assert_eq!(upgraded_sigs.len(), 1);
+    assert_eq!(upgraded_sigs[0].status, Integrity::Valid);
+    assert_eq!(
+        upgraded_sigs[0].timestamp.as_ref().unwrap().status,
+        Integrity::Valid
+    );
+    // Reject mismatched token before embedding.
+    assert!(firmica_cades::add_timestamp_token(&base_cades, &direct_token).is_err());
 }

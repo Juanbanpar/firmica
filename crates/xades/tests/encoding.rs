@@ -506,3 +506,34 @@ fn xades_enveloped_cosign_appends_second_signature_and_verifies_both() {
         Err(XadesError::InvalidXml)
     );
 }
+
+#[test]
+fn xades_t_embeds_signature_timestamp_without_breaking_signature() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{
+        add_timestamp_token, latest_signature_value_c14n, verify_all_with_timestamps,
+    };
+
+    let mut signer = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
+    let signed = sign(
+        &mut signer,
+        b"<doc><value>42</value></doc>",
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let c14n_sig_val = latest_signature_value_c14n(&signed).unwrap();
+    assert!(std::str::from_utf8(&c14n_sig_val)
+        .unwrap()
+        .starts_with("<ds:SignatureValue "));
+
+    let fake_token = b"\x30\x03\x02\x01\x01";
+    let xades_t = add_timestamp_token(&signed, fake_token).unwrap();
+    let results = verify_all_with_timestamps(&xades_t).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0.status, Integrity::Valid);
+    let extracted = results[0].1.as_ref().expect("expected extracted timestamp");
+    assert_eq!(extracted.token_der, fake_token);
+    assert_eq!(extracted.target_bytes, c14n_sig_val);
+}

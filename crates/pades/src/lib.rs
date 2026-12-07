@@ -33,7 +33,7 @@ pub use firmica_signing::format::{
 };
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::{preflight, resolve_pages};
-pub use revision::sign;
+pub use revision::{sign, sign_with_timestamp};
 pub use verification::{verify, PdfSignatureCheck, VerificationError};
 
 /// Maximum output size, including certificate space and the incremental revision.

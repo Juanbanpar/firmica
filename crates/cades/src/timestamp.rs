@@ -6,21 +6,22 @@
 
 use crate::{
     verification::{check_signed_data_signer, digest_algorithm},
-    ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, SIGNED_DATA,
+    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, SHA256, SHA384, SHA512,
+    SIGNED_DATA,
 };
 use cms::{
     content_info::ContentInfo,
-    signed_data::{SignedData, SignerInfo},
+    signed_data::{SignedData, SignerInfo, SignerInfos, UnsignedAttributes},
 };
 use der::{
-    asn1::{GeneralizedTime, ObjectIdentifier, OctetString, UintRef},
-    Decode, Encode, Reader, Sequence, SliceReader, Tagged,
+    asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec, UintRef},
+    Any, Decode, Encode, Reader, Sequence, SliceReader, Tagged,
 };
 use firmica_signing::{
     verification::{Integrity, TimestampCheck},
     DigestAlgorithm,
 };
-use x509_cert::spki::AlgorithmIdentifierOwned;
+use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned};
 
 /// Maximum accepted DER size of an RFC 3161 `TimeStampToken` (256 KiB).
 pub const MAX_TIMESTAMP_TOKEN_BYTES: usize = 256 * 1024;
@@ -32,7 +33,6 @@ pub(crate) struct ParsedTstInfo {
     pub(crate) hash_algorithm: DigestAlgorithm,
     pub(crate) hashed_message: Vec<u8>,
     pub(crate) gen_time: String,
-    #[allow(dead_code)]
     pub(crate) nonce: Option<Vec<u8>>,
 }
 
@@ -40,6 +40,158 @@ pub(crate) struct ParsedTstInfo {
 struct MessageImprint {
     hash_algorithm: AlgorithmIdentifierOwned,
     hashed_message: OctetString,
+}
+
+#[derive(Sequence)]
+struct TimeStampReq {
+    version: u8,
+    message_imprint: MessageImprint,
+    nonce: u64,
+    cert_req: bool,
+}
+
+/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over the hash of `data` only
+/// (never transmits raw document bytes), with a caller-supplied 64-bit `nonce`
+/// and `certReq = true`.
+pub fn build_timestamp_request(
+    digest_alg: DigestAlgorithm,
+    data: &[u8],
+    nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    if nonce == 0 {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let oid = match digest_alg {
+        DigestAlgorithm::Sha256 => SHA256,
+        DigestAlgorithm::Sha384 => SHA384,
+        DigestAlgorithm::Sha512 => SHA512,
+    };
+    let req = TimeStampReq {
+        version: 1,
+        message_imprint: MessageImprint {
+            hash_algorithm: AlgorithmIdentifierOwned {
+                oid,
+                parameters: None,
+            },
+            hashed_message: OctetString::new(digest_alg.digest(data))?,
+        },
+        nonce,
+        cert_req: true,
+    };
+    Ok(req.to_der()?)
+}
+
+/// Parse an RFC 3161 §2.4.2 DER `TimeStampResp`, verify `PKIStatus` (`granted` or
+/// `grantedWithMods`), verify the embedded `TimeStampToken` cryptographically against
+/// `expected_data`, and check `TSTInfo.nonce == expected_nonce`.
+///
+/// Returns the verified DER `TimeStampToken` (`ContentInfo`) ready for embedding.
+pub fn extract_verified_timestamp_token(
+    response_der: &[u8],
+    expected_data: &[u8],
+    expected_nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    if response_der.is_empty() || response_der.len() > MAX_TIMESTAMP_TOKEN_BYTES + 4096 {
+        return Err(CadesError::InputTooLarge);
+    }
+    let mut outer = SliceReader::new(response_der)?;
+    let (status_code, token_der) = outer.sequence(|reader| {
+        let status_code = reader.sequence(|status_reader| {
+            let code = u8::decode(status_reader)?;
+            while !status_reader.is_finished() {
+                let _ = Any::decode(status_reader)?;
+            }
+            Ok(code)
+        })?;
+        let token = if !reader.is_finished() {
+            Some(Any::decode(reader)?.to_der()?)
+        } else {
+            None
+        };
+        Ok((status_code, token))
+    })?;
+    if !outer.is_finished() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    // RFC 3161 §2.4.2: 0 = granted, 1 = grantedWithMods.
+    if !matches!(status_code, 0 | 1) {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let token_der = token_der.ok_or(CadesError::InvalidExistingSignature)?;
+    let (_, tst) = verify_token_with_tst(&token_der, &[expected_data], false)
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let expected_nonce_bytes = minimal_u64_be(expected_nonce);
+    if tst.nonce.as_deref() != Some(expected_nonce_bytes.as_slice()) {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    Ok(token_der)
+}
+
+/// Extract the exact raw signature bytes of the last `SignerInfo` in a DER CAdES container
+/// so a caller can build an RFC 3161 `TimeStampReq` over only those bytes.
+pub fn latest_signature_value(cades_der: &[u8]) -> Result<Vec<u8>, CadesError> {
+    let content =
+        ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if content.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let sd: SignedData = content
+        .content
+        .decode_as()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let last = sd
+        .signer_infos
+        .0
+        .as_slice()
+        .last()
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    Ok(last.signature.as_bytes().to_vec())
+}
+
+/// Upgrade a DER CAdES `SignedData` to CAdES-T by embedding a cryptographically verified
+/// RFC 3161 `TimeStampToken` into the last `SignerInfo`'s `unsignedAttrs`
+/// (`id-aa-signatureTimeStampToken`, `1.2.840.113549.1.9.16.2.14`).
+pub fn add_timestamp_token(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>, CadesError> {
+    let content =
+        ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if content.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut sd: SignedData = content
+        .content
+        .decode_as()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut infos: Vec<SignerInfo> = sd.signer_infos.0.as_slice().to_vec();
+    let last = infos
+        .last_mut()
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    if verify_timestamp_token(token_der, &[last.signature.as_bytes()]).status != Integrity::Valid {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let token_any = Any::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let ts_attr = Attribute {
+        oid: ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
+        values: SetOfVec::try_from(vec![token_any])?,
+    };
+    let mut unsigned: Vec<Attribute> = last
+        .unsigned_attrs
+        .take()
+        .map(|attrs| attrs.as_slice().to_vec())
+        .unwrap_or_default();
+    unsigned.push(ts_attr);
+    last.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
+    sd.signer_infos = SignerInfos(SetOfVec::try_from(infos)?);
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&sd)?,
+    }
+    .to_der()?)
+}
+
+fn minimal_u64_be(value: u64) -> Vec<u8> {
+    let be = value.to_be_bytes();
+    let first_nonzero = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+    be[first_nonzero..].to_vec()
 }
 
 /// Verify an RFC 3161 `TimeStampToken` (DER-encoded CMS `ContentInfo`) against
@@ -87,6 +239,14 @@ fn verify_token_result(
     slices: &[&[u8]],
     padded: bool,
 ) -> Result<TimestampCheck, Integrity> {
+    verify_token_with_tst(token_der, slices, padded).map(|(check, _)| check)
+}
+
+fn verify_token_with_tst(
+    token_der: &[u8],
+    slices: &[&[u8]],
+    padded: bool,
+) -> Result<(TimestampCheck, ParsedTstInfo), Integrity> {
     if token_der.is_empty() || token_der.len() > MAX_TIMESTAMP_TOKEN_BYTES {
         return Err(Integrity::Unsupported);
     }
@@ -138,14 +298,17 @@ fn verify_token_result(
     if tst.hashed_message.as_slice() != expected.as_slice() {
         return Err(Integrity::Invalid);
     }
-    Ok(TimestampCheck {
-        status: Integrity::Valid,
-        gen_time: Some(tst.gen_time),
-        tsa_subject: sig_check.subject,
-        tsa_issuer: sig_check.issuer,
-        policy_oid: Some(tst.policy_oid),
-        certificate_der: sig_check.certificate_der,
-    })
+    Ok((
+        TimestampCheck {
+            status: Integrity::Valid,
+            gen_time: Some(tst.gen_time.clone()),
+            tsa_subject: sig_check.subject,
+            tsa_issuer: sig_check.issuer,
+            policy_oid: Some(tst.policy_oid.clone()),
+            certificate_der: sig_check.certificate_der,
+        },
+        tst,
+    ))
 }
 
 pub(crate) fn parse_tst_info(bytes: &[u8]) -> Result<ParsedTstInfo, Integrity> {
