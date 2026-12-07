@@ -4,7 +4,8 @@ use crate::{
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
-    ContentMode, Format, PdfOptions, TemplateFields, XmlMode, MAX_PDF_METADATA_BYTES,
+    CadesOptions, ContentMode, Format, PdfOptions, SignOperation, SignaturePolicy, TemplateFields,
+    XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
 };
 use std::sync::Arc;
 
@@ -39,10 +40,49 @@ impl SelectedDocument {
         self.bytes.starts_with(b"%PDF-") || self.name.to_ascii_lowercase().ends_with(".pdf")
     }
 
-    /// Prefer an in-document signature for PDFs and an attached signature elsewhere.
+    /// Report whether this document looks like an unsigned Spanish FacturaE XML invoice.
+    pub fn is_facturae_xml(&self) -> bool {
+        let head = utf8_xml_head(&self.bytes);
+        head.is_some_and(|text| {
+            (text.contains("<Facturae") || text.contains(":Facturae")) && !self.is_signed_xml()
+        })
+    }
+
+    /// Report whether this document looks like an XML file containing an XMLDSig `<Signature>`.
+    pub fn is_signed_xml(&self) -> bool {
+        let Some(text) = std::str::from_utf8(&self.bytes).ok() else {
+            return false;
+        };
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        trimmed.starts_with('<')
+            && text.contains("http://www.w3.org/2000/09/xmldsig#")
+            && (text.contains("<ds:Signature") || text.contains("<Signature"))
+    }
+
+    /// Report whether this document looks like an existing CAdES/CMS signature container.
+    pub fn is_signed_cms(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        (lower.ends_with(".csig") || lower.ends_with(".p7s") || lower.ends_with(".p7m"))
+            && self.bytes.first() == Some(&0x30)
+    }
+
+    /// Prefer an in-document signature for PDFs, FacturaE 3.1 for Spanish XML invoices,
+    /// co-sign for already-signed XML/CMS containers, and attached CAdES elsewhere.
     pub fn default_format(&self) -> Format {
         if self.is_pdf() {
             Format::Pades(PdfOptions::default())
+        } else if self.is_signed_xml() {
+            Format::Xades(XadesOptions {
+                operation: SignOperation::Cosign,
+                ..XadesOptions::new(XmlMode::Enveloped)
+            })
+        } else if self.is_facturae_xml() {
+            Format::Xades(XadesOptions::facturae())
+        } else if self.is_signed_cms() {
+            Format::Cades(CadesOptions {
+                operation: SignOperation::Cosign,
+                ..CadesOptions::new(ContentMode::Attached)
+            })
         } else {
             Format::cades(ContentMode::Attached)
         }
@@ -296,10 +336,20 @@ pub fn SignatureStep(
         let next = match event.value().as_str() {
             "pades" => Format::Pades(PdfOptions::default()),
             "detached" => Format::cades(ContentMode::Detached),
+            "cosign-cades" => Format::Cades(CadesOptions {
+                operation: SignOperation::Cosign,
+                ..CadesOptions::new(ContentMode::Attached)
+            }),
+            "countersign-cades" => Format::Cades(CadesOptions {
+                operation: SignOperation::Countersign,
+                ..CadesOptions::new(ContentMode::Attached)
+            }),
             "xml" => Format::xades(XmlMode::Enveloped),
-            "facturae" if desktop => {
-                Format::Xades(firmica_signing::format::XadesOptions::facturae())
-            }
+            "cosign-xades" => Format::Xades(XadesOptions {
+                operation: SignOperation::Cosign,
+                ..XadesOptions::new(XmlMode::Enveloped)
+            }),
+            "facturae" if desktop => Format::Xades(XadesOptions::facturae()),
             "enveloping" if desktop => Format::xades(XmlMode::Enveloping),
             "internal" if desktop => Format::xades(XmlMode::Detached),
             _ => Format::cades(ContentMode::Attached),
@@ -310,13 +360,29 @@ pub fn SignatureStep(
     };
     let format_value = match &current {
         Format::Pades(_) => "pades",
+        Format::Cades(opts) if opts.operation == SignOperation::Cosign => "cosign-cades",
+        Format::Cades(opts) if opts.operation == SignOperation::Countersign => "countersign-cades",
         Format::Cades(opts) if opts.mode == ContentMode::Attached => "attached",
         Format::Cades(_) => "detached",
         Format::Xades(opts) if opts.facturae => "facturae",
+        Format::Xades(opts) if opts.operation == SignOperation::Cosign => "cosign-xades",
         Format::Xades(opts) if opts.mode == XmlMode::Enveloped => "xml",
         Format::Xades(opts) if opts.mode == XmlMode::Enveloping => "enveloping",
         Format::Xades(_) => "internal",
     };
+    let is_facturae = matches!(&current, Format::Xades(opts) if opts.facturae);
+    let facturae_role = match &current {
+        Format::Xades(opts) if opts.facturae => opts
+            .claimed_roles
+            .first()
+            .map(String::as_str)
+            .unwrap_or("emisor")
+            .to_owned(),
+        _ => "emisor".to_owned(),
+    };
+    let age_policy_enabled = current
+        .policy()
+        .is_some_and(|p| p.oid() == Some("2.16.724.1.3.1.1.2.1.9"));
     let visible_description = if visible() {
         tr(
             es,
@@ -454,12 +520,61 @@ pub fn SignatureStep(
                         option { value: "pades", selected: format_value == "pades", "PAdES (PDF)" }
                         option { value: "attached", selected: format_value == "attached", {tr(es, "CAdES adjunto (.csig)", "Attached CAdES (.csig)")} }
                         option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado (.csig)", "Detached CAdES (.csig)")} }
+                        option { value: "cosign-cades", selected: format_value == "cosign-cades", {tr(es, "Cofirma CAdES (.csig)", "CAdES co-sign (.csig)")} }
+                        option { value: "countersign-cades", selected: format_value == "countersign-cades", {tr(es, "Contrafirma CAdES (.csig)", "CAdES countersign (.csig)")} }
                         option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
+                        option { value: "cosign-xades", selected: format_value == "cosign-xades", {tr(es, "Cofirma XAdES en XML (.xsig)", "XAdES co-sign (.xsig)")} }
                         if desktop {
                             option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE 3.1 (XAdES, .xsig)", "FacturaE 3.1 (XAdES, .xsig)")} }
                             option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
                             option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
                         }
+                    }
+                }
+                if is_facturae {
+                    label { class: "field-label", {tr(es, "Rol FacturaE", "FacturaE role")}
+                        select {
+                            id: "sign-facturae-role",
+                            class: "dx-input",
+                            disabled: busy,
+                            onchange: move |event: FormEvent| {
+                                let role = match event.value().as_str() {
+                                    "receptor" => "receptor",
+                                    "tercero" => "tercero",
+                                    _ => "emisor",
+                                };
+                                if let Format::Xades(mut opts) = format.peek().clone() {
+                                    opts.claimed_roles = vec![role.to_owned()];
+                                    emit_format(format, on_format_change, Format::Xades(opts), visible());
+                                }
+                            },
+                            option { value: "emisor", selected: facturae_role == "emisor", {tr(es, "Emisor (proveedor)", "Supplier (emisor)")} }
+                            option { value: "receptor", selected: facturae_role == "receptor", {tr(es, "Receptor (cliente)", "Customer (receptor)")} }
+                            option { value: "tercero", selected: facturae_role == "tercero", {tr(es, "Tercero", "Third party (tercero)")} }
+                        }
+                    }
+                } else {
+                    Switch {
+                        id: "sign-age-policy".to_owned(),
+                        checked: age_policy_enabled,
+                        disabled: busy,
+                        label: tr(es, "Incluir Política de Firma AGE v1.9", "Include Spanish AGE v1.9 Signature Policy").to_owned(),
+                        description: tr(
+                            es,
+                            "Añade el identificador de política oficial de la Administración General del Estado (EPES) sin conexión.",
+                            "Embeds the official Spanish AGE v1.9 policy identifier (EPES) offline.",
+                        )
+                        .to_owned(),
+                        on_change: move |checked: bool| {
+                            let policy = checked.then(SignaturePolicy::age_19);
+                            let mut next = format.peek().clone();
+                            match &mut next {
+                                Format::Pades(opts) => opts.policy = policy,
+                                Format::Cades(opts) => opts.policy = policy,
+                                Format::Xades(opts) => opts.policy = policy,
+                            }
+                            emit_format(format, on_format_change, next, visible());
+                        },
                     }
                 }
             }
@@ -533,6 +648,16 @@ fn sanitize_pdf_metadata(raw: &str) -> Option<String> {
     (!bounded.is_empty()).then_some(bounded)
 }
 
+fn utf8_xml_head(bytes: &[u8]) -> Option<&str> {
+    let prefix = &bytes[..bytes.len().min(4096)];
+    let text = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&prefix[..err.valid_up_to()]).ok()?,
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with('<').then_some(trimmed)
+}
+
 fn emit_format(
     mut format: Signal<Format>,
     on_format_change: Option<EventHandler<(Format, bool)>>,
@@ -573,6 +698,39 @@ mod tests {
         }
         let input = SelectedDocument::new("document.xml".into(), b"<doc/>".to_vec());
         assert_eq!(input.default_format(), Format::cades(ContentMode::Attached));
+
+        // Spanish FacturaE XML invoice auto-selects FacturaE 3.1.
+        let invoice = SelectedDocument::new(
+            "factura.xml".into(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"></fe:Facturae>"#.to_vec(),
+        );
+        assert_eq!(
+            invoice.default_format(),
+            Format::Xades(XadesOptions::facturae())
+        );
+
+        // Already-signed XML auto-selects XAdES co-sign (enveloped).
+        let signed_xml = SelectedDocument::new(
+            "firmado.xsig".into(),
+            br#"<doc><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/></doc>"#.to_vec(),
+        );
+        assert_eq!(
+            signed_xml.default_format(),
+            Format::Xades(XadesOptions {
+                operation: SignOperation::Cosign,
+                ..XadesOptions::new(XmlMode::Enveloped)
+            })
+        );
+
+        // Already-signed CMS (.csig) auto-selects CAdES co-sign.
+        let signed_cms = SelectedDocument::new("firmado.csig".into(), vec![0x30, 0x82, 0x01, 0x00]);
+        assert_eq!(
+            signed_cms.default_format(),
+            Format::Cades(CadesOptions {
+                operation: SignOperation::Cosign,
+                ..CadesOptions::new(ContentMode::Attached)
+            })
+        );
     }
 
     #[test]
