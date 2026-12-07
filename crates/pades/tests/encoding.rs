@@ -1284,3 +1284,112 @@ fn pades_compensates_rotated_pages_and_supports_signature_rotation() {
         Err(PadesError::InvalidAppearance)
     );
 }
+
+#[test]
+fn pades_t_embeds_and_verifies_openssl_rfc3161_timestamp_token() {
+    use firmica_signing::{verification::Integrity, DigestAlgorithm};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tsa_key_path = tmp.path().join("tsa.key");
+    let tsa_cert_path = tmp.path().join("tsa.crt");
+    let tsa_cfg_path = tmp.path().join("tsa.cnf");
+    let serial_path = tmp.path().join("serial");
+    std::fs::write(&serial_path, "01\n").unwrap();
+    let cfg = format!(
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = ext\n\
+         prompt = no\n\
+         [dn]\n\
+         CN = Firmica OpenSSL Test TSA\n\
+         [ext]\n\
+         basicConstraints = CA:FALSE\n\
+         keyUsage = digitalSignature\n\
+         extendedKeyUsage = critical,timeStamping\n\
+         [tsa]\n\
+         default_tsa = tsa_config1\n\
+         [tsa_config1]\n\
+         serial = {}\n\
+         crypto_device = builtin\n\
+         signer_cert = {}\n\
+         signer_key = {}\n\
+         signer_digest = sha256\n\
+         default_policy = 1.2.3.4.9\n\
+         digests = sha256, sha384, sha512\n\
+         ess_cert_id_alg = sha256\n",
+        serial_path.display(),
+        tsa_cert_path.display(),
+        tsa_key_path.display()
+    );
+    std::fs::write(&tsa_cfg_path, cfg).unwrap();
+    let gen = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout",
+        ])
+        .arg(&tsa_key_path)
+        .arg("-out")
+        .arg(&tsa_cert_path)
+        .arg("-config")
+        .arg(&tsa_cfg_path)
+        .output()
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let original = two_page_pdf();
+    let algorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    let mut signer = key(algorithm);
+    let nonce = 0x1122_3344_5566_7788_u64;
+
+    let signed_t = firmica_pades::sign_with_timestamp(
+        &mut signer,
+        &original,
+        algorithm,
+        &PdfOptions::default(),
+        SystemTime::now(),
+        |sig_value| {
+            let req =
+                firmica_cades::build_timestamp_request(DigestAlgorithm::Sha256, sig_value, nonce)?;
+            let req_path = tmp.path().join("pades.tsq");
+            let resp_path = tmp.path().join("pades.tsr");
+            std::fs::write(&req_path, &req).unwrap();
+            let reply = std::process::Command::new("openssl")
+                .args(["ts", "-reply", "-config"])
+                .arg(&tsa_cfg_path)
+                .arg("-queryfile")
+                .arg(&req_path)
+                .arg("-out")
+                .arg(&resp_path)
+                .output()
+                .unwrap();
+            assert!(
+                reply.status.success(),
+                "openssl ts -reply failed: {}",
+                String::from_utf8_lossy(&reply.stderr)
+            );
+            let resp_der = std::fs::read(&resp_path).unwrap();
+            Ok(firmica_cades::extract_verified_timestamp_token(
+                &resp_der, sig_value, nonce,
+            )?)
+        },
+    )
+    .unwrap();
+
+    let checks = firmica_pades::verify(&signed_t).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].signature.status, Integrity::Valid);
+    let ts = checks[0]
+        .signature
+        .timestamp
+        .as_ref()
+        .expect("expected PAdES-T timestamp from OpenSSL TSA");
+    assert_eq!(ts.status, Integrity::Valid);
+    assert_eq!(ts.policy_oid.as_deref(), Some("1.2.3.4.9"));
+    assert!(ts
+        .tsa_subject
+        .as_deref()
+        .is_some_and(|s| s.contains("Firmica OpenSSL Test TSA")));
+}

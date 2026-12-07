@@ -183,6 +183,76 @@ pub fn cosign(
     Ok(build(&properties_hash, &value).into_bytes())
 }
 
+/// Compute the exclusive-C14N bytes of the last `<ds:SignatureValue>` element in a
+/// signed XAdES XML document, suitable as the RFC 3161 `TimeStampReq` imprint target.
+pub fn latest_signature_value_c14n(signed_xml: &[u8]) -> Result<Vec<u8>, XadesError> {
+    if signed_xml.len() > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    let text = std::str::from_utf8(signed_xml).map_err(|_| XadesError::InvalidXml)?;
+    let doc = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+        },
+    )
+    .map_err(|_| XadesError::InvalidXml)?;
+    let count = doc
+        .descendants()
+        .filter(|n| n.has_tag_name((DS, "SignatureValue")))
+        .count();
+    if count == 0 {
+        return Err(XadesError::InvalidXml);
+    }
+    subtree_at(text, DS, "SignatureValue", count - 1)
+}
+
+/// Upgrade a signed XAdES XML document to **XAdES-T** by embedding a DER-encoded
+/// RFC 3161 `TimeStampToken` inside `<xades:UnsignedProperties>` of the last
+/// `<ds:Signature>` without altering any signed subtree.
+pub fn add_timestamp_token(signed_xml: &[u8], token_der: &[u8]) -> Result<Vec<u8>, XadesError> {
+    if token_der.is_empty() || token_der.len() > 256 * 1024 {
+        return Err(XadesError::InputTooLarge);
+    }
+    if signed_xml.len() + token_der.len() * 2 + 512 > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    let text = std::str::from_utf8(signed_xml).map_err(|_| XadesError::InvalidXml)?;
+    let doc = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+        },
+    )
+    .map_err(|_| XadesError::InvalidXml)?;
+    let qualifying = doc
+        .descendants()
+        .rfind(|n| n.has_tag_name((XADES, "QualifyingProperties")))
+        .ok_or(XadesError::InvalidXml)?;
+    if qualifying
+        .children()
+        .any(|n| n.has_tag_name((XADES, "UnsignedProperties")))
+    {
+        return Err(XadesError::InvalidXml);
+    }
+    let range = qualifying.range();
+    let close_rel = text[range.clone()]
+        .rfind("</")
+        .ok_or(XadesError::InvalidXml)?;
+    let insert_at = range.start + close_rel;
+    let unsigned_xml = format!(
+        "<xades:UnsignedProperties><xades:UnsignedSignatureProperties><xades:SignatureTimeStamp><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><xades:EncapsulatedTimeStamp>{}</xades:EncapsulatedTimeStamp></xades:SignatureTimeStamp></xades:UnsignedSignatureProperties></xades:UnsignedProperties>",
+        B64.encode(token_der)
+    );
+    let mut out = String::with_capacity(text.len() + unsigned_xml.len());
+    out.push_str(&text[..insert_at]);
+    out.push_str(&unsigned_xml);
+    out.push_str(&text[insert_at..]);
+    Ok(out.into_bytes())
+}
+
 fn collect_certificates(key: &dyn SigningKey) -> Result<(String, Vec<u8>), XadesError> {
     let identity = key.identity();
     if !identity.within_limits() {

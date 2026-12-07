@@ -29,17 +29,67 @@ pub fn sign(
     options: &PdfOptions,
     signing_time: SystemTime,
 ) -> Result<Vec<u8>, PadesError> {
+    sign_inner(
+        key,
+        pdf,
+        algorithm,
+        options,
+        signing_time,
+        None::<fn(&[u8]) -> Result<Vec<u8>, PadesError>>,
+    )
+}
+
+/// Sign a PDF in an incremental update and upgrade the embedded CMS signature to
+/// **PAdES-T** by calling `timestamp_fn` with only the raw CMS signature bytes
+/// and embedding the verified RFC 3161 `TimeStampToken` in `unsignedAttrs`.
+pub fn sign_with_timestamp<F>(
+    key: &mut dyn SigningKey,
+    pdf: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &PdfOptions,
+    signing_time: SystemTime,
+    timestamp_fn: F,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
+    sign_inner(
+        key,
+        pdf,
+        algorithm,
+        options,
+        signing_time,
+        Some(timestamp_fn),
+    )
+}
+
+fn sign_inner<F>(
+    key: &mut dyn SigningKey,
+    pdf: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &PdfOptions,
+    signing_time: SystemTime,
+    timestamp_fn: Option<F>,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
     let mut doc = parse(pdf, options)?;
     let identity = key.identity();
     if !identity.within_limits() {
         return Err(PadesError::InputTooLarge);
     }
-    // Leave room for ASN.1, signed attributes and the provider's 64-KiB signature cap.
+    // Leave room for ASN.1, signed attributes, optional RFC 3161 token, and the 64-KiB signature cap.
+    let extra_reserve = if timestamp_fn.is_some() {
+        256 * 1024
+    } else {
+        128 * 1024
+    };
     let reserve = std::iter::once(&identity.certificate_der)
         .chain(&identity.additional_certificates)
         .map(Vec::len)
         .sum::<usize>()
-        + 128 * 1024;
+        + extra_reserve;
     let time =
         der::DateTime::from_system_time(signing_time).map_err(|_| PadesError::InvalidTime)?;
     let date = format!(
@@ -367,6 +417,7 @@ pub fn sign(
         reserve,
         options.policy.as_ref(),
         &options.claimed_roles,
+        timestamp_fn,
     )
 }
 

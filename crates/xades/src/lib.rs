@@ -19,7 +19,7 @@ mod markup;
 mod preflight;
 mod verification;
 
-pub use encoding::{cosign, sign};
+pub use encoding::{add_timestamp_token, cosign, latest_signature_value_c14n, sign};
 pub use error::XadesError;
 pub use firmica_signing::format::{SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;

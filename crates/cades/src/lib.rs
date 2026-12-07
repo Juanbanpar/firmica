@@ -52,7 +52,9 @@ pub use error::CadesError;
 pub use firmica_signing::format::{ContentMode, SignaturePolicy};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use timestamp::{
-    verify_pdf_timestamp_slices, verify_timestamp_token, MAX_TIMESTAMP_TOKEN_BYTES,
+    add_timestamp_token, build_timestamp_request, extract_verified_timestamp_token,
+    latest_signature_value, verify_pdf_timestamp_slices, verify_timestamp_token,
+    MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
     verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,
