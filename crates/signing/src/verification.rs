@@ -1,5 +1,5 @@
 use crate::SignatureAlgorithm;
-use der::asn1::ObjectIdentifier;
+use der::{asn1::ObjectIdentifier, Encode};
 use ring::signature;
 use x509_cert::Certificate;
 
@@ -12,6 +12,18 @@ pub struct SignatureCheck {
     pub issuer: Option<String>,
     /// Result of checking signed bytes and the signature value.
     pub status: Integrity,
+    /// Signature algorithm used by this signature, when recognized.
+    pub algorithm: Option<SignatureAlgorithm>,
+    /// Unauthenticated signing time claimed by the signer (not a trusted timestamp).
+    pub claimed_signing_time: Option<String>,
+    /// Signature policy identifier (OID or URI) declared in signed attributes, if present.
+    pub policy: Option<String>,
+    /// Claimed signer roles declared in signed attributes, if present.
+    pub claimed_roles: Vec<String>,
+    /// True when this record is an RFC 5652 countersignature over another signature.
+    pub is_countersignature: bool,
+    /// DER-encoded signing certificate matched to this signature, when verified.
+    pub certificate_der: Option<Vec<u8>>,
 }
 
 /// The outcome of checking a signature's cryptographic integrity.
@@ -31,6 +43,12 @@ impl From<Integrity> for SignatureCheck {
             subject: None,
             issuer: None,
             status,
+            algorithm: None,
+            claimed_signing_time: None,
+            policy: None,
+            claimed_roles: Vec::new(),
+            is_countersignature: false,
+            certificate_der: None,
         }
     }
 }
@@ -99,5 +117,11 @@ pub fn check_signature(
         subject: Some(tbs.subject.to_string()),
         issuer: Some(tbs.issuer.to_string()),
         status: Integrity::Valid,
+        algorithm: Some(algorithm),
+        claimed_signing_time: None,
+        policy: None,
+        claimed_roles: Vec::new(),
+        is_countersignature: false,
+        certificate_der: certificate.to_der().ok(),
     }
 }

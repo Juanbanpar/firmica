@@ -16,6 +16,12 @@ pub struct PdfSignatureCheck {
     pub signature: SignatureCheck,
     /// True when bytes other than trailing whitespace follow a verified revision.
     pub later_revision: bool,
+    /// Optional `/Reason` claimed in the PDF `/Sig` dictionary.
+    pub reason: Option<String>,
+    /// Optional `/Location` claimed in the PDF `/Sig` dictionary.
+    pub location: Option<String>,
+    /// Optional `/ContactInfo` claimed in the PDF `/Sig` dictionary.
+    pub contact_info: Option<String>,
 }
 
 /// Failure to inspect the PDF for signatures.
@@ -100,10 +106,27 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
-            let (signature, later_revision) = check.unwrap_or_else(|status| (status.into(), false));
+            let (mut check_result, later_revision) =
+                check.unwrap_or_else(|status| (status.into(), false));
+            let (reason, location, contact_info) = if check_result.status == Integrity::Valid {
+                if check_result.claimed_signing_time.is_none() {
+                    check_result.claimed_signing_time =
+                        pdf_text_field(document, signature, b"M").and_then(parse_pdf_date);
+                }
+                (
+                    pdf_text_field(document, signature, b"Reason"),
+                    pdf_text_field(document, signature, b"Location"),
+                    pdf_text_field(document, signature, b"ContactInfo"),
+                )
+            } else {
+                (None, None, None)
+            };
             result.push(PdfSignatureCheck {
-                signature,
+                signature: check_result,
                 later_revision,
+                reason,
+                location,
+                contact_info,
             });
         }
     }
@@ -335,4 +358,51 @@ fn check_pdf(
     let signature = checks.into_iter().next().ok_or(Integrity::Invalid)?;
     let later = signature.status == Integrity::Valid && !pdf[size..].trim_ascii().is_empty();
     Ok((signature, later))
+}
+
+fn pdf_text_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
+    let value = doc.dereference(dict.get(key).ok()?).ok()?.1;
+    let decoded = lopdf::decode_text_string(value).ok()?;
+    let clean: String = decoded
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(firmica_signing::format::MAX_PDF_METADATA_BYTES)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Convert a PDF date string (`D:YYYYMMDDHHmmSS[Z|±HH'mm']`) to ISO-8601.
+fn parse_pdf_date(raw: String) -> Option<String> {
+    let body = raw.strip_prefix("D:").unwrap_or(&raw);
+    let bytes = body.as_bytes();
+    if bytes.len() < 14 || !bytes[..14].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = &body[0..4];
+    let month = &body[4..6];
+    let day = &body[6..8];
+    let hour = &body[8..10];
+    let min = &body[10..12];
+    let sec = &body[12..14];
+    let tz_raw = &body[14..];
+    let tz = if tz_raw.is_empty() || tz_raw.starts_with('Z') {
+        "Z".to_owned()
+    } else if (tz_raw.starts_with('+') || tz_raw.starts_with('-'))
+        && tz_raw.len() >= 3
+        && tz_raw.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+    {
+        let sign = &tz_raw[0..1];
+        let hh = &tz_raw[1..3];
+        let rest = tz_raw[3..].trim_start_matches('\'');
+        let mm = if rest.len() >= 2 && rest.as_bytes()[..2].iter().all(u8::is_ascii_digit) {
+            &rest[..2]
+        } else {
+            "00"
+        };
+        format!("{sign}{hh}:{mm}")
+    } else {
+        "Z".to_owned()
+    };
+    Some(format!("{year}-{month}-{day}T{hour}:{min}:{sec}{tz}"))
 }
