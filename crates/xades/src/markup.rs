@@ -1,6 +1,7 @@
 use crate::{
-    canonical::digest, preflight::parse, XadesError, XadesOptions, XmlMode, SHA1, SHA256, SHA384,
-    SHA512, XADES_TYPE,
+    canonical::digest,
+    preflight::{parse, parse_cosign, CosignContext},
+    XadesError, XadesOptions, XmlMode, SHA1, SHA256, SHA384, SHA512, XADES_TYPE,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use firmica_signing::{
@@ -54,6 +55,16 @@ pub(super) struct EnvelopeSplit<'a> {
 impl<'a> EnvelopeSplit<'a> {
     pub(super) fn parse(xml: &'a str) -> Result<Self, XadesError> {
         let doc = parse(xml.as_bytes())?;
+        Self::from_doc(xml, &doc)
+    }
+
+    pub(super) fn parse_cosign(xml: &'a str) -> Result<(Self, CosignContext), XadesError> {
+        let (doc, ctx) = parse_cosign(xml)?;
+        let split = Self::from_doc(xml, &doc)?;
+        Ok((split, ctx))
+    }
+
+    fn from_doc(xml: &'a str, doc: &roxmltree::Document<'_>) -> Result<Self, XadesError> {
         let root = doc.root_element();
         let range = root.range();
         let end = &xml[range.clone()];
@@ -108,6 +119,8 @@ pub(super) fn signed_properties(
     digest_alg: DigestAlgorithm,
     options: &XadesOptions,
     signing_time: SystemTime,
+    props_id: &str,
+    ref_id: &str,
 ) -> Result<String, XadesError> {
     if options.facturae && options.mode != XmlMode::Enveloped {
         return Err(XadesError::InvalidPolicy);
@@ -121,14 +134,14 @@ pub(super) fn signed_properties(
     };
     let roles_xml = render_claimed_roles(&options.claimed_roles)?;
     let data_object_format = if options.facturae {
-        "<xades:DataObjectFormat ObjectReference=\"#Firmica-Reference\"><xades:Description>facturae</xades:Description><xades:ObjectIdentifier><xades:Identifier Qualifier=\"OIDAsURN\">urn:oid:1.2.840.10003.5.109.10</xades:Identifier></xades:ObjectIdentifier><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>"
+        format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:Description>facturae</xades:Description><xades:ObjectIdentifier><xades:Identifier Qualifier=\"OIDAsURN\">urn:oid:1.2.840.10003.5.109.10</xades:Identifier></xades:ObjectIdentifier><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>")
     } else if options.mode == XmlMode::Enveloped {
-        "<xades:DataObjectFormat ObjectReference=\"#Firmica-Reference\"><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>"
+        format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>")
     } else {
-        "<xades:DataObjectFormat ObjectReference=\"#Firmica-Reference\"><xades:MimeType>application/octet-stream</xades:MimeType></xades:DataObjectFormat>"
+        format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:MimeType>application/octet-stream</xades:MimeType></xades:DataObjectFormat>")
     };
     Ok(format!(
-        "<xades:SignedProperties Id=\"Firmica-Properties\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_format}</xades:SignedDataObjectProperties></xades:SignedProperties>",
+        "<xades:SignedProperties Id=\"{props_id}\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_format}</xades:SignedDataObjectProperties></xades:SignedProperties>",
         digest(digest_alg, certificate),
     ))
 }
@@ -197,11 +210,12 @@ pub(super) fn reference(
     digest_alg: DigestAlgorithm,
     hash: &str,
     properties: bool,
+    ref_id: &str,
 ) -> String {
     let kind = if properties {
         format!(" Type=\"{XADES_TYPE}\"")
     } else {
-        " Id=\"Firmica-Reference\"".to_owned()
+        format!(" Id=\"{ref_id}\"")
     };
     let digest_method = digest_uri(digest_alg);
     format!("<ds:Reference URI=\"{uri}\"{kind}><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")

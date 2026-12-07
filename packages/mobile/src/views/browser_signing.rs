@@ -176,7 +176,7 @@ pub(super) fn BrowserSigning(mut active_review: Signal<bool>) -> Element {
         async move {
             let prepared = tokio::task::spawn_blocking(move || {
                 let request = signing_request(&active, indirect.as_deref()).ok_or(())?;
-                SigningReview::prepare(
+                let review = SigningReview::prepare(
                     "AutoScript".into(),
                     request.document().to_vec(),
                     identity.identity(),
@@ -184,8 +184,14 @@ pub(super) fn BrowserSigning(mut active_review: Signal<bool>) -> Element {
                     request.algorithm(),
                     request.format().clone(),
                 )
-                .map(|prepared| (prepared, identity))
-                .map_err(|_| ())
+                .map_err(|_| ())?;
+                if !firmica_core::signing::matches_certificate_filters(
+                    review.certificate(),
+                    request.filters(),
+                ) {
+                    return Err(());
+                }
+                Ok((review, identity))
             })
             .await;
             if active_session.check_active().is_err() {

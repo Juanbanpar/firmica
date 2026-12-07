@@ -1,5 +1,5 @@
 use crate::{
-    canonical::{self, digest, subtree},
+    canonical::{self, digest, subtree, subtree_at},
     markup::{reference, signed_properties, transform, EnvelopeSplit},
     preflight, XadesError, XadesOptions, XmlMode, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384,
     ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
@@ -7,7 +7,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::UintRef, Decode, Encode, Sequence};
 use firmica_signing::{SignatureAlgorithm, SigningCapability, SigningError, SigningKey};
-use std::time::SystemTime;
+use std::{collections::HashSet, ops::Range, time::SystemTime};
 
 /// Sign one document with an existing provider; never exports private keys.
 ///
@@ -38,38 +38,15 @@ pub fn sign(
         preflight(content, mode)?;
         None
     };
-    let identity = key.identity();
-    if !identity.within_limits() {
-        return Err(XadesError::InputTooLarge);
-    }
-    let mut certificates = String::new();
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for cert in std::iter::once(&identity.certificate_der).chain(&identity.additional_certificates)
-    {
-        let parsed =
-            x509_cert::Certificate::from_der(cert).map_err(|_| XadesError::InvalidCertificate)?;
-        if parsed
-            .to_der()
-            .map_err(|_| XadesError::InvalidCertificate)?
-            != *cert
-        {
-            return Err(XadesError::InvalidCertificate);
-        }
-        if seen.contains(&cert.as_slice()) {
-            continue;
-        }
-        seen.push(cert.as_slice());
-        certificates.push_str(&format!(
-            "<ds:X509Certificate>{}</ds:X509Certificate>",
-            B64.encode(cert)
-        ));
-    }
+    let (certificates, identity_cert_der) = collect_certificates(key)?;
     let digest_alg = algorithm.digest();
     let properties = signed_properties(
-        &identity.certificate_der,
+        &identity_cert_der,
         digest_alg,
         &options,
         signing_time,
+        "Firmica-Properties",
+        "Firmica-Reference",
     )?;
     let (uri, transforms, content_hash) = if mode == XmlMode::Enveloped {
         let text = std::str::from_utf8(content).map_err(|_| XadesError::InvalidXml)?;
@@ -86,21 +63,22 @@ pub fn sign(
             digest(digest_alg, content),
         )
     };
-    let method = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
-        SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
-        SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
-        SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
-        SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
-    };
+    let method = signature_method_uri(algorithm);
     let data = if mode == XmlMode::Enveloped {
         String::new()
     } else {
         format!("<ds:Object Id=\"Firmica-Content\" MimeType=\"application/octet-stream\" Encoding=\"{BASE64}\">{}</ds:Object>",B64.encode(content))
     };
     let build = |property_hash: &str, value: &str| -> String {
-        let info = format!("<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}</ds:SignedInfo>", reference(uri,&transforms,digest_alg,&content_hash,false),reference("#Firmica-Properties",&transform(EXC),digest_alg,property_hash,true));
-        let sig = format!("<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"Firmica-Signature\">{info}<ds:SignatureValue>{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo>{}<ds:Object><xades:QualifyingProperties Target=\"#Firmica-Signature\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature>",if mode==XmlMode::Enveloping {data.as_str()} else {""});
+        let info = format!(
+            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}</ds:SignedInfo>",
+            reference(uri, &transforms, digest_alg, &content_hash, false, "Firmica-Reference"),
+            reference("#Firmica-Properties", &transform(EXC), digest_alg, property_hash, true, "Firmica-Reference")
+        );
+        let sig = format!(
+            "<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"Firmica-Signature\">{info}<ds:SignatureValue>{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo>{}<ds:Object><xades:QualifyingProperties Target=\"#Firmica-Signature\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature>",
+            if mode == XmlMode::Enveloping { data.as_str() } else { "" }
+        );
         match mode {
             XmlMode::Enveloped => envelope
                 .as_ref()
@@ -128,6 +106,151 @@ pub fn sign(
     }
     let value = B64.encode(xml_signature(algorithm, &signature.value)?);
     Ok(build(&properties_hash, &value).into_bytes())
+}
+
+/// Append a parallel enveloped XAdES co-signature (`afirma://cosign`) to an already-signed XML
+/// document, signing the exact canonical unsigned XML content with fresh, collision-free IDs.
+pub fn cosign(
+    key: &mut dyn SigningKey,
+    existing_xml: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: impl Into<XadesOptions>,
+    signing_time: SystemTime,
+) -> Result<Vec<u8>, XadesError> {
+    let options = options.into();
+    if options.mode != XmlMode::Enveloped {
+        return Err(XadesError::InvalidXml);
+    }
+    if existing_xml.len() > crate::MAX_CONTENT_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
+        .ok_or(SigningError::UnsupportedOperation)?;
+    let text = std::str::from_utf8(existing_xml).map_err(|_| XadesError::InvalidXml)?;
+    let (envelope, ctx) = EnvelopeSplit::parse_cosign(text)?;
+    let (sig_id, props_id, ref_id) = allocate_cosign_ids(&ctx.existing_ids, ctx.sig_ranges.len());
+    let (certificates, identity_cert_der) = collect_certificates(key)?;
+    let digest_alg = algorithm.digest();
+    let properties = signed_properties(
+        &identity_cert_der,
+        digest_alg,
+        &options,
+        signing_time,
+        &props_id,
+        &ref_id,
+    )?;
+    let unsigned_xml = strip_ranges(text, &ctx.sig_ranges);
+    let canonical_doc = canonical::document(&unsigned_xml)?;
+    let content_hash = digest(digest_alg, &canonical_doc);
+    let transforms = format!("{}{}", transform(ENVELOPED), transform(EXC));
+    let method = signature_method_uri(algorithm);
+    let props_uri = format!("#{props_id}");
+    let target_uri = format!("#{sig_id}");
+
+    let build = |property_hash: &str, value: &str| -> String {
+        let info = format!(
+            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}</ds:SignedInfo>",
+            reference("", &transforms, digest_alg, &content_hash, false, &ref_id),
+            reference(&props_uri, &transform(EXC), digest_alg, property_hash, true, &ref_id)
+        );
+        let sig = format!(
+            "<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"{sig_id}\">{info}<ds:SignatureValue>{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo><ds:Object><xades:QualifyingProperties Target=\"{target_uri}\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature>"
+        );
+        envelope.insert(&sig)
+    };
+    let properties_hash = digest(
+        digest_alg,
+        &subtree_at(
+            &build("", ""),
+            XADES,
+            "SignedProperties",
+            ctx.signed_props_count,
+        )?,
+    );
+    let template = build(&properties_hash, "");
+    if template.len() + 128 * 1024 > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    let signed_info = subtree_at(&template, DS, "SignedInfo", ctx.signed_info_count)?;
+    let signature = input_kind.sign_message(key, algorithm, &signed_info)?;
+    if signature.algorithm != algorithm
+        || signature.value.is_empty()
+        || signature.value.len() > 64 * 1024
+    {
+        return Err(SigningError::InvalidSignature.into());
+    }
+    let value = B64.encode(xml_signature(algorithm, &signature.value)?);
+    Ok(build(&properties_hash, &value).into_bytes())
+}
+
+fn collect_certificates(key: &dyn SigningKey) -> Result<(String, Vec<u8>), XadesError> {
+    let identity = key.identity();
+    if !identity.within_limits() {
+        return Err(XadesError::InputTooLarge);
+    }
+    let mut certificates = String::new();
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for cert in std::iter::once(&identity.certificate_der).chain(&identity.additional_certificates)
+    {
+        let parsed =
+            x509_cert::Certificate::from_der(cert).map_err(|_| XadesError::InvalidCertificate)?;
+        if parsed
+            .to_der()
+            .map_err(|_| XadesError::InvalidCertificate)?
+            != *cert
+        {
+            return Err(XadesError::InvalidCertificate);
+        }
+        if seen.contains(&cert.as_slice()) {
+            continue;
+        }
+        seen.push(cert.as_slice());
+        certificates.push_str(&format!(
+            "<ds:X509Certificate>{}</ds:X509Certificate>",
+            B64.encode(cert)
+        ));
+    }
+    Ok((certificates, identity.certificate_der.clone()))
+}
+
+fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
+    match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
+        SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
+        SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
+    }
+}
+
+fn allocate_cosign_ids(
+    existing: &HashSet<String>,
+    existing_sig_count: usize,
+) -> (String, String, String) {
+    let mut index = existing_sig_count.saturating_add(1).max(2);
+    loop {
+        let sig_id = format!("Firmica-Signature-{index}");
+        let props_id = format!("Firmica-Properties-{index}");
+        let ref_id = format!("Firmica-Reference-{index}");
+        if !existing.contains(&sig_id)
+            && !existing.contains(&props_id)
+            && !existing.contains(&ref_id)
+        {
+            return (sig_id, props_id, ref_id);
+        }
+        index += 1;
+    }
+}
+
+fn strip_ranges(xml: &str, sorted_ranges: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for range in sorted_ranges {
+        out.push_str(&xml[cursor..range.start]);
+        cursor = range.end;
+    }
+    out.push_str(&xml[cursor..]);
+    out
 }
 
 #[derive(Sequence)]

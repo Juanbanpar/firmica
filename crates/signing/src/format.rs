@@ -766,6 +766,8 @@ pub enum XmlMode {
 pub struct XadesOptions {
     /// Placement of signed content relative to the XML signature.
     pub mode: XmlMode,
+    /// Signing operation (`Sign` or enveloped `Cosign`).
+    pub operation: SignOperation,
     /// Optional explicit signature policy (`<xades:SignaturePolicyIdentifier>`).
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles (`<xades:SignerRole><xades:ClaimedRoles>`).
@@ -779,6 +781,7 @@ impl XadesOptions {
     pub const fn new(mode: XmlMode) -> Self {
         Self {
             mode,
+            operation: SignOperation::Sign,
             policy: None,
             claimed_roles: Vec::new(),
             facturae: false,
@@ -789,6 +792,7 @@ impl XadesOptions {
     pub fn facturae() -> Self {
         Self {
             mode: XmlMode::Enveloped,
+            operation: SignOperation::Sign,
             policy: Some(SignaturePolicy::facturae_31()),
             claimed_roles: vec!["emisor".to_owned()],
             facturae: true,
@@ -868,6 +872,13 @@ impl Format {
                 },
             },
             Self::Pades(_) => "PAdES",
+            Self::Xades(options) if options.operation == SignOperation::Cosign => {
+                if options.facturae {
+                    "FacturaE (cosign)"
+                } else {
+                    "XAdES (cosign)"
+                }
+            }
             Self::Xades(options) if options.facturae => "FacturaE (XAdES)",
             Self::Xades(options) => match options.mode {
                 XmlMode::Enveloped => "XAdES (enveloped)",

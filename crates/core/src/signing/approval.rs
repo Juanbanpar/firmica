@@ -67,13 +67,25 @@ impl ApprovedSignature {
                 &options,
                 assessment.assessed_at(),
             )?,
-            Format::Xades(options) => firmica_xades::sign(
-                key,
-                &review.document,
-                review.algorithm,
-                options,
-                assessment.assessed_at(),
-            )?,
+            Format::Xades(options) => match options.operation {
+                firmica_signing::format::SignOperation::Sign => firmica_xades::sign(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    options,
+                    assessment.assessed_at(),
+                )?,
+                firmica_signing::format::SignOperation::Cosign => firmica_xades::cosign(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    options,
+                    assessment.assessed_at(),
+                )?,
+                firmica_signing::format::SignOperation::Countersign => {
+                    return Err(firmica_xades::XadesError::InvalidXml.into());
+                }
+            },
         })
     }
 }

@@ -91,7 +91,17 @@ impl SigningReview {
                 firmica_pades::preview(&document, options)?.map(Arc::from)
             }
             Format::Xades(options) => {
-                firmica_xades::preflight(&document, options.mode)?;
+                match options.operation {
+                    firmica_signing::format::SignOperation::Sign => {
+                        firmica_xades::preflight(&document, options.mode)?;
+                    }
+                    firmica_signing::format::SignOperation::Cosign => {
+                        firmica_xades::preflight_cosign(&document, options.mode)?;
+                    }
+                    firmica_signing::format::SignOperation::Countersign => {
+                        return Err(firmica_xades::XadesError::InvalidXml.into());
+                    }
+                }
                 None
             }
             Format::Cades(options) => {

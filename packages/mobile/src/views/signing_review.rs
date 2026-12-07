@@ -1,11 +1,50 @@
 use dioxus::prelude::*;
 pub(super) use firmica_core::signing::template_fields_from_der;
 use firmica_core::signing::SigningReview;
-use firmica_signing::{format::Format, SignatureAlgorithm};
+use firmica_signing::{
+    format::{Format, SignOperation, SignaturePolicy},
+    SignatureAlgorithm,
+};
 use ui::{
     algorithm_name, appearance_summary, format_bytes, hex_upper as hex, tr, Alert, AlertVariant,
     Collapsible,
 };
+
+fn format_policy_label(policy: &SignaturePolicy, es: bool) -> String {
+    if let Some(desc) = policy.description.as_deref() {
+        return desc.to_owned();
+    }
+    let id = policy.identifier.as_str();
+    match id.strip_prefix("urn:oid:").unwrap_or(id) {
+        "2.16.724.1.3.1.1.2.1.9" => tr(
+            es,
+            "Política de Firma AGE v1.9",
+            "Spanish AGE Signature Policy v1.9",
+        )
+        .to_owned(),
+        "2.16.724.1.3.1.1.2.1.8" => tr(
+            es,
+            "Política de Firma AGE v1.8",
+            "Spanish AGE Signature Policy v1.8",
+        )
+        .to_owned(),
+        _ => id.to_owned(),
+    }
+}
+
+fn format_policy_and_roles(
+    format: &Format,
+) -> (Option<&SignaturePolicy>, &[String], SignOperation) {
+    match format {
+        Format::Pades(opts) => (
+            opts.policy.as_ref(),
+            &opts.claimed_roles,
+            SignOperation::Sign,
+        ),
+        Format::Cades(opts) => (opts.policy.as_ref(), &opts.claimed_roles, opts.operation),
+        Format::Xades(opts) => (opts.policy.as_ref(), &opts.claimed_roles, opts.operation),
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ReviewDetails {
@@ -67,6 +106,29 @@ pub(super) fn ReviewSummary(
                     "{summary}"
                 } else {
                     {review.format.label()}
+                }
+            }
+            {
+                let (policy, roles, op) = format_policy_and_roles(&review.format);
+                rsx! {
+                    if op != SignOperation::Sign {
+                        dt { {tr(es, "Operación", "Operation")} }
+                        dd {
+                            match op {
+                                SignOperation::Cosign => tr(es, "Cofirma", "Co-signature"),
+                                SignOperation::Countersign => tr(es, "Contrafirma", "Countersignature"),
+                                SignOperation::Sign => "",
+                            }
+                        }
+                    }
+                    if let Some(policy) = policy {
+                        dt { {tr(es, "Política de firma", "Signature policy")} }
+                        dd { class: "wrap-value", "{format_policy_label(policy, es)}" }
+                    }
+                    if !roles.is_empty() {
+                        dt { {tr(es, "Rol declarado", "Claimed role")} }
+                        dd { class: "wrap-value", "{roles.join(\", \")}" }
+                    }
                 }
             }
             if let Format::Pades(options) = &review.format {

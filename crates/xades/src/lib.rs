@@ -19,11 +19,11 @@ mod markup;
 mod preflight;
 mod verification;
 
-pub use encoding::sign;
+pub use encoding::{cosign, sign};
 pub use error::XadesError;
 pub use firmica_signing::format::{SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
-pub use preflight::preflight;
+pub use preflight::{preflight, preflight_cosign};
 pub use verification::{verify, verify_all, VerificationError};
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";

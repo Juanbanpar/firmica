@@ -1024,8 +1024,7 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
                 qualifier: Some("https://sede.administracion.gob.es/politica.pdf".into()),
                 description: Some("Política personalizada".into()),
             }),
-            claimed_roles: Vec::new(),
-            facturae: false,
+            ..XadesOptions::new(XmlMode::Enveloped)
         })
     );
 
@@ -1045,10 +1044,8 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
     assert_eq!(
         SignRequest::decode(&fe_custom_role).unwrap().format(),
         &Format::Xades(XadesOptions {
-            mode: XmlMode::Enveloped,
-            policy: Some(SignaturePolicy::facturae_31()),
             claimed_roles: vec!["receptor".into()],
-            facturae: true,
+            ..XadesOptions::facturae()
         })
     );
 
@@ -1335,11 +1332,26 @@ fn decodes_cosign_countersign_and_optional_dat_deferred_requests() {
     assert_eq!(decoded_sas.sign().operation(), SignOperation::Cosign);
     assert_eq!(decoded_sas.filename(), Some("out.csig"));
 
+    // XAdES enveloped & FacturaE cosign are supported; bare XAdES cosign defaults to Enveloped.
+    let xades_cosign = ProtocolRequest::parse(&format!(
+        "afirma://cosign?ver=4&op=cosign&format=AUTO&algorithm=SHA256withRSA&dat={}",
+        URL_SAFE.encode(b"<doc><item>ok</item></doc>")
+    ))
+    .unwrap();
+    let decoded_xades = SignRequest::decode(&xades_cosign).unwrap();
+    assert_eq!(decoded_xades.operation(), SignOperation::Cosign);
+    assert!(matches!(
+        decoded_xades.format(),
+        Format::Xades(opts) if opts.mode == XmlMode::Enveloped && opts.operation == SignOperation::Cosign
+    ));
+
     // Fail-closed unsupported combinations.
     for uri in [
-        "afirma://cosign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://cosign?ver=4&format=XAdES%20enveloping&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://cosign?ver=4&format=XAdES%20detached&algorithm=SHA256withRSA&dat=AA==",
         "afirma://cosign?ver=4&format=CAdES%20detached&algorithm=SHA256withRSA&dat=AA==",
         "afirma://countersign?ver=4&format=PAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://countersign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
         "afirma://countersign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
         "afirma://countersign?ver=4&format=CAdES&algorithm=SHA256withRSA&dat=AA==&properties=dGFyZ2V0PXNpZ25lcnM=",
     ] {
