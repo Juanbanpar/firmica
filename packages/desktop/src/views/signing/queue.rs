@@ -83,17 +83,18 @@ pub(super) fn apply_to_all_pdfs(
     blueprint: Option<PdfPlacementBlueprint>,
     spanish: bool,
 ) -> String {
-    let (shared_reason, shared_location, shared_contact) = queue
+    let (shared_reason, shared_location, shared_contact, shared_policy) = queue
         .get(active_index)
         .and_then(|item| match &item.format {
             Format::Pades(options) => Some((
                 options.reason.clone(),
                 options.location.clone(),
                 options.contact_info.clone(),
+                options.policy.clone(),
             )),
             _ => None,
         })
-        .unwrap_or((None, None, None));
+        .unwrap_or((None, None, None, None));
     let mut total = 0_usize;
     let mut updated = 0_usize;
     for (index, item) in queue.iter_mut().enumerate() {
@@ -101,7 +102,7 @@ pub(super) fn apply_to_all_pdfs(
             continue;
         }
         total += 1;
-        let (reason, location, contact_info) = match &item.format {
+        let (reason, location, contact_info, policy) = match &item.format {
             Format::Pades(existing) => (
                 shared_reason.clone().or_else(|| existing.reason.clone()),
                 shared_location
@@ -110,11 +111,13 @@ pub(super) fn apply_to_all_pdfs(
                 shared_contact
                     .clone()
                     .or_else(|| existing.contact_info.clone()),
+                shared_policy.clone().or_else(|| existing.policy.clone()),
             ),
             _ => (
                 shared_reason.clone(),
                 shared_location.clone(),
                 shared_contact.clone(),
+                shared_policy.clone(),
             ),
         };
         match &blueprint {
@@ -126,6 +129,7 @@ pub(super) fn apply_to_all_pdfs(
                         reason,
                         location,
                         contact_info,
+                        policy,
                         ..PdfOptions::default()
                     });
                     item.visible_incomplete = false;
@@ -142,6 +146,7 @@ pub(super) fn apply_to_all_pdfs(
                     reason,
                     location,
                     contact_info,
+                    policy,
                     ..PdfOptions::default()
                 });
                 item.visible_incomplete = false;

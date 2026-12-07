@@ -103,6 +103,13 @@ fn PlacementEditor(
             .unwrap_or_default()
     });
     let mut show_border = use_signal(|| initial.as_ref().is_some_and(|entry| entry.style.border));
+    let mut rotation = use_signal(|| {
+        initial
+            .as_ref()
+            .map(|entry| entry.style.rotation)
+            .filter(|angle| matches!(angle, 0 | 90 | 180 | 270))
+            .unwrap_or(0)
+    });
     let has_initial = initial.is_some();
     use_future(move || async move {
         if has_initial {
@@ -231,6 +238,7 @@ fn PlacementEditor(
             style: AppearanceStyle {
                 drawing_position: drawing_position(),
                 border: show_border(),
+                rotation: rotation(),
                 ..AppearanceStyle::default()
             },
         };
@@ -760,6 +768,20 @@ fn PlacementEditor(
                                         checked: show_border(),
                                         label: tr(es, "Mostrar borde alrededor de la firma", "Show border around signature").to_owned(),
                                         on_change: move |checked| show_border.set(checked),
+                                    }
+                                    div { class: "page-summary-block",
+                                        span { class: "field-sublabel", {tr(es, "Rotación de la firma", "Signature rotation")} }
+                                        div { class: "chip-row", role: "group", aria_label: tr(es, "Rotación de la firma", "Signature rotation"),
+                                            for angle in [0_u16, 90, 180, 270] {
+                                                Button {
+                                                    key: "rot-{angle}",
+                                                    variant: if rotation() == angle { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                    size: ButtonSize::Small,
+                                                    onclick: move |_| rotation.set(angle),
+                                                    "{angle}°"
+                                                }
+                                            }
+                                        }
                                     }
                                     Collapsible { title: tr(es, "Posición exacta (%)", "Exact position (%)").to_owned(),
                                         div { class: "field-grid",
