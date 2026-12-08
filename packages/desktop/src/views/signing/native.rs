@@ -357,9 +357,18 @@ pub(super) fn CertificatePicker(
                 }
             } else if no_certificates {
                 Alert { variant: AlertVariant::Info,
-                    {tr(spanish,
-                        "No hay certificados aptos para firmar aquí. Prueba con otro origen o importa un archivo .p12.",
-                        "No signing certificates found here. Try another source or choose a .p12 file.")}
+                    div { class: "stack",
+                        span {
+                            {tr(spanish,
+                                "No hay certificados aptos para firmar aquí. Prueba con otro origen o selecciona un archivo .p12.",
+                                "No signing certificates found here. Try another source or choose a .p12 file.")}
+                        }
+                        if crate::cert_import::is_supported() {
+                            Link { class: "inline-setup-link", to: crate::Route::PublicCertificates {},
+                                {tr(spanish, "Importar .p12 / .pfx al almacén del sistema", "Import .p12 / .pfx into system store")}
+                            }
+                        }
+                    }
                 }
             }
             if source == NativeSource::Pkcs11 && !detected_drivers.read().is_empty() {

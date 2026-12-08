@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod browser_trust;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod cert_import;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod handler_status;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local_tls;
