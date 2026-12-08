@@ -13,7 +13,8 @@ mod invocation;
 mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use desktop::{
-    browser_trust, handler_status, local_tls, module_config, nss_config, signing, tsa_config,
+    browser_trust, cert_import, handler_status, local_tls, module_config, nss_config, signing,
+    tsa_config,
 };
 mod views;
 
