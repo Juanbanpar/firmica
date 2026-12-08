@@ -1,10 +1,11 @@
 use crate::signing::DocumentInput;
 use dioxus::prelude::*;
-use firmica_signing::format::{Format, PdfOptions, TemplateFields};
+use firmica_signing::format::{Format, PdfOptions, SignOperation, TemplateFields};
 use std::path::PathBuf;
 use ui::{
-    format_bytes, tr, AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Icon,
-    PdfPlacementBlueprint, SelectedDocument, SignatureStep,
+    format_bytes, tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize,
+    ButtonVariant, Card, CheckField, Icon, Input, PdfPlacementBlueprint, SelectedDocument,
+    SignatureStep,
 };
 
 /// One queued local document and its independent signature settings.
@@ -184,6 +185,8 @@ pub(super) fn QueueSignatureWorkspace(
     mut documents: Signal<Vec<QueuedDocument>>,
     mut active_index: Signal<usize>,
     certificate: Option<TemplateFields>,
+    mut tsa_enabled: Signal<bool>,
+    mut tsa_url: Signal<String>,
     es: bool,
     busy: bool,
     on_remove: EventHandler<usize>,
@@ -199,6 +202,14 @@ pub(super) fn QueueSignatureWorkspace(
     let active = list[current_index].clone();
     let pdf_count = list.iter().filter(|item| item.is_pdf_target()).count();
     let any_incomplete = list.iter().any(|item| item.visible_incomplete);
+    let has_cades_countersign = list.iter().any(|item| {
+        matches!(
+            &item.format,
+            Format::Cades(opts) if opts.operation == SignOperation::Countersign
+        )
+    });
+    let tsa_url_valid = firmica_transport::tsa::validate_tsa_url(tsa_url.read().trim()).is_ok();
+    let tsa_blocking = tsa_enabled() && (has_cades_countersign || !tsa_url_valid);
     let rows: Vec<(u64, String, usize, String, BadgeVariant)> = list
         .iter()
         .map(|item| {
@@ -312,7 +323,7 @@ pub(super) fn QueueSignatureWorkspace(
                 pdf_count,
                 apply_notice: apply_notice(),
                 next_label: next_label.clone(),
-                next_disabled: any_incomplete,
+                next_disabled: any_incomplete || tsa_blocking,
                 on_format_change: move |(next_format, incomplete)| {
                     let mut list = documents.write();
                     if let Some(entry) = list.get_mut(current_index) {
@@ -326,6 +337,56 @@ pub(super) fn QueueSignatureWorkspace(
                     apply_notice.set(Some(notice));
                 },
                 on_next,
+            }
+        }
+        Card {
+            CheckField {
+                id: "sign-tsa-toggle".to_owned(),
+                checked: tsa_enabled(),
+                disabled: busy,
+                on_change: move |checked: bool| tsa_enabled.set(checked),
+                {tr(
+                    es,
+                    "Añadir sello de tiempo RFC 3161 (-T)",
+                    "Add RFC 3161 timestamp (-T)",
+                )}
+            }
+            if tsa_enabled() {
+                label { class: "field-label",
+                    {tr(es, "Servidor TSA (HTTPS)", "TSA server URL (HTTPS)")}
+                    Input {
+                        id: "sign-tsa-url".to_owned(),
+                        r#type: "url".to_owned(),
+                        value: tsa_url(),
+                        placeholder: "https://tsa.example.org/tsr".to_owned(),
+                        disabled: busy,
+                        oninput: move |event: FormEvent| tsa_url.set(event.value()),
+                    }
+                }
+                p { class: "supporting-text",
+                    {tr(
+                        es,
+                        "Solo se envía el resumen SHA-256 de la firma (nunca el documento) y confirmarás la URL en el paso de revisión.",
+                        "Only the SHA-256 hash of the signature value (never the document) is sent, and you will confirm the URL on the review step.",
+                    )}
+                }
+                if has_cades_countersign {
+                    Alert { variant: AlertVariant::Warning,
+                        {tr(
+                            es,
+                            "El sellado de tiempo no está disponible para contrafirmas CAdES.",
+                            "Timestamping is not available for CAdES countersignatures.",
+                        )}
+                    }
+                } else if !tsa_url_valid {
+                    Alert { variant: AlertVariant::Warning,
+                        {tr(
+                            es,
+                            "Introduce una URL pública con https:// válida para continuar.",
+                            "Enter a valid public https:// URL to continue.",
+                        )}
+                    }
+                }
             }
         }
     }

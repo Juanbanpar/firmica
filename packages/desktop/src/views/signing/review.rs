@@ -31,11 +31,16 @@ pub(super) struct Details {
     start: String,
     end: String,
     chosen_algorithm: SignatureAlgorithm,
+    tsa_url: Option<String>,
     documents: Vec<DocumentDetails>,
 }
 
 impl Details {
-    pub(super) fn from_reviews(reviews: &[SigningReview], source: &'static str) -> Self {
+    pub(super) fn from_reviews(
+        reviews: &[SigningReview],
+        source: &'static str,
+        tsa_url: Option<&str>,
+    ) -> Self {
         let first = reviews.first().expect("non-empty review batch");
         let certificate = first.certificate();
         let documents = reviews
@@ -65,6 +70,7 @@ impl Details {
             start: date(certificate.not_before()),
             end: date(certificate.not_after()),
             chosen_algorithm: first.algorithm(),
+            tsa_url: tsa_url.map(ToOwned::to_owned),
             documents,
         }
     }
@@ -92,6 +98,7 @@ pub(super) fn Review(
         start,
         end,
         chosen_algorithm,
+        tsa_url,
         documents,
     } = details;
     let count = documents.len();
@@ -150,6 +157,10 @@ pub(super) fn Review(
                 dd { "{issuer_display}" }
                 dt { {tr(spanish, "Origen", "Source")} }
                 dd { id: "sign-review-source", "{source}" }
+                if let Some(url) = tsa_url.as_deref() {
+                    dt { {tr(spanish, "Sello de tiempo (TSA)", "Timestamp authority (TSA)")} }
+                    dd { id: "sign-review-tsa", class: "technical-value wrap-value", "{url}" }
+                }
                 if !is_batch {
                     dt { {tr(spanish, "Formato", "Format")} }
                     dd { id: "sign-review-format", "{active.format.label()}" }
@@ -307,6 +318,15 @@ pub(super) fn Review(
             }
             if has_enveloped_xml {
                 p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no se incluyen.", "Canonical XML is signed; comments are excluded.")} }
+            }
+            if tsa_url.is_some() {
+                Alert { id: "sign-review-tsa-notice".to_owned(), variant: AlertVariant::Info,
+                    {tr(
+                        spanish,
+                        "Al firmar se enviará únicamente el resumen SHA-256 de la firma (nunca el documento) al servidor TSA HTTPS indicado para incrustar un sello de tiempo RFC 3161 (-T).",
+                        "When signing, only the SHA-256 hash of the signature value (never the document) will be sent to the HTTPS TSA server shown above to embed an RFC 3161 (-T) timestamp.",
+                    )}
+                }
             }
             Alert { id: "sign-unchecked".to_owned(), variant: AlertVariant::Warning,
                 {tr(spanish,

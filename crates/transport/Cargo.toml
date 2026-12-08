@@ -26,6 +26,12 @@ mobile = [
     "dep:reqwest",
     "dep:tokio-util",
 ]
+tsa = [
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:url",
+    "dep:reqwest",
+]
 fuzzing = ["desktop"]
 
 [[example]]

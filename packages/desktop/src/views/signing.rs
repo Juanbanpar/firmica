@@ -133,6 +133,9 @@ pub fn LocalSigning(
     let mut busy = use_signal(|| false);
     let acknowledged = use_signal(|| false);
     let mut status = use_signal(|| Status::Idle);
+    let initial_tsa = use_hook(|| crate::tsa_config::load().unwrap_or_default());
+    let tsa_enabled = use_signal(|| initial_tsa.enabled);
+    let tsa_url = use_signal(|| initial_tsa.url.clone().unwrap_or_default());
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let on_unmount = cancelled.clone();
     let unmount_external = browser.is_some();
@@ -325,7 +328,7 @@ pub fn LocalSigning(
         let source = pending
             .native_source()
             .map_or(file, |store| native::source_label(store, spanish));
-        Details::from_reviews(pending.reviews(), source)
+        Details::from_reviews(pending.reviews(), source, pending.tsa_url())
     });
     let text = status.read().text(external, spanish);
     let failed = matches!(&*status.read(), Status::Failed(_));
@@ -695,7 +698,7 @@ pub fn LocalSigning(
                             SigningForm { inputs, spanish, external, busy, browser_store: browser_store.clone(), source,
                                 on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, change_store.clone(), &keystore_cancellation),
                                 on_report_store_error: report_store_error,
-                                on_continue: move |_| actions.prepare(inputs, source, prepare_store.clone(), &open_cancellation),
+                                on_continue: move |_| actions.prepare(inputs, source, prepare_store.clone(), None, &open_cancellation),
                                 on_select_source: select_source,
                             }
                         }
@@ -840,10 +843,17 @@ pub fn LocalSigning(
                                     documents,
                                     active_index: active_doc_index,
                                     certificate: selected_certificate_fields,
+                                    tsa_enabled,
+                                    tsa_url,
                                     es: spanish,
                                     busy: busy(),
                                     on_remove: remove_document,
-                                    on_next: move |_| actions.prepare(inputs, source, prepare_store.clone(), &open_cancellation),
+                                    on_next: move |_| {
+                                        let requested_tsa = tsa_enabled()
+                                            .then(|| tsa_url.peek().trim().to_owned())
+                                            .filter(|url| !url.is_empty());
+                                        actions.prepare(inputs, source, prepare_store.clone(), requested_tsa, &open_cancellation);
+                                    },
                                 }
                             }
                         },
