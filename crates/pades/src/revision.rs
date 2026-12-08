@@ -7,7 +7,7 @@ use crate::{
     },
     PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
 };
-use firmica_signing::{SignatureAlgorithm, SigningKey};
+use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningKey};
 use lopdf::{
     dictionary, encryption, Dictionary, Document, IncrementalDocument, Object, ObjectId,
     StringFormat,
@@ -64,14 +64,23 @@ where
 }
 
 /// Append an incremental RFC 3161 Document Timestamp (`/Type /DocTimeStamp`,
-/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned), preserving all prior
-/// bytes verbatim.
-///
-/// `exchange_tsa` receives only a DER-encoded RFC 3161 `TimeStampReq` containing
-/// the SHA-256 digest of the PDF `/ByteRange` (never raw PDF bytes) and must return
-/// the DER `TimeStampResp`. The response status, CMS signature, `messageImprint`,
-/// and `nonce` are cryptographically verified before embedding.
+/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned) using SHA-256,
+/// preserving all prior bytes verbatim.
 pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
+    timestamp_pdf_with_digest(pdf, DigestAlgorithm::Sha256, nonce, exchange_tsa)
+}
+
+/// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
+/// for the RFC 3161 `TimeStampReq` message imprint digest.
+pub fn timestamp_pdf_with_digest<F>(
+    pdf: &[u8],
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, PadesError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
@@ -180,7 +189,15 @@ where
     if output.len() > MAX_SIGNATURE_BYTES {
         return Err(PadesError::InputTooLarge);
     }
-    embed_doc_timestamp(output, pdf.len(), sig.0, reserve, nonce, exchange_tsa)
+    embed_doc_timestamp(
+        output,
+        pdf.len(),
+        sig.0,
+        reserve,
+        digest_alg,
+        nonce,
+        exchange_tsa,
+    )
 }
 
 fn sign_inner<F>(

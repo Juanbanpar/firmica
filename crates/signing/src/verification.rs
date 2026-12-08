@@ -1,4 +1,4 @@
-use crate::SignatureAlgorithm;
+use crate::{format::SignatureProductionPlace, SignatureAlgorithm};
 use der::{asn1::ObjectIdentifier, Encode};
 use ring::signature;
 use x509_cert::Certificate;
@@ -54,7 +54,9 @@ pub struct SignatureCheck {
     pub policy: Option<String>,
     /// Claimed signer roles declared in signed attributes, if present.
     pub claimed_roles: Vec<String>,
-    /// True when this record is an RFC 5652 countersignature over another signature.
+    /// Claimed signing production place (`<xades:SignatureProductionPlace>`), if present.
+    pub production_place: Option<SignatureProductionPlace>,
+    /// True when this record is an RFC 5652 or XAdES countersignature over another signature.
     pub is_countersignature: bool,
     /// True when this record is a PDF `/SubFilter /ETSI.RFC3161` document timestamp.
     pub is_document_timestamp: bool,
@@ -85,6 +87,7 @@ impl From<Integrity> for SignatureCheck {
             claimed_signing_time: None,
             policy: None,
             claimed_roles: Vec::new(),
+            production_place: None,
             is_countersignature: false,
             is_document_timestamp: false,
             timestamp: None,
@@ -201,6 +204,7 @@ fn valid_check(
         claimed_signing_time: None,
         policy: None,
         claimed_roles: Vec::new(),
+        production_place: None,
         is_countersignature: false,
         is_document_timestamp: false,
         timestamp: None,

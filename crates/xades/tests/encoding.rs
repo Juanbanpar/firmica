@@ -335,11 +335,17 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
 
     let mut key = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
 
-    // 1. XAdES-EPES with AGE 1.9 + claimed roles containing XML metacharacters.
+    // 1. XAdES-EPES with AGE 1.9, SignatureProductionPlace, and claimed roles containing XML metacharacters.
     let age_opts = XadesOptions {
         mode: XmlMode::Enveloped,
         policy: Some(SignaturePolicy::age_19()),
         claimed_roles: vec!["A & <B> \"C\"".into()],
+        production_place: Some(firmica_signing::format::SignatureProductionPlace {
+            city: Some("Santiago de Compostela".into()),
+            state_or_province: Some("A Coruña".into()),
+            postal_code: Some("15701".into()),
+            country_name: Some("ES".into()),
+        }),
         ..XadesOptions::new(XmlMode::Enveloped)
     };
     let signed_age = sign(
@@ -362,6 +368,15 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         Some("urn:oid:2.16.724.1.3.1.1.2.1.9")
     );
     assert_eq!(age_check.claimed_roles, vec!["A & <B> \"C\"".to_owned()]);
+    assert_eq!(
+        age_check.production_place,
+        Some(firmica_signing::format::SignatureProductionPlace {
+            city: Some("Santiago de Compostela".into()),
+            state_or_province: Some("A Coruña".into()),
+            postal_code: Some("15701".into()),
+            country_name: Some("ES".into()),
+        })
+    );
     let age_xml = String::from_utf8(signed_age).unwrap();
     assert!(age_xml.contains("<xades:SignaturePolicyIdentifier>"));
     assert!(age_xml
@@ -374,11 +389,13 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
     assert!(
         age_xml.contains("<xades:ClaimedRole>A &amp; &lt;B&gt; &quot;C&quot;</xades:ClaimedRole>")
     );
-    // XSD element order: SigningCertificateV2 < SignaturePolicyIdentifier < SignerRole
+    assert!(age_xml.contains("<xades:SignatureProductionPlace><xades:City>Santiago de Compostela</xades:City><xades:StateOrProvince>A Coruña</xades:StateOrProvince><xades:PostalCode>15701</xades:PostalCode><xades:CountryName>ES</xades:CountryName></xades:SignatureProductionPlace>"));
+    // XSD element order: SigningCertificateV2 < SignaturePolicyIdentifier < SignatureProductionPlace < SignerRole
     let pos_cert = age_xml.find("</xades:SigningCertificateV2>").unwrap();
     let pos_pol = age_xml.find("<xades:SignaturePolicyIdentifier>").unwrap();
+    let pos_place = age_xml.find("<xades:SignatureProductionPlace>").unwrap();
     let pos_role = age_xml.find("<xades:SignerRole>").unwrap();
-    assert!(pos_cert < pos_pol && pos_pol < pos_role);
+    assert!(pos_cert < pos_pol && pos_pol < pos_place && pos_place < pos_role);
 
     // 2. FacturaE 3.1 enveloped signature on a realistic FacturaE XML root.
     let invoice = br#"<?xml version="1.0" encoding="UTF-8"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"><FileHeader><SchemaVersion>3.2.2</SchemaVersion></FileHeader></fe:Facturae>"#;
@@ -400,6 +417,18 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
     let fe_xml = String::from_utf8(signed_fe).unwrap();
     assert!(fe_xml.contains("<xades:Identifier>http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf</xades:Identifier>"));
     assert!(fe_xml.contains("<ds:DigestValue>Ohixl6upD6av8N7pEvDABhEL6hM=</ds:DigestValue>"));
+    assert!(fe_xml.contains("<ds:KeyInfo Id=\"Firmica-KeyInfo\">"));
+    assert!(fe_xml.contains("<ds:RSAKeyValue><ds:Modulus>"));
+    assert!(fe_xml.contains("<ds:Reference URI=\"#Firmica-KeyInfo\">"));
+    // Tampering inside signed <ds:KeyInfo> must invalidate FacturaE verification.
+    let tampered_ki = fe_xml.replacen("<ds:Exponent>", "<ds:Exponent>A", 1);
+    assert_eq!(
+        firmica_xades::verify(tampered_ki.as_bytes())
+            .unwrap()
+            .unwrap()
+            .status,
+        Integrity::Invalid
+    );
     assert!(fe_xml.contains("<xades:ClaimedRole>emisor</xades:ClaimedRole>"));
     assert!(fe_xml.contains("<xades:Description>facturae</xades:Description>"));
     assert!(fe_xml.contains("urn:oid:1.2.840.10003.5.109.10"));
@@ -535,4 +564,137 @@ fn xades_t_embeds_signature_timestamp_without_breaking_signature() {
     let extracted = results[0].1.as_ref().expect("expected extracted timestamp");
     assert_eq!(extracted.token_der, fake_token);
     assert_eq!(extracted.target_bytes, c14n_sig_val);
+}
+
+#[test]
+fn facturae_validates_root_namespaces_policy_30_and_ecdsa_key_value() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{is_facturae_xml, preflight_facturae, SignaturePolicy, XadesOptions};
+
+    // Non-FacturaE XML fails preflight_facturae.
+    assert!(!is_facturae_xml(b"<invoice><total>10</total></invoice>"));
+    assert_eq!(
+        preflight_facturae(b"<invoice><total>10</total></invoice>"),
+        Err(XadesError::InvalidXml)
+    );
+    let mut ec_key = key(SignatureAlgorithm::EcdsaP256Sha256);
+    let fe30_invoice = br#"<?xml version="1.0" encoding="UTF-8"?><Facturae xmlns="http://www.facturae.es/Facturae/2007/v3.0/Facturae"><FileHeader><SchemaVersion>3.0</SchemaVersion></FileHeader></Facturae>"#;
+    assert!(is_facturae_xml(fe30_invoice));
+    preflight_facturae(fe30_invoice).unwrap();
+
+    let fe30_opts = XadesOptions {
+        policy: Some(SignaturePolicy::facturae_30()),
+        ..XadesOptions::facturae()
+    };
+    let signed = sign(
+        &mut ec_key,
+        fe30_invoice,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        fe30_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let check = firmica_xades::verify(&signed).unwrap().unwrap();
+    assert_eq!(check.status, Integrity::Valid);
+    assert_eq!(
+        check.policy.as_deref(),
+        Some("http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_0.pdf")
+    );
+    let xml = String::from_utf8(signed).unwrap();
+    assert!(xml.contains("xmfh8D/Ec/hHeE1IB4zPd61zHIY="));
+    assert!(xml.contains("<dsig11:ECKeyValue"));
+    assert!(xml.contains("urn:oid:1.2.840.10045.3.1.7"));
+}
+
+#[test]
+fn xades_recursive_countersign_distinguishes_leafs_and_tree_and_detects_tampering() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{
+        countersign, preflight_countersign, verify_all, CountersignTarget, XadesOptions,
+    };
+
+    let mut signer1 = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
+    let mut signer2 = key(SignatureAlgorithm::EcdsaP256Sha256);
+    let mut signer3 = key(SignatureAlgorithm::RsaPssSha256);
+
+    let base = sign(
+        &mut signer1,
+        b"<documento><contenido>Original</contenido></documento>",
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+    preflight_countersign(&base, CountersignTarget::Leafs).unwrap();
+
+    let level1 = countersign(
+        &mut signer2,
+        &base,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        XadesOptions {
+            countersign_target: CountersignTarget::Leafs,
+            claimed_roles: vec!["Revisor".into()],
+            ..XadesOptions::new(XmlMode::Enveloped)
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    let c1 = verify_all(&level1).unwrap();
+    assert_eq!(c1.len(), 2);
+    assert!(!c1[0].is_countersignature);
+    assert!(c1[1].is_countersignature);
+    assert_eq!(c1[1].claimed_roles, vec!["Revisor".to_owned()]);
+    assert!(c1.iter().all(|c| c.status == Integrity::Valid));
+
+    // Leafs countersigns only the leaf countersignature (total 3 records).
+    let leafs = countersign(
+        &mut signer3,
+        &level1,
+        SignatureAlgorithm::RsaPssSha256,
+        XadesOptions {
+            countersign_target: CountersignTarget::Leafs,
+            ..XadesOptions::new(XmlMode::Enveloped)
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    let leaf_checks = verify_all(&leafs).unwrap();
+    assert_eq!(leaf_checks.len(), 3);
+    assert_eq!(
+        leaf_checks.iter().filter(|c| c.is_countersignature).count(),
+        2
+    );
+    assert!(leaf_checks.iter().all(|c| c.status == Integrity::Valid));
+
+    // Tree countersigns BOTH primary and first countersignature (total 4 records).
+    let tree = countersign(
+        &mut signer3,
+        &level1,
+        SignatureAlgorithm::RsaPssSha256,
+        XadesOptions {
+            countersign_target: CountersignTarget::Tree,
+            ..XadesOptions::new(XmlMode::Enveloped)
+        },
+        SystemTime::now(),
+    )
+    .unwrap();
+    let tree_checks = verify_all(&tree).unwrap();
+    assert_eq!(tree_checks.len(), 4);
+    assert_eq!(
+        tree_checks.iter().filter(|c| c.is_countersignature).count(),
+        3
+    );
+    assert!(tree_checks.iter().all(|c| c.status == Integrity::Valid));
+
+    // Tampering with the primary SignatureValue invalidates BOTH the primary and its countersignature.
+    let xml = String::from_utf8(level1).unwrap();
+    let tampered = xml.replacen(
+        "<ds:SignatureValue Id=\"Firmica-SignatureValue\">",
+        "<ds:SignatureValue Id=\"Firmica-SignatureValue\">AA",
+        1,
+    );
+    let tampered_checks = verify_all(tampered.as_bytes()).unwrap();
+    assert_eq!(tampered_checks.len(), 2);
+    assert_eq!(tampered_checks[0].status, Integrity::Invalid);
+    assert_eq!(tampered_checks[1].status, Integrity::Invalid);
 }

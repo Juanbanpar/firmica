@@ -57,7 +57,22 @@ impl ApprovedSignature {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
     {
-        self.sign_at_with_timestamp(key, SystemTime::now(), nonce, exchange_tsa)
+        self.sign_with_timestamp_digest(key, DigestAlgorithm::Sha256, nonce, exchange_tsa)
+    }
+
+    /// Crypto-agile variant of [`Self::sign_with_timestamp`] allowing SHA-256,
+    /// SHA-384, or SHA-512 for the RFC 3161 `TimeStampReq` message imprint digest.
+    pub fn sign_with_timestamp_digest<F>(
+        self,
+        key: &mut dyn SigningKey,
+        tsa_digest: DigestAlgorithm,
+        nonce: u64,
+        exchange_tsa: F,
+    ) -> Result<Vec<u8>, ApprovalError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+    {
+        self.sign_at_with_timestamp(key, SystemTime::now(), tsa_digest, nonce, exchange_tsa)
     }
 
     pub(super) fn sign_at(
@@ -87,9 +102,12 @@ impl ApprovedSignature {
                     SignOperation::Cosign => {
                         firmica_cades::cosign(key, &review.document, signing_options)?
                     }
-                    SignOperation::Countersign => {
-                        firmica_cades::countersign(key, &review.document, signing_options)?
-                    }
+                    SignOperation::Countersign => firmica_cades::countersign_with_target(
+                        key,
+                        &review.document,
+                        signing_options,
+                        options.countersign_target,
+                    )?,
                 }
             }
             Format::Pades(options) => firmica_pades::sign(
@@ -114,9 +132,13 @@ impl ApprovedSignature {
                     options,
                     assessment.assessed_at(),
                 )?,
-                SignOperation::Countersign => {
-                    return Err(firmica_xades::XadesError::InvalidXml.into());
-                }
+                SignOperation::Countersign => firmica_xades::countersign(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    options,
+                    assessment.assessed_at(),
+                )?,
             },
         })
     }
@@ -125,6 +147,7 @@ impl ApprovedSignature {
         self,
         key: &mut dyn SigningKey,
         now: SystemTime,
+        tsa_digest: DigestAlgorithm,
         nonce: u64,
         exchange_tsa: F,
     ) -> Result<Vec<u8>, ApprovalError>
@@ -138,6 +161,9 @@ impl ApprovedSignature {
         if matches!(
             &review.format,
             Format::Cades(options) if options.operation == SignOperation::Countersign
+        ) || matches!(
+            &review.format,
+            Format::Xades(options) if options.operation == SignOperation::Countersign
         ) {
             return Err(ApprovalError::TimestampFailed);
         }
@@ -166,7 +192,7 @@ impl ApprovedSignature {
                 };
                 let sig_bytes = firmica_cades::latest_signature_value(&cms)
                     .map_err(|_| ApprovalError::TimestampFailed)?;
-                let token = fetch_verified_token(&sig_bytes, nonce, exchange_tsa)?;
+                let token = fetch_verified_token(tsa_digest, &sig_bytes, nonce, exchange_tsa)?;
                 firmica_cades::add_timestamp_token(&cms, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
@@ -178,7 +204,12 @@ impl ApprovedSignature {
                     review.algorithm,
                     &options,
                     assessment.assessed_at(),
-                    |sig_bytes| match fetch_verified_token(sig_bytes, nonce, exchange_tsa) {
+                    |sig_bytes| match fetch_verified_token(
+                        tsa_digest,
+                        sig_bytes,
+                        nonce,
+                        exchange_tsa,
+                    ) {
                         Ok(token) => Ok(token),
                         Err(error) => {
                             tsa_error = Some(error);
@@ -213,7 +244,7 @@ impl ApprovedSignature {
                 };
                 let sig_c14n = firmica_xades::latest_signature_value_c14n(&xml)
                     .map_err(|_| ApprovalError::TimestampFailed)?;
-                let token = fetch_verified_token(&sig_c14n, nonce, exchange_tsa)?;
+                let token = fetch_verified_token(tsa_digest, &sig_c14n, nonce, exchange_tsa)?;
                 firmica_xades::add_timestamp_token(&xml, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
@@ -222,6 +253,7 @@ impl ApprovedSignature {
 }
 
 fn fetch_verified_token<F>(
+    tsa_digest: DigestAlgorithm,
     signature_bytes: &[u8],
     nonce: u64,
     exchange_tsa: F,
@@ -229,23 +261,30 @@ fn fetch_verified_token<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
-    let request_der =
-        firmica_cades::build_timestamp_request(DigestAlgorithm::Sha256, signature_bytes, nonce)
-            .map_err(|_| ApprovalError::TimestampFailed)?;
+    let request_der = firmica_cades::build_timestamp_request(tsa_digest, signature_bytes, nonce)
+        .map_err(|_| ApprovalError::TimestampFailed)?;
     let response_der = exchange_tsa(&request_der)?;
     firmica_cades::extract_verified_timestamp_token(&response_der, signature_bytes, nonce)
         .map_err(|_| ApprovalError::TimestampFailed)
 }
 
 /// Append an incremental RFC 3161 Document Timestamp (`/Type /DocTimeStamp`,
-/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned) using an explicit
-/// TSA exchange callback.
-///
-/// `exchange_tsa` receives only a DER `TimeStampReq` over the SHA-256 digest of
-/// the PDF byte range (never raw PDF bytes). The returned `TimeStampResp` is
-/// verified cryptographically (status, CMS signature, `messageImprint`, and
-/// `nonce`) before embedding.
+/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned) using SHA-256.
 pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    timestamp_pdf_with_digest(pdf, DigestAlgorithm::Sha256, nonce, exchange_tsa)
+}
+
+/// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
+/// for the RFC 3161 `TimeStampReq` message imprint digest.
+pub fn timestamp_pdf_with_digest<F>(
+    pdf: &[u8],
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
@@ -253,14 +292,15 @@ where
         return Err(ApprovalError::TimestampFailed);
     }
     let mut tsa_error: Option<ApprovalError> = None;
-    let result =
-        firmica_pades::timestamp_pdf(pdf, nonce, |request_der| match exchange_tsa(request_der) {
+    let result = firmica_pades::timestamp_pdf_with_digest(pdf, tsa_digest, nonce, |request_der| {
+        match exchange_tsa(request_der) {
             Ok(resp) => Ok(resp),
             Err(error) => {
                 tsa_error = Some(error);
                 Err(PadesError::Encoding)
             }
-        });
+        }
+    });
     if let Some(error) = tsa_error {
         return Err(error);
     }

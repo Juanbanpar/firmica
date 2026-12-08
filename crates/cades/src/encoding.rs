@@ -16,8 +16,8 @@ use der::{
     Any, Decode, Encode, Reader, Sequence, SliceReader,
 };
 use firmica_signing::{
-    format::SignaturePolicy, DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError,
-    SigningKey,
+    format::{CountersignTarget, SignaturePolicy},
+    DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
 use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
@@ -26,6 +26,7 @@ const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 const MAX_EXISTING_CMS_BYTES: usize = MAX_CONTENT_BYTES + 5 * 1024 * 1024;
 const MAX_COSIGNERS: usize = 32;
 const MAX_COUNTERSIGN_TARGETS: usize = 16;
+const MAX_COUNTERSIGN_DEPTH: usize = 8;
 const MAX_MERGED_CERTIFICATES: usize = 64;
 
 /// Explicit choices for one signing operation; no algorithm or clock defaults.
@@ -139,77 +140,57 @@ pub fn cosign(
 /// Works on both attached and detached CMS containers (RFC 5652 §11.4).
 pub fn preflight_countersign(existing: &[u8]) -> Result<(), CadesError> {
     let data = parse_existing_signed_data(existing)?;
-    if data.signer_infos.0.len() > MAX_COUNTERSIGN_TARGETS {
+    let count =
+        count_countersign_targets(data.signer_infos.0.as_slice(), CountersignTarget::Leafs, 0)?;
+    if count == 0 || count > MAX_COUNTERSIGN_TARGETS {
         return Err(CadesError::InputTooLarge);
-    }
-    if data
-        .signer_infos
-        .0
-        .iter()
-        .any(|si| si.signature.as_bytes().is_empty())
-    {
-        return Err(CadesError::InvalidExistingSignature);
     }
     Ok(())
 }
 
-/// Add RFC 5652 §11.4 `id-countersignature` unsigned attributes over every top-level
-/// `SignerInfo` in an existing attached or detached CMS `SignedData` container.
+/// Add RFC 5652 §11.4 `id-countersignature` unsigned attributes over leaf `SignerInfo`
+/// nodes in an existing attached or detached CMS `SignedData` container.
 ///
-/// Omits `content-type` from the countersignature's `signedAttrs` per RFC 5652 §11.4,
-/// binds the leaf certificate via `SigningCertificateV2`, and merges the countersigner's
-/// digest algorithm and certificates into `SignedData`.
+/// Equivalent to [`countersign_with_target`] with [`CountersignTarget::Leafs`].
 pub fn countersign(
     key: &mut dyn SigningKey,
     existing: &[u8],
     options: SigningOptions,
 ) -> Result<Vec<u8>, CadesError> {
+    countersign_with_target(key, existing, options, CountersignTarget::Leafs)
+}
+
+/// Add RFC 5652 §11.4 `id-countersignature` unsigned attributes over either leaf
+/// signatures ([`CountersignTarget::Leafs`]) or every node in the signature tree
+/// ([`CountersignTarget::Tree`]) in an existing attached or detached CMS `SignedData`.
+///
+/// Omits `content-type` from each countersignature's `signedAttrs` per RFC 5652 §11.4,
+/// binds the leaf certificate via `SigningCertificateV2`, and merges the countersigner's
+/// digest algorithm and certificates into `SignedData`.
+pub fn countersign_with_target(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    options: SigningOptions,
+    target: CountersignTarget,
+) -> Result<Vec<u8>, CadesError> {
     let mut data = parse_existing_signed_data(existing)?;
-    if data.signer_infos.0.len() > MAX_COUNTERSIGN_TARGETS {
+    let total_targets = count_countersign_targets(data.signer_infos.0.as_slice(), target, 0)?;
+    if total_targets == 0 || total_targets > MAX_COUNTERSIGN_TARGETS {
         return Err(CadesError::InputTooLarge);
-    }
-    if data
-        .signer_infos
-        .0
-        .iter()
-        .any(|si| si.signature.as_bytes().is_empty())
-    {
-        return Err(CadesError::InvalidExistingSignature);
     }
     let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
     let mut merged_digest_alg = None;
     let mut merged_certs = Vec::new();
-    for target in &mut infos {
-        let sig_digest = options
-            .algorithm
-            .digest()
-            .digest(target.signature.as_bytes());
-        let (counter_si, digest_algorithm, new_certs) = build_signer_info(
+    for info in &mut infos {
+        apply_countersign_tree(
             key,
-            &sig_digest,
-            options.algorithm,
-            Some(options.signing_time),
-            options.policy.as_ref(),
-            &options.claimed_roles,
-            false,
+            info,
+            &options,
+            target,
+            0,
+            &mut merged_digest_alg,
+            &mut merged_certs,
         )?;
-        merged_digest_alg = Some(digest_algorithm);
-        if merged_certs.is_empty() {
-            merged_certs = new_certs;
-        }
-        let mut unsigned: Vec<x509_cert::attr::Attribute> = target
-            .unsigned_attrs
-            .as_ref()
-            .map(|attrs| attrs.iter().cloned().collect())
-            .unwrap_or_default();
-        if let Some(existing_attr) = unsigned.iter_mut().find(|a| a.oid == COUNTERSIGNATURE) {
-            let mut values: Vec<Any> = existing_attr.values.iter().cloned().collect();
-            values.push(Any::encode_from(&counter_si)?);
-            existing_attr.values = SetOfVec::try_from(values)?;
-        } else {
-            unsigned.push(countersignature_attribute(&counter_si)?);
-        }
-        target.unsigned_attrs = Some(SetOfVec::try_from(unsigned)?);
     }
     if let Some(digest_alg) = merged_digest_alg {
         merge_digest_algorithm(&mut data, digest_alg)?;
@@ -221,6 +202,115 @@ pub fn countersign(
         content: Any::encode_from(&data)?,
     }
     .to_der()?)
+}
+
+fn count_countersign_targets(
+    infos: &[SignerInfo],
+    target: CountersignTarget,
+    depth: usize,
+) -> Result<usize, CadesError> {
+    if depth >= MAX_COUNTERSIGN_DEPTH {
+        return Err(CadesError::InputTooLarge);
+    }
+    let mut total = 0usize;
+    for info in infos {
+        if info.signature.as_bytes().is_empty() {
+            return Err(CadesError::InvalidExistingSignature);
+        }
+        let mut children = Vec::new();
+        if let Some(unsigned) = &info.unsigned_attrs {
+            for attr in unsigned.iter().filter(|a| a.oid == COUNTERSIGNATURE) {
+                for value in attr.values.iter() {
+                    let child = value
+                        .decode_as::<SignerInfo>()
+                        .map_err(|_| CadesError::InvalidExistingSignature)?;
+                    children.push(child);
+                }
+            }
+        }
+        if children.is_empty() {
+            total = total.saturating_add(1);
+        } else {
+            total = total.saturating_add(count_countersign_targets(&children, target, depth + 1)?);
+            if target == CountersignTarget::Tree {
+                total = total.saturating_add(1);
+            }
+        }
+        if total > MAX_COUNTERSIGN_TARGETS {
+            return Err(CadesError::InputTooLarge);
+        }
+    }
+    Ok(total)
+}
+
+fn apply_countersign_tree(
+    key: &mut dyn SigningKey,
+    node: &mut SignerInfo,
+    options: &SigningOptions,
+    target: CountersignTarget,
+    depth: usize,
+    merged_digest_alg: &mut Option<AlgorithmIdentifierOwned>,
+    merged_certs: &mut Vec<CertificateChoices>,
+) -> Result<(), CadesError> {
+    if depth >= MAX_COUNTERSIGN_DEPTH {
+        return Err(CadesError::InputTooLarge);
+    }
+    let mut unsigned: Vec<x509_cert::attr::Attribute> = node
+        .unsigned_attrs
+        .as_ref()
+        .map(|attrs| attrs.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut had_children = false;
+    for attr in unsigned.iter_mut().filter(|a| a.oid == COUNTERSIGNATURE) {
+        if attr.values.is_empty() {
+            continue;
+        }
+        had_children = true;
+        let mut updated_values = Vec::with_capacity(attr.values.len());
+        for value in attr.values.iter() {
+            let mut child = value
+                .decode_as::<SignerInfo>()
+                .map_err(|_| CadesError::InvalidExistingSignature)?;
+            apply_countersign_tree(
+                key,
+                &mut child,
+                options,
+                target,
+                depth + 1,
+                merged_digest_alg,
+                merged_certs,
+            )?;
+            updated_values.push(Any::encode_from(&child)?);
+        }
+        attr.values = SetOfVec::try_from(updated_values)?;
+    }
+    if !had_children || target == CountersignTarget::Tree {
+        let sig_digest = options.algorithm.digest().digest(node.signature.as_bytes());
+        let (counter_si, digest_algorithm, new_certs) = build_signer_info(
+            key,
+            &sig_digest,
+            options.algorithm,
+            Some(options.signing_time),
+            options.policy.as_ref(),
+            &options.claimed_roles,
+            false,
+        )?;
+        *merged_digest_alg = Some(digest_algorithm);
+        if merged_certs.is_empty() {
+            *merged_certs = new_certs;
+        }
+        if let Some(existing_attr) = unsigned.iter_mut().find(|a| a.oid == COUNTERSIGNATURE) {
+            let mut values: Vec<Any> = existing_attr.values.iter().cloned().collect();
+            values.push(Any::encode_from(&counter_si)?);
+            existing_attr.values = SetOfVec::try_from(values)?;
+        } else {
+            unsigned.push(countersignature_attribute(&counter_si)?);
+        }
+    }
+    if !unsigned.is_empty() {
+        node.unsigned_attrs = Some(SetOfVec::try_from(unsigned)?);
+    }
+    Ok(())
 }
 
 /// Encode the detached CMS value for a PDF signature's ByteRange digest.

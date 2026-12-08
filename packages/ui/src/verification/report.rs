@@ -708,6 +708,7 @@ mod tests {
                 claimed_signing_time: Some("2026-12-07T10:00:00Z".into()),
                 policy: Some("urn:oid:2.16.724.1.3.1.1.2.1.9".into()),
                 claimed_roles: vec!["emisor".into()],
+                production_place: None,
                 is_countersignature: false,
                 is_document_timestamp: false,
                 timestamp: Some(TimestampCheck {

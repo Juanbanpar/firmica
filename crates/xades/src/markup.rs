@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use firmica_signing::{
     format::{
         is_valid_claimed_role, is_valid_oid, PolicyDigestAlgorithm, SignaturePolicy,
-        MAX_CLAIMED_ROLES,
+        SignatureProductionPlace, MAX_CLAIMED_ROLES,
     },
     DigestAlgorithm,
 };
@@ -132,6 +132,10 @@ pub(super) fn signed_properties(
         Some(policy) => render_policy(policy)?,
         None => String::new(),
     };
+    let place_xml = match &options.production_place {
+        Some(place) => render_production_place(place)?,
+        None => String::new(),
+    };
     let roles_xml = render_claimed_roles(&options.claimed_roles)?;
     let data_object_format = if options.facturae {
         format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:Description>facturae</xades:Description><xades:ObjectIdentifier><xades:Identifier Qualifier=\"OIDAsURN\">urn:oid:1.2.840.10003.5.109.10</xades:Identifier></xades:ObjectIdentifier><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>")
@@ -141,7 +145,7 @@ pub(super) fn signed_properties(
         format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:MimeType>application/octet-stream</xades:MimeType></xades:DataObjectFormat>")
     };
     Ok(format!(
-        "<xades:SignedProperties Id=\"{props_id}\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_format}</xades:SignedDataObjectProperties></xades:SignedProperties>",
+        "<xades:SignedProperties Id=\"{props_id}\"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{place_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_format}</xades:SignedDataObjectProperties></xades:SignedProperties>",
         digest(digest_alg, certificate),
     ))
 }
@@ -186,6 +190,29 @@ fn render_policy(policy: &SignaturePolicy) -> Result<String, XadesError> {
     ))
 }
 
+fn render_production_place(place: &SignatureProductionPlace) -> Result<String, XadesError> {
+    if place.is_empty() {
+        return Ok(String::new());
+    }
+    if !place.is_valid() {
+        return Err(XadesError::InvalidPolicy);
+    }
+    let mut inner = String::new();
+    for (tag, value) in [
+        ("City", place.city.as_deref()),
+        ("StateOrProvince", place.state_or_province.as_deref()),
+        ("PostalCode", place.postal_code.as_deref()),
+        ("CountryName", place.country_name.as_deref()),
+    ] {
+        if let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            inner.push_str(&format!("<xades:{tag}>{}</xades:{tag}>", escape_xml(text)));
+        }
+    }
+    Ok(format!(
+        "<xades:SignatureProductionPlace>{inner}</xades:SignatureProductionPlace>"
+    ))
+}
+
 fn render_claimed_roles(roles: &[String]) -> Result<String, XadesError> {
     if roles.is_empty() {
         return Ok(String::new());
@@ -219,6 +246,24 @@ pub(super) fn reference(
     };
     let digest_method = digest_uri(digest_alg);
     format!("<ds:Reference URI=\"{uri}\"{kind}><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
+}
+
+pub(super) fn key_info_reference(uri: &str, digest_alg: DigestAlgorithm, hash: &str) -> String {
+    let digest_method = digest_uri(digest_alg);
+    let transforms = transform(crate::EXC);
+    format!("<ds:Reference URI=\"{uri}\"><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
+}
+
+pub(super) fn countersigned_reference(
+    uri: &str,
+    digest_alg: DigestAlgorithm,
+    hash: &str,
+    ref_id: &str,
+) -> String {
+    let digest_method = digest_uri(digest_alg);
+    let transforms = transform(crate::EXC);
+    let kind = crate::XADES_COUNTERSIGNED_TYPE;
+    format!("<ds:Reference Id=\"{ref_id}\" Type=\"{kind}\" URI=\"{uri}\"><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
 }
 
 pub(super) fn transform(uri: &str) -> String {

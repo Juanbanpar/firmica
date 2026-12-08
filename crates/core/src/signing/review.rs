@@ -93,13 +93,26 @@ impl SigningReview {
             Format::Xades(options) => {
                 match options.operation {
                     firmica_signing::format::SignOperation::Sign => {
-                        firmica_xades::preflight(&document, options.mode)?;
+                        if options.facturae {
+                            firmica_xades::preflight_facturae(&document)?;
+                        } else {
+                            firmica_xades::preflight(&document, options.mode)?;
+                        }
                     }
                     firmica_signing::format::SignOperation::Cosign => {
+                        if options.facturae {
+                            return Err(firmica_xades::XadesError::InvalidXml.into());
+                        }
                         firmica_xades::preflight_cosign(&document, options.mode)?;
                     }
                     firmica_signing::format::SignOperation::Countersign => {
-                        return Err(firmica_xades::XadesError::InvalidXml.into());
+                        if options.facturae {
+                            return Err(firmica_xades::XadesError::InvalidXml.into());
+                        }
+                        firmica_xades::preflight_countersign(
+                            &document,
+                            options.countersign_target,
+                        )?;
                     }
                 }
                 None

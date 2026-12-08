@@ -19,18 +19,22 @@ mod markup;
 mod preflight;
 mod verification;
 
-pub use encoding::{add_timestamp_token, cosign, latest_signature_value_c14n, sign};
+pub use encoding::{add_timestamp_token, cosign, countersign, latest_signature_value_c14n, sign};
 pub use error::XadesError;
-pub use firmica_signing::format::{SignaturePolicy, XadesOptions, XmlMode};
+pub use firmica_signing::format::{CountersignTarget, SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
-pub use preflight::{preflight, preflight_cosign};
+pub use preflight::{
+    is_facturae_xml, preflight, preflight_cosign, preflight_countersign, preflight_facturae,
+};
 pub use verification::{
     verify, verify_all, verify_all_with_timestamps, ExtractedTimestamp, VerificationError,
 };
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+const DSIG11: &str = "http://www.w3.org/2009/xmldsig11#";
 const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
 const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
+const XADES_COUNTERSIGNED_TYPE: &str = "http://uri.etsi.org/01903#CountersignedSignature";
 const SHA1: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";

@@ -45,11 +45,11 @@ mod verification;
 use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
-    cosign, countersign, preflight_cosign, preflight_countersign, sign, sign_pdf_digest,
-    sign_pdf_digest_with_options, SigningOptions,
+    cosign, countersign, countersign_with_target, preflight_cosign, preflight_countersign, sign,
+    sign_pdf_digest, sign_pdf_digest_with_options, SigningOptions,
 };
 pub use error::CadesError;
-pub use firmica_signing::format::{ContentMode, SignaturePolicy};
+pub use firmica_signing::format::{ContentMode, CountersignTarget, SignaturePolicy};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use timestamp::{
     add_timestamp_token, build_timestamp_request, build_timestamp_request_slices,

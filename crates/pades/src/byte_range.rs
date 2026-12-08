@@ -47,6 +47,7 @@ pub(super) fn embed_doc_timestamp<F>(
     previous_length: usize,
     signature_object: u32,
     reserve: usize,
+    digest_alg: DigestAlgorithm,
     nonce: u64,
     exchange_tsa: F,
 ) -> Result<Vec<u8>, PadesError>
@@ -56,8 +57,7 @@ where
     let (start, end) =
         locate_and_fill_byte_range(&mut output, previous_length, signature_object, reserve)?;
     let slices: [&[u8]; 2] = [&output[..start], &output[end..]];
-    let request_der =
-        firmica_cades::build_timestamp_request_slices(DigestAlgorithm::Sha256, &slices, nonce)?;
+    let request_der = firmica_cades::build_timestamp_request_slices(digest_alg, &slices, nonce)?;
     let response_der = exchange_tsa(&request_der)?;
     let token_der =
         firmica_cades::extract_verified_timestamp_token_slices(&response_der, &slices, nonce)?;

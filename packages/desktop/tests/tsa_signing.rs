@@ -405,4 +405,38 @@ fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
         firmica_core::signing::timestamp_pdf(pdf_bytes, 0, |_| Ok(Vec::new())).unwrap_err(),
         ApprovalError::TimestampFailed
     );
+
+    // 5. Crypto-agile SHA-384 and SHA-512 RFC 3161 TSA message imprints verify end-to-end.
+    for (idx, digest_alg) in [
+        firmica_signing::DigestAlgorithm::Sha384,
+        firmica_signing::DigestAlgorithm::Sha512,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stamped_agile = firmica_core::signing::timestamp_pdf_with_digest(
+            pdf_bytes,
+            digest_alg,
+            0xA611_0001 + idx as u64,
+            |req| {
+                Ok(openssl_tsa_reply(
+                    tmp.path(),
+                    &tsa_cert_pem,
+                    &tsa_key_pem,
+                    req,
+                ))
+            },
+        )
+        .unwrap();
+        let Verification::Signatures(agile_sigs) = verify(&stamped_agile, None) else {
+            panic!("expected verified agile DocTimeStamp for {digest_alg:?}");
+        };
+        assert_eq!(agile_sigs.len(), 1);
+        assert_eq!(agile_sigs[0].check.status, Integrity::Valid);
+        assert!(agile_sigs[0].check.is_document_timestamp);
+        assert_eq!(
+            agile_sigs[0].check.timestamp.as_ref().unwrap().status,
+            Integrity::Valid
+        );
+    }
 }

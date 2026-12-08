@@ -997,6 +997,7 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
             &Format::Cades(CadesOptions {
                 mode: ContentMode::Detached,
                 operation: firmica_signing::format::SignOperation::Sign,
+                countersign_target: firmica_signing::format::CountersignTarget::Leafs,
                 policy: Some(expected),
                 claimed_roles: vec!["Apoderado".into(), "Representante".into()],
             })
@@ -1044,13 +1045,21 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
         ("format", Some("FacturaE32")),
         (
             "properties",
-            Some(&URL_SAFE.encode("signerClaimedRoles=receptor")),
+            Some(&URL_SAFE.encode(
+                "signerClaimedRoles=receptor\nsignatureProductionCity=Vigo\nsignatureProductionProvince=Pontevedra\nsignatureProductionPostalCode=36201\nsignatureProductionCountry=ES",
+            )),
         ),
     ]);
     assert_eq!(
         SignRequest::decode(&fe_custom_role).unwrap().format(),
         &Format::Xades(XadesOptions {
             claimed_roles: vec!["receptor".into()],
+            production_place: Some(firmica_signing::format::SignatureProductionPlace {
+                city: Some("Vigo".into()),
+                state_or_province: Some("Pontevedra".into()),
+                postal_code: Some("36201".into()),
+                country_name: Some("ES".into()),
+            }),
             ..XadesOptions::facturae()
         })
     );
@@ -1303,6 +1312,7 @@ fn decodes_cosign_countersign_and_optional_dat_deferred_requests() {
         &Format::Cades(CadesOptions {
             mode: ContentMode::Attached,
             operation: SignOperation::Cosign,
+            countersign_target: firmica_signing::format::CountersignTarget::Leafs,
             policy: None,
             claimed_roles: Vec::new(),
         })
@@ -1351,14 +1361,53 @@ fn decodes_cosign_countersign_and_optional_dat_deferred_requests() {
         Format::Xades(opts) if opts.mode == XmlMode::Enveloped && opts.operation == SignOperation::Cosign
     ));
 
+    // XAdES countersign supports target=leafs and target=tree.
+    let xades_countersign = ProtocolRequest::parse(&format!(
+        "afirma://countersign?ver=4&op=countersign&format=XAdES&algorithm=SHA256withRSA&dat=AA==&properties={}",
+        URL_SAFE.encode("target=tree\n")
+    ))
+    .unwrap();
+    let decoded_xcs = SignRequest::decode(&xades_countersign).unwrap();
+    assert_eq!(decoded_xcs.operation(), SignOperation::Countersign);
+    assert!(matches!(
+        decoded_xcs.format(),
+        Format::Xades(opts)
+            if opts.operation == SignOperation::Countersign
+                && opts.countersign_target == firmica_signing::format::CountersignTarget::Tree
+    ));
+
+    // format=AUTO detects Spanish FacturaE 3.0-3.2.2 invoices automatically on sign.
+    let fe_invoice = br#"<?xml version="1.0" encoding="UTF-8"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"><FileHeader/></fe:Facturae>"#;
+    let fe_auto = ProtocolRequest::parse(&format!(
+        "afirma://sign?ver=4&op=sign&format=AUTO&algorithm=SHA256withRSA&dat={}",
+        URL_SAFE.encode(fe_invoice)
+    ))
+    .unwrap();
+    let decoded_fe_auto = SignRequest::decode(&fe_auto).unwrap();
+    assert!(matches!(
+        decoded_fe_auto.format(),
+        Format::Xades(opts) if opts.facturae && opts.policy == Some(firmica_signing::format::SignaturePolicy::facturae_31())
+    ));
+
+    // FacturaE 3.0 format alias and expPolicy=FacturaE30 select policy 3.0.
+    let fe30 = ProtocolRequest::parse(&format!(
+        "afirma://sign?ver=4&op=sign&format=FacturaE30&algorithm=SHA256withRSA&dat={}",
+        URL_SAFE.encode(fe_invoice)
+    ))
+    .unwrap();
+    assert!(matches!(
+        SignRequest::decode(&fe30).unwrap().format(),
+        Format::Xades(opts) if opts.facturae && opts.policy == Some(firmica_signing::format::SignaturePolicy::facturae_30())
+    ));
+
     // Fail-closed unsupported combinations.
     for uri in [
         "afirma://cosign?ver=4&format=XAdES%20enveloping&algorithm=SHA256withRSA&dat=AA==",
         "afirma://cosign?ver=4&format=XAdES%20detached&algorithm=SHA256withRSA&dat=AA==",
         "afirma://cosign?ver=4&format=CAdES%20detached&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://cosign?ver=4&format=FacturaE&algorithm=SHA256withRSA&dat=AA==",
         "afirma://countersign?ver=4&format=PAdES&algorithm=SHA256withRSA&dat=AA==",
-        "afirma://countersign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
-        "afirma://countersign?ver=4&format=XAdES&algorithm=SHA256withRSA&dat=AA==",
+        "afirma://countersign?ver=4&format=FacturaE&algorithm=SHA256withRSA&dat=AA==",
         "afirma://countersign?ver=4&format=CAdES&algorithm=SHA256withRSA&dat=AA==&properties=dGFyZ2V0PXNpZ25lcnM=",
     ] {
         let req = ProtocolRequest::parse(uri).unwrap();

@@ -1,12 +1,15 @@
 use crate::{
-    canonical, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ENVELOPED, EXC,
-    MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384,
-    RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_TYPE,
+    canonical, preflight::countersign_parent, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
+    ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512,
+    RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_COUNTERSIGNED_TYPE,
+    XADES_TYPE,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::Decode;
 use firmica_signing::{
-    format::{MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES, MAX_POLICY_TEXT_BYTES},
+    format::{
+        SignatureProductionPlace, MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES, MAX_POLICY_TEXT_BYTES,
+    },
     verification::{check_signature, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
@@ -83,6 +86,7 @@ pub fn verify_all_with_timestamps(
     let mut signed_infos = Vec::new();
     let mut signed_props = Vec::new();
     let mut sig_values = Vec::new();
+    let mut key_infos = Vec::new();
     for node in doc.descendants().filter(Node::is_element) {
         if node.ancestors().take(130).count() > 129 {
             return Err(VerificationError::Unsupported);
@@ -106,6 +110,8 @@ pub fn verify_all_with_timestamps(
             signed_props.push(node.id());
         } else if node.has_tag_name((DS, "SignatureValue")) {
             sig_values.push(node.id());
+        } else if node.has_tag_name((DS, "KeyInfo")) {
+            key_infos.push(node.id());
         }
     }
     if signatures.is_empty() {
@@ -114,27 +120,61 @@ pub fn verify_all_with_timestamps(
     if signatures.len() > MAX_XML_SIGNATURES {
         return Err(VerificationError::Unsupported);
     }
-    // Reject nested or overlapping <ds:Signature> elements fail-closed.
-    let mut ranges: Vec<std::ops::Range<usize>> =
-        signatures.iter().map(|sig| sig.range()).collect();
-    ranges.sort_by_key(|range| range.start);
-    for pair in ranges.windows(2) {
+    // Validate hierarchy: nested <ds:Signature> is allowed ONLY inside a valid
+    // <xades:CounterSignature> (up to depth 8); all other nesting fails closed.
+    let mut top_level_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for &sig in &signatures {
+        let has_ancestor_sig = sig
+            .ancestors()
+            .skip(1)
+            .any(|n| n.has_tag_name((DS, "Signature")));
+        if has_ancestor_sig {
+            let mut depth = 0usize;
+            let mut cur = sig;
+            while let Some(parent) = countersign_parent(cur) {
+                depth += 1;
+                if depth > 8 {
+                    return Err(VerificationError::Unsupported);
+                }
+                cur = parent;
+            }
+            if depth == 0
+                || cur
+                    .ancestors()
+                    .skip(1)
+                    .any(|n| n.has_tag_name((DS, "Signature")))
+            {
+                return Err(VerificationError::Unsupported);
+            }
+        } else {
+            top_level_ranges.push(sig.range());
+        }
+    }
+    top_level_ranges.sort_by_key(|range| range.start);
+    for pair in top_level_ranges.windows(2) {
         if pair[0].end > pair[1].start {
             return Err(VerificationError::Unsupported);
         }
     }
     let mut results = Vec::with_capacity(signatures.len());
     for signature in signatures {
+        let parent_sig = countersign_parent(signature);
         let checked = check(
             xml,
             signature,
+            parent_sig,
             &ids,
-            &ranges,
+            &top_level_ranges,
             &signed_infos,
             &signed_props,
             &sig_values,
+            &key_infos,
         )
-        .unwrap_or_else(|status| (SignatureCheck::from(status), None));
+        .unwrap_or_else(|status| {
+            let mut failed = SignatureCheck::from(status);
+            failed.is_countersignature = parent_sig.is_some();
+            (failed, None)
+        });
         results.push(checked);
     }
     Ok(results)
@@ -151,14 +191,17 @@ fn strip_ranges(xml: &str, sorted_ranges: &[std::ops::Range<usize>]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check<'a, 'i>(
     xml: &str,
     signature: Node<'a, 'i>,
+    parent_sig: Option<Node<'a, 'i>>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
-    all_sig_ranges: &[std::ops::Range<usize>],
+    top_level_sig_ranges: &[std::ops::Range<usize>],
     signed_infos: &[roxmltree::NodeId],
     signed_props: &[roxmltree::NodeId],
     sig_values: &[roxmltree::NodeId],
+    key_infos: &[roxmltree::NodeId],
 ) -> Result<(SignatureCheck, Option<ExtractedTimestamp>), Integrity> {
     let info = child(signature, DS, "SignedInfo")?;
     let c14n = child(info, DS, "CanonicalizationMethod")?;
@@ -181,24 +224,44 @@ fn check<'a, 'i>(
         Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
         _ => return Err(Integrity::Unsupported),
     };
-    let references: Vec<_> = info
-        .children()
-        .filter(|n| n.has_tag_name((DS, "Reference")))
-        .collect();
-    let [first, second] = references.as_slice() else {
-        return Err(Integrity::Unsupported);
-    };
-    let (props_ref, document_ref) = match (first.attribute("Type"), second.attribute("Type")) {
-        (Some(XADES_TYPE), None) => (*first, *second),
-        (None, Some(XADES_TYPE)) => (*second, *first),
-        _ => return Err(Integrity::Unsupported),
-    };
+    let key_info = child(signature, DS, "KeyInfo")?;
     let uri = |node: Node<'a, 'i>| node.attribute("URI").ok_or(Integrity::Unsupported);
     let resolve = |value: &str| {
         value
             .strip_prefix('#')
             .and_then(|id| ids.get(id).copied())
             .ok_or(Integrity::Unsupported)
+    };
+    let references: Vec<_> = info
+        .children()
+        .filter(|n| n.has_tag_name((DS, "Reference")))
+        .collect();
+    if !(2..=3).contains(&references.len()) {
+        return Err(Integrity::Unsupported);
+    }
+    let mut props_ref = None;
+    let mut key_info_ref = None;
+    let mut document_ref = None;
+    for r in references {
+        if r.attribute("Type") == Some(XADES_TYPE) {
+            if props_ref.replace(r).is_some() {
+                return Err(Integrity::Unsupported);
+            }
+        } else if r.attribute("Type").is_none()
+            && r.attribute("URI")
+                .and_then(|u| u.strip_prefix('#'))
+                .and_then(|id| ids.get(id).copied())
+                == Some(key_info)
+        {
+            if key_info_ref.replace(r).is_some() {
+                return Err(Integrity::Unsupported);
+            }
+        } else if document_ref.replace(r).is_some() {
+            return Err(Integrity::Unsupported);
+        }
+    }
+    let (Some(props_ref), Some(document_ref)) = (props_ref, document_ref) else {
+        return Err(Integrity::Unsupported);
     };
     let properties = resolve(uri(props_ref)?)?;
     let qualifying = properties.parent_element().ok_or(Integrity::Invalid)?;
@@ -220,32 +283,66 @@ fn check<'a, 'i>(
         .map_err(|_| Integrity::Unsupported)?;
     verify_digest(props_ref, &props)?;
 
-    let content = match uri(document_ref)? {
-        "" if transforms(document_ref)? == [ENVELOPED, EXC]
-            && signature.parent_element().is_some() =>
+    if let Some(ki_ref) = key_info_ref {
+        if child(ki_ref, DS, "Transforms").is_ok() && transforms(ki_ref)? != [EXC] {
+            return Err(Integrity::Unsupported);
+        }
+        let ki_idx = key_infos
+            .iter()
+            .position(|&id| id == key_info.id())
+            .ok_or(Integrity::Unsupported)?;
+        let ki_bytes = canonical::subtree_at(xml, DS, "KeyInfo", ki_idx)
+            .map_err(|_| Integrity::Unsupported)?;
+        verify_digest(ki_ref, &ki_bytes)?;
+    }
+
+    let content = if let Some(parent) = parent_sig {
+        if document_ref.attribute("Type") != Some(XADES_COUNTERSIGNED_TYPE)
+            || transforms(document_ref)? != [EXC]
         {
-            let outside = strip_ranges(xml, all_sig_ranges);
-            canonical::document(&outside).map_err(|_| Integrity::Invalid)?
+            return Err(Integrity::Unsupported);
         }
-        value if transforms(document_ref)? == [BASE64] => {
-            let target = resolve(value)?;
-            let holder = signature.parent_element();
-            if !target.has_tag_name((DS, "Object"))
-                || !(target.parent_element() == Some(signature)
-                    || target.parent_element() == holder
-                        && holder == Some(signature.document().root_element()))
+        let target = resolve(uri(document_ref)?)?;
+        let parent_sig_val = child(parent, DS, "SignatureValue")?;
+        if target != parent_sig_val {
+            return Err(Integrity::Invalid);
+        }
+        let val_idx = sig_values
+            .iter()
+            .position(|&id| id == parent_sig_val.id())
+            .ok_or(Integrity::Unsupported)?;
+        canonical::subtree_at(xml, DS, "SignatureValue", val_idx)
+            .map_err(|_| Integrity::Unsupported)?
+    } else {
+        if document_ref.attribute("Type").is_some() {
+            return Err(Integrity::Unsupported);
+        }
+        match uri(document_ref)? {
+            "" if transforms(document_ref)? == [ENVELOPED, EXC]
+                && signature.parent_element().is_some() =>
             {
-                return Err(Integrity::Unsupported);
+                let outside = strip_ranges(xml, top_level_sig_ranges);
+                canonical::document(&outside).map_err(|_| Integrity::Invalid)?
             }
-            decode_text(target)?
+            value if transforms(document_ref)? == [BASE64] => {
+                let target = resolve(value)?;
+                let holder = signature.parent_element();
+                if !target.has_tag_name((DS, "Object"))
+                    || !(target.parent_element() == Some(signature)
+                        || target.parent_element() == holder
+                            && holder == Some(signature.document().root_element()))
+                {
+                    return Err(Integrity::Unsupported);
+                }
+                decode_text(target)?
+            }
+            _ => return Err(Integrity::Unsupported),
         }
-        _ => return Err(Integrity::Unsupported),
     };
     verify_digest(document_ref, &content)?;
     let signed = child(properties, XADES, "SignedSignatureProperties")?;
     let signing_certs = child(signed, XADES, "SigningCertificateV2")?;
     let binding = child(child(signing_certs, XADES, "Cert")?, XADES, "CertDigest")?;
-    let key_info = child(signature, DS, "KeyInfo")?;
     let data = child(key_info, DS, "X509Data")?;
     let mut matching = None;
     for element in data
@@ -274,6 +371,7 @@ fn check<'a, 'i>(
     let info_bytes = canonical::subtree_at(xml, DS, "SignedInfo", info_idx)
         .map_err(|_| Integrity::Unsupported)?;
     let mut result = check_signature(&certificate, algorithm, &info_bytes, &value, true);
+    result.is_countersignature = parent_sig.is_some();
     let mut timestamp = None;
     if result.status == Integrity::Valid {
         result.claimed_signing_time = child(signed, XADES, "SigningTime")
@@ -281,6 +379,7 @@ fn check<'a, 'i>(
             .and_then(|node| clean_text(node, 64));
         result.policy = extract_policy(signed);
         result.claimed_roles = extract_roles(signed);
+        result.production_place = extract_production_place(signed);
         timestamp = extract_signature_timestamp(xml, qualifying, sig_val_node, sig_values);
     }
     Ok((result, timestamp))
@@ -363,6 +462,26 @@ fn extract_roles(signed: Node<'_, '_>) -> Vec<String> {
         }
     }
     roles
+}
+
+fn extract_production_place(signed: Node<'_, '_>) -> Option<SignatureProductionPlace> {
+    let place_node = child(signed, XADES, "SignatureProductionPlace").ok()?;
+    let limit = SignatureProductionPlace::MAX_FIELD_CHARS;
+    let place = SignatureProductionPlace {
+        city: child(place_node, XADES, "City")
+            .ok()
+            .and_then(|n| clean_text(n, limit)),
+        state_or_province: child(place_node, XADES, "StateOrProvince")
+            .ok()
+            .and_then(|n| clean_text(n, limit)),
+        postal_code: child(place_node, XADES, "PostalCode")
+            .ok()
+            .and_then(|n| clean_text(n, limit)),
+        country_name: child(place_node, XADES, "CountryName")
+            .ok()
+            .and_then(|n| clean_text(n, limit)),
+    };
+    (!place.is_empty()).then_some(place)
 }
 
 fn child<'a, 'i>(node: Node<'a, 'i>, ns: &str, name: &str) -> Result<Node<'a, 'i>, Integrity> {

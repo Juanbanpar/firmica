@@ -362,6 +362,7 @@ fn check_pdf(
             claimed_signing_time: None,
             policy: ts.policy_oid.clone(),
             claimed_roles: Vec::new(),
+            production_place: None,
             is_countersignature: false,
             is_document_timestamp: true,
             certificate_der: ts.certificate_der.clone(),

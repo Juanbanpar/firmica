@@ -1213,3 +1213,63 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
     // Reject mismatched token before embedding.
     assert!(firmica_cades::add_timestamp_token(&base_cades, &direct_token).is_err());
 }
+
+#[test]
+fn cades_recursive_countersign_distinguishes_leafs_and_tree() {
+    use firmica_cades::{countersign_with_target, verify, CountersignTarget, Verification};
+    use firmica_signing::verification::Integrity;
+
+    let mut signer1 = fixture_with_identity(RSA, "Primary Signer", 10);
+    let mut signer2 = fixture_with_identity(EC, "First Countersigner", 11);
+    let mut signer3 = fixture_with_identity(RSA384, "Second Countersigner", 12);
+
+    let base = sign(
+        &mut signer1.provider,
+        MESSAGE,
+        options(RSA, ContentMode::Attached),
+    )
+    .unwrap();
+    let level1 = countersign_with_target(
+        &mut signer2.provider,
+        &base,
+        options(EC, ContentMode::Attached),
+        CountersignTarget::Leafs,
+    )
+    .unwrap();
+
+    // Leafs on a 2-node chain (Primary -> Counter1) countersigns ONLY Counter1 (total 3 records).
+    let leafs = countersign_with_target(
+        &mut signer3.provider,
+        &level1,
+        options(RSA384, ContentMode::Attached),
+        CountersignTarget::Leafs,
+    )
+    .unwrap();
+    let Verification::Signatures(leaf_checks) = verify(&leafs, None).unwrap() else {
+        panic!("expected attached CMS");
+    };
+    assert_eq!(leaf_checks.len(), 3);
+    assert!(!leaf_checks[0].is_countersignature);
+    assert!(leaf_checks[1].is_countersignature);
+    assert!(leaf_checks[2].is_countersignature);
+    assert!(leaf_checks.iter().all(|c| c.status == Integrity::Valid));
+
+    // Tree on the same 2-node chain countersigns BOTH Primary and Counter1 (total 4 records).
+    let tree = countersign_with_target(
+        &mut signer3.provider,
+        &level1,
+        options(RSA384, ContentMode::Attached),
+        CountersignTarget::Tree,
+    )
+    .unwrap();
+    let Verification::Signatures(tree_checks) = verify(&tree, None).unwrap() else {
+        panic!("expected attached CMS");
+    };
+    assert_eq!(tree_checks.len(), 4);
+    assert!(!tree_checks[0].is_countersignature);
+    assert_eq!(
+        tree_checks.iter().filter(|c| c.is_countersignature).count(),
+        3
+    );
+    assert!(tree_checks.iter().all(|c| c.status == Integrity::Valid));
+}

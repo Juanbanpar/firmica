@@ -235,6 +235,22 @@ impl SignaturePolicy {
         }
     }
 
+    /// Official Spanish FacturaE v3.0 signature policy (`expPolicy=FacturaE30`).
+    pub fn facturae_30() -> Self {
+        const URL: &str = "http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_0.pdf";
+        Self {
+            identifier: URL.to_owned(),
+            // SHA-1 Base64: xmfh8D/Ec/hHeE1IB4zPd61zHIY=
+            hash: vec![
+                0xc6, 0x67, 0xe1, 0xf0, 0x3f, 0xc4, 0x73, 0xf8, 0x47, 0x78, 0x4d, 0x48, 0x07, 0x8c,
+                0xcf, 0x77, 0xad, 0x73, 0x1c, 0x86,
+            ],
+            hash_algorithm: PolicyDigestAlgorithm::Sha1,
+            qualifier: Some(URL.to_owned()),
+            description: Some("Política de Firma FacturaE v3.0".to_owned()),
+        }
+    }
+
     /// Return the dotted OID when [`Self::identifier`] is a dotted OID or `urn:oid:` URN.
     pub fn oid(&self) -> Option<&str> {
         let candidate = self
@@ -686,8 +702,18 @@ pub enum SignOperation {
     Sign,
     /// Parallel cosignature over an already-signed container.
     Cosign,
-    /// Countersignature over existing signature values (RFC 5652 §11.4).
+    /// Countersignature over existing signature values (RFC 5652 §11.4 / ETSI EN 319 132-1).
     Countersign,
+}
+
+/// Which existing signatures a CAdES or XAdES countersignature covers (`target=leafs|tree`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CountersignTarget {
+    /// Countersign only leaf signatures (signatures without existing countersignatures).
+    #[default]
+    Leafs,
+    /// Countersign every signature node in the signature tree, including parents and nested countersignatures.
+    Tree,
 }
 
 /// CAdES signature options including optional EPES policy, claimed roles, and operation kind.
@@ -697,6 +723,8 @@ pub struct CadesOptions {
     pub mode: ContentMode,
     /// Initial signature, parallel cosignature, or countersignature.
     pub operation: SignOperation,
+    /// Target selection when [`Self::operation`] is [`SignOperation::Countersign`].
+    pub countersign_target: CountersignTarget,
     /// Optional explicit signature policy (`id-aa-ets-sigPolicyId`).
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles (`id-aa-ets-signerAttr`).
@@ -709,6 +737,7 @@ impl CadesOptions {
         Self {
             mode,
             operation: SignOperation::Sign,
+            countersign_target: CountersignTarget::Leafs,
             policy: None,
             claimed_roles: Vec::new(),
         }
@@ -761,18 +790,74 @@ pub enum XmlMode {
     Detached,
 }
 
+/// Optional claimed signing location (`<xades:SignatureProductionPlace>` per ETSI EN 319 132-1).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SignatureProductionPlace {
+    /// City (`<xades:City>`).
+    pub city: Option<String>,
+    /// State or province (`<xades:StateOrProvince>`).
+    pub state_or_province: Option<String>,
+    /// Postal code (`<xades:PostalCode>`).
+    pub postal_code: Option<String>,
+    /// Country name (`<xades:CountryName>`).
+    pub country_name: Option<String>,
+}
+
+impl SignatureProductionPlace {
+    /// Maximum length in Unicode scalar values for each production-place field.
+    pub const MAX_FIELD_CHARS: usize = 128;
+
+    /// Returns `true` when all location fields are absent or blank.
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.city,
+            &self.state_or_province,
+            &self.postal_code,
+            &self.country_name,
+        ]
+        .into_iter()
+        .all(|field| field.as_deref().is_none_or(|v| v.trim().is_empty()))
+    }
+
+    /// Validate that every present field is non-empty, free of control characters,
+    /// and within [`Self::MAX_FIELD_CHARS`].
+    pub fn is_valid(&self) -> bool {
+        [
+            &self.city,
+            &self.state_or_province,
+            &self.postal_code,
+            &self.country_name,
+        ]
+        .into_iter()
+        .all(|field| match field.as_deref() {
+            None => true,
+            Some(value) => {
+                let trimmed = value.trim();
+                !trimmed.is_empty()
+                    && trimmed.chars().count() <= Self::MAX_FIELD_CHARS
+                    && !trimmed.chars().any(char::is_control)
+            }
+        })
+    }
+}
+
 /// XAdES signature options including optional EPES policy, claimed roles, and FacturaE metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct XadesOptions {
     /// Placement of signed content relative to the XML signature.
     pub mode: XmlMode,
-    /// Signing operation (`Sign` or enveloped `Cosign`).
+    /// Signing operation (`Sign`, enveloped `Cosign`, or `Countersign`).
     pub operation: SignOperation,
+    /// Target selection when [`Self::operation`] is [`SignOperation::Countersign`].
+    pub countersign_target: CountersignTarget,
     /// Optional explicit signature policy (`<xades:SignaturePolicyIdentifier>`).
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles (`<xades:SignerRole><xades:ClaimedRoles>`).
     pub claimed_roles: Vec<String>,
-    /// Emit FacturaE `<xades:DataObjectFormat>` metadata (`Description` + `ObjectIdentifier`).
+    /// Optional claimed signing production place (`<xades:SignatureProductionPlace>`).
+    pub production_place: Option<SignatureProductionPlace>,
+    /// Emit FacturaE `<xades:DataObjectFormat>` metadata (`Description` + `ObjectIdentifier`)
+    /// and signed `<ds:KeyInfo>` + `<ds:KeyValue>` for FACE parity.
     pub facturae: bool,
 }
 
@@ -782,8 +867,10 @@ impl XadesOptions {
         Self {
             mode,
             operation: SignOperation::Sign,
+            countersign_target: CountersignTarget::Leafs,
             policy: None,
             claimed_roles: Vec::new(),
+            production_place: None,
             facturae: false,
         }
     }
@@ -793,8 +880,10 @@ impl XadesOptions {
         Self {
             mode: XmlMode::Enveloped,
             operation: SignOperation::Sign,
+            countersign_target: CountersignTarget::Leafs,
             policy: Some(SignaturePolicy::facturae_31()),
             claimed_roles: vec!["emisor".to_owned()],
+            production_place: None,
             facturae: true,
         }
     }
@@ -860,6 +949,14 @@ impl Format {
         }
     }
 
+    /// Claimed XAdES/FacturaE signing production place, if any.
+    pub fn production_place(&self) -> Option<&SignatureProductionPlace> {
+        match self {
+            Self::Xades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
+            Self::Cades(_) | Self::Pades(_) => None,
+        }
+    }
+
     /// Display label for the format and content placement.
     pub fn label(&self) -> &'static str {
         match self {
@@ -878,6 +975,9 @@ impl Format {
                 } else {
                     "XAdES (cosign)"
                 }
+            }
+            Self::Xades(options) if options.operation == SignOperation::Countersign => {
+                "XAdES (countersign)"
             }
             Self::Xades(options) if options.facturae => "FacturaE (XAdES)",
             Self::Xades(options) => match options.mode {

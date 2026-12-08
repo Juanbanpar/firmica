@@ -159,27 +159,53 @@ fn check(
         results.push(
             check_signer(data, signer, content_digest, etsi, true).unwrap_or_else(Into::into),
         );
-        if let Some(unsigned) = &signer.unsigned_attrs {
-            for attr in unsigned.iter().filter(|a| a.oid == COUNTERSIGNATURE) {
-                for value in attr.values.iter().take(32) {
-                    let mut check = match value.decode_as::<SignerInfo>() {
-                        Ok(counter) => check_signer(
-                            data,
-                            &counter,
-                            &|alg| Ok(alg.digest(signer.signature.as_bytes())),
-                            etsi,
-                            false,
-                        )
-                        .unwrap_or_else(Into::into),
-                        Err(_) => SignatureCheck::from(Integrity::Invalid),
-                    };
+        check_countersignatures(data, signer, etsi, 0, &mut results);
+    }
+    results
+}
+
+fn check_countersignatures(
+    data: &SignedData,
+    parent: &SignerInfo,
+    etsi: bool,
+    depth: usize,
+    results: &mut Vec<SignatureCheck>,
+) {
+    const MAX_DEPTH: usize = 8;
+    const MAX_RECORDS: usize = 64;
+    if depth >= MAX_DEPTH || results.len() >= MAX_RECORDS {
+        return;
+    }
+    let Some(unsigned) = &parent.unsigned_attrs else {
+        return;
+    };
+    for attr in unsigned.iter().filter(|a| a.oid == COUNTERSIGNATURE) {
+        for value in attr.values.iter().take(32) {
+            if results.len() >= MAX_RECORDS {
+                return;
+            }
+            match value.decode_as::<SignerInfo>() {
+                Ok(counter) => {
+                    let mut check = check_signer(
+                        data,
+                        &counter,
+                        &|alg| Ok(alg.digest(parent.signature.as_bytes())),
+                        etsi,
+                        false,
+                    )
+                    .unwrap_or_else(Into::into);
+                    check.is_countersignature = true;
+                    results.push(check);
+                    check_countersignatures(data, &counter, etsi, depth + 1, results);
+                }
+                Err(_) => {
+                    let mut check = SignatureCheck::from(Integrity::Invalid);
                     check.is_countersignature = true;
                     results.push(check);
                 }
             }
         }
     }
-    results
 }
 
 fn check_signer(

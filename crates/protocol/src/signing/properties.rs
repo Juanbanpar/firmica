@@ -3,9 +3,9 @@ use crate::envelope::MAX_PROPERTIES_BASE64_BYTES;
 use firmica_signing::format::{
     is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
     supports_appearance_text, Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle,
-    CadesOptions, ContentMode, Format, PageTarget, PdfOptions, PolicyDigestAlgorithm,
-    SignOperation, SignaturePlacement, SignaturePolicy, SignatureTemplate, XadesOptions, XmlMode,
-    MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MAX_CLAIMED_ROLES,
+    CadesOptions, ContentMode, CountersignTarget, Format, PageTarget, PdfOptions,
+    PolicyDigestAlgorithm, SignOperation, SignaturePlacement, SignaturePolicy, SignatureTemplate,
+    XadesOptions, XmlMode, MAX_APPEARANCE_FONT_SIZE, MAX_APPEARANCE_PLACEMENTS, MAX_CLAIMED_ROLES,
     MIN_APPEARANCE_FONT_SIZE,
 };
 use std::collections::BTreeMap;
@@ -291,6 +291,7 @@ fn take_policy(
                 "firmaage" | "firmaage19" => Some(SignaturePolicy::age_19()),
                 "firmaage18" => Some(SignaturePolicy::age_18()),
                 "facturae" | "facturae31" => Some(SignaturePolicy::facturae_31()),
+                "facturae30" => Some(SignaturePolicy::facturae_30()),
                 _ => return Err(RequestError::Unsupported),
             }
         }
@@ -419,8 +420,9 @@ fn is_bool_str(value: &str) -> bool {
 }
 
 /// Deterministic `format=AUTO` resolution matching AutoFirma's `SIGN_FORMAT_AUTO`
-/// mapping: PDF -> PAdES, UTF-8 XML -> XAdES Enveloped, everything else -> CAdES.
-fn detect_auto_format(document: &[u8]) -> &'static str {
+/// mapping: PDF -> PAdES, FacturaE 3.0–3.2.2 XML (on `sign`) -> FacturaE,
+/// other UTF-8 XML -> XAdES Enveloped, everything else -> CAdES.
+fn detect_auto_format(document: &[u8], operation: SignOperation) -> &'static str {
     if document.starts_with(b"%PDF-") {
         return "pades";
     }
@@ -428,10 +430,55 @@ fn detect_auto_format(document: &[u8]) -> &'static str {
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(document);
     let trimmed = body.trim_ascii_start();
-    if trimmed.starts_with(b"<") && std::str::from_utf8(body).is_ok() {
-        return "xades enveloped";
+    if trimmed.starts_with(b"<") {
+        if let Ok(text) = std::str::from_utf8(trimmed) {
+            if operation == SignOperation::Sign && looks_like_facturae_xml(text) {
+                return "facturae";
+            }
+            return "xades enveloped";
+        }
     }
     "cades"
+}
+
+fn looks_like_facturae_xml(xml: &str) -> bool {
+    const FACTURAE_NAMESPACES: [&str; 5] = [
+        "http://www.facturae.es/Facturae/2007/v3.0/Facturae",
+        "http://www.facturae.es/Facturae/2007/v3.1/Facturae",
+        "http://www.facturae.es/Facturae/2009/v3.2/Facturae",
+        "http://www.facturae.es/Facturae/2014/v3.2.1/Facturae",
+        "http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml",
+    ];
+    // Skip leading XML declaration, comments, and whitespace to inspect the root start tag.
+    let mut rest = xml.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = after[end + 2..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = after[end + 3..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let Some(gt) = after_lt.find('>') else {
+        return false;
+    };
+    let open_tag = &after_lt[..gt];
+    let qname = open_tag
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or_default();
+    let local = qname.rsplit(':').next().unwrap_or_default();
+    local == "Facturae" && FACTURAE_NAMESPACES.iter().any(|ns| open_tag.contains(ns))
 }
 
 pub(super) fn validate_deferred_format(
@@ -464,19 +511,18 @@ pub(super) fn decode_format(
 ) -> Result<Format, RequestError> {
     let normalized = name.trim().to_ascii_lowercase();
     let effective = if normalized == "auto" {
-        detect_auto_format(document)
+        detect_auto_format(document, operation)
     } else {
         normalized.as_str()
     };
     let is_pades = matches!(effective, "pades" | "adobe pdf" | "adobe pdf signed");
-    let is_xades_like = matches!(
+    let is_facturae = matches!(
         effective,
-        "xades"
-            | "xades enveloped"
-            | "xades enveloping"
-            | "xades detached"
-            | "xades internally detached"
-            | "facturae"
+        "facturae"
+            | "facturae30"
+            | "facturae 3.0"
+            | "facturae31"
+            | "facturae 3.1"
             | "facturae32"
             | "facturae 3.2"
             | "facturae321"
@@ -484,21 +530,37 @@ pub(super) fn decode_format(
             | "facturae322"
             | "facturae 3.2.2"
     );
-    match operation {
-        SignOperation::Sign => {}
-        SignOperation::Cosign => {}
-        SignOperation::Countersign => {
-            if is_pades || is_xades_like {
+    let is_xades_like = is_facturae
+        || matches!(
+            effective,
+            "xades"
+                | "xades enveloped"
+                | "xades enveloping"
+                | "xades detached"
+                | "xades internally detached"
+        );
+    let countersign_target = match operation {
+        SignOperation::Sign => CountersignTarget::Leafs,
+        SignOperation::Cosign => {
+            if is_facturae {
                 return Err(RequestError::Unsupported);
             }
-            if let Some(target) = properties.remove("target") {
-                let normalized_target = target.trim().to_ascii_lowercase();
-                if !matches!(normalized_target.as_str(), "leafs" | "tree") {
-                    return Err(RequestError::Unsupported);
-                }
+            CountersignTarget::Leafs
+        }
+        SignOperation::Countersign => {
+            if is_pades || is_facturae {
+                return Err(RequestError::Unsupported);
+            }
+            match properties.remove("target") {
+                None => CountersignTarget::Leafs,
+                Some(target) => match target.trim().to_ascii_lowercase().as_str() {
+                    "leafs" => CountersignTarget::Leafs,
+                    "tree" => CountersignTarget::Tree,
+                    _ => return Err(RequestError::Unsupported),
+                },
             }
         }
-    }
+    };
     consume_sign_advisory(&mut properties, is_pades)?;
     let policy = take_policy(&mut properties, !is_xades_like)?;
     let claimed_roles = take_claimed_roles(&mut properties)?;
@@ -521,6 +583,7 @@ pub(super) fn decode_format(
             Format::Cades(CadesOptions {
                 mode,
                 operation,
+                countersign_target,
                 policy,
                 claimed_roles,
             })
@@ -538,6 +601,7 @@ pub(super) fn decode_format(
             Format::Cades(CadesOptions {
                 mode: ContentMode::Detached,
                 operation,
+                countersign_target,
                 policy,
                 claimed_roles,
             })
@@ -552,6 +616,7 @@ pub(super) fn decode_format(
             Format::Cades(CadesOptions {
                 mode: ContentMode::Attached,
                 operation,
+                countersign_target,
                 policy,
                 claimed_roles,
             })
@@ -730,8 +795,9 @@ pub(super) fn decode_format(
                 allow_certified,
             })
         }
-        "facturae" | "facturae32" | "facturae 3.2" | "facturae321" | "facturae 3.2.1"
-        | "facturae322" | "facturae 3.2.2" => {
+        "facturae" | "facturae30" | "facturae 3.0" | "facturae31" | "facturae 3.1"
+        | "facturae32" | "facturae 3.2" | "facturae321" | "facturae 3.2.1" | "facturae322"
+        | "facturae 3.2.2" => {
             if properties
                 .remove("mode")
                 .is_some_and(|m| !m.eq_ignore_ascii_case("implicit"))
@@ -755,11 +821,19 @@ pub(super) fn decode_format(
                 None if claimed_roles.is_empty() => vec!["emisor".to_owned()],
                 None => claimed_roles,
             };
+            let default_policy = if matches!(effective, "facturae30" | "facturae 3.0") {
+                SignaturePolicy::facturae_30
+            } else {
+                SignaturePolicy::facturae_31
+            };
+            let production_place = take_production_place(&mut properties)?;
             Format::Xades(XadesOptions {
                 mode: XmlMode::Enveloped,
                 operation,
-                policy: Some(policy.unwrap_or_else(SignaturePolicy::facturae_31)),
+                countersign_target: CountersignTarget::Leafs,
+                policy: Some(policy.unwrap_or_else(default_policy)),
                 claimed_roles: facturae_roles,
+                production_place,
                 facturae: true,
             })
         }
@@ -805,11 +879,14 @@ pub(super) fn decode_format(
             {
                 return Err(RequestError::Unsupported);
             }
+            let production_place = take_production_place(&mut properties)?;
             Format::Xades(XadesOptions {
                 mode,
                 operation,
+                countersign_target,
                 policy,
                 claimed_roles,
+                production_place,
                 facturae: false,
             })
         }
@@ -819,6 +896,37 @@ pub(super) fn decode_format(
         return Err(RequestError::Unsupported);
     }
     Ok(format)
+}
+
+fn take_production_place(
+    properties: &mut BTreeMap<String, String>,
+) -> Result<Option<firmica_signing::format::SignatureProductionPlace>, RequestError> {
+    let take_field = |props: &mut BTreeMap<String, String>, key: &str| {
+        props
+            .remove(key)
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else if trimmed.chars().count()
+                    > firmica_signing::format::SignatureProductionPlace::MAX_FIELD_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    Err(RequestError::Invalid)
+                } else {
+                    Ok(Some(trimmed.to_owned()))
+                }
+            })
+            .transpose()
+            .map(Option::flatten)
+    };
+    let place = firmica_signing::format::SignatureProductionPlace {
+        city: take_field(properties, "signatureProductionCity")?,
+        state_or_province: take_field(properties, "signatureProductionProvince")?,
+        postal_code: take_field(properties, "signatureProductionPostalCode")?,
+        country_name: take_field(properties, "signatureProductionCountry")?,
+    };
+    Ok((!place.is_empty()).then_some(place))
 }
 
 fn parse_signature_page(raw: &str) -> Result<(u32, Vec<PageTarget>), RequestError> {
