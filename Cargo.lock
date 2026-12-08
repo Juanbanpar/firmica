@@ -1432,6 +1432,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "ui",
  "windows-sys 0.61.2",
  "x509-cert 0.2.5",

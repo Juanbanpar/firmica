@@ -69,6 +69,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+toml = "0.8"
 url = "2"
 windows-sys = "0.61"
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }

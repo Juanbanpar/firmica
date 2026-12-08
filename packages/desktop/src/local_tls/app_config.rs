@@ -2,7 +2,14 @@
 
 use super::{storage, Error, MAX_FILE_BYTES, PROFILE_PARENT};
 use secrecy::SecretBox;
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn path(name: &str) -> Result<PathBuf, Error> {
+    Ok(storage::config_base()?.join(PROFILE_PARENT).join(name))
+}
 
 pub(crate) fn read(name: &str) -> Result<Option<SecretBox<Vec<u8>>>, Error> {
     let base = storage::config_base()?;

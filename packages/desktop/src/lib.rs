@@ -17,4 +17,6 @@ mod private_fs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod signing;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod signing_config;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod tsa_config;
