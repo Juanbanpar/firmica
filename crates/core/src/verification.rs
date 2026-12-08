@@ -94,7 +94,7 @@ pub struct DocumentSignature {
 }
 
 /// Outcome of inspecting a signed document.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verification {
     /// A valid PDF or XML document without a signature.
     Unsigned,

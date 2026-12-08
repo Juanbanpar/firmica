@@ -196,20 +196,26 @@ fn DesktopSidebarLayout() -> Element {
 fn Verify() -> Element {
     #[cfg(target_os = "linux")]
     let native_drop = {
-        let mut path = use_signal(|| None);
+        let mut paths = use_signal(|| None::<Vec<std::path::PathBuf>>);
         linux_drop::use_file_drop(
             "verify-drop-zone",
-            EventHandler::new(move |paths: Vec<_>| {
-                path.set(paths.into_iter().next());
+            EventHandler::new(move |dropped: Vec<_>| {
+                if !dropped.is_empty() {
+                    paths.set(Some(dropped));
+                }
             }),
         );
-        Some(path)
+        Some(paths)
     };
     #[cfg(not(target_os = "linux"))]
     let native_drop = None;
     rsx! {
         ui::VerificationPage {
-            on_pick: verification_pick, on_drop_file: verification_read_path, native_drop
+            on_pick: verification_pick,
+            on_pick_many: verification_pick_many,
+            on_drop_file: verification_read_path,
+            native_drop,
+            on_save_report: verification_save_report,
         }
     }
 }
@@ -249,6 +255,75 @@ fn verification_pick(limit: usize) -> ui::DocumentPicker {
         {
             let _ = limit;
             Err(())
+        }
+    })
+}
+
+fn verification_pick_many(limit: usize) -> ui::MultiDocumentPicker {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let Some(files) = views::file_dialog().pick_files().await else {
+                return Ok(Vec::new());
+            };
+            let mut loaded = Vec::new();
+            let mut failed = false;
+            for file in files.into_iter().take(20) {
+                match verification_read_path((file.path().to_owned(), limit)).await {
+                    Ok(Some(doc)) => loaded.push(doc),
+                    Ok(None) => (),
+                    Err(()) => failed = true,
+                }
+            }
+            if loaded.is_empty() && failed {
+                Err(())
+            } else {
+                Ok(loaded)
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = limit;
+            Err(())
+        }
+    })
+}
+
+fn verification_save_report(report: ui::VerificationReportFile) -> ui::ReportSaveResult {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let ui::VerificationReportFile {
+                filename,
+                extension,
+                bytes,
+            } = report;
+            let Some(file) = views::file_dialog()
+                .set_file_name(filename)
+                .add_filter(extension.to_uppercase(), &[extension.as_str()])
+                .save_file()
+                .await
+            else {
+                return ui::ReportSaveOutcome::Cancelled;
+            };
+            let path = file.path().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let cancelled = std::sync::atomic::AtomicBool::new(false);
+                match signing::save_private_file(&path, &bytes, &cancelled) {
+                    Ok(()) => ui::ReportSaveOutcome::Saved,
+                    Err(signing::Error::DestinationExists) => {
+                        ui::ReportSaveOutcome::DestinationExists
+                    }
+                    Err(_) => ui::ReportSaveOutcome::Failed,
+                }
+            })
+            .await
+            .unwrap_or(ui::ReportSaveOutcome::Failed)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = report;
+            ui::ReportSaveOutcome::Failed
         }
     })
 }

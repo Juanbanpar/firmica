@@ -1,0 +1,729 @@
+use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
+use firmica_core::verification::{DocumentSignature, Verification};
+use firmica_signing::verification::Integrity;
+use std::fmt::Write as _;
+
+/// Borrowed view of one verified document for receipt generation.
+pub(super) struct VerifiedDocumentReport<'a> {
+    pub filename: &'a str,
+    pub size_bytes: usize,
+    pub original_name: Option<&'a str>,
+    pub verification: &'a Verification,
+}
+
+pub(super) fn policy_display(raw: &str, es: bool) -> String {
+    let normalized = raw
+        .strip_prefix("urn:oid:")
+        .or_else(|| raw.strip_prefix("URN:OID:"))
+        .unwrap_or(raw);
+    match normalized {
+        "2.16.724.1.3.1.1.2.1.9" => tr(
+            es,
+            "Política de Firma AGE v1.9 (2.16.724.1.3.1.1.2.1.9)",
+            "Spanish AGE Signature Policy v1.9 (2.16.724.1.3.1.1.2.1.9)",
+        )
+        .to_owned(),
+        "2.16.724.1.3.1.1.2.1.8" => tr(
+            es,
+            "Política de Firma AGE v1.8 (2.16.724.1.3.1.1.2.1.8)",
+            "Spanish AGE Signature Policy v1.8 (2.16.724.1.3.1.1.2.1.8)",
+        )
+        .to_owned(),
+        "http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf" => {
+            tr(
+                es,
+                "Política de Firma FacturaE v3.1",
+                "FacturaE v3.1 Signature Policy",
+            )
+            .to_owned()
+        }
+        _ => raw.to_owned(),
+    }
+}
+
+pub(super) fn status_label(
+    signature: &DocumentSignature,
+    es: bool,
+) -> (&'static str, BadgeVariant) {
+    match (signature.check.status, signature.later_pdf_revision) {
+        (Integrity::Valid, Some(true)) => (
+            tr(
+                es,
+                "Íntegra (con cambios posteriores)",
+                "Intact (later changes exist)",
+            ),
+            BadgeVariant::Warning,
+        ),
+        (Integrity::Valid, _) => (
+            tr(es, "Firma íntegra", "Signature intact"),
+            BadgeVariant::Success,
+        ),
+        (Integrity::Invalid, _) => (
+            tr(es, "Firma no válida", "Invalid signature"),
+            BadgeVariant::Destructive,
+        ),
+        (Integrity::Unsupported, _) => (
+            tr(es, "Firma no compatible", "Unsupported signature"),
+            BadgeVariant::Secondary,
+        ),
+    }
+}
+
+pub(super) fn format_verification_summary(
+    filename: &str,
+    checks: &[DocumentSignature],
+    es: bool,
+) -> String {
+    let mut out = String::new();
+    if !filename.is_empty() {
+        let _ = writeln!(out, "{}: {filename}", tr(es, "Archivo", "File"));
+    }
+    for (idx, sig) in checks.iter().enumerate() {
+        let (status, _) = status_label(sig, es);
+        let role_tag = if sig.check.is_countersignature {
+            tr(es, " [Contrafirma]", " [Countersignature]")
+        } else if sig.check.is_document_timestamp {
+            tr(es, " [Sello de tiempo]", " [Document timestamp]")
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{} #{}: {} ({}){}",
+            tr(es, "Firma", "Signature"),
+            idx + 1,
+            status,
+            sig.format.label(),
+            role_tag
+        );
+        if let Some(holder) = sig
+            .certificate
+            .as_ref()
+            .and_then(|c| c.holder_name.as_deref())
+            .or(sig.check.subject.as_deref())
+        {
+            let _ = writeln!(out, "  {}: {holder}", tr(es, "Titular", "Holder"));
+        }
+        if let Some(issuer) = sig
+            .certificate
+            .as_ref()
+            .and_then(|c| c.issuer_name.as_deref())
+            .or(sig.check.issuer.as_deref())
+        {
+            let _ = writeln!(out, "  {}: {issuer}", tr(es, "Emisor", "Issuer"));
+        }
+        if let Some(ts) = &sig.check.timestamp {
+            let ts_desc = match ts.status {
+                Integrity::Valid => format!(
+                    "{} ({})",
+                    ts.gen_time.as_deref().unwrap_or(""),
+                    tr(
+                        es,
+                        "íntegro, cadena TSA no verificada",
+                        "intact, TSA chain not verified"
+                    )
+                ),
+                Integrity::Invalid => tr(es, "no válido", "invalid").to_owned(),
+                Integrity::Unsupported => tr(es, "no compatible", "unsupported").to_owned(),
+            };
+            let _ = writeln!(
+                out,
+                "  {}: {ts_desc}",
+                tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")
+            );
+        }
+        if let Some(time) = &sig.check.claimed_signing_time {
+            let _ = writeln!(
+                out,
+                "  {}: {time} ({})",
+                tr(es, "Fecha declarada", "Claimed signing time"),
+                tr(es, "sin sello de tiempo", "untrusted clock")
+            );
+        }
+        if let Some(policy) = &sig.check.policy {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Política", "Policy"),
+                policy_display(policy, es)
+            );
+        }
+        if !sig.check.claimed_roles.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Rol declarado", "Claimed role"),
+                sig.check.claimed_roles.join(", ")
+            );
+        }
+        if let Some(algorithm) = sig.check.algorithm {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(es, "Algoritmo", "Algorithm"),
+                algorithm_name(algorithm)
+            );
+        }
+        if let Some(cert) = &sig.certificate {
+            let _ = writeln!(out, "  SHA-256: {}", cert.fingerprint_hex);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        tr(
+            es,
+            "Nota: comprobación local de integridad únicamente; no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.",
+            "Note: local cryptographic integrity check only; certificate/TSA trust chain, revocation, and legal qualification are not verified."
+        )
+    );
+    out
+}
+
+pub(super) fn report_filename(items: &[VerifiedDocumentReport<'_>], extension: &str) -> String {
+    let base = if items.len() == 1 {
+        let stem = items[0]
+            .filename
+            .rsplit_once('.')
+            .map(|(head, _)| head)
+            .unwrap_or(items[0].filename);
+        let sanitized: String = stem
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        if sanitized.is_empty() {
+            "firmica-verification".to_owned()
+        } else {
+            format!("{sanitized}-verification")
+        }
+    } else {
+        "firmica-verification-batch".to_owned()
+    };
+    format!("{base}.{extension}")
+}
+
+pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# {}\n",
+        tr(
+            es,
+            "Informe de verificación local — Firmica",
+            "Local Verification Report — Firmica"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "> {}\n",
+        tr(
+            es,
+            "Comprobación criptográfica local de integridad únicamente: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.",
+            "Local cryptographic integrity check only: certificate/TSA trust chains, revocation, and legal qualification are not verified."
+        )
+    );
+    for (doc_idx, item) in items.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "## {}. {} ({})\n",
+            doc_idx + 1,
+            item.filename,
+            format_bytes(item.size_bytes)
+        );
+        if let Some(orig) = item.original_name {
+            let _ = writeln!(
+                out,
+                "- **{}**: `{orig}`",
+                tr(es, "Documento original", "Original document")
+            );
+        }
+        match item.verification {
+            Verification::Unsigned => {
+                let _ = writeln!(
+                    out,
+                    "- **{}**: {}\n",
+                    tr(es, "Resultado", "Result"),
+                    tr(es, "Sin firma digital", "No digital signatures found")
+                );
+            }
+            Verification::NeedsOriginal => {
+                let _ = writeln!(
+                    out,
+                    "- **{}**: {}\n",
+                    tr(es, "Resultado", "Result"),
+                    tr(
+                        es,
+                        "Firma separada (falta documento original)",
+                        "Detached signature (original document required)"
+                    )
+                );
+            }
+            Verification::Invalid => {
+                let _ = writeln!(
+                    out,
+                    "- **{}**: {}\n",
+                    tr(es, "Resultado", "Result"),
+                    tr(es, "Archivo o firma dañados", "Invalid file or signature")
+                );
+            }
+            Verification::Unsupported => {
+                let _ = writeln!(
+                    out,
+                    "- **{}**: {}\n",
+                    tr(es, "Resultado", "Result"),
+                    tr(es, "Formato no compatible", "Unsupported format")
+                );
+            }
+            Verification::Signatures(checks) => {
+                for (sig_idx, sig) in checks.iter().enumerate() {
+                    let (status, _) = status_label(sig, es);
+                    let mut tags = vec![sig.format.label().to_owned()];
+                    if sig.check.is_countersignature {
+                        tags.push(tr(es, "Contrafirma", "Countersignature").to_owned());
+                    }
+                    if sig.check.is_document_timestamp {
+                        tags.push(tr(es, "Sello de tiempo", "Document timestamp").to_owned());
+                    }
+                    let _ = writeln!(
+                        out,
+                        "### {} #{} — {} ({})\n",
+                        tr(es, "Firma", "Signature"),
+                        sig_idx + 1,
+                        status,
+                        tags.join(", ")
+                    );
+                    if let Some(holder) = sig
+                        .certificate
+                        .as_ref()
+                        .and_then(|c| c.holder_name.as_deref())
+                        .or(sig.check.subject.as_deref())
+                    {
+                        let _ = writeln!(out, "- **{}**: {holder}", tr(es, "Titular", "Holder"));
+                    }
+                    if let Some(issuer) = sig
+                        .certificate
+                        .as_ref()
+                        .and_then(|c| c.issuer_name.as_deref())
+                        .or(sig.check.issuer.as_deref())
+                    {
+                        let _ = writeln!(out, "- **{}**: {issuer}", tr(es, "Emisor", "Issuer"));
+                    }
+                    if let Some(ts) = &sig.check.timestamp {
+                        let ts_text = match ts.status {
+                            Integrity::Valid => format!(
+                                "{} · {} ({})",
+                                ts.gen_time.as_deref().unwrap_or(""),
+                                tr(es, "íntegro", "intact"),
+                                tr(es, "cadena TSA no verificada", "TSA chain not verified")
+                            ),
+                            Integrity::Invalid => tr(es, "no válido", "invalid").to_owned(),
+                            Integrity::Unsupported => {
+                                tr(es, "no compatible", "unsupported").to_owned()
+                            }
+                        };
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {ts_text}",
+                            tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")
+                        );
+                    }
+                    if let Some(time) = &sig.check.claimed_signing_time {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {time} ({})",
+                            tr(es, "Fecha declarada", "Claimed signing time"),
+                            tr(es, "reloj local no confiable", "untrusted clock")
+                        );
+                    }
+                    if let Some(policy) = &sig.check.policy {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {}",
+                            tr(es, "Política de firma", "Signature policy"),
+                            policy_display(policy, es)
+                        );
+                    }
+                    if !sig.check.claimed_roles.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {}",
+                            tr(es, "Rol declarado", "Claimed role"),
+                            sig.check.claimed_roles.join(", ")
+                        );
+                    }
+                    if let Some(reason) = &sig.pdf_reason {
+                        let _ = writeln!(out, "- **{}**: {reason}", tr(es, "Motivo", "Reason"));
+                    }
+                    if let Some(location) = &sig.pdf_location {
+                        let _ =
+                            writeln!(out, "- **{}**: {location}", tr(es, "Ubicación", "Location"));
+                    }
+                    if let Some(contact) = &sig.pdf_contact_info {
+                        let _ = writeln!(out, "- **{}**: {contact}", tr(es, "Contacto", "Contact"));
+                    }
+                    if let Some(later) = sig.later_pdf_revision {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {}",
+                            tr(es, "Cobertura PDF", "PDF coverage"),
+                            if later {
+                                tr(
+                                    es,
+                                    "Hay contenido añadido tras esta firma",
+                                    "Content was added after this signature",
+                                )
+                            } else {
+                                tr(
+                                    es,
+                                    "Cubre la versión actual del PDF",
+                                    "Covers the current PDF version",
+                                )
+                            }
+                        );
+                    }
+                    if let Some(alg) = sig.check.algorithm {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {}",
+                            tr(es, "Algoritmo", "Algorithm"),
+                            algorithm_name(alg)
+                        );
+                    }
+                    if let Some(cert) = &sig.certificate {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {} – {}{}",
+                            tr(es, "Validez del certificado", "Certificate validity"),
+                            cert.not_before,
+                            cert.not_after,
+                            if cert.expired_now {
+                                tr(es, " (caducado actualmente)", " (currently expired)")
+                            } else {
+                                ""
+                            }
+                        );
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: `{}`",
+                            tr(es, "Huella SHA-256", "SHA-256 fingerprint"),
+                            cert.fingerprint_hex
+                        );
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String {
+    let mut out = String::from("{\n  \"schema_version\": 1,\n");
+    let _ = writeln!(
+        out,
+        "  \"scope_note\": {},",
+        json_str("Local cryptographic integrity check only; certificate/TSA trust chains, revocation, and legal qualification are not verified.")
+    );
+    out.push_str("  \"documents\": [\n");
+    for (idx, item) in items.iter().enumerate() {
+        out.push_str("    {\n");
+        let _ = writeln!(out, "      \"filename\": {},", json_str(item.filename));
+        let _ = writeln!(out, "      \"size_bytes\": {},", item.size_bytes);
+        if let Some(orig) = item.original_name {
+            let _ = writeln!(out, "      \"original_filename\": {},", json_str(orig));
+        }
+        let outcome = match item.verification {
+            Verification::Unsigned => "unsigned",
+            Verification::NeedsOriginal => "needs_original",
+            Verification::Invalid => "invalid",
+            Verification::Unsupported => "unsupported",
+            Verification::Signatures(_) => "signatures",
+        };
+        let _ = writeln!(out, "      \"outcome\": {},", json_str(outcome));
+        out.push_str("      \"signatures\": [");
+        if let Verification::Signatures(checks) = item.verification {
+            if !checks.is_empty() {
+                out.push('\n');
+            }
+            for (sig_idx, sig) in checks.iter().enumerate() {
+                out.push_str("        {\n");
+                let _ = writeln!(
+                    out,
+                    "          \"format\": {},",
+                    json_str(sig.format.label())
+                );
+                let status = match sig.check.status {
+                    Integrity::Valid => "valid",
+                    Integrity::Invalid => "invalid",
+                    Integrity::Unsupported => "unsupported",
+                };
+                let _ = writeln!(out, "          \"integrity\": {},", json_str(status));
+                let _ = writeln!(
+                    out,
+                    "          \"is_countersignature\": {},",
+                    sig.check.is_countersignature
+                );
+                let _ = writeln!(
+                    out,
+                    "          \"is_document_timestamp\": {},",
+                    sig.check.is_document_timestamp
+                );
+                write_opt_str(&mut out, "subject", sig.check.subject.as_deref());
+                write_opt_str(&mut out, "issuer", sig.check.issuer.as_deref());
+                write_opt_str(
+                    &mut out,
+                    "algorithm",
+                    sig.check.algorithm.map(algorithm_name),
+                );
+                write_opt_str(
+                    &mut out,
+                    "claimed_signing_time",
+                    sig.check.claimed_signing_time.as_deref(),
+                );
+                write_opt_str(&mut out, "policy", sig.check.policy.as_deref());
+                if !sig.check.claimed_roles.is_empty() {
+                    let roles: Vec<String> = sig
+                        .check
+                        .claimed_roles
+                        .iter()
+                        .map(|r| json_str(r))
+                        .collect();
+                    let _ = writeln!(out, "          \"claimed_roles\": [{}],", roles.join(", "));
+                }
+                write_opt_str(&mut out, "pdf_reason", sig.pdf_reason.as_deref());
+                write_opt_str(&mut out, "pdf_location", sig.pdf_location.as_deref());
+                write_opt_str(
+                    &mut out,
+                    "pdf_contact_info",
+                    sig.pdf_contact_info.as_deref(),
+                );
+                if let Some(later) = sig.later_pdf_revision {
+                    let _ = writeln!(out, "          \"later_pdf_revision\": {later},");
+                }
+                if let Some(ts) = &sig.check.timestamp {
+                    let ts_status = match ts.status {
+                        Integrity::Valid => "valid",
+                        Integrity::Invalid => "invalid",
+                        Integrity::Unsupported => "unsupported",
+                    };
+                    out.push_str("          \"timestamp\": {\n");
+                    let _ = writeln!(out, "            \"integrity\": {},", json_str(ts_status));
+                    if let Some(gen_time) = ts.gen_time.as_deref() {
+                        let _ = writeln!(out, "            \"gen_time\": {},", json_str(gen_time));
+                    }
+                    if let Some(tsa_subject) = ts.tsa_subject.as_deref() {
+                        let _ = writeln!(
+                            out,
+                            "            \"tsa_subject\": {},",
+                            json_str(tsa_subject)
+                        );
+                    }
+                    let _ = writeln!(out, "            \"tsa_chain_verified\": false");
+                    out.push_str("          },\n");
+                }
+                if let Some(cert) = &sig.certificate {
+                    out.push_str("          \"certificate\": {\n");
+                    if let Some(holder) = cert.holder_name.as_deref() {
+                        let _ = writeln!(out, "            \"holder_name\": {},", json_str(holder));
+                    }
+                    if let Some(issuer) = cert.issuer_name.as_deref() {
+                        let _ = writeln!(out, "            \"issuer_name\": {},", json_str(issuer));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "            \"serial_hex\": {},",
+                        json_str(&cert.serial_hex)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            \"fingerprint_sha256\": {},",
+                        json_str(&cert.fingerprint_hex)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            \"not_before\": {},",
+                        json_str(&cert.not_before)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            \"not_after\": {},",
+                        json_str(&cert.not_after)
+                    );
+                    let _ = writeln!(out, "            \"expired_now\": {},", cert.expired_now);
+                    let _ = writeln!(
+                        out,
+                        "            \"claims_qualified\": {},",
+                        cert.claims_qualified
+                    );
+                    let _ = writeln!(out, "            \"claims_qscd\": {}", cert.claims_qscd);
+                    out.push_str("          },\n");
+                }
+                let _ = writeln!(out, "          \"trust_chain_verified\": false");
+                let trailing = if sig_idx + 1 < checks.len() { "," } else { "" };
+                let _ = writeln!(out, "        }}{trailing}");
+            }
+            if !checks.is_empty() {
+                out.push_str("      ");
+            }
+        }
+        out.push_str("]\n");
+        let trailing = if idx + 1 < items.len() { "," } else { "" };
+        let _ = writeln!(out, "    }}{trailing}");
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+fn write_opt_str(out: &mut String, key: &str, value: Option<&str>) {
+    if let Some(text) = value {
+        let _ = writeln!(out, "          \"{key}\": {},", json_str(text));
+    }
+}
+
+fn json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(super) fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firmica_core::verification::SignatureFormat;
+    use firmica_signing::{
+        verification::{SignatureCheck, TimestampCheck},
+        SignatureAlgorithm,
+    };
+
+    fn sample_signature() -> DocumentSignature {
+        DocumentSignature {
+            format: SignatureFormat::Xades,
+            check: SignatureCheck {
+                subject: Some("CN=Ana \"Prueba\"".into()),
+                issuer: Some("CN=AC Prueba".into()),
+                status: Integrity::Valid,
+                algorithm: Some(SignatureAlgorithm::RsaPkcs1v15Sha256),
+                claimed_signing_time: Some("2026-12-07T10:00:00Z".into()),
+                policy: Some("urn:oid:2.16.724.1.3.1.1.2.1.9".into()),
+                claimed_roles: vec!["emisor".into()],
+                is_countersignature: false,
+                is_document_timestamp: false,
+                timestamp: Some(TimestampCheck {
+                    status: Integrity::Valid,
+                    gen_time: Some("2026-12-07T10:01:00Z".into()),
+                    tsa_subject: Some("CN=Firmica Test TSA".into()),
+                    tsa_issuer: None,
+                    policy_oid: None,
+                    certificate_der: None,
+                }),
+                certificate_der: None,
+            },
+            certificate: None,
+            later_pdf_revision: None,
+            pdf_reason: None,
+            pdf_location: None,
+            pdf_contact_info: None,
+        }
+    }
+
+    #[test]
+    fn formats_bilingual_verification_summary_with_policy_roles_and_disclaimer() {
+        let sig = sample_signature();
+        let summary = format_verification_summary("factura.xsig", &[sig], true);
+        assert!(summary.contains("Archivo: factura.xsig"));
+        assert!(summary.contains("Firma #1: Firma íntegra (XAdES)"));
+        assert!(summary.contains("Política de Firma AGE v1.9"));
+        assert!(summary.contains("Rol declarado: emisor"));
+        assert!(summary.contains("2026-12-07T10:01:00Z"));
+        assert!(summary.contains("no verifica cadena de confianza"));
+    }
+
+    #[test]
+    fn formats_markdown_and_json_batch_receipts() {
+        let v1 = Verification::Signatures(vec![sample_signature()]);
+        let v2 = Verification::Unsigned;
+        let items = [
+            VerifiedDocumentReport {
+                filename: "factura.xsig",
+                size_bytes: 2048,
+                original_name: None,
+                verification: &v1,
+            },
+            VerifiedDocumentReport {
+                filename: "borrador.pdf",
+                size_bytes: 4096,
+                original_name: None,
+                verification: &v2,
+            },
+        ];
+
+        let md = format_markdown_report(&items, false);
+        assert!(md.contains("# Local Verification Report"));
+        assert!(md.contains("## 1. factura.xsig"));
+        assert!(md.contains("Spanish AGE Signature Policy v1.9"));
+        assert!(md.contains("## 2. borrador.pdf"));
+        assert!(md.contains("No digital signatures found"));
+
+        let json = format_json_report(&items);
+        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"filename\": \"factura.xsig\""));
+        assert!(json.contains("\"subject\": \"CN=Ana \\\"Prueba\\\"\""));
+        assert!(json.contains("\"gen_time\": \"2026-12-07T10:01:00Z\""));
+        assert!(json.contains("\"tsa_chain_verified\": false"));
+        assert!(json.contains("\"outcome\": \"unsigned\""));
+
+        assert_eq!(
+            report_filename(&items[..1], "md"),
+            "factura-verification.md"
+        );
+        assert_eq!(
+            report_filename(&items, "json"),
+            "firmica-verification-batch.json"
+        );
+    }
+
+    #[test]
+    fn escapes_js_string_literals_safely() {
+        assert_eq!(
+            js_string_literal("a\"b\\c\nd\u{2028}"),
+            "\"a\\\"b\\\\c\\nd\\u2028\""
+        );
+    }
+}

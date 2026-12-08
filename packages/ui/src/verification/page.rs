@@ -1,0 +1,881 @@
+use super::report::{
+    format_json_report, format_markdown_report, format_verification_summary, js_string_literal,
+    policy_display, report_filename, status_label, VerifiedDocumentReport,
+};
+use crate::{
+    algorithm_name, format_bytes, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge,
+    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item, PageHeading,
+    SelectedDocument,
+};
+use dioxus::{html::HasFileData, prelude::*};
+use firmica_core::verification::{self, DocumentSignature, Verification};
+use firmica_signing::verification::Integrity;
+use std::path::PathBuf;
+
+/// Maximum number of documents queued simultaneously in batch verification.
+const MAX_VERIFY_BATCH: usize = 20;
+
+/// One-shot handoff of the signed copy from the result screen to Verify.
+#[derive(Clone, Copy)]
+pub struct VerificationInput(pub Signal<Option<SelectedDocument>>);
+
+/// Access the application-local handoff slot.
+pub fn use_verification_input() -> Signal<Option<SelectedDocument>> {
+    use_context::<VerificationInput>().0
+}
+
+/// A platform document-picker request scoped to the current Verify screen.
+pub type DocumentPicker =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<SelectedDocument>, ()>>>>;
+
+/// A multi-file platform document-picker request for batch verification.
+pub type MultiDocumentPicker =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SelectedDocument>, ()>>>>;
+
+/// Outcome of exporting a verification receipt on desktop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportSaveOutcome {
+    /// Receipt was written privately to the chosen destination.
+    Saved,
+    /// User cancelled the save dialog.
+    Cancelled,
+    /// Chosen path already exists (never overwritten).
+    DestinationExists,
+    /// Writing failed.
+    Failed,
+}
+
+/// Export payload passed to the host's private report-save callback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerificationReportFile {
+    /// Suggested default filename including extension.
+    pub filename: String,
+    /// File extension without leading dot (`"md"` or `"json"`).
+    pub extension: String,
+    /// UTF-8 encoded receipt bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Async result returned by the host's private report-save callback.
+pub type ReportSaveResult = std::pin::Pin<Box<dyn std::future::Future<Output = ReportSaveOutcome>>>;
+
+#[derive(Clone)]
+struct VerifiedEntry {
+    id: u64,
+    document: SelectedDocument,
+    original_name: Option<String>,
+    result: Option<Verification>,
+}
+
+fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeVariant) {
+    match result {
+        None => (tr(es, "Comprobando…", "Checking…"), BadgeVariant::Secondary),
+        Some(Verification::Unsigned) => (tr(es, "Sin firma", "Unsigned"), BadgeVariant::Secondary),
+        Some(Verification::NeedsOriginal) => (
+            tr(es, "Falta original", "Needs original"),
+            BadgeVariant::Warning,
+        ),
+        Some(Verification::Invalid) => (tr(es, "No válida", "Invalid"), BadgeVariant::Destructive),
+        Some(Verification::Unsupported) => (
+            tr(es, "No compatible", "Unsupported"),
+            BadgeVariant::Warning,
+        ),
+        Some(Verification::Signatures(checks)) => {
+            if checks
+                .iter()
+                .any(|sig| sig.check.status == Integrity::Invalid)
+            {
+                (tr(es, "No válida", "Invalid"), BadgeVariant::Destructive)
+            } else if checks
+                .iter()
+                .any(|sig| sig.later_pdf_revision == Some(true))
+            {
+                (
+                    tr(es, "Con cambios", "Later changes"),
+                    BadgeVariant::Warning,
+                )
+            } else if checks
+                .iter()
+                .all(|sig| sig.check.status == Integrity::Valid)
+                && !checks.is_empty()
+            {
+                let has_valid_ts = checks.iter().any(|sig| {
+                    sig.check.is_document_timestamp
+                        || sig
+                            .check
+                            .timestamp
+                            .as_ref()
+                            .is_some_and(|ts| ts.status == Integrity::Valid)
+                });
+                if has_valid_ts {
+                    (tr(es, "Íntegra · -T", "Intact · -T"), BadgeVariant::Success)
+                } else {
+                    (tr(es, "Íntegra", "Intact"), BadgeVariant::Success)
+                }
+            } else {
+                (
+                    tr(es, "No compatible", "Unsupported"),
+                    BadgeVariant::Secondary,
+                )
+            }
+        }
+    }
+}
+
+fn is_entry_intact(result: Option<&Verification>) -> bool {
+    matches!(
+        result,
+        Some(Verification::Signatures(checks))
+            if !checks.is_empty()
+                && checks.iter().all(|sig| sig.check.status == Integrity::Valid)
+                && !checks.iter().any(|sig| sig.later_pdf_revision == Some(true))
+    )
+}
+
+/// Read-only verification UI. The host supplies its document picker and optional
+/// multi-file picker, file-drop reader, and private report-export handler.
+#[component]
+pub fn VerificationPage(
+    on_pick: Callback<usize, DocumentPicker>,
+    #[props(default)] on_pick_many: Option<Callback<usize, MultiDocumentPicker>>,
+    #[props(default)] on_drop_file: Option<Callback<(PathBuf, usize), DocumentPicker>>,
+    #[props(default)] native_drop: Option<Signal<Option<Vec<PathBuf>>>>,
+    #[props(default)] on_save_report: Option<Callback<VerificationReportFile, ReportSaveResult>>,
+) -> Element {
+    let es = use_spanish();
+    let mut incoming = use_verification_input();
+    let mut entries = use_signal(Vec::<VerifiedEntry>::new);
+    let mut active_index = use_signal(|| 0_usize);
+    let mut next_id = use_signal(|| 1_u64);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| false);
+    let mut batch_limit_notice = use_signal(|| false);
+    let mut drop_active = use_signal(|| false);
+    let mut copied = use_signal(|| false);
+    let mut save_notice = use_signal(|| None::<ReportSaveOutcome>);
+
+    let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
+        if inputs.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(false);
+        copied.set(false);
+        save_notice.set(None);
+        batch_limit_notice.set(false);
+
+        let existing_len = if replace { 0 } else { entries.peek().len() };
+        let capacity = MAX_VERIFY_BATCH.saturating_sub(existing_len);
+        if inputs.len() > capacity {
+            batch_limit_notice.set(true);
+        }
+        let accepted: Vec<SelectedDocument> = inputs.into_iter().take(capacity).collect();
+        if accepted.is_empty() {
+            busy.set(false);
+            return;
+        }
+
+        let mut new_ids = Vec::with_capacity(accepted.len());
+        let mut work = Vec::with_capacity(accepted.len());
+        {
+            let mut list = entries.write();
+            if replace {
+                list.clear();
+            }
+            let first_new_idx = list.len();
+            for doc in accepted {
+                let id = *next_id.peek();
+                *next_id.write() += 1;
+                new_ids.push(id);
+                work.push((id, doc.clone()));
+                list.push(VerifiedEntry {
+                    id,
+                    document: doc,
+                    original_name: None,
+                    result: None,
+                });
+            }
+            active_index.set(first_new_idx);
+        }
+
+        let (send, receive) = async_channel::bounded(1);
+        let started = std::thread::Builder::new()
+            .name("signature-verification".into())
+            .spawn(move || {
+                let outcomes: Vec<(u64, Verification)> = work
+                    .into_iter()
+                    .map(|(id, doc)| (id, verification::verify(doc.bytes(), None)))
+                    .collect();
+                let _ = send.try_send(outcomes);
+            });
+        if started.is_err() {
+            busy.set(false);
+            error.set(true);
+            return;
+        }
+        spawn(async move {
+            match receive.recv().await {
+                Ok(outcomes) => {
+                    let mut list = entries.write();
+                    for (id, checked) in outcomes {
+                        if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+                            entry.result = Some(checked);
+                        }
+                    }
+                }
+                Err(_) => error.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
+    let mut verify_original_for = move |entry_id: u64, original: SelectedDocument| {
+        let Some(doc) = entries
+            .peek()
+            .iter()
+            .find(|e| e.id == entry_id)
+            .map(|e| e.document.clone())
+        else {
+            busy.set(false);
+            return;
+        };
+        busy.set(true);
+        error.set(false);
+        copied.set(false);
+        save_notice.set(None);
+        let original_name = original.name().to_owned();
+        let (send, receive) = async_channel::bounded(1);
+        let started = std::thread::Builder::new()
+            .name("signature-verification".into())
+            .spawn(move || {
+                let checked = verification::verify(doc.bytes(), Some(original.bytes()));
+                let _ = send.try_send(checked);
+            });
+        if started.is_err() {
+            busy.set(false);
+            error.set(true);
+            return;
+        }
+        spawn(async move {
+            match receive.recv().await {
+                Ok(checked) => {
+                    let mut list = entries.write();
+                    if let Some(entry) = list.iter_mut().find(|e| e.id == entry_id) {
+                        entry.original_name = Some(original_name);
+                        entry.result = Some(checked);
+                    }
+                }
+                Err(_) => error.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
+    use_effect(move || {
+        if incoming.read().is_some() {
+            let input = incoming.write().take();
+            if let Some(input) = input {
+                verify_batch(vec![input], true);
+            }
+        }
+    });
+
+    let mut choose_files = move |append: bool| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        error.set(false);
+        spawn(async move {
+            if let Some(pick_many) = on_pick_many {
+                match pick_many
+                    .call(verification::MAX_SIGNED_DOCUMENT_BYTES)
+                    .await
+                {
+                    Ok(files) if !files.is_empty() => {
+                        verify_batch(files, !append);
+                        return;
+                    }
+                    Ok(_) => (),
+                    Err(()) => error.set(true),
+                }
+            } else {
+                match on_pick.call(verification::MAX_SIGNED_DOCUMENT_BYTES).await {
+                    Ok(Some(input)) => {
+                        verify_batch(vec![input], !append);
+                        return;
+                    }
+                    Ok(None) => (),
+                    Err(()) => error.set(true),
+                }
+            }
+            busy.set(false);
+        });
+    };
+
+    let mut choose_original = move |entry_id: u64| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        error.set(false);
+        spawn(async move {
+            match on_pick.call(verification::MAX_ORIGINAL_BYTES).await {
+                Ok(Some(original)) => {
+                    verify_original_for(entry_id, original);
+                    return;
+                }
+                Ok(None) => (),
+                Err(()) => error.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
+    let read_dropped_paths = EventHandler::new(move |paths: Vec<PathBuf>| {
+        let Some(drop_reader) = on_drop_file else {
+            return;
+        };
+        if *busy.peek() || paths.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(false);
+        batch_limit_notice.set(false);
+        spawn(async move {
+            let mut docs = Vec::new();
+            let mut any_error = false;
+            let capped = paths.len() > MAX_VERIFY_BATCH;
+            for path in paths.into_iter().take(MAX_VERIFY_BATCH) {
+                match drop_reader
+                    .call((path, verification::MAX_SIGNED_DOCUMENT_BYTES))
+                    .await
+                {
+                    Ok(Some(doc)) => docs.push(doc),
+                    Ok(None) => (),
+                    Err(()) => any_error = true,
+                }
+            }
+            if capped {
+                batch_limit_notice.set(true);
+            }
+            if !docs.is_empty() {
+                verify_batch(docs, false);
+                if any_error {
+                    error.set(true);
+                }
+                return;
+            }
+            if any_error {
+                error.set(true);
+            }
+            busy.set(false);
+        });
+    });
+
+    use_effect(move || {
+        if let Some(mut slot) = native_drop {
+            if slot.read().is_some() {
+                let paths = slot.write().take();
+                if let Some(paths) = paths {
+                    read_dropped_paths.call(paths);
+                }
+            }
+        }
+    });
+
+    let mut export_report = move |as_json: bool| {
+        let Some(save_cb) = on_save_report else {
+            return;
+        };
+        if *busy.peek() {
+            return;
+        }
+        let snapshot = entries.peek().clone();
+        let completed: Vec<VerifiedDocumentReport<'_>> = snapshot
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .result
+                    .as_ref()
+                    .map(|verification| VerifiedDocumentReport {
+                        filename: entry.document.name(),
+                        size_bytes: entry.document.bytes().len(),
+                        original_name: entry.original_name.as_deref(),
+                        verification,
+                    })
+            })
+            .collect();
+        if completed.is_empty() {
+            return;
+        }
+        let (ext, content) = if as_json {
+            ("json", format_json_report(&completed))
+        } else {
+            ("md", format_markdown_report(&completed, es))
+        };
+        let suggested_name = report_filename(&completed, ext);
+        let bytes = content.into_bytes();
+        let report_file = VerificationReportFile {
+            filename: suggested_name,
+            extension: ext.to_owned(),
+            bytes,
+        };
+        busy.set(true);
+        save_notice.set(None);
+        spawn(async move {
+            let outcome = save_cb.call(report_file).await;
+            save_notice.set(Some(outcome));
+            busy.set(false);
+        });
+    };
+
+    let list = entries.read();
+    let count = list.len();
+    let current_index = if count == 0 {
+        0
+    } else {
+        active_index().min(count - 1)
+    };
+    let active = list.get(current_index).cloned();
+    let intact_count = list
+        .iter()
+        .filter(|e| is_entry_intact(e.result.as_ref()))
+        .count();
+    let verified_count = list.iter().filter(|e| e.result.is_some()).count();
+    let issue_count = verified_count.saturating_sub(intact_count);
+    let rows: Vec<(u64, String, usize, &'static str, BadgeVariant)> = list
+        .iter()
+        .map(|entry| {
+            let (badge_text, badge_variant) = entry_badge(entry.result.as_ref(), es);
+            (
+                entry.id,
+                entry.document.name().to_owned(),
+                entry.document.bytes().len(),
+                badge_text,
+                badge_variant,
+            )
+        })
+        .collect();
+    drop(list);
+
+    let supports_drop = on_drop_file.is_some();
+    let supports_many = on_pick_many.is_some() || supports_drop;
+
+    rsx! {
+        main { class: "page verification-page",
+            PageHeading {
+                title: tr(es, "Verificar firma", "Verify signature").to_owned(),
+                subtitle: tr(es, "Comprueba la integridad de firmas PDF, CAdES y XAdES sin salir del dispositivo.", "Check PDF, CAdES and XAdES signature integrity offline.").to_owned(),
+            }
+            Card {
+                id: "verify-drop-zone",
+                class: if supports_drop { "verification-entry drop-zone".to_owned() } else { "verification-entry".to_owned() },
+                "data-drop-active": if drop_active() { "true" } else { "false" },
+                ondragover: move |event: DragEvent| {
+                    if supports_drop {
+                        event.prevent_default();
+                        if !busy() && !*drop_active.peek() {
+                            drop_active.set(true);
+                        }
+                    }
+                },
+                ondragleave: move |_| drop_active.set(false),
+                ondrop: move |event: DragEvent| {
+                    if supports_drop {
+                        event.prevent_default();
+                        drop_active.set(false);
+                        let paths: Vec<PathBuf> = event
+                            .files()
+                            .into_iter()
+                            .map(|file| file.path())
+                            .collect();
+                        if !paths.is_empty() {
+                            read_dropped_paths.call(paths);
+                        }
+                    }
+                },
+                if let Some(entry) = active.as_ref().filter(|_| count == 1) {
+                    Item {
+                        label: entry.document.name().to_owned(),
+                        icon: Icon::Document,
+                        description: format_bytes(entry.document.bytes().len()),
+                    }
+                } else if count > 1 {
+                    h2 {
+                        if es {
+                            "{count} archivos cargados ({intact_count} íntegros, {issue_count} con avisos)"
+                        } else {
+                            "{count} files loaded ({intact_count} intact, {issue_count} with notices)"
+                        }
+                    }
+                } else {
+                    h2 {
+                        if supports_many {
+                            {tr(es, "Elige o arrastra uno o varios archivos firmados", "Choose or drop one or more signed files")}
+                        } else {
+                            {tr(es, "Elige un archivo firmado", "Choose a signed file")}
+                        }
+                    }
+                }
+                div { class: "actions",
+                    Button { variant: ButtonVariant::Primary, disabled: busy(), onclick: move |_| choose_files(false),
+                        if count > 0 {
+                            if supports_many {
+                                {tr(es, "Elegir otros archivos…", "Choose other files…")}
+                            } else {
+                                {tr(es, "Elegir otro archivo…", "Choose another file…")}
+                            }
+                        } else if supports_many {
+                            {tr(es, "Elegir archivos…", "Choose files…")}
+                        } else {
+                            {tr(es, "Elegir archivo…", "Choose file…")}
+                        }
+                    }
+                    if supports_many && count > 0 && count < MAX_VERIFY_BATCH {
+                        Button { variant: ButtonVariant::Outline, disabled: busy(), onclick: move |_| choose_files(true),
+                            {tr(es, "Añadir más…", "Add more…")}
+                        }
+                    }
+                    if count > 0 {
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            disabled: busy(),
+                            onclick: move |_| {
+                                entries.write().clear();
+                                active_index.set(0);
+                                copied.set(false);
+                                save_notice.set(None);
+                                batch_limit_notice.set(false);
+                            },
+                            {tr(es, "Limpiar", "Clear")}
+                        }
+                    }
+                }
+                if busy() { Alert { variant: AlertVariant::Info, {tr(es, "Comprobando firma…", "Checking signature…")} } }
+                if error() { Alert { variant: AlertVariant::Destructive, {tr(es, "No se pudo leer uno o más archivos.", "Could not read one or more files.")} } }
+                if batch_limit_notice() {
+                    Alert { variant: AlertVariant::Warning,
+                        {tr(es, "Se muestran los primeros 20 archivos del lote.", "Showing the first 20 files in the batch.")}
+                    }
+                }
+            }
+
+            if count > 1 {
+                Card { class: "doc-queue".to_owned(),
+                    div { class: "doc-queue-header",
+                        h3 { {tr(es, "Archivos verificados", "Verified files")} " ({count})" }
+                    }
+                    ul { class: "doc-queue-list", role: "list",
+                        for (idx, (entry_id, name, size, badge_text, badge_variant)) in rows.into_iter().enumerate() {
+                            li {
+                                key: "verify-row-{entry_id}",
+                                class: "doc-queue-item",
+                                "data-interactive": "true",
+                                "data-active": if idx == current_index { "true" } else { "false" },
+                                button {
+                                    r#type: "button",
+                                    class: "doc-queue-select",
+                                    disabled: busy(),
+                                    aria_current: (idx == current_index).then_some("true"),
+                                    onclick: move |_| {
+                                        copied.set(false);
+                                        active_index.set(idx);
+                                    },
+                                    span { class: "doc-queue-index", "{idx + 1}" }
+                                    span { class: "doc-queue-meta",
+                                        span { class: "doc-queue-name", title: "{name}", "{name}" }
+                                        span { class: "doc-queue-sub", "{format_bytes(size)}" }
+                                    }
+                                }
+                                span { class: "doc-queue-trailing",
+                                    Badge { variant: badge_variant, "{badge_text}" }
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::Icon,
+                                        disabled: busy(),
+                                        aria_label: tr(es, "Quitar archivo", "Remove file"),
+                                        onclick: move |_| {
+                                            let mut list = entries.write();
+                                            if idx < list.len() {
+                                                list.remove(idx);
+                                            }
+                                            let len = list.len();
+                                            drop(list);
+                                            if len == 0 {
+                                                active_index.set(0);
+                                            } else if active_index() >= len {
+                                                active_index.set(len - 1);
+                                            }
+                                        },
+                                        AppIcon { icon: Icon::Close }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if verified_count > 0 && on_save_report.is_some() {
+                div { class: "actions",
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        id: "verify-export-md",
+                        disabled: busy(),
+                        onclick: move |_| export_report(false),
+                        {tr(es, "Guardar informe (.md)…", "Save report (.md)…")}
+                    }
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        id: "verify-export-json",
+                        disabled: busy(),
+                        onclick: move |_| export_report(true),
+                        {tr(es, "Guardar JSON…", "Save JSON…")}
+                    }
+                }
+                match save_notice() {
+                    Some(ReportSaveOutcome::Saved) => rsx! {
+                        Alert { variant: AlertVariant::Success,
+                            {tr(es, "Informe de verificación guardado de forma privada.", "Verification report saved privately.")}
+                        }
+                    },
+                    Some(ReportSaveOutcome::DestinationExists) => rsx! {
+                        Alert { variant: AlertVariant::Warning,
+                            {tr(es, "El archivo de destino ya existe. No se ha reemplazado.", "Destination file already exists. It was not overwritten.")}
+                        }
+                    },
+                    Some(ReportSaveOutcome::Failed) => rsx! {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(es, "No se pudo guardar el informe de verificación.", "Could not save the verification report.")}
+                        }
+                    },
+                    Some(ReportSaveOutcome::Cancelled) | None => rsx! {},
+                }
+            }
+
+            if let Some(entry) = active {
+                if matches!(entry.result, Some(Verification::NeedsOriginal)) {
+                    Card {
+                        h2 { {tr(es, "Se necesita el documento original", "Original document required")} }
+                        p { class: "supporting-text", {tr(es, "Esta firma va separada del archivo. Selecciona el documento exacto que se firmó.", "This signature is detached. Select the exact file that was signed.")} }
+                        Button { disabled: busy(), onclick: move |_| choose_original(entry.id),
+                            {tr(es, "Elegir original…", "Choose original…")}
+                        }
+                    }
+                }
+                match entry.result.as_ref() {
+                    Some(Verification::Unsigned) => rsx! {
+                        Alert { variant: AlertVariant::Info, {tr(es, "No se encontraron firmas digitales en este archivo.", "No digital signatures found in this file.")} }
+                    },
+                    Some(Verification::Invalid) => rsx! {
+                        Alert { variant: AlertVariant::Destructive, {tr(es, "El archivo o la firma están dañados.", "The file or signature is invalid.")} }
+                    },
+                    Some(Verification::Unsupported) => rsx! {
+                        Alert { variant: AlertVariant::Warning, {tr(es, "Formato no compatible con la verificación local.", "Unsupported format for local verification.")} }
+                    },
+                    Some(Verification::Signatures(checks)) => {
+                        let report = format_verification_summary(entry.document.name(), checks, es);
+                        rsx! {
+                            section { class: "verification-results", aria_live: "polite",
+                                div { class: "actions",
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::Small,
+                                        onclick: move |_| {
+                                            let script = format!(
+                                                "navigator.clipboard?.writeText({})",
+                                                js_string_literal(&report)
+                                            );
+                                            let _ = document::eval(&script);
+                                            copied.set(true);
+                                        },
+                                        AppIcon { icon: Icon::Copy }
+                                        if copied() {
+                                            {tr(es, "Resumen copiado", "Summary copied")}
+                                        } else {
+                                            {tr(es, "Copiar resumen", "Copy summary")}
+                                        }
+                                    }
+                                    if entry.original_name.is_some() {
+                                        Button {
+                                            variant: ButtonVariant::Ghost,
+                                            size: ButtonSize::Small,
+                                            disabled: busy(),
+                                            onclick: move |_| choose_original(entry.id),
+                                            {tr(es, "Cambiar original…", "Change original…")}
+                                        }
+                                    }
+                                }
+                                for (index, signature) in checks.iter().enumerate() {
+                                    SignatureResult { key: "{entry.id}-{index}", es, signature: signature.clone() }
+                                }
+                                Alert { variant: AlertVariant::Info,
+                                    {tr(es, "Comprobación local de integridad: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.", "Local integrity check only: certificate/TSA trust chain, revocation and legal qualification are not checked.")}
+                                }
+                            }
+                        }
+                    }
+                    Some(Verification::NeedsOriginal) | None => VNode::empty(),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
+    let (status, badge_variant) = status_label(&signature, es);
+    let holder = signature
+        .certificate
+        .as_ref()
+        .and_then(|c| c.holder_name.as_deref())
+        .or(signature.check.subject.as_deref())
+        .map(ToOwned::to_owned);
+    let issuer = signature
+        .certificate
+        .as_ref()
+        .and_then(|c| c.issuer_name.as_deref())
+        .or(signature.check.issuer.as_deref())
+        .map(ToOwned::to_owned);
+    let policy = signature
+        .check
+        .policy
+        .as_deref()
+        .map(|raw| policy_display(raw, es));
+    let roles = (!signature.check.claimed_roles.is_empty())
+        .then(|| signature.check.claimed_roles.join(", "));
+    let has_technical = signature.check.algorithm.is_some()
+        || signature.check.subject.is_some()
+        || signature.certificate.is_some();
+    rsx! {
+        Card { class: "verification-signature",
+            div { class: "card-header-row",
+                h2 { "{status}" }
+                div { class: "chip-row",
+                    Badge { variant: badge_variant, "{status}" }
+                    Badge { variant: BadgeVariant::Outline, {signature.format.label()} }
+                    if signature.check.is_countersignature {
+                        Badge { variant: BadgeVariant::Secondary, {tr(es, "Contrafirma", "Countersignature")} }
+                    }
+                    if signature.check.is_document_timestamp {
+                        Badge { variant: BadgeVariant::Secondary, {tr(es, "Sello de tiempo", "Document timestamp")} }
+                    }
+                }
+            }
+            dl { class: "details",
+                if let Some(holder) = holder {
+                    dt {
+                        if signature.check.is_document_timestamp {
+                            {tr(es, "Autoridad de sellado (TSA)", "Timestamp authority (TSA)")}
+                        } else {
+                            {tr(es, "Titular", "Holder")}
+                        }
+                    }
+                    dd { class: "wrap-value", "{holder}" }
+                }
+                if let Some(issuer) = issuer {
+                    dt { {tr(es, "Emisor", "Issuer")} }
+                    dd { class: "wrap-value", "{issuer}" }
+                }
+                if let Some(ts) = &signature.check.timestamp {
+                    dt { {tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")} }
+                    dd { class: "wrap-value",
+                        match ts.status {
+                            Integrity::Valid => {
+                                let time = ts.gen_time.as_deref().unwrap_or("");
+                                let tsa = ts.tsa_subject.as_deref().unwrap_or("");
+                                if tsa.is_empty() {
+                                    format!("{time} · {}", tr(es, "íntegro (cadena TSA no verificada)", "intact (TSA chain not verified)"))
+                                } else {
+                                    format!("{time} · {} ({tsa}; {})", tr(es, "íntegro", "intact"), tr(es, "cadena TSA no verificada", "TSA chain not verified"))
+                                }
+                            }
+                            Integrity::Invalid => tr(es, "Sello de tiempo no válido", "Invalid timestamp").to_owned(),
+                            Integrity::Unsupported => tr(es, "Presente (formato o algoritmo no compatible)", "Present (unsupported format or algorithm)").to_owned(),
+                        }
+                    }
+                }
+                if let Some(time) = &signature.check.claimed_signing_time {
+                    dt { {tr(es, "Fecha declarada", "Claimed signing time")} }
+                    dd { "{time} · " {tr(es, "sin sello de tiempo", "untrusted clock")} }
+                }
+                if let Some(policy) = policy {
+                    dt { {tr(es, "Política de firma", "Signature policy")} }
+                    dd { class: "wrap-value", "{policy}" }
+                }
+                if let Some(roles) = roles {
+                    dt { {tr(es, "Rol declarado", "Claimed role")} }
+                    dd { class: "wrap-value", "{roles}" }
+                }
+                if let Some(reason) = &signature.pdf_reason {
+                    dt { {tr(es, "Motivo", "Reason")} }
+                    dd { class: "wrap-value", "{reason}" }
+                }
+                if let Some(location) = &signature.pdf_location {
+                    dt { {tr(es, "Ubicación", "Location")} }
+                    dd { class: "wrap-value", "{location}" }
+                }
+                if let Some(contact) = &signature.pdf_contact_info {
+                    dt { {tr(es, "Contacto", "Contact")} }
+                    dd { class: "wrap-value", "{contact}" }
+                }
+                if let Some(later) = signature.later_pdf_revision {
+                    dt { {tr(es, "Cobertura", "Coverage")} }
+                    dd {
+                        if later { {tr(es, "Hay contenido añadido tras esta firma.", "Content was added after this signature.")} }
+                        else { {tr(es, "Cubre la versión actual del PDF.", "Covers the current PDF version.")} }
+                    }
+                }
+                if let Some(cert) = &signature.certificate {
+                    dt { {tr(es, "Validez del certificado", "Certificate validity")} }
+                    dd {
+                        "{cert.not_before} – {cert.not_after}"
+                        if cert.expired_now {
+                            " · "
+                            {tr(es, "caducado actualmente", "currently expired")}
+                        }
+                    }
+                    if cert.claims_qualified || cert.claims_qscd {
+                        dt { {tr(es, "Declaraciones eIDAS", "eIDAS certificate claims")} }
+                        dd {
+                            if cert.claims_qualified && cert.claims_qscd {
+                                {tr(es, "Declara certificado cualificado y dispositivo QSCD (sin validar frente a listas de confianza).", "Declares qualified certificate and QSCD (not verified against trusted lists).")}
+                            } else if cert.claims_qualified {
+                                {tr(es, "Declara certificado cualificado (sin validar frente a listas de confianza).", "Declares qualified certificate (not verified against trusted lists).")}
+                            } else {
+                                {tr(es, "Declara dispositivo QSCD (sin validar frente a listas de confianza).", "Declares QSCD (not verified against trusted lists).")}
+                            }
+                        }
+                    }
+                }
+            }
+            if has_technical {
+                Collapsible { title: tr(es, "Detalles técnicos", "Technical details").to_owned(),
+                    dl { class: "details",
+                        if let Some(algorithm) = signature.check.algorithm {
+                            dt { {tr(es, "Algoritmo", "Algorithm")} }
+                            dd { {algorithm_name(algorithm)} }
+                        }
+                        if let Some(subject) = &signature.check.subject {
+                            dt { {tr(es, "Titular (DN)", "Subject (DN)")} }
+                            dd { class: "wrap-value", "{subject}" }
+                        }
+                        if let Some(issuer) = &signature.check.issuer {
+                            dt { {tr(es, "Emisor (DN)", "Issuer (DN)")} }
+                            dd { class: "wrap-value", "{issuer}" }
+                        }
+                        if let Some(cert) = &signature.certificate {
+                            dt { {tr(es, "Número de serie", "Serial number")} }
+                            dd { class: "technical-value", "{cert.serial_hex}" }
+                            dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }
+                            dd { class: "technical-value", "{cert.fingerprint_hex}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
