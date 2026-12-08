@@ -1,5 +1,5 @@
 use super::Error;
-use crate::public_ip::is_public;
+use crate::{proxy::ProxyConfig, public_ip::is_public};
 use reqwest::{redirect::Policy, Client};
 use std::{net::SocketAddr, time::Duration};
 use url::Url;
@@ -12,31 +12,46 @@ pub(super) async fn exchange(
     endpoint: &Url,
     fields: &[(&str, &str)],
     maximum: usize,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, Error> {
     let host = endpoint.host_str().ok_or(Error::Endpoint)?;
-    let port = endpoint.port_or_known_default().ok_or(Error::Endpoint)?;
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| Error::Connection)?;
-    let mut addresses = Vec::new();
-    for address in resolved {
-        if !is_public(address.ip()) {
-            return Err(Error::Address);
+    let client = if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
+        let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| Error::Connection)?;
+        Client::builder()
+            .no_proxy()
+            .proxy(reqwest_proxy)
+            .https_only(true)
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .build()
+            .map_err(|_| Error::Connection)?
+    } else {
+        let port = endpoint.port_or_known_default().ok_or(Error::Endpoint)?;
+        let resolved = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| Error::Connection)?;
+        let mut addresses = Vec::new();
+        for address in resolved {
+            if !is_public(address.ip()) {
+                return Err(Error::Address);
+            }
+            if addresses.contains(&address) {
+                continue;
+            }
+            if addresses.len() >= MAX_ADDRESSES {
+                return Err(Error::Address);
+            }
+            addresses.push(address);
         }
-        if addresses.contains(&address) {
-            continue;
+        if addresses.is_empty() {
+            return Err(Error::Connection);
         }
-        if addresses.len() >= MAX_ADDRESSES {
-            return Err(Error::Address);
-        }
-        addresses.push(address);
-    }
-    if addresses.is_empty() {
-        return Err(Error::Connection);
-    }
-    let client = client(host, &addresses)
-        .build()
-        .map_err(|_| Error::Connection)?;
+        client(host, &addresses)
+            .build()
+            .map_err(|_| Error::Connection)?
+    };
     post(&client, endpoint, fields, maximum).await
 }
 

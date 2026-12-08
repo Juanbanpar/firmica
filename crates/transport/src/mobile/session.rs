@@ -1,4 +1,5 @@
 use super::{network, Error};
+use crate::proxy::ProxyConfig;
 use firmica_protocol::{
     mobile::{Delivery, MobileInvocation, Servlet, SigningPayload, MAX_RETRIEVAL_BYTES},
     signing::SignRequest,
@@ -47,6 +48,7 @@ pub struct MobileSession {
     expires: Instant,
     cancelled: CancellationToken,
     delivery: Mutex<DeliveryState>,
+    proxy: Option<ProxyConfig>,
 }
 
 enum DeliveryState {
@@ -77,9 +79,17 @@ impl MobileSession {
             expires: Instant::from_std(received) + SESSION_LIFETIME,
             cancelled: CancellationToken::new(),
             delivery: Mutex::new(DeliveryState::Awaiting),
+            proxy: None,
         };
         session.check_active()?;
         Ok(session)
+    }
+
+    /// Attach an explicit user-configured HTTP/HTTPS proxy for this session's
+    /// outbound servlet requests. Never reads ambient environment variables.
+    pub fn with_proxy(mut self, proxy: Option<ProxyConfig>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     /// The bound request and its inline parameters or retrieval instruction.
@@ -120,8 +130,13 @@ impl MobileSession {
         };
         let fields = [("op", "get"), ("v", "1_0"), ("id", source.file().as_str())];
         self.run(async {
-            let body =
-                network::exchange(source.servlet().url(), &fields, MAX_RETRIEVAL_BYTES).await?;
+            let body = network::exchange(
+                source.servlet().url(),
+                &fields,
+                MAX_RETRIEVAL_BYTES,
+                self.proxy.as_ref(),
+            )
+            .await?;
             let invocation = Arc::clone(&self.invocation);
             tokio::task::spawn_blocking(move || invocation.decode_retrieved(&body))
                 .await
@@ -146,9 +161,13 @@ impl MobileSession {
                 ("id", delivery.session().as_str()),
                 ("dat", delivery.message()),
             ];
-            let response =
-                network::exchange(delivery.servlet().url(), &fields, MAX_ACKNOWLEDGEMENT_BYTES)
-                    .await?;
+            let response = network::exchange(
+                delivery.servlet().url(),
+                &fields,
+                MAX_ACKNOWLEDGEMENT_BYTES,
+                self.proxy.as_ref(),
+            )
+            .await?;
             match response.as_slice() {
                 b"OK" | b"OK\n" | b"OK\r\n" => Ok(()),
                 _ => Err(Error::Response),

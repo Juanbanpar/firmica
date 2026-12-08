@@ -6,7 +6,7 @@
 //! consent for the endpoint URL, constructing a request containing only the
 //! signature-value hash, and cryptographically verifying the returned token.
 
-use crate::public_ip::is_public;
+use crate::{proxy::ProxyConfig, public_ip::is_public};
 use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
     redirect::Policy,
@@ -111,36 +111,59 @@ pub fn validate_tsa_url(raw: &str) -> Result<Url, TsaError> {
 /// redirects and ambient proxies, enforces strict timeouts, and bounds the response
 /// to [`MAX_TSA_RESPONSE_BYTES`].
 pub async fn request_timestamp(endpoint: &Url, request_der: &[u8]) -> Result<Vec<u8>, TsaError> {
+    request_timestamp_with_proxy(endpoint, request_der, None).await
+}
+
+/// POST a DER RFC 3161 `TimeStampReq` to a validated public `https://` TSA endpoint,
+/// optionally tunneling through an explicit user-configured HTTP/HTTPS proxy.
+///
+/// When `proxy` is `None` or bypasses the target host, resolves DNS first, verifies
+/// every resolved IP address is globally routable, and pins the TLS connection to
+/// those addresses. When `proxy` applies, disables ambient environment proxies and
+/// connects exclusively through the explicit proxy while still enforcing `https://`,
+/// disabled redirects, strict timeouts, and [`MAX_TSA_RESPONSE_BYTES`].
+pub async fn request_timestamp_with_proxy(
+    endpoint: &Url,
+    request_der: &[u8],
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<u8>, TsaError> {
     let endpoint = validate_tsa_url(endpoint.as_str())?;
     if request_der.is_empty() || request_der.len() > MAX_TSA_REQUEST_BYTES {
         return Err(TsaError::RequestTooLarge);
     }
     let host = endpoint.host_str().ok_or(TsaError::InvalidUrl)?;
-    let port = endpoint
-        .port_or_known_default()
-        .ok_or(TsaError::InvalidUrl)?;
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| TsaError::Connection)?;
-    let mut addresses = Vec::new();
-    for address in resolved {
-        if !is_public(address.ip()) {
-            return Err(TsaError::NonPublicAddress);
+    let client = if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
+        let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| TsaError::Connection)?;
+        build_proxied_client(reqwest_proxy)
+            .build()
+            .map_err(|_| TsaError::Connection)?
+    } else {
+        let port = endpoint
+            .port_or_known_default()
+            .ok_or(TsaError::InvalidUrl)?;
+        let resolved = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| TsaError::Connection)?;
+        let mut addresses = Vec::new();
+        for address in resolved {
+            if !is_public(address.ip()) {
+                return Err(TsaError::NonPublicAddress);
+            }
+            if addresses.contains(&address) {
+                continue;
+            }
+            if addresses.len() >= MAX_ADDRESSES {
+                return Err(TsaError::NonPublicAddress);
+            }
+            addresses.push(address);
         }
-        if addresses.contains(&address) {
-            continue;
+        if addresses.is_empty() {
+            return Err(TsaError::Connection);
         }
-        if addresses.len() >= MAX_ADDRESSES {
-            return Err(TsaError::NonPublicAddress);
-        }
-        addresses.push(address);
-    }
-    if addresses.is_empty() {
-        return Err(TsaError::Connection);
-    }
-    let client = build_client(host, &addresses)
-        .build()
-        .map_err(|_| TsaError::Connection)?;
+        build_client(host, &addresses)
+            .build()
+            .map_err(|_| TsaError::Connection)?
+    };
     post_query(&client, &endpoint, request_der).await
 }
 
@@ -149,14 +172,23 @@ pub async fn request_timestamp(endpoint: &Url, request_der: &[u8]) -> Result<Vec
 /// Reuses the current Tokio runtime handle when called inside `spawn_blocking`,
 /// or creates a minimal single-threaded runtime otherwise.
 pub fn request_timestamp_blocking(endpoint: &Url, request_der: &[u8]) -> Result<Vec<u8>, TsaError> {
+    request_timestamp_blocking_with_proxy(endpoint, request_der, None)
+}
+
+/// Blocking wrapper around [`request_timestamp_with_proxy`] for blocking signing threads.
+pub fn request_timestamp_blocking_with_proxy(
+    endpoint: &Url,
+    request_der: &[u8],
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<u8>, TsaError> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(request_timestamp(endpoint, request_der))
+        handle.block_on(request_timestamp_with_proxy(endpoint, request_der, proxy))
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| TsaError::Connection)?;
-        runtime.block_on(request_timestamp(endpoint, request_der))
+        runtime.block_on(request_timestamp_with_proxy(endpoint, request_der, proxy))
     }
 }
 
@@ -170,6 +202,18 @@ fn build_client(host: &str, addresses: &[SocketAddr]) -> reqwest::ClientBuilder 
         .read_timeout(READ_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
         .resolve_to_addrs(host, addresses)
+}
+
+fn build_proxied_client(proxy: reqwest::Proxy) -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .timeout(TOTAL_TIMEOUT)
 }
 
 async fn post_query(
@@ -363,5 +407,104 @@ mod tests {
             );
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxied_tsa_tunnels_connect_over_explicit_http_proxy() {
+        let directory = tempfile::tempdir().unwrap();
+        let (cert, key, ca) = crate::test_tls::ephemeral_tls(directory.path(), "DNS:tsa.example");
+        let certs = CertificateDer::pem_file_iter(cert)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(key).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let ca = reqwest::Certificate::from_pem(&std::fs::read(ca).unwrap()).unwrap();
+
+        let tsa_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tsa_addr = tsa_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let query_bytes = b"\x30\x05\x02\x01\x01\x05\x00".to_vec();
+        let reply_bytes = b"\x30\x03\x02\x01\x00".to_vec();
+
+        let expected_connect = format!("CONNECT tsa.example:{} HTTP/1.1\r\n", tsa_addr.port());
+        let proxy_task = tokio::spawn(async move {
+            let (mut client_stream, _) = proxy_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut client_stream);
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).await.unwrap();
+            assert_eq!(first_line, expected_connect);
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).await.unwrap();
+                if hdr == "\r\n" {
+                    break;
+                }
+            }
+            client_stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(tsa_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+        });
+
+        let expected_query = query_bytes.clone();
+        let reply_clone = reply_bytes.clone();
+        let tsa_task = tokio::spawn(async move {
+            let (stream, _) = tsa_listener.accept().await.unwrap();
+            let mut tls = BufReader::new(acceptor.accept(stream).await.unwrap());
+            let mut line = String::new();
+            tls.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /tsr HTTP/1.1\r\n");
+            let mut length = 0usize;
+            loop {
+                line.clear();
+                tls.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = v.trim_end().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            tls.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, expected_query);
+            let resp = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply_clone.len()
+                )
+                .into_bytes(),
+                reply_clone,
+            ]
+            .concat();
+            tls.get_mut().write_all(&resp).await.unwrap();
+            tls.get_mut().shutdown().await.unwrap();
+        });
+
+        let proxy_cfg = ProxyConfig::new(&format!("http://{proxy_addr}"), vec![]).unwrap();
+        let client = build_proxied_client(proxy_cfg.to_reqwest_proxy().unwrap())
+            .add_root_certificate(ca)
+            .build()
+            .unwrap();
+        let url = Url::parse(&format!("https://tsa.example:{}/tsr", tsa_addr.port())).unwrap();
+        assert_eq!(
+            post_query(&client, &url, &query_bytes).await.unwrap(),
+            reply_bytes
+        );
+        tsa_task.await.unwrap();
+        proxy_task.await.unwrap();
     }
 }

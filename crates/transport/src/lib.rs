@@ -12,6 +12,8 @@ mod desktop;
 #[cfg(feature = "mobile")]
 pub mod mobile;
 #[cfg(any(feature = "mobile", feature = "tsa"))]
+pub mod proxy;
+#[cfg(any(feature = "mobile", feature = "tsa"))]
 mod public_ip;
 #[cfg(feature = "tsa")]
 pub mod tsa;
@@ -28,3 +30,5 @@ pub use desktop::{
     load_tls, validate_origin, Decision, PendingRequest, ProtocolError, Server, ServerConfig,
     ServerControl, TransportError,
 };
+#[cfg(any(feature = "mobile", feature = "tsa"))]
+pub use proxy::{ProxyConfig, ProxyError};
