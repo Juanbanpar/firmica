@@ -379,8 +379,12 @@ impl SigningKey for AndroidKey {
                 SignatureAlgorithm::RsaPkcs1v15Sha256 => "SHA256withRSA",
                 SignatureAlgorithm::RsaPkcs1v15Sha384 => "SHA384withRSA",
                 SignatureAlgorithm::RsaPkcs1v15Sha512 => "SHA512withRSA",
+                SignatureAlgorithm::RsaPssSha256 => "SHA256withRSA/PSS",
+                SignatureAlgorithm::RsaPssSha384 => "SHA384withRSA/PSS",
+                SignatureAlgorithm::RsaPssSha512 => "SHA512withRSA/PSS",
                 SignatureAlgorithm::EcdsaP256Sha256 => "SHA256withECDSA",
                 SignatureAlgorithm::EcdsaP384Sha384 => "SHA384withECDSA",
+                SignatureAlgorithm::EcdsaP521Sha512 => "SHA512withECDSA",
             })?;
             let certificate = env.byte_array_from_slice(&self.identity.certificate_der)?;
             let message = env.byte_array_from_slice(message)?;
@@ -601,7 +605,13 @@ fn decode_identity<'a>(
             certificate_der,
             additional_certificates: certificates.collect(),
         },
-        capabilities: SigningCapability::message_only_for_key(algorithm),
+        capabilities: if algorithm.is_rsa() {
+            SigningCapability::message_only_for_key_algorithms(
+                SignatureAlgorithm::supported_rsa_pkcs1v15_only(),
+            )
+        } else {
+            SigningCapability::message_only_for_key(algorithm)
+        },
         cancelled: Arc::new(AtomicBool::new(false)),
         deadline: None,
     })

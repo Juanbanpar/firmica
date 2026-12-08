@@ -9,11 +9,15 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Crypto-agility algorithm selection and policy enforcement.
+pub mod agility;
 pub mod format;
 pub mod limits;
 /// Offline cryptographic signature checks shared by document formats.
 #[cfg(feature = "verification")]
 pub mod verification;
+
+pub use agility::{CryptoAgilityPolicy, RsaPaddingPreference};
 
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -35,6 +39,25 @@ impl DigestAlgorithm {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
+        }
+    }
+
+    /// Canonical lowercase configuration identifier.
+    pub const fn as_config_id(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+        }
+    }
+
+    /// Parse a canonical configuration identifier.
+    pub fn from_config_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sha256" | "sha-256" => Some(Self::Sha256),
+            "sha384" | "sha-384" => Some(Self::Sha384),
+            "sha512" | "sha-512" => Some(Self::Sha512),
+            _ => None,
         }
     }
 
@@ -80,10 +103,18 @@ pub enum SignatureAlgorithm {
     RsaPkcs1v15Sha384,
     /// RSASSA-PKCS1-v1_5 with SHA-512 and a modulus of at least 2048 bits.
     RsaPkcs1v15Sha512,
+    /// RSASSA-PSS with SHA-256, MGF1-SHA-256, 32-byte salt, and a modulus of at least 2048 bits.
+    RsaPssSha256,
+    /// RSASSA-PSS with SHA-384, MGF1-SHA-384, 48-byte salt, and a modulus of at least 2048 bits.
+    RsaPssSha384,
+    /// RSASSA-PSS with SHA-512, MGF1-SHA-512, 64-byte salt, and a modulus of at least 2048 bits.
+    RsaPssSha512,
     /// ECDSA on NIST P-256 with SHA-256.
     EcdsaP256Sha256,
     /// ECDSA on NIST P-384 with SHA-384.
     EcdsaP384Sha384,
+    /// ECDSA on NIST P-521 with SHA-512.
+    EcdsaP521Sha512,
 }
 
 /// Wire representation of the cryptographic signature, before a format embeds it.
@@ -96,28 +127,91 @@ pub enum SignatureEncoding {
 }
 
 impl SignatureAlgorithm {
+    /// Every signature algorithm supported by Firmica.
+    pub const ALL: &'static [Self] = &[
+        Self::RsaPkcs1v15Sha256,
+        Self::RsaPkcs1v15Sha384,
+        Self::RsaPkcs1v15Sha512,
+        Self::RsaPssSha256,
+        Self::RsaPssSha384,
+        Self::RsaPssSha512,
+        Self::EcdsaP256Sha256,
+        Self::EcdsaP384Sha384,
+        Self::EcdsaP521Sha512,
+    ];
+
+    /// Canonical lowercase configuration identifier.
+    pub const fn as_config_id(self) -> &'static str {
+        match self {
+            Self::RsaPkcs1v15Sha256 => "rsa_pkcs1v15_sha256",
+            Self::RsaPkcs1v15Sha384 => "rsa_pkcs1v15_sha384",
+            Self::RsaPkcs1v15Sha512 => "rsa_pkcs1v15_sha512",
+            Self::RsaPssSha256 => "rsa_pss_sha256",
+            Self::RsaPssSha384 => "rsa_pss_sha384",
+            Self::RsaPssSha512 => "rsa_pss_sha512",
+            Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
+            Self::EcdsaP384Sha384 => "ecdsa_p384_sha384",
+            Self::EcdsaP521Sha512 => "ecdsa_p521_sha512",
+        }
+    }
+
+    /// Parse a canonical configuration identifier.
+    pub fn from_config_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rsa_pkcs1v15_sha256" => Some(Self::RsaPkcs1v15Sha256),
+            "rsa_pkcs1v15_sha384" => Some(Self::RsaPkcs1v15Sha384),
+            "rsa_pkcs1v15_sha512" => Some(Self::RsaPkcs1v15Sha512),
+            "rsa_pss_sha256" => Some(Self::RsaPssSha256),
+            "rsa_pss_sha384" => Some(Self::RsaPssSha384),
+            "rsa_pss_sha512" => Some(Self::RsaPssSha512),
+            "ecdsa_p256_sha256" => Some(Self::EcdsaP256Sha256),
+            "ecdsa_p384_sha384" => Some(Self::EcdsaP384Sha384),
+            "ecdsa_p521_sha512" => Some(Self::EcdsaP521Sha512),
+            _ => None,
+        }
+    }
+
     /// Digest algorithm paired with this signature algorithm.
     pub const fn digest(self) -> DigestAlgorithm {
         match self {
-            Self::RsaPkcs1v15Sha256 | Self::EcdsaP256Sha256 => DigestAlgorithm::Sha256,
-            Self::RsaPkcs1v15Sha384 | Self::EcdsaP384Sha384 => DigestAlgorithm::Sha384,
-            Self::RsaPkcs1v15Sha512 => DigestAlgorithm::Sha512,
+            Self::RsaPkcs1v15Sha256 | Self::RsaPssSha256 | Self::EcdsaP256Sha256 => {
+                DigestAlgorithm::Sha256
+            }
+            Self::RsaPkcs1v15Sha384 | Self::RsaPssSha384 | Self::EcdsaP384Sha384 => {
+                DigestAlgorithm::Sha384
+            }
+            Self::RsaPkcs1v15Sha512 | Self::RsaPssSha512 | Self::EcdsaP521Sha512 => {
+                DigestAlgorithm::Sha512
+            }
         }
     }
 
     /// Required output encoding for this algorithm.
     pub const fn encoding(self) -> SignatureEncoding {
         match self {
-            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => {
-                SignatureEncoding::RsaBigEndian
+            Self::RsaPkcs1v15Sha256
+            | Self::RsaPkcs1v15Sha384
+            | Self::RsaPkcs1v15Sha512
+            | Self::RsaPssSha256
+            | Self::RsaPssSha384
+            | Self::RsaPssSha512 => SignatureEncoding::RsaBigEndian,
+            Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 | Self::EcdsaP521Sha512 => {
+                SignatureEncoding::EcdsaDer
             }
-            Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 => SignatureEncoding::EcdsaDer,
         }
     }
 
-    /// Whether this algorithm uses RSASSA-PKCS1-v1_5.
+    /// Whether this algorithm uses RSA (either PKCS#1 v1.5 or RSASSA-PSS).
     pub const fn is_rsa(self) -> bool {
         matches!(self.encoding(), SignatureEncoding::RsaBigEndian)
+    }
+
+    /// Whether this algorithm uses RSASSA-PSS padding.
+    pub const fn is_rsa_pss(self) -> bool {
+        matches!(
+            self,
+            Self::RsaPssSha256 | Self::RsaPssSha384 | Self::RsaPssSha512
+        )
     }
 
     /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA.
@@ -125,7 +219,13 @@ impl SignatureAlgorithm {
         match self {
             Self::EcdsaP256Sha256 => Some(32),
             Self::EcdsaP384Sha384 => Some(48),
-            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => None,
+            Self::EcdsaP521Sha512 => Some(66),
+            Self::RsaPkcs1v15Sha256
+            | Self::RsaPkcs1v15Sha384
+            | Self::RsaPkcs1v15Sha512
+            | Self::RsaPssSha256
+            | Self::RsaPssSha384
+            | Self::RsaPssSha512 => None,
         }
     }
 
@@ -138,19 +238,37 @@ impl SignatureAlgorithm {
         }
     }
 
+    /// RSA PKCS#1 v1.5-only subset for backends without RSASSA-PSS support.
+    pub const fn supported_rsa_pkcs1v15_only() -> &'static [Self] {
+        &[
+            Self::RsaPkcs1v15Sha256,
+            Self::RsaPkcs1v15Sha384,
+            Self::RsaPkcs1v15Sha512,
+        ]
+    }
+
     /// All signature algorithms usable with a key whose default profile is `self`.
     ///
-    /// RSA keys (≥ 2048 bits) support SHA-256, SHA-384, and SHA-512; ECDSA keys
-    /// are paired with their curve's matching digest.
+    /// RSA keys (≥ 2048 bits) support PKCS#1 v1.5 and RSASSA-PSS with SHA-256,
+    /// SHA-384, and SHA-512; ECDSA keys are paired with their curve's matching digest.
     pub const fn supported_for_key(self) -> &'static [Self] {
         match self {
-            Self::RsaPkcs1v15Sha256 | Self::RsaPkcs1v15Sha384 | Self::RsaPkcs1v15Sha512 => &[
+            Self::RsaPkcs1v15Sha256
+            | Self::RsaPkcs1v15Sha384
+            | Self::RsaPkcs1v15Sha512
+            | Self::RsaPssSha256
+            | Self::RsaPssSha384
+            | Self::RsaPssSha512 => &[
                 Self::RsaPkcs1v15Sha256,
                 Self::RsaPkcs1v15Sha384,
                 Self::RsaPkcs1v15Sha512,
+                Self::RsaPssSha256,
+                Self::RsaPssSha384,
+                Self::RsaPssSha512,
             ],
             Self::EcdsaP256Sha256 => &[Self::EcdsaP256Sha256],
             Self::EcdsaP384Sha384 => &[Self::EcdsaP384Sha384],
+            Self::EcdsaP521Sha512 => &[Self::EcdsaP521Sha512],
         }
     }
 
@@ -286,25 +404,33 @@ impl SigningCapability {
         ]
     }
 
-    /// All message and digest capabilities for a key whose default profile is `default`.
-    pub fn for_key(default: SignatureAlgorithm) -> Vec<Self> {
-        default
-            .supported_for_key()
+    /// All message and digest capabilities for an explicit slice of algorithms.
+    pub fn for_key_algorithms(algorithms: &[SignatureAlgorithm]) -> Vec<Self> {
+        algorithms
             .iter()
             .flat_map(|&algorithm| Self::both_inputs(algorithm))
             .collect()
     }
 
-    /// Message-only capabilities for a key whose default profile is `default`.
-    pub fn message_only_for_key(default: SignatureAlgorithm) -> Vec<Self> {
-        default
-            .supported_for_key()
+    /// All message and digest capabilities for a key whose default profile is `default`.
+    pub fn for_key(default: SignatureAlgorithm) -> Vec<Self> {
+        Self::for_key_algorithms(default.supported_for_key())
+    }
+
+    /// Message-only capabilities for an explicit slice of algorithms.
+    pub fn message_only_for_key_algorithms(algorithms: &[SignatureAlgorithm]) -> Vec<Self> {
+        algorithms
             .iter()
             .map(|&algorithm| Self {
                 algorithm,
                 input: InputKind::Message,
             })
             .collect()
+    }
+
+    /// Message-only capabilities for a key whose default profile is `default`.
+    pub fn message_only_for_key(default: SignatureAlgorithm) -> Vec<Self> {
+        Self::message_only_for_key_algorithms(default.supported_for_key())
     }
 
     /// Select an advertised input for a message, preferring provider-side hashing.

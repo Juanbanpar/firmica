@@ -14,6 +14,7 @@ use openssl::x509::X509;
 pub(super) struct Profile {
     algorithm: SignatureAlgorithm,
     width: usize,
+    cng: bool,
 }
 
 impl Profile {
@@ -26,16 +27,31 @@ impl Profile {
         let width = match algorithm {
             SignatureAlgorithm::RsaPkcs1v15Sha256
             | SignatureAlgorithm::RsaPkcs1v15Sha384
-            | SignatureAlgorithm::RsaPkcs1v15Sha512 => public_key.size(),
+            | SignatureAlgorithm::RsaPkcs1v15Sha512
+            | SignatureAlgorithm::RsaPssSha256
+            | SignatureAlgorithm::RsaPssSha384
+            | SignatureAlgorithm::RsaPssSha512 => public_key.size(),
             SignatureAlgorithm::EcdsaP256Sha256 if cng => 64,
             SignatureAlgorithm::EcdsaP384Sha384 if cng => 96,
+            SignatureAlgorithm::EcdsaP521Sha512 if cng => 132,
             _ => return Err(Error::NotSigningIdentity),
         };
-        Ok((certificate, Self { algorithm, width }))
+        Ok((
+            certificate,
+            Self {
+                algorithm,
+                width,
+                cng,
+            },
+        ))
     }
 
     pub(super) fn capabilities(&self) -> Vec<SigningCapability> {
-        SigningCapability::for_key(self.algorithm)
+        if self.algorithm.is_rsa() && !self.cng {
+            SigningCapability::for_key_algorithms(SignatureAlgorithm::supported_rsa_pkcs1v15_only())
+        } else {
+            SigningCapability::for_key(self.algorithm)
+        }
     }
 }
 

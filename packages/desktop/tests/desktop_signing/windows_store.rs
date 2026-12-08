@@ -14,6 +14,7 @@ fn windows_selection_reviews_and_saves_with_native_keys() {
             (RSA, false) => "cng-rsa",
             (EC, _) => "cng-p256",
             (SignatureAlgorithm::EcdsaP384Sha384, _) => "cng-p384",
+            (SignatureAlgorithm::EcdsaP521Sha512, _) => "cng-p521",
             (_, true) => "capi-rsa",
             (_, false) => "cng-rsa",
         };
@@ -80,6 +81,8 @@ $cert = New-SelfSignedCertificate @params
                     "RSA"
                 } else if algorithm == SignatureAlgorithm::EcdsaP384Sha384 {
                     "ECDSA_nistP384"
+                } else if algorithm == SignatureAlgorithm::EcdsaP521Sha512 {
+                    "ECDSA_nistP521"
                 } else {
                     "ECDSA_nistP256"
                 },

@@ -8,7 +8,7 @@ use firmica_signing::{
     SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
 };
 use pkcs11_client::{
-    Certificate, DigestAlgorithm, KeyKind, NamedCurve, SignInput, SignRequest,
+    Certificate, DigestAlgorithm, KeyKind, NamedCurve, PssParameters, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism,
 };
 use secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -20,7 +20,21 @@ use std::{
 };
 
 const CKM_RSA_PKCS: c_ulong = 1;
+const CKM_RSA_PKCS_PSS: c_ulong = 0x0000_000D;
 const CKM_ECDSA: c_ulong = 0x1041;
+const CKM_SHA256: c_ulong = 0x0000_0250;
+const CKM_SHA384: c_ulong = 0x0000_0260;
+const CKM_SHA512: c_ulong = 0x0000_0270;
+const CKG_MGF1_SHA256: c_ulong = 2;
+const CKG_MGF1_SHA384: c_ulong = 3;
+const CKG_MGF1_SHA512: c_ulong = 4;
+
+#[repr(C)]
+struct CkRsaPkcsPssParams {
+    hash_alg: c_ulong,
+    mgf: c_ulong,
+    s_len: c_ulong,
+}
 const SHA256_DIGEST_INFO: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
@@ -286,6 +300,15 @@ impl Database<'_> {
             if unsafe { (self.api.mechanism)(self.slot.as_ptr(), native_mechanism) } == 0 {
                 return Err(WorkerError::NssIdentity);
             }
+            let supports_pss = mechanism == Mechanism::RsaPkcs1
+                && unsafe { (self.api.mechanism)(self.slot.as_ptr(), CKM_RSA_PKCS_PSS) } != 0;
+            let capabilities = if mechanism == Mechanism::RsaPkcs1 && !supports_pss {
+                SigningCapability::for_key_algorithms(
+                    SignatureAlgorithm::supported_rsa_pkcs1v15_only(),
+                )
+            } else {
+                SigningCapability::for_key(algorithm)
+            };
             Ok(Some(NssKey {
                 profile: self.profile,
                 identity: CertificateIdentity {
@@ -296,7 +319,7 @@ impl Database<'_> {
                 key,
                 mechanism,
                 native_mechanism,
-                capabilities: SigningCapability::for_key(algorithm),
+                capabilities,
             }))
         });
         drop(password);
@@ -314,6 +337,9 @@ fn profile(certificate: &Certificate) -> Option<(SignatureAlgorithm, Mechanism)>
         }
         KeyKind::Ec(NamedCurve::P384) => {
             Some((SignatureAlgorithm::EcdsaP384Sha384, Mechanism::Ecdsa))
+        }
+        KeyKind::Ec(NamedCurve::P521) => {
+            Some((SignatureAlgorithm::EcdsaP521Sha512, Mechanism::Ecdsa))
         }
         _ => None,
     }
@@ -365,7 +391,22 @@ impl SigningKey for NssKey<'_> {
             .map_err(|_| SigningError::BackendFailure)?;
         let digest = input.digest_for(algorithm)?;
         let mut signing_input = Vec::with_capacity(19 + digest.len());
-        if self.native_mechanism == CKM_RSA_PKCS {
+        let (call_mechanism, mut pss_params) = if algorithm.is_rsa_pss() {
+            signing_input.extend_from_slice(&digest);
+            let (hash_alg, mgf) = match algorithm.digest() {
+                FirmicaDigest::Sha256 => (CKM_SHA256, CKG_MGF1_SHA256),
+                FirmicaDigest::Sha384 => (CKM_SHA384, CKG_MGF1_SHA384),
+                FirmicaDigest::Sha512 => (CKM_SHA512, CKG_MGF1_SHA512),
+            };
+            (
+                CKM_RSA_PKCS_PSS,
+                Some(CkRsaPkcsPssParams {
+                    hash_alg,
+                    mgf,
+                    s_len: algorithm.digest().digest_len() as c_ulong,
+                }),
+            )
+        } else if self.native_mechanism == CKM_RSA_PKCS {
             // CKM_RSA_PKCS adds the PKCS#1 v1.5 padding to this DigestInfo.
             let prefix = match algorithm.digest() {
                 FirmicaDigest::Sha256 => &SHA256_DIGEST_INFO,
@@ -374,9 +415,17 @@ impl SigningKey for NssKey<'_> {
             };
             signing_input.extend_from_slice(prefix);
             signing_input.extend_from_slice(&digest);
+            (CKM_RSA_PKCS, None)
         } else {
             signing_input.extend_from_slice(&digest);
-        }
+            (self.native_mechanism, None)
+        };
+        let params_item = pss_params.as_mut().map(|params| Item {
+            kind: 0,
+            data: ptr::from_mut(params).cast(),
+            len: std::mem::size_of::<CkRsaPkcsPssParams>() as c_uint,
+        });
+        let params_ptr = params_item.as_ref().map_or(ptr::null(), ptr::from_ref);
         let input = Item {
             kind: 0,
             data: signing_input.as_mut_ptr(),
@@ -395,8 +444,8 @@ impl SigningKey for NssKey<'_> {
         if unsafe {
             (self.key.api.sign)(
                 self.key.key.as_ptr(),
-                self.native_mechanism,
-                ptr::null(),
+                call_mechanism,
+                params_ptr,
                 &mut output,
                 &input,
             )
@@ -410,13 +459,24 @@ impl SigningKey for NssKey<'_> {
             FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
             FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
         };
+        let (verify_mechanism, verify_pss) = if algorithm.is_rsa_pss() {
+            (
+                Mechanism::RsaPss,
+                Some(PssParameters {
+                    mgf_digest: client_digest,
+                    salt_len: algorithm.digest().digest_len(),
+                }),
+            )
+        } else {
+            (self.mechanism, None)
+        };
         self.cert
             .verify_signature(
                 &SignRequest {
-                    algorithm: self.mechanism,
+                    algorithm: verify_mechanism,
                     digest: client_digest,
                     input: SignInput::Digest(&digest),
-                    pss: None,
+                    pss: verify_pss,
                 },
                 &raw,
             )

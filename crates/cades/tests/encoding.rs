@@ -39,9 +39,15 @@ const MESSAGE: &[u8] = b"Binary document\0\xff\r\nDo not normalize\n";
 const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
 const RSA384: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha384;
 const RSA512: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha512;
+const PSS256: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha256;
+const PSS384: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha384;
+const PSS512: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha512;
 const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
 const EC384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
-const ALL_ALGORITHMS: [SignatureAlgorithm; 5] = [RSA, RSA384, RSA512, EC, EC384];
+const EC521: SignatureAlgorithm = SignatureAlgorithm::EcdsaP521Sha512;
+const ALL_ALGORITHMS: [SignatureAlgorithm; 9] = [
+    RSA, RSA384, RSA512, PSS256, PSS384, PSS512, EC, EC384, EC521,
+];
 
 fn oid(value: &str) -> ObjectIdentifier {
     ObjectIdentifier::new(value).unwrap()
@@ -70,13 +76,19 @@ fn fixture(algorithm: SignatureAlgorithm) -> Fixture {
 
 fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -> Fixture {
     let private = match algorithm {
-        RSA | RSA384 | RSA512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
+        RSA | RSA384 | RSA512 | PSS256 | PSS384 | PSS512 => {
+            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+        }
         EC => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
         )
         .unwrap(),
         EC384 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        EC521 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
     };

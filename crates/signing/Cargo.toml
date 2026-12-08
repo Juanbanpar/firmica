@@ -9,11 +9,12 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-verification = ["dep:der", "dep:ring", "dep:x509-cert"]
+verification = ["dep:der", "dep:p521", "dep:ring", "dep:x509-cert"]
 
 [dependencies]
 sha2.workspace = true
 der = { workspace = true, optional = true }
+p521 = { workspace = true, optional = true }
 ring = { version = "0.17", default-features = false, features = ["alloc", "wasm32_unknown_unknown_js"], optional = true }
 x509-cert = { workspace = true, optional = true }
 thiserror.workspace = true

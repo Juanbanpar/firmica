@@ -1,6 +1,7 @@
 use crate::{
-    canonical, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ENVELOPED, EXC, MAX_SIGNATURE_BYTES,
-    RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_TYPE,
+    canonical, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ENVELOPED, EXC,
+    MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384,
+    RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_TYPE,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::Decode;
@@ -172,8 +173,12 @@ fn check<'a, 'i>(
         Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
         Some(RSA_SHA384) => SignatureAlgorithm::RsaPkcs1v15Sha384,
         Some(RSA_SHA512) => SignatureAlgorithm::RsaPkcs1v15Sha512,
+        Some(RSA_PSS_SHA256) => SignatureAlgorithm::RsaPssSha256,
+        Some(RSA_PSS_SHA384) => SignatureAlgorithm::RsaPssSha384,
+        Some(RSA_PSS_SHA512) => SignatureAlgorithm::RsaPssSha512,
         Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
         Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
+        Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
         _ => return Err(Integrity::Unsupported),
     };
     let references: Vec<_> = info

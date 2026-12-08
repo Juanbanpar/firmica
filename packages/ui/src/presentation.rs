@@ -15,8 +15,12 @@ pub fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
         SignatureAlgorithm::RsaPkcs1v15Sha384 => "RSA PKCS#1 v1.5 / SHA-384",
         SignatureAlgorithm::RsaPkcs1v15Sha512 => "RSA PKCS#1 v1.5 / SHA-512",
+        SignatureAlgorithm::RsaPssSha256 => "RSA-PSS / SHA-256",
+        SignatureAlgorithm::RsaPssSha384 => "RSA-PSS / SHA-384",
+        SignatureAlgorithm::RsaPssSha512 => "RSA-PSS / SHA-512",
         SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
         SignatureAlgorithm::EcdsaP384Sha384 => "ECDSA P-384 / SHA-384",
+        SignatureAlgorithm::EcdsaP521Sha512 => "ECDSA P-521 / SHA-512",
     }
 }
 

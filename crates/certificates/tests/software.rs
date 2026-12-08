@@ -16,13 +16,7 @@ use openssl::{
 
 #[test]
 fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
-    for algorithm in [
-        SignatureAlgorithm::RsaPkcs1v15Sha256,
-        SignatureAlgorithm::RsaPkcs1v15Sha384,
-        SignatureAlgorithm::RsaPkcs1v15Sha512,
-        SignatureAlgorithm::EcdsaP256Sha256,
-        SignatureAlgorithm::EcdsaP384Sha384,
-    ] {
+    for &algorithm in SignatureAlgorithm::ALL {
         let private = key(algorithm);
         let issuer = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
         let certificate = certificate(&private, &issuer);
@@ -35,7 +29,7 @@ fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
         assert!(provider.identity() == &identity);
         let digest = algorithm.digest().digest(MESSAGE);
         let signing_key: &mut dyn SigningKey = &mut provider;
-        let expected_capabilities = if algorithm.is_rsa() { 6 } else { 2 };
+        let expected_capabilities = if algorithm.is_rsa() { 12 } else { 2 };
         assert_eq!(signing_key.capabilities().len(), expected_capabilities);
         assert!(signing_key
             .capabilities()
@@ -63,9 +57,13 @@ fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
         let other = match algorithm {
             SignatureAlgorithm::RsaPkcs1v15Sha256
             | SignatureAlgorithm::RsaPkcs1v15Sha384
-            | SignatureAlgorithm::RsaPkcs1v15Sha512 => SignatureAlgorithm::EcdsaP256Sha256,
+            | SignatureAlgorithm::RsaPkcs1v15Sha512
+            | SignatureAlgorithm::RsaPssSha256
+            | SignatureAlgorithm::RsaPssSha384
+            | SignatureAlgorithm::RsaPssSha512 => SignatureAlgorithm::EcdsaP256Sha256,
             SignatureAlgorithm::EcdsaP256Sha256 => SignatureAlgorithm::EcdsaP384Sha384,
             SignatureAlgorithm::EcdsaP384Sha384 => SignatureAlgorithm::EcdsaP256Sha256,
+            SignatureAlgorithm::EcdsaP521Sha512 => SignatureAlgorithm::EcdsaP256Sha256,
         };
         assert_eq!(
             signing_key
@@ -96,7 +94,7 @@ fn rejects_mismatched_and_unsupported_private_keys() {
     for unsupported in [
         PKey::from_rsa(Rsa::generate(1024).unwrap()).unwrap(),
         PKey::from_ec_key(
-            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP224R1).unwrap()).unwrap(),
         )
         .unwrap(),
     ] {

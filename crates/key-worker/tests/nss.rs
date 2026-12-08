@@ -62,6 +62,7 @@ fn setup_database(profile: &Path, password: &str) {
         ("rsa", None, true),
         ("ec", Some(Nid::X9_62_PRIME256V1), true),
         ("ec384", Some(Nid::SECP384R1), true),
+        ("ec521", Some(Nid::SECP521R1), true),
         ("public", None, false),
     ] {
         let key = if let Some(curve) = curve {
@@ -159,10 +160,10 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
         let second = scope.spawn(|| discover_nss(worker(), &locked, &|| false).unwrap());
         (first.join().unwrap(), second.join().unwrap())
     });
-    assert_eq!(unlocked_certs.len(), 4);
-    assert_eq!(unlocked_certs.iter().filter(|cert| cert.has_key).count(), 3);
+    assert_eq!(unlocked_certs.len(), 5);
+    assert_eq!(unlocked_certs.iter().filter(|cert| cert.has_key).count(), 4);
     assert!(unlocked_certs.iter().all(|cert| !cert.locked));
-    assert_eq!(locked_certs.len(), 4);
+    assert_eq!(locked_certs.len(), 5);
     assert!(locked_certs.iter().all(|cert| cert.locked && !cert.has_key));
 
     let open = |path: &Path, locator: &[u8; 48], password: &str| {
@@ -210,6 +211,15 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
                 ] {
                     let signature = key.sign(sign_algorithm, input).unwrap();
                     let mut verify = Verifier::new(md, &public).unwrap();
+                    if sign_algorithm.is_rsa_pss() {
+                        verify
+                            .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+                            .unwrap();
+                        verify.set_rsa_mgf1_md(md).unwrap();
+                        verify
+                            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
+                            .unwrap();
+                    }
                     verify.update(document).unwrap();
                     assert!(verify.verify(&signature.value).unwrap());
                 }
@@ -220,6 +230,7 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
         assert!(algorithms.contains(&SignatureAlgorithm::RsaPkcs1v15Sha256));
         assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP256Sha256));
         assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP384Sha384));
+        assert!(algorithms.contains(&SignatureAlgorithm::EcdsaP521Sha512));
     }
     assert!(matches!(
         open(&locked, &locked_certs[0].locator, "incorrect"),

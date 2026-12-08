@@ -200,8 +200,14 @@ fn decodes_binary_data_and_fixed_choices() {
         ("SHA256withRSA", SignatureAlgorithm::RsaPkcs1v15Sha256),
         ("SHA384withRSA", SignatureAlgorithm::RsaPkcs1v15Sha384),
         ("SHA512withRSA", SignatureAlgorithm::RsaPkcs1v15Sha512),
+        ("SHA256withRSAandMGF1", SignatureAlgorithm::RsaPssSha256),
+        ("SHA-256withRSAandMGF1", SignatureAlgorithm::RsaPssSha256),
+        ("SHA384withRSAandMGF1", SignatureAlgorithm::RsaPssSha384),
+        ("SHA512withRSAandMGF1", SignatureAlgorithm::RsaPssSha512),
         ("SHA256withECDSA", SignatureAlgorithm::EcdsaP256Sha256),
         ("SHA384withECDSA", SignatureAlgorithm::EcdsaP384Sha384),
+        ("SHA512withECDSA", SignatureAlgorithm::EcdsaP521Sha512),
+        ("SHA-512withECDSA", SignatureAlgorithm::EcdsaP521Sha512),
     ] {
         let req = request_with(&[("algorithm", Some(wire))]);
         assert_eq!(SignRequest::decode(&req).unwrap().algorithm(), expected);
@@ -240,7 +246,7 @@ fn refuses_unimplemented_semantics_and_malformed_data() {
         ("dat", "AP8"),
         ("format", "PAdEStri"),
         ("algorithm", "SHA1withRSA"),
-        ("algorithm", "SHA512withECDSA"),
+        ("algorithm", "MD5withRSA"),
         ("properties", "_w=="),
     ] {
         let parsed = request_with(&[(field, Some(value))]);

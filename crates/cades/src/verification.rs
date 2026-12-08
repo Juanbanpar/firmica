@@ -1,7 +1,8 @@
 use crate::{
-    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES,
-    MESSAGE_DIGEST, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512,
-    SIGNED_DATA, SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
+    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
+    MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1, RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384,
+    RSA_SHA512, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNING_CERTIFICATE_V2,
+    SIGNING_TIME, SIG_POLICY_ID,
 };
 use cms::{
     cert::CertificateChoices,
@@ -46,7 +47,8 @@ pub enum VerificationError {
 }
 
 /// Verify attached or detached CMS locally. Detached content must be the exact original bytes.
-/// Supports SHA-256/384/512 with RSA PKCS#1 v1.5 and ECDSA P-256/P-384. No certificate trust is inferred.
+/// Supports SHA-256/384/512 with RSA PKCS#1 v1.5, RSASSA-PSS, and ECDSA P-256/P-384/P-521.
+/// No certificate trust is inferred.
 pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, VerificationError> {
     let data = decode(encoded, false)?;
     let attached;
@@ -231,6 +233,9 @@ pub(crate) fn check_signed_data_signer(
         (DigestAlgorithm::Sha512, RSA_ENCRYPTION | RSA_SHA512) if rsa_params_ok => {
             SignatureAlgorithm::RsaPkcs1v15Sha512
         }
+        (_, RSASSA_PSS) => {
+            decode_rsassa_pss_algorithm(digest_alg, signer.signature_algorithm.parameters.as_ref())?
+        }
         (DigestAlgorithm::Sha256, ECDSA_SHA256)
             if signer.signature_algorithm.parameters.is_none() =>
         {
@@ -240,6 +245,11 @@ pub(crate) fn check_signed_data_signer(
             if signer.signature_algorithm.parameters.is_none() =>
         {
             SignatureAlgorithm::EcdsaP384Sha384
+        }
+        (DigestAlgorithm::Sha512, ECDSA_SHA512)
+            if signer.signature_algorithm.parameters.is_none() =>
+        {
+            SignatureAlgorithm::EcdsaP521Sha512
         }
         _ => return Err(Integrity::Unsupported),
     };
@@ -427,4 +437,57 @@ struct CertificateReference {
 struct CertificateBinding {
     certs: Vec<CertificateReference>,
     policies: Option<der::Any>,
+}
+
+#[derive(Sequence)]
+struct RsaSsaPssParamsRef {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    hash_algorithm: Option<AlgorithmIdentifierOwned>,
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+    mask_gen_algorithm: Option<AlgorithmIdentifierOwned>,
+    #[asn1(context_specific = "2", tag_mode = "EXPLICIT", optional = "true")]
+    salt_length: Option<u32>,
+    #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+    trailer_field: Option<u8>,
+}
+
+fn decode_rsassa_pss_algorithm(
+    signer_digest: DigestAlgorithm,
+    parameters: Option<&der::Any>,
+) -> Result<SignatureAlgorithm, Integrity> {
+    let params = parameters
+        .ok_or(Integrity::Unsupported)?
+        .decode_as::<RsaSsaPssParamsRef>()
+        .map_err(|_| Integrity::Unsupported)?;
+    let hash_alg = params.hash_algorithm.ok_or(Integrity::Unsupported)?;
+    if hash_alg.parameters.as_ref().is_some_and(|p| !p.is_null())
+        || digest_algorithm(hash_alg.oid) != Some(signer_digest)
+    {
+        return Err(Integrity::Unsupported);
+    }
+    let mgf = params.mask_gen_algorithm.ok_or(Integrity::Unsupported)?;
+    if mgf.oid != MGF1 {
+        return Err(Integrity::Unsupported);
+    }
+    let mgf_hash = mgf
+        .parameters
+        .ok_or(Integrity::Unsupported)?
+        .decode_as::<AlgorithmIdentifierOwned>()
+        .map_err(|_| Integrity::Unsupported)?;
+    if mgf_hash.parameters.as_ref().is_some_and(|p| !p.is_null())
+        || digest_algorithm(mgf_hash.oid) != Some(signer_digest)
+    {
+        return Err(Integrity::Unsupported);
+    }
+    if params.salt_length != Some(signer_digest.digest_len() as u32) {
+        return Err(Integrity::Unsupported);
+    }
+    if !matches!(params.trailer_field, None | Some(1)) {
+        return Err(Integrity::Unsupported);
+    }
+    Ok(match signer_digest {
+        DigestAlgorithm::Sha256 => SignatureAlgorithm::RsaPssSha256,
+        DigestAlgorithm::Sha384 => SignatureAlgorithm::RsaPssSha384,
+        DigestAlgorithm::Sha512 => SignatureAlgorithm::RsaPssSha512,
+    })
 }

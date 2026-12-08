@@ -7,6 +7,7 @@ use openssl::{
     pkey::{PKey, Private},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
+    sign::RsaPssSaltlen,
     x509::X509,
 };
 
@@ -91,8 +92,13 @@ impl SigningKey for SoftwareKey {
         let produce = || {
             let mut context = PkeyCtx::new(&self.key)?;
             context.sign_init()?;
-            context.set_signature_md(openssl_md(algorithm.digest()))?;
-            if algorithm.is_rsa() {
+            let md = openssl_md(algorithm.digest());
+            context.set_signature_md(md)?;
+            if algorithm.is_rsa_pss() {
+                context.set_rsa_padding(Padding::PKCS1_PSS)?;
+                context.set_rsa_mgf1_md(md)?;
+                context.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
+            } else if algorithm.is_rsa() {
                 context.set_rsa_padding(Padding::PKCS1)?;
             }
             let mut signature = Vec::new();

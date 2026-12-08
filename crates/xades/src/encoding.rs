@@ -2,7 +2,8 @@ use crate::{
     canonical::{self, digest, subtree, subtree_at},
     markup::{reference, signed_properties, transform, EnvelopeSplit},
     preflight, XadesError, XadesOptions, XmlMode, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384,
-    ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
+    ECDSA_SHA512, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384,
+    RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::UintRef, Decode, Encode, Sequence};
@@ -288,8 +289,12 @@ fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
         SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
         SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
+        SignatureAlgorithm::RsaPssSha256 => RSA_PSS_SHA256,
+        SignatureAlgorithm::RsaPssSha384 => RSA_PSS_SHA384,
+        SignatureAlgorithm::RsaPssSha512 => RSA_PSS_SHA512,
         SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
         SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
+        SignatureAlgorithm::EcdsaP521Sha512 => ECDSA_SHA512,
     }
 }
 

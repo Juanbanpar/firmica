@@ -21,6 +21,7 @@ use openssl::{
     pkey::{Id, PKeyRef, Public},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
+    sign::RsaPssSaltlen,
     x509::X509,
 };
 
@@ -62,6 +63,7 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
         {
             Some(Nid::X9_62_PRIME256V1) => Ok(SignatureAlgorithm::EcdsaP256Sha256),
             Some(Nid::SECP384R1) => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+            Some(Nid::SECP521R1) => Ok(SignatureAlgorithm::EcdsaP521Sha512),
             _ => Err(CertificateError::UnsupportedKey),
         },
         _ => Err(CertificateError::UnsupportedKey),
@@ -107,8 +109,13 @@ pub fn verify_digest_signature(
         let key = certificate.public_key()?;
         let mut context = PkeyCtx::new(&key)?;
         context.verify_init()?;
-        context.set_signature_md(openssl_md(algorithm.digest()))?;
-        if algorithm.is_rsa() {
+        let md = openssl_md(algorithm.digest());
+        context.set_signature_md(md)?;
+        if algorithm.is_rsa_pss() {
+            context.set_rsa_padding(Padding::PKCS1_PSS)?;
+            context.set_rsa_mgf1_md(md)?;
+            context.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
+        } else if algorithm.is_rsa() {
             context.set_rsa_padding(Padding::PKCS1)?;
         }
         context.verify(digest, signature)

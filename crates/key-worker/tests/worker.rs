@@ -44,8 +44,12 @@ mod native {
     const RSA: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha256;
     const RSA384: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha384;
     const RSA512: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15Sha512;
+    const PSS256: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha256;
+    const PSS384: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha384;
+    const PSS512: SignatureAlgorithm = SignatureAlgorithm::RsaPssSha512;
     const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
     const EC384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
+    const EC521: SignatureAlgorithm = SignatureAlgorithm::EcdsaP521Sha512;
     const MESSAGE: &[u8] = b"Synthetic worker document\x00\xff\r\n";
     const PASSWORD: &str = "synthetic-only ü";
 
@@ -82,13 +86,19 @@ mod native {
 
     fn identity(algorithm: SignatureAlgorithm) -> (PKey<openssl::pkey::Private>, X509) {
         let key = match algorithm {
-            RSA | RSA384 | RSA512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
+            RSA | RSA384 | RSA512 | PSS256 | PSS384 | PSS512 => {
+                PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+            }
             EC => PKey::from_ec_key(
                 EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
             )
             .unwrap(),
             EC384 => PKey::from_ec_key(
                 EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+            )
+            .unwrap(),
+            EC521 => PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
             )
             .unwrap(),
         };
@@ -163,7 +173,9 @@ mod native {
 
     #[test]
     fn imported_keys_sign_cades_and_digests_before_confirmed_close() {
-        for algorithm in [RSA, RSA384, RSA512, EC, EC384] {
+        for algorithm in [
+            RSA, RSA384, RSA512, PSS256, PSS384, PSS512, EC, EC384, EC521,
+        ] {
             let (container, certificate) = fixture(algorithm);
             let mut worker = unlock(load(executable(), container, PASSWORD).unwrap(), algorithm);
             assert_eq!(
@@ -172,7 +184,7 @@ mod native {
             );
             assert_eq!(
                 worker.capabilities().len(),
-                if algorithm.is_rsa() { 6 } else { 2 }
+                if algorithm.is_rsa() { 12 } else { 2 }
             );
             assert!(worker.identity().additional_certificates.is_empty());
             let other = if algorithm.is_rsa() { EC } else { RSA };
@@ -234,17 +246,30 @@ mod native {
                 DigestAlgorithm::Sha384 => "-sha384",
                 DigestAlgorithm::Sha512 => "-sha512",
             };
-            let verified = Command::new("openssl")
-                .current_dir(temp.path())
-                .args([
-                    "dgst",
-                    digest_flag,
-                    "-verify",
-                    "public.pem",
-                    "-signature",
-                    "signature.bin",
-                    "document.bin",
-                ])
+            let mut verify_cmd = Command::new("openssl");
+            verify_cmd.current_dir(temp.path()).args([
+                "dgst",
+                digest_flag,
+                "-verify",
+                "public.pem",
+            ]);
+            if algorithm.is_rsa_pss() {
+                let md_name = match algorithm.digest() {
+                    DigestAlgorithm::Sha256 => "sha256",
+                    DigestAlgorithm::Sha384 => "sha384",
+                    DigestAlgorithm::Sha512 => "sha512",
+                };
+                verify_cmd.args([
+                    "-sigopt",
+                    "rsa_padding_mode:pss",
+                    "-sigopt",
+                    "rsa_pss_saltlen:digest",
+                    "-sigopt",
+                    &format!("rsa_mgf1_md:{md_name}"),
+                ]);
+            }
+            let verified = verify_cmd
+                .args(["-signature", "signature.bin", "document.bin"])
                 .output()
                 .unwrap();
             assert!(verified.status.success());

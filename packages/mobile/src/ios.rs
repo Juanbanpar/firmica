@@ -155,10 +155,11 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
 
     if key_type == rsa && bits >= 2048 {
         Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
-    } else if key_type == ec && matches!(bits, 256 | 384) {
+    } else if key_type == ec && matches!(bits, 256 | 384 | 521) {
         const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
         const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
         const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+        const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
         let certificate = Certificate::from_der(certificate).ok()?;
         let public_key = certificate.tbs_certificate.subject_public_key_info;
         let parameters = public_key.algorithm.parameters?;
@@ -168,6 +169,7 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
         match (bits, parameters.decode_as::<ObjectIdentifier>().ok()?) {
             (256, P256) => Some(SignatureAlgorithm::EcdsaP256Sha256),
             (384, P384) => Some(SignatureAlgorithm::EcdsaP384Sha384),
+            (521, P521) => Some(SignatureAlgorithm::EcdsaP521Sha512),
             _ => None,
         }
     } else {
@@ -180,8 +182,12 @@ fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureMessagePKCS1v15SHA256,
         SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureMessagePKCS1v15SHA384,
         SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureMessagePKCS1v15SHA512,
+        SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureMessagePSSSHA256,
+        SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureMessagePSSSHA384,
+        SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureMessagePSSSHA512,
         SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureMessageX962SHA256,
         SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureMessageX962SHA384,
+        SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureMessageX962SHA512,
     }
 }
 
@@ -302,10 +308,7 @@ mod tests {
             let key = &mut imported[0];
             assert_eq!(
                 key.capabilities(),
-                &[SigningCapability {
-                    algorithm,
-                    input: InputKind::Message
-                }]
+                SigningCapability::message_only_for_key(algorithm).as_slice()
             );
             assert!(matches!(
                 key.sign(algorithm, SigningInput::Sha256Digest(&[0; 32])),

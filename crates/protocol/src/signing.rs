@@ -800,8 +800,12 @@ fn parse_algorithm(raw: Option<&str>) -> Result<SignatureAlgorithm, RequestError
         "sha256withrsa" | "sha-256withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
         "sha384withrsa" | "sha-384withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha384),
         "sha512withrsa" | "sha-512withrsa" => Ok(SignatureAlgorithm::RsaPkcs1v15Sha512),
+        "sha256withrsaandmgf1" | "sha-256withrsaandmgf1" => Ok(SignatureAlgorithm::RsaPssSha256),
+        "sha384withrsaandmgf1" | "sha-384withrsaandmgf1" => Ok(SignatureAlgorithm::RsaPssSha384),
+        "sha512withrsaandmgf1" | "sha-512withrsaandmgf1" => Ok(SignatureAlgorithm::RsaPssSha512),
         "sha256withecdsa" | "sha-256withecdsa" => Ok(SignatureAlgorithm::EcdsaP256Sha256),
         "sha384withecdsa" | "sha-384withecdsa" => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+        "sha512withecdsa" | "sha-512withecdsa" => Ok(SignatureAlgorithm::EcdsaP521Sha512),
         _ => Err(RequestError::Unsupported),
     }
 }

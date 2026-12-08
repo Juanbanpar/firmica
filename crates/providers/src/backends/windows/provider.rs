@@ -233,7 +233,15 @@ mod tests {
         assert_eq!(candidate.availability(), Availability::Locked);
         assert_eq!(
             candidate.capabilities().len(),
-            if algorithm.is_rsa() { 6 } else { 2 }
+            if algorithm.is_rsa() {
+                if key.cng_provider != 0 {
+                    12
+                } else {
+                    6
+                }
+            } else {
+                2
+            }
         );
 
         let mut public_source = store.source.clone();
@@ -333,17 +341,22 @@ mod tests {
                 cbData: der.len() as u32,
                 pbData: der.as_mut_ptr(),
             };
-            let signature = CRYPT_ALGORITHM_IDENTIFIER {
-                pszObjId: match algorithm {
-                    SignatureAlgorithm::RsaPkcs1v15Sha256 => szOID_RSA_SHA256RSA,
-                    SignatureAlgorithm::RsaPkcs1v15Sha384 => szOID_RSA_SHA384RSA,
-                    SignatureAlgorithm::RsaPkcs1v15Sha512 => szOID_RSA_SHA512RSA,
-                    SignatureAlgorithm::EcdsaP256Sha256 => szOID_ECDSA_SHA256,
-                    SignatureAlgorithm::EcdsaP384Sha384 => szOID_ECDSA_SHA384,
-                }
-                .cast_mut(),
-                ..Default::default()
-            };
+            let signature =
+                CRYPT_ALGORITHM_IDENTIFIER {
+                    pszObjId: match algorithm {
+                        SignatureAlgorithm::RsaPkcs1v15Sha256
+                        | SignatureAlgorithm::RsaPssSha256 => szOID_RSA_SHA256RSA,
+                        SignatureAlgorithm::RsaPkcs1v15Sha384
+                        | SignatureAlgorithm::RsaPssSha384 => szOID_RSA_SHA384RSA,
+                        SignatureAlgorithm::RsaPkcs1v15Sha512
+                        | SignatureAlgorithm::RsaPssSha512 => szOID_RSA_SHA512RSA,
+                        SignatureAlgorithm::EcdsaP256Sha256 => szOID_ECDSA_SHA256,
+                        SignatureAlgorithm::EcdsaP384Sha384 => szOID_ECDSA_SHA384,
+                        SignatureAlgorithm::EcdsaP521Sha512 => szOID_ECDSA_SHA512,
+                    }
+                    .cast_mut(),
+                    ..Default::default()
+                };
             let info = key.info();
             // SAFETY: all inputs are live, including the persisted key, provider names and subject.
             let certificate = unsafe {
@@ -420,9 +433,13 @@ mod tests {
                     let native_algorithm = match algorithm {
                         SignatureAlgorithm::RsaPkcs1v15Sha256
                         | SignatureAlgorithm::RsaPkcs1v15Sha384
-                        | SignatureAlgorithm::RsaPkcs1v15Sha512 => BCRYPT_RSA_ALGORITHM,
+                        | SignatureAlgorithm::RsaPkcs1v15Sha512
+                        | SignatureAlgorithm::RsaPssSha256
+                        | SignatureAlgorithm::RsaPssSha384
+                        | SignatureAlgorithm::RsaPssSha512 => BCRYPT_RSA_ALGORITHM,
                         SignatureAlgorithm::EcdsaP256Sha256 => BCRYPT_ECDSA_P256_ALGORITHM,
                         SignatureAlgorithm::EcdsaP384Sha384 => BCRYPT_ECDSA_P384_ALGORITHM,
+                        SignatureAlgorithm::EcdsaP521Sha512 => BCRYPT_ECDSA_P521_ALGORITHM,
                     };
                     assert_eq!(
                         NCryptCreatePersistedKey(

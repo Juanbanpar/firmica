@@ -1,7 +1,7 @@
 use crate::{
     attributes::{countersignature_attribute, signed_attributes},
-    CadesError, ContentMode, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, MAX_CONTENT_BYTES,
-    RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
+    CadesError, ContentMode, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
+    MAX_CONTENT_BYTES, MGF1, RSASSA_PSS, RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
 };
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
@@ -13,7 +13,7 @@ use cms::{
 };
 use der::{
     asn1::{OctetString, OctetStringRef, SetOfVec},
-    Any, Decode, Encode, Reader, SliceReader,
+    Any, Decode, Encode, Reader, Sequence, SliceReader,
 };
 use firmica_signing::{
     format::SignaturePolicy, DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError,
@@ -371,12 +371,32 @@ fn build_signer_info(
             oid: RSA_ENCRYPTION,
             parameters: Some(Any::null()),
         },
+        SignatureAlgorithm::RsaPssSha256
+        | SignatureAlgorithm::RsaPssSha384
+        | SignatureAlgorithm::RsaPssSha512 => {
+            let pss_params = RsaSsaPssParams {
+                hash_algorithm: Some(digest_algorithm.clone()),
+                mask_gen_algorithm: Some(AlgorithmIdentifierOwned {
+                    oid: MGF1,
+                    parameters: Some(Any::encode_from(&digest_algorithm)?),
+                }),
+                salt_length: Some(algorithm.digest().digest_len() as u32),
+            };
+            AlgorithmIdentifierOwned {
+                oid: RSASSA_PSS,
+                parameters: Some(Any::encode_from(&pss_params)?),
+            }
+        }
         SignatureAlgorithm::EcdsaP256Sha256 => AlgorithmIdentifierOwned {
             oid: ECDSA_SHA256,
             parameters: None,
         },
         SignatureAlgorithm::EcdsaP384Sha384 => AlgorithmIdentifierOwned {
             oid: ECDSA_SHA384,
+            parameters: None,
+        },
+        SignatureAlgorithm::EcdsaP521Sha512 => AlgorithmIdentifierOwned {
+            oid: ECDSA_SHA512,
             parameters: None,
         },
     };
@@ -479,4 +499,15 @@ fn decode_certificate(encoded: &[u8]) -> Result<Certificate, CadesError> {
         return Err(CadesError::InvalidCertificate);
     }
     Ok(certificate)
+}
+
+/// RFC 4055 §3.1 `RSASSA-PSS-params` (omits `trailerField` because DER forbids encoding DEFAULT `1`).
+#[derive(Sequence)]
+struct RsaSsaPssParams {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    hash_algorithm: Option<AlgorithmIdentifierOwned>,
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+    mask_gen_algorithm: Option<AlgorithmIdentifierOwned>,
+    #[asn1(context_specific = "2", tag_mode = "EXPLICIT", optional = "true")]
+    salt_length: Option<u32>,
 }

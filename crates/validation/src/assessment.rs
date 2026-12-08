@@ -1,8 +1,11 @@
 use super::restrictions::restrictions;
-use der::{asn1::UintRef, Decode, Encode};
+use der::{
+    asn1::{ObjectIdentifier, UintRef},
+    Decode, Encode, Sequence,
+};
 use firmica_signing::{certificate_fingerprint, limits::MAX_CERTIFICATE_BYTES};
 use std::time::SystemTime;
-use x509_cert::Certificate;
+use x509_cert::{spki::SubjectPublicKeyInfoOwned, Certificate};
 
 /// Checks deliberately outside the local assessment's scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +108,7 @@ pub struct CertificateAssessment {
     policy_oids: Vec<String>,
     is_qualified: bool,
     is_qscd: bool,
+    rsa_modulus_bits: Option<u32>,
     restrictions: Vec<Restriction>,
 }
 
@@ -220,6 +224,34 @@ impl CertificateAssessment {
         self.is_qscd
     }
 
+    /// RSA public-key modulus length in bits when the certificate uses an RSA key.
+    ///
+    /// Returns `None` for non-RSA keys (such as ECDSA) or malformed RSA public-key encodings.
+    pub fn rsa_modulus_bits(&self) -> Option<u32> {
+        self.rsa_modulus_bits
+    }
+
+    /// Whether the certificate declares the Spanish DNIe authentication policy
+    /// (`2.16.724.1.2.2.2.4`).
+    pub fn is_dnie_auth(&self) -> bool {
+        self.policy_oids
+            .iter()
+            .any(|oid| oid == "2.16.724.1.2.2.2.4")
+    }
+
+    /// Whether the certificate subject carries an X.509 `pseudonym` attribute (`2.5.4.65`).
+    pub fn is_pseudonym(&self) -> bool {
+        self.subject_attributes
+            .iter()
+            .any(|(oid, _)| oid == "2.5.4.65")
+    }
+
+    /// Whether the certificate's `KeyUsage` extension sets the `nonRepudiation`
+    /// (`contentCommitment`, bit 1) flag.
+    pub fn has_non_repudiation(&self) -> bool {
+        self.key_usage.is_some_and(|ku| ku.non_repudiation)
+    }
+
     /// Whether the certificate is usable as a client authentication certificate (`authcert:` filter):
     /// declares `id-kp-clientAuth` (`1.3.6.1.5.5.7.3.2`) or DNIe authentication policy
     /// (`2.16.724.1.2.2.2.4`), or has `digitalSignature` without CA key-signing or conflicting EKU.
@@ -327,8 +359,33 @@ pub fn assess_document_signing(
         policy_oids: report.policy_oids,
         is_qualified: report.is_qualified,
         is_qscd: report.is_qscd,
+        rsa_modulus_bits: parse_rsa_modulus_bits(&tbs.subject_public_key_info),
         restrictions: report.restrictions,
     })
+}
+
+#[derive(Sequence)]
+struct RsaPublicKeyRef<'a> {
+    modulus: UintRef<'a>,
+    _exponent: UintRef<'a>,
+}
+
+fn parse_rsa_modulus_bits(spki: &SubjectPublicKeyInfoOwned) -> Option<u32> {
+    const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const RSA_PSS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+    if spki.algorithm.oid != RSA_OID && spki.algorithm.oid != RSA_PSS_OID {
+        return None;
+    }
+    let key_bytes = spki.subject_public_key.as_bytes()?;
+    let public_key = RsaPublicKeyRef::from_der(key_bytes).ok()?;
+    let bytes = public_key.modulus.as_bytes();
+    let first = *bytes.first()?;
+    if first == 0 {
+        return None;
+    }
+    (bytes.len() as u32)
+        .checked_mul(8)?
+        .checked_sub(first.leading_zeros())
 }
 
 fn rdn_attributes(name: &x509_cert::name::Name) -> Vec<(String, String)> {

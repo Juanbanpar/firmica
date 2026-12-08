@@ -141,8 +141,12 @@ impl ProviderKey for KeychainKey {
             SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureDigestPKCS1v15SHA256,
             SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureDigestPKCS1v15SHA384,
             SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureDigestPKCS1v15SHA512,
+            SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureDigestPSSSHA256,
+            SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureDigestPSSSHA384,
+            SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureDigestPSSSHA512,
             SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
             SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
+            SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureDigestX962SHA512,
         };
         if !native::supports_signing(&key, native_algorithm) {
             return Err(SigningError::UnsupportedOperation);

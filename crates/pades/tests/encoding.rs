@@ -21,15 +21,20 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
     let private = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256
         | SignatureAlgorithm::RsaPkcs1v15Sha384
-        | SignatureAlgorithm::RsaPkcs1v15Sha512 => {
-            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
-        }
+        | SignatureAlgorithm::RsaPkcs1v15Sha512
+        | SignatureAlgorithm::RsaPssSha256
+        | SignatureAlgorithm::RsaPssSha384
+        | SignatureAlgorithm::RsaPssSha512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
         SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
         )
         .unwrap(),
         SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaP521Sha512 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
     };
@@ -138,13 +143,7 @@ fn verify(bytes: &[u8]) -> bool {
 
 #[test]
 fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl() {
-    for algorithm in [
-        SignatureAlgorithm::RsaPkcs1v15Sha256,
-        SignatureAlgorithm::RsaPkcs1v15Sha384,
-        SignatureAlgorithm::RsaPkcs1v15Sha512,
-        SignatureAlgorithm::EcdsaP256Sha256,
-        SignatureAlgorithm::EcdsaP384Sha384,
-    ] {
+    for &algorithm in SignatureAlgorithm::ALL {
         let mut key = key(algorithm);
         let original = pdf();
         let first = sign(

@@ -108,15 +108,27 @@ pub fn check_signature(
         return Integrity::Invalid.into();
     };
     const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const RSA_PSS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
     const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
     const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
     const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
     let curve_oid = || {
         spki.algorithm
             .parameters
             .as_ref()
             .and_then(|value| value.decode_as::<ObjectIdentifier>().ok())
     };
+    let is_rsa_key = spki.algorithm.oid == RSA_OID || spki.algorithm.oid == RSA_PSS_OID;
+    if algorithm == SignatureAlgorithm::EcdsaP521Sha512 {
+        if spki.algorithm.oid != EC_OID || curve_oid() != Some(P521_OID) {
+            return Integrity::Unsupported.into();
+        }
+        if !verify_p521_sha512(key, message, value, fixed_ecdsa) {
+            return Integrity::Invalid.into();
+        }
+        return valid_check(tbs, algorithm, certificate);
+    }
     let verifier: &dyn signature::VerificationAlgorithm = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 if spki.algorithm.oid == RSA_OID => {
             &signature::RSA_PKCS1_2048_8192_SHA256
@@ -127,6 +139,9 @@ pub fn check_signature(
         SignatureAlgorithm::RsaPkcs1v15Sha512 if spki.algorithm.oid == RSA_OID => {
             &signature::RSA_PKCS1_2048_8192_SHA512
         }
+        SignatureAlgorithm::RsaPssSha256 if is_rsa_key => &signature::RSA_PSS_2048_8192_SHA256,
+        SignatureAlgorithm::RsaPssSha384 if is_rsa_key => &signature::RSA_PSS_2048_8192_SHA384,
+        SignatureAlgorithm::RsaPssSha512 if is_rsa_key => &signature::RSA_PSS_2048_8192_SHA512,
         SignatureAlgorithm::EcdsaP256Sha256
             if spki.algorithm.oid == EC_OID && curve_oid() == Some(P256_OID) =>
         {
@@ -153,6 +168,31 @@ pub fn check_signature(
     {
         return Integrity::Invalid.into();
     }
+    valid_check(tbs, algorithm, certificate)
+}
+
+fn verify_p521_sha512(key_bytes: &[u8], message: &[u8], value: &[u8], fixed_ecdsa: bool) -> bool {
+    use p521::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+    let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(key_bytes) else {
+        return false;
+    };
+    let sig = if fixed_ecdsa {
+        Signature::from_slice(value)
+    } else {
+        Signature::from_der(value)
+    };
+    let Ok(sig) = sig else {
+        return false;
+    };
+    verifying_key.verify(message, &sig).is_ok()
+}
+
+fn valid_check(
+    tbs: &x509_cert::TbsCertificate,
+    algorithm: SignatureAlgorithm,
+    certificate: &Certificate,
+) -> SignatureCheck {
     SignatureCheck {
         subject: Some(tbs.subject.to_string()),
         issuer: Some(tbs.issuer.to_string()),

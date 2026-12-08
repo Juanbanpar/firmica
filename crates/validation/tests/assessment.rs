@@ -537,3 +537,88 @@ fn parses_qc_statements_and_client_auth_eku_for_selection_filters() {
     assert!(!report.permits_local_signing());
     assert_eq!(report.restrictions(), &[Restriction::ExtendedKeyUsage]);
 }
+
+#[test]
+fn reports_rsa_modulus_bits_non_repudiation_dnie_auth_and_pseudonym_claims() {
+    use openssl::{
+        asn1::{Asn1Integer, Asn1Time},
+        bn::BigNum,
+        ec::{EcGroup, EcKey},
+        hash::MessageDigest,
+        nid::Nid,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{X509Name, X509},
+    };
+
+    // 1. 3072-bit RSA with pseudonym (2.5.4.65), nonRepudiation KU, and DNIe auth policy.
+    let rsa3072 = PKey::from_rsa(Rsa::generate(3072).unwrap()).unwrap();
+    let mut name = X509Name::builder().unwrap();
+    name.append_entry_by_text("CN", "Pseudonym Signer").unwrap();
+    name.append_entry_by_text("2.5.4.65", "FUNC-12345").unwrap();
+    let name = name.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    builder
+        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(99).unwrap()).unwrap())
+        .unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&rsa3072).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    builder.sign(&rsa3072, MessageDigest::sha256()).unwrap();
+    let mut parsed = Certificate::from_der(&builder.build().to_der().unwrap()).unwrap();
+    extend(
+        &mut parsed,
+        KeyUsage(KeyUsages::NonRepudiation.into()),
+        true,
+    );
+    extend(
+        &mut parsed,
+        CertificatePolicies(vec![PolicyInformation {
+            policy_identifier: ObjectIdentifier::new_unwrap("2.16.724.1.2.2.2.4"),
+            policy_qualifiers: None,
+        }]),
+        false,
+    );
+    let report = assess_document_signing(&parsed.to_der().unwrap(), SystemTime::now()).unwrap();
+    assert_eq!(report.rsa_modulus_bits(), Some(3072));
+    assert!(report.has_non_repudiation());
+    assert!(report.is_dnie_auth());
+    assert!(report.is_pseudonym());
+
+    // 2. ECDSA P-521 key returns None for rsa_modulus_bits and false for pseudonym/DNIe auth.
+    let ec521 = PKey::from_ec_key(
+        EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut ec_name = X509Name::builder().unwrap();
+    ec_name.append_entry_by_text("CN", "EC Signer").unwrap();
+    let ec_name = ec_name.build();
+    let mut ec_builder = X509::builder().unwrap();
+    ec_builder.set_version(2).unwrap();
+    ec_builder
+        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(100).unwrap()).unwrap())
+        .unwrap();
+    ec_builder.set_subject_name(&ec_name).unwrap();
+    ec_builder.set_issuer_name(&ec_name).unwrap();
+    ec_builder.set_pubkey(&ec521).unwrap();
+    ec_builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    ec_builder
+        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    ec_builder.sign(&ec521, MessageDigest::sha512()).unwrap();
+    let ec_report =
+        assess_document_signing(&ec_builder.build().to_der().unwrap(), SystemTime::now()).unwrap();
+    assert_eq!(ec_report.rsa_modulus_bits(), None);
+    assert!(!ec_report.has_non_repudiation());
+    assert!(!ec_report.is_dnie_auth());
+    assert!(!ec_report.is_pseudonym());
+}

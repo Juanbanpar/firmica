@@ -17,15 +17,20 @@ pub(super) fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256
         | SignatureAlgorithm::RsaPkcs1v15Sha384
-        | SignatureAlgorithm::RsaPkcs1v15Sha512 => {
-            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
-        }
+        | SignatureAlgorithm::RsaPkcs1v15Sha512
+        | SignatureAlgorithm::RsaPssSha256
+        | SignatureAlgorithm::RsaPssSha384
+        | SignatureAlgorithm::RsaPssSha512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
         SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
         )
         .unwrap(),
         SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaP521Sha512 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
     }
@@ -79,9 +84,24 @@ pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message
         DigestAlgorithm::Sha384 => "-sha384",
         DigestAlgorithm::Sha512 => "-sha512",
     };
-    let output = Command::new("openssl")
-        .args(["dgst", digest_flag, "-verify"])
-        .arg(public)
+    let mut command = Command::new("openssl");
+    command.args(["dgst", digest_flag, "-verify"]).arg(public);
+    if signature.algorithm.is_rsa_pss() {
+        let md_name = match signature.algorithm.digest() {
+            DigestAlgorithm::Sha256 => "sha256",
+            DigestAlgorithm::Sha384 => "sha384",
+            DigestAlgorithm::Sha512 => "sha512",
+        };
+        command.args([
+            "-sigopt",
+            "rsa_padding_mode:pss",
+            "-sigopt",
+            "rsa_pss_saltlen:digest",
+            "-sigopt",
+            &format!("rsa_mgf1_md:{md_name}"),
+        ]);
+    }
+    let output = command
         .arg("-signature")
         .arg(value)
         .arg(document)

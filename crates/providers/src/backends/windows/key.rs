@@ -5,10 +5,10 @@ use std::ptr;
 use windows_sys::Win32::Security::Cryptography::{
     CryptAcquireCertificatePrivateKey, CryptCreateHash, CryptDestroyHash, CryptReleaseContext,
     CryptSetHashParam, CryptSignHashW, NCryptFreeObject, NCryptSignHash, AT_KEYEXCHANGE,
-    AT_SIGNATURE, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA384_ALGORITHM,
-    BCRYPT_SHA512_ALGORITHM, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512, CERT_NCRYPT_KEY_SPEC,
-    CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_COMPARE_KEY_FLAG, CRYPT_ACQUIRE_NO_HEALING,
-    HP_HASHVAL, NCRYPT_PAD_PKCS1_FLAG,
+    AT_SIGNATURE, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO, BCRYPT_SHA256_ALGORITHM,
+    BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALGORITHM, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512,
+    CERT_NCRYPT_KEY_SPEC, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
+    CRYPT_ACQUIRE_NO_HEALING, HP_HASHVAL, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_PAD_PSS_FLAG,
 };
 
 pub(super) fn sign(
@@ -26,7 +26,7 @@ pub(super) fn sign(
     let result = match (key.spec, cng) {
         _ if cancelled() => Err(Error::Backend),
         (CERT_NCRYPT_KEY_SPEC, true) => key.sign_cng(algorithm, digest, width),
-        (AT_SIGNATURE | AT_KEYEXCHANGE, false) if algorithm.is_rsa() => {
+        (AT_SIGNATURE | AT_KEYEXCHANGE, false) if algorithm.is_rsa() && !algorithm.is_rsa_pss() => {
             key.sign_csp(algorithm, digest, width, cancelled)
         }
         _ => Err(Error::StaleIdentity),
@@ -74,18 +74,29 @@ impl Key {
         digest: &[u8],
         width: usize,
     ) -> Result<Vec<u8>, Error> {
-        let padding = BCRYPT_PKCS1_PADDING_INFO {
-            pszAlgId: match algorithm {
-                SignatureAlgorithm::RsaPkcs1v15Sha256 => BCRYPT_SHA256_ALGORITHM,
-                SignatureAlgorithm::RsaPkcs1v15Sha384 => BCRYPT_SHA384_ALGORITHM,
-                SignatureAlgorithm::RsaPkcs1v15Sha512 => BCRYPT_SHA512_ALGORITHM,
-                SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaP384Sha384 => {
-                    ptr::null()
-                }
-            },
+        let hash_id = match algorithm {
+            SignatureAlgorithm::RsaPkcs1v15Sha256 | SignatureAlgorithm::RsaPssSha256 => {
+                BCRYPT_SHA256_ALGORITHM
+            }
+            SignatureAlgorithm::RsaPkcs1v15Sha384 | SignatureAlgorithm::RsaPssSha384 => {
+                BCRYPT_SHA384_ALGORITHM
+            }
+            SignatureAlgorithm::RsaPkcs1v15Sha512 | SignatureAlgorithm::RsaPssSha512 => {
+                BCRYPT_SHA512_ALGORITHM
+            }
+            SignatureAlgorithm::EcdsaP256Sha256
+            | SignatureAlgorithm::EcdsaP384Sha384
+            | SignatureAlgorithm::EcdsaP521Sha512 => ptr::null(),
         };
-        let (parameters, flags) = if algorithm.is_rsa() {
-            (ptr::from_ref(&padding).cast(), NCRYPT_PAD_PKCS1_FLAG)
+        let pkcs1_padding = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: hash_id };
+        let pss_padding = BCRYPT_PSS_PADDING_INFO {
+            pszAlgId: hash_id,
+            cbSalt: algorithm.digest().digest_len() as u32,
+        };
+        let (parameters, flags) = if algorithm.is_rsa_pss() {
+            (ptr::from_ref(&pss_padding).cast(), NCRYPT_PAD_PSS_FLAG)
+        } else if algorithm.is_rsa() {
+            (ptr::from_ref(&pkcs1_padding).cast(), NCRYPT_PAD_PKCS1_FLAG)
         } else {
             (ptr::null(), 0)
         };

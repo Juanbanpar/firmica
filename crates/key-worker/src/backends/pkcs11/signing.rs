@@ -7,7 +7,7 @@ use firmica_signing::{
 use pkcs11_client::{
     object_reference, token_uri, Authentication, Certificate, DigestAlgorithm, ErrorKind,
     HashingPolicy, KeyKind, ManagementSession, NamedCurve, ObjectRef, Pin, Pkcs11Uri,
-    PrivateKeyRef, Provider, SecretText, SessionMode, SignInput, SignRequest,
+    PrivateKeyRef, Provider, PssParameters, SecretText, SessionMode, SignInput, SignRequest,
     SignatureAlgorithm as Mechanism, SigningPolicy,
 };
 use std::path::Path;
@@ -115,21 +115,26 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             return Err(WorkerError::TokenUnsupported);
         }
         let certificate = Certificate::from_der(der).map_err(|_| WorkerError::TokenUnsupported)?;
-        let (default_algorithm, mechanism, curves) = match certificate.key_kind() {
+        let (default_algorithm, mechanisms, curves) = match certificate.key_kind() {
             KeyKind::Rsa { bits } if bits >= 2048 => (
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
-                Mechanism::RsaPkcs1,
+                vec![Mechanism::RsaPkcs1, Mechanism::RsaPss],
                 Vec::new(),
             ),
             KeyKind::Ec(NamedCurve::P256) => (
                 SignatureAlgorithm::EcdsaP256Sha256,
-                Mechanism::Ecdsa,
+                vec![Mechanism::Ecdsa],
                 vec![NamedCurve::P256],
             ),
             KeyKind::Ec(NamedCurve::P384) => (
                 SignatureAlgorithm::EcdsaP384Sha384,
-                Mechanism::Ecdsa,
+                vec![Mechanism::Ecdsa],
                 vec![NamedCurve::P384],
+            ),
+            KeyKind::Ec(NamedCurve::P521) => (
+                SignatureAlgorithm::EcdsaP521Sha512,
+                vec![Mechanism::Ecdsa],
+                vec![NamedCurve::P521],
             ),
             _ => return Err(WorkerError::TokenUnsupported),
         };
@@ -138,15 +143,27 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
             FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
         };
+        let mechanism_for = |alg: SignatureAlgorithm| -> Mechanism {
+            if alg.is_rsa_pss() {
+                Mechanism::RsaPss
+            } else if alg.is_rsa() {
+                Mechanism::RsaPkcs1
+            } else {
+                Mechanism::Ecdsa
+            }
+        };
+        let mut digests = Vec::new();
+        for alg in default_algorithm.supported_for_key() {
+            let d = to_pkcs11_digest(alg.digest());
+            if !digests.contains(&d) {
+                digests.push(d);
+            }
+        }
         let mut policy = SigningPolicy {
             hashing: HashingPolicy::AllowSoftware,
-            algorithms: vec![mechanism],
+            algorithms: mechanisms,
             curves,
-            digests: default_algorithm
-                .supported_for_key()
-                .iter()
-                .map(|alg| to_pkcs11_digest(alg.digest()))
-                .collect(),
+            digests,
             ..SigningPolicy::default()
         };
         let options = session
@@ -170,7 +187,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
                 } else {
                     HashingPolicy::AllowSoftware
                 },
-                algorithms: vec![mechanism],
+                algorithms: vec![mechanism_for(algorithm)],
                 curves: policy.curves.clone(),
                 digests: vec![to_pkcs11_digest(algorithm.digest())],
                 ..SigningPolicy::default()
@@ -254,20 +271,30 @@ impl SigningKey for TokenKey<'_, '_> {
         if current != self.identity.certificate_der {
             return Err(SigningError::BackendFailure);
         }
+        let pkcs11_digest = match algorithm.digest() {
+            FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
+            FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
+            FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+        };
         let request = SignRequest {
-            algorithm: self.policy.algorithms[0],
-            digest: match algorithm.digest() {
-                FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
-                FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
-                FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+            algorithm: if algorithm.is_rsa_pss() {
+                Mechanism::RsaPss
+            } else if algorithm.is_rsa() {
+                Mechanism::RsaPkcs1
+            } else {
+                Mechanism::Ecdsa
             },
+            digest: pkcs11_digest,
             input: match input {
                 SigningInput::Message(bytes) => SignInput::Message(bytes),
                 SigningInput::Sha256Digest(bytes) => SignInput::Digest(bytes),
                 SigningInput::Sha384Digest(bytes) => SignInput::Digest(bytes),
                 SigningInput::Sha512Digest(bytes) => SignInput::Digest(bytes),
             },
-            pss: None,
+            pss: algorithm.is_rsa_pss().then_some(PssParameters {
+                mgf_digest: pkcs11_digest,
+                salt_len: algorithm.digest().digest_len(),
+            }),
         };
         let pin = if self.context_path {
             Some(Pin::ProtectedPath)

@@ -42,6 +42,10 @@ pub(super) fn algorithm_code(algorithm: SignatureAlgorithm) -> u8 {
         SignatureAlgorithm::RsaPkcs1v15Sha384 => 3,
         SignatureAlgorithm::RsaPkcs1v15Sha512 => 4,
         SignatureAlgorithm::EcdsaP384Sha384 => 5,
+        SignatureAlgorithm::RsaPssSha256 => 6,
+        SignatureAlgorithm::RsaPssSha384 => 7,
+        SignatureAlgorithm::RsaPssSha512 => 8,
+        SignatureAlgorithm::EcdsaP521Sha512 => 9,
     }
 }
 pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerError> {
@@ -51,6 +55,10 @@ pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerErr
         3 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha384),
         4 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha512),
         5 => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+        6 => Ok(SignatureAlgorithm::RsaPssSha256),
+        7 => Ok(SignatureAlgorithm::RsaPssSha384),
+        8 => Ok(SignatureAlgorithm::RsaPssSha512),
+        9 => Ok(SignatureAlgorithm::EcdsaP521Sha512),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -116,7 +124,7 @@ pub(crate) fn decode_identity(
     }
     let identity = decode_certificate_identity(&mut decoder)?;
     let count = decoder.byte()?;
-    if count == 0 || count > 8 {
+    if count == 0 || count > 24 {
         return Err(WorkerError::Protocol);
     }
     let mut capabilities = Vec::with_capacity(count.into());
