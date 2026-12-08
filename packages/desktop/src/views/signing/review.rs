@@ -2,8 +2,8 @@ use super::tr;
 use dioxus::prelude::*;
 use firmica_core::signing::SigningReview;
 use firmica_signing::{
-    format::{Format, XmlMode},
-    SignatureAlgorithm,
+    format::{Format, SignatureProductionPlace, XmlMode},
+    DigestAlgorithm, SignatureAlgorithm,
 };
 use ui::{
     algorithm_name, appearance_summary, format_bytes, hex_lower as hex, Alert, AlertVariant,
@@ -32,6 +32,8 @@ pub(super) struct Details {
     end: String,
     chosen_algorithm: SignatureAlgorithm,
     tsa_url: Option<String>,
+    tsa_digest: DigestAlgorithm,
+    proxy_url: Option<String>,
     documents: Vec<DocumentDetails>,
 }
 
@@ -40,6 +42,8 @@ impl Details {
         reviews: &[SigningReview],
         source: &'static str,
         tsa_url: Option<&str>,
+        tsa_digest: DigestAlgorithm,
+        proxy_url: Option<String>,
     ) -> Self {
         let first = reviews.first().expect("non-empty review batch");
         let certificate = first.certificate();
@@ -71,6 +75,8 @@ impl Details {
             end: date(certificate.not_after()),
             chosen_algorithm: first.algorithm(),
             tsa_url: tsa_url.map(ToOwned::to_owned),
+            tsa_digest,
+            proxy_url,
             documents,
         }
     }
@@ -99,8 +105,15 @@ pub(super) fn Review(
         end,
         chosen_algorithm,
         tsa_url,
+        tsa_digest,
+        proxy_url,
         documents,
     } = details;
+    let tsa_digest_label = match tsa_digest {
+        DigestAlgorithm::Sha256 => "SHA-256",
+        DigestAlgorithm::Sha384 => "SHA-384",
+        DigestAlgorithm::Sha512 => "SHA-512",
+    };
     let count = documents.len();
     let is_batch = count > 1;
     let total_size: usize = documents.iter().map(|doc| doc.size).sum();
@@ -159,7 +172,13 @@ pub(super) fn Review(
                 dd { id: "sign-review-source", "{source}" }
                 if let Some(url) = tsa_url.as_deref() {
                     dt { {tr(spanish, "Sello de tiempo (TSA)", "Timestamp authority (TSA)")} }
-                    dd { id: "sign-review-tsa", class: "technical-value wrap-value", "{url}" }
+                    dd { id: "sign-review-tsa", class: "technical-value wrap-value",
+                        "{url} ({tsa_digest_label})"
+                    }
+                    if let Some(proxy) = proxy_url.as_deref() {
+                        dt { {tr(spanish, "Proxy HTTP(S)", "HTTP(S) proxy")} }
+                        dd { id: "sign-review-proxy", class: "technical-value wrap-value", "{proxy}" }
+                    }
                 }
                 if !is_batch {
                     dt { {tr(spanish, "Formato", "Format")} }
@@ -206,6 +225,12 @@ pub(super) fn Review(
                         dt { {tr(spanish, "Rol declarado", "Claimed role")} }
                         dd { id: "sign-review-roles", class: "wrap-value",
                             {active.format.claimed_roles().join(", ")}
+                        }
+                    }
+                    if let Some(place) = active.format.production_place() {
+                        dt { {tr(spanish, "Lugar de firma", "Signing location")} }
+                        dd { id: "sign-review-production-place", class: "wrap-value",
+                            {format_production_place(place)}
                         }
                     }
                 }
@@ -335,11 +360,11 @@ pub(super) fn Review(
             }
             if tsa_url.is_some() {
                 Alert { id: "sign-review-tsa-notice".to_owned(), variant: AlertVariant::Info,
-                    {tr(
-                        spanish,
-                        "Al firmar se enviará únicamente el resumen SHA-256 de la firma (nunca el documento) al servidor TSA HTTPS indicado para incrustar un sello de tiempo RFC 3161 (-T).",
-                        "When signing, only the SHA-256 hash of the signature value (never the document) will be sent to the HTTPS TSA server shown above to embed an RFC 3161 (-T) timestamp.",
-                    )}
+                    if spanish {
+                        "Al firmar se enviará únicamente el resumen {tsa_digest_label} de la firma (nunca el documento) al servidor TSA HTTPS indicado para incrustar un sello de tiempo RFC 3161 (-T)."
+                    } else {
+                        "When signing, only the {tsa_digest_label} hash of the signature value (never the document) will be sent to the HTTPS TSA server shown above to embed an RFC 3161 (-T) timestamp."
+                    }
                 }
             }
             Alert { id: "sign-unchecked".to_owned(), variant: AlertVariant::Warning,
@@ -378,6 +403,20 @@ pub(super) fn Review(
             }
         }
     }
+}
+
+fn format_production_place(place: &SignatureProductionPlace) -> String {
+    [
+        place.city.as_deref(),
+        place.state_or_province.as_deref(),
+        place.postal_code.as_deref(),
+        place.country_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 pub(in crate::views) fn date(time: std::time::SystemTime) -> String {

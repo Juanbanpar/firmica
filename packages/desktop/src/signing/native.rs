@@ -1,7 +1,7 @@
-use super::{DocumentInput, Error, Prepared};
+use super::{select_session_algorithm, DocumentInput, Error, Prepared};
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{CertificateCandidate, Credentials, Registry, Selection};
-use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
+use firmica_signing::{format::Format, SignatureAlgorithm};
 
 mod discovery;
 use discovery::registry;
@@ -164,7 +164,20 @@ impl Prepared {
         }
         let session =
             registry.open_if_active(Selection::Candidate(candidate), credentials, cancelled)?;
-        let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let agility = cfg.crypto_agility_policy();
+        let algorithm = match select_session_algorithm(
+            &session,
+            algorithm,
+            &agility,
+            cfg.crypto.enforce_on_browser,
+        ) {
+            Ok(selected) => selected,
+            Err(error) => {
+                session.close().map_err(Error::Provider)?;
+                return Err(error);
+            }
+        };
         let mut prepared = Self::prepare_batch(documents, session, algorithm)?;
         prepared.native_source = Some(source);
         Ok(prepared)

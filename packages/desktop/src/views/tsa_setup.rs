@@ -54,7 +54,16 @@ pub fn TsaSetup() -> Element {
     let es = ui::use_spanish();
     let navigator = use_navigator();
     let mut verification_input = use_verification_input();
-    let initial = use_hook(|| tsa_config::load().unwrap_or_default());
+    let initial = use_hook(|| {
+        if let Ok(cfg) = crate::signing_config::load() {
+            TsaConfig {
+                enabled: cfg.tsa.enabled,
+                url: (!cfg.tsa.url.trim().is_empty()).then_some(cfg.tsa.url),
+            }
+        } else {
+            tsa_config::load().unwrap_or_default()
+        }
+    });
     let mut enabled = use_signal(|| initial.enabled);
     let mut url = use_signal(|| initial.url.clone().unwrap_or_default());
     let mut saved_config = use_signal(move || initial);
@@ -165,6 +174,11 @@ pub fn TsaSetup() -> Element {
                             let raw = (!current_url.is_empty()).then_some(current_url.as_str());
                             match tsa_config::save(enabled(), raw) {
                                 Ok(saved) => {
+                                    if let Ok(mut cfg) = crate::signing_config::load() {
+                                        cfg.tsa.enabled = saved.enabled;
+                                        cfg.tsa.url = saved.url.clone().unwrap_or_default();
+                                        let _ = crate::signing_config::save(&cfg);
+                                    }
                                     saved_config.set(saved);
                                     notice.set(Some(Notice::Saved));
                                 }
@@ -184,6 +198,11 @@ pub fn TsaSetup() -> Element {
                             id: "tsa-setup-clear",
                             onclick: move |_| match tsa_config::clear() {
                                 Ok(()) => {
+                                    if let Ok(mut cfg) = crate::signing_config::load() {
+                                        cfg.tsa.enabled = false;
+                                        cfg.tsa.url.clear();
+                                        let _ = crate::signing_config::save(&cfg);
+                                    }
                                     enabled.set(false);
                                     url.set(String::new());
                                     saved_config.set(TsaConfig::default());

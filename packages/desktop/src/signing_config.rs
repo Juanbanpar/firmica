@@ -13,12 +13,14 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use firmica_signing::{
     format::{
         is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
-        supports_appearance_text, CountersignTarget, PolicyDigestAlgorithm, SignaturePolicy,
-        SignatureProductionPlace, XmlMode,
+        supports_appearance_text, CadesOptions, ContentMode, CountersignTarget, Format, PdfOptions,
+        PolicyDigestAlgorithm, SignOperation, SignaturePolicy, SignatureProductionPlace,
+        XadesOptions, XmlMode,
     },
     CryptoAgilityPolicy, DigestAlgorithm, RsaPaddingPreference, SignatureAlgorithm,
 };
 use firmica_transport::{proxy::ProxyConfig, tsa::validate_tsa_url};
+use firmica_validation::CertificateAssessment;
 use openssl::hash::{hash, MessageDigest};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -401,6 +403,39 @@ impl Default for KeystoreConfig {
             only_qualified: false,
             show_expired: false,
         }
+    }
+}
+
+impl KeystoreConfig {
+    /// Evaluate local certificate-picker preference filters plus the configured
+    /// minimum RSA modulus bit length (`min_rsa_bits`).
+    ///
+    /// Note that `show_expired` affects picker visibility only and never permits
+    /// signing with an expired certificate.
+    pub fn matches_certificate(
+        &self,
+        assessment: &CertificateAssessment,
+        min_rsa_bits: u32,
+    ) -> bool {
+        if self.only_non_repudiation && !assessment.has_non_repudiation() {
+            return false;
+        }
+        if self.only_pseudonym && !assessment.is_pseudonym() {
+            return false;
+        }
+        if self.hide_dnie_auth && assessment.is_dnie_auth() {
+            return false;
+        }
+        if self.only_qualified && !assessment.is_qualified() {
+            return false;
+        }
+        if assessment
+            .rsa_modulus_bits()
+            .is_some_and(|bits| bits < min_rsa_bits)
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -830,6 +865,113 @@ impl SigningConfig {
             &self.facturae.production_postal_code,
             &self.facturae.production_country,
         )
+    }
+
+    /// Resolve the default [`Format`] for a newly selected local document according to
+    /// `[formats]` and the per-format defaults (`[pades]`, `[cades]`, `[xades]`, `[facturae]`).
+    pub fn default_format_for_document(&self, filename: &str, bytes: &[u8]) -> Format {
+        let choice = self.format_choice_for_document(filename, bytes);
+        match choice {
+            FileFormatChoice::Pades => {
+                let opt = |raw: &str| {
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                Format::Pades(PdfOptions {
+                    appearance: None,
+                    deferred_pages: Vec::new(),
+                    reason: opt(&self.pades.default_reason),
+                    location: opt(&self.pades.default_location),
+                    contact_info: opt(&self.pades.default_contact),
+                    policy: self.resolve_policy(&self.pades.policy).ok().flatten(),
+                    claimed_roles: Vec::new(),
+                    signature_field: None,
+                    append_page: false,
+                    allow_certified: self.pades.allow_certified.then_some(true),
+                })
+            }
+            FileFormatChoice::Cades => Format::Cades(CadesOptions {
+                mode: if self.cades.attached {
+                    ContentMode::Attached
+                } else {
+                    ContentMode::Detached
+                },
+                operation: SignOperation::Sign,
+                countersign_target: self
+                    .cades
+                    .multisign_operation
+                    .countersign_target()
+                    .unwrap_or(CountersignTarget::Leafs),
+                policy: self.resolve_policy(&self.cades.policy).ok().flatten(),
+                claimed_roles: Vec::new(),
+            }),
+            FileFormatChoice::Facturae => Format::Xades(XadesOptions {
+                mode: XmlMode::Enveloped,
+                operation: SignOperation::Sign,
+                countersign_target: CountersignTarget::Leafs,
+                policy: self.resolve_policy(&self.facturae.policy).ok().flatten(),
+                claimed_roles: vec![self.facturae.role.trim().to_ascii_lowercase()],
+                production_place: self.facturae_production_place(),
+                facturae: true,
+            }),
+            FileFormatChoice::XadesEnveloped
+            | FileFormatChoice::XadesEnveloping
+            | FileFormatChoice::XadesDetached => {
+                let mode = match choice {
+                    FileFormatChoice::XadesEnveloped => XmlMode::Enveloped,
+                    FileFormatChoice::XadesEnveloping => XmlMode::Enveloping,
+                    FileFormatChoice::XadesDetached => XmlMode::Detached,
+                    _ => self.xades.mode.to_xml_mode(),
+                };
+                let claimed_roles = {
+                    let trimmed = self.xades.claimed_role.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed.to_owned()]
+                    }
+                };
+                Format::Xades(XadesOptions {
+                    mode,
+                    operation: SignOperation::Sign,
+                    countersign_target: self
+                        .xades
+                        .multisign_operation
+                        .countersign_target()
+                        .unwrap_or(CountersignTarget::Leafs),
+                    policy: self.resolve_policy(&self.xades.policy).ok().flatten(),
+                    claimed_roles,
+                    production_place: self.xades_production_place(),
+                    facturae: false,
+                })
+            }
+        }
+    }
+
+    fn format_choice_for_document(&self, filename: &str, bytes: &[u8]) -> FileFormatChoice {
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if bytes.starts_with(b"%PDF-") || ext.as_deref() == Some("pdf") {
+            return self.formats.pdf;
+        }
+        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let trimmed = body.trim_ascii_start();
+        if trimmed.starts_with(b"<") {
+            if let Ok(text) = std::str::from_utf8(trimmed) {
+                if looks_like_facturae_xml(text) {
+                    return self.formats.facturae;
+                }
+                return self.formats.xml;
+            }
+        }
+        match ext.as_deref() {
+            Some("docx" | "xlsx" | "pptx") => self.formats.ooxml,
+            Some("odt" | "ods" | "odp") => self.formats.odf,
+            Some("xml" | "xsig") => self.formats.xml,
+            _ => self.formats.other,
+        }
     }
 
     /// Render a clean, commented, manually editable TOML document that round-trips through
@@ -1363,6 +1505,45 @@ fn build_production_place(
     (!place.is_empty()).then_some(place)
 }
 
+fn looks_like_facturae_xml(xml: &str) -> bool {
+    const FACTURAE_NAMESPACES: [&str; 5] = [
+        "http://www.facturae.es/Facturae/2007/v3.0/Facturae",
+        "http://www.facturae.es/Facturae/2007/v3.1/Facturae",
+        "http://www.facturae.es/Facturae/2009/v3.2/Facturae",
+        "http://www.facturae.es/Facturae/2014/v3.2.1/Facturae",
+        "http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml",
+    ];
+    let mut rest = xml.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = after[end + 2..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = after[end + 3..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let Some(gt) = after_lt.find('>') else {
+        return false;
+    };
+    let open_tag = &after_lt[..gt];
+    let qname = open_tag
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or_default();
+    let local = qname.rsplit(':').next().unwrap_or_default();
+    local == "Facturae" && FACTURAE_NAMESPACES.iter().any(|ns| open_tag.contains(ns))
+}
+
 fn toml_str(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
@@ -1577,5 +1758,146 @@ mod tests {
             export_to(&link, &SigningConfig::default()),
             Err(SigningConfigError::InvalidFile)
         ));
+    }
+
+    #[test]
+    fn default_format_for_document_respects_file_types_and_facturae_detection() {
+        let mut cfg = SigningConfig::default();
+        cfg.pades.default_reason = "Aprobación".into();
+        cfg.pades.allow_certified = true;
+        cfg.facturae.role = "tercero".into();
+        cfg.facturae.production_city = "Vigo".into();
+        cfg.cades.attached = false;
+
+        let pdf_fmt = cfg.default_format_for_document("doc.pdf", b"%PDF-1.7\n");
+        assert!(matches!(
+            pdf_fmt,
+            Format::Pades(ref o)
+                if o.reason.as_deref() == Some("Aprobación") && o.allow_certified == Some(true)
+        ));
+
+        let invoice = br#"<?xml version="1.0"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"><FileHeader/></fe:Facturae>"#;
+        let fe_fmt = cfg.default_format_for_document("factura.xml", invoice);
+        assert!(matches!(
+            fe_fmt,
+            Format::Xades(ref o)
+                if o.facturae
+                    && o.claimed_roles == vec!["tercero".to_owned()]
+                    && o.production_place.as_ref().and_then(|p| p.city.as_deref()) == Some("Vigo")
+        ));
+
+        let xml_fmt = cfg.default_format_for_document("solicitud.xml", b"<solicitud/>");
+        assert!(matches!(
+            xml_fmt,
+            Format::Xades(ref o) if !o.facturae && o.mode == XmlMode::Enveloped
+        ));
+
+        let bin_fmt = cfg.default_format_for_document("archivo.bin", b"\x00\x01\x02");
+        assert!(matches!(
+            bin_fmt,
+            Format::Cades(ref o) if o.mode == ContentMode::Detached
+        ));
+    }
+
+    #[test]
+    fn keystore_matches_certificate_enforces_filters_and_min_rsa_bits() {
+        use openssl::{
+            asn1::Asn1Time,
+            bn::BigNum,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{extension::KeyUsage, X509NameBuilder, X509},
+        };
+
+        fn build_rsa_cert(
+            bits: u32,
+            cn: &str,
+            non_repudiation: bool,
+            policy_oid: Option<&str>,
+        ) -> Vec<u8> {
+            let rsa = Rsa::generate(bits).unwrap();
+            let pkey = PKey::from_rsa(rsa).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+
+            let mut builder = X509::builder().unwrap();
+            builder.set_version(2).unwrap();
+            let serial = BigNum::from_u32(42).unwrap().to_asn1_integer().unwrap();
+            builder.set_serial_number(&serial).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_issuer_name(&name).unwrap();
+            builder.set_pubkey(&pkey).unwrap();
+            let not_before = Asn1Time::days_from_now(0).unwrap();
+            let not_after = Asn1Time::days_from_now(365).unwrap();
+            builder.set_not_before(&not_before).unwrap();
+            builder.set_not_after(&not_after).unwrap();
+            let mut ku = KeyUsage::new();
+            ku.digital_signature();
+            if non_repudiation {
+                ku.non_repudiation();
+            }
+            let ext = ku.build().unwrap();
+            builder.append_extension(ext).unwrap();
+            if let Some(oid) = policy_oid {
+                use der::Encode as _;
+                let oid_der = der::asn1::ObjectIdentifier::new_unwrap(oid)
+                    .to_der()
+                    .unwrap();
+                // PolicyInformation ::= SEQUENCE { policyIdentifier OID }
+                let mut policy_info = vec![0x30, oid_der.len() as u8];
+                policy_info.extend_from_slice(&oid_der);
+                // CertificatePolicies ::= SEQUENCE OF PolicyInformation
+                let mut policies_der = vec![0x30, policy_info.len() as u8];
+                policies_der.extend_from_slice(&policy_info);
+                let ext_oid = openssl::asn1::Asn1Object::from_str("2.5.29.32").unwrap();
+                let ext_val =
+                    openssl::asn1::Asn1OctetString::new_from_bytes(&policies_der).unwrap();
+                let policy_ext =
+                    openssl::x509::X509Extension::new_from_der(&ext_oid, false, &ext_val).unwrap();
+                builder.append_extension(policy_ext).unwrap();
+            }
+            builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+            builder.build().to_der().unwrap()
+        }
+
+        let now = std::time::SystemTime::now();
+        let signing_2048 = firmica_validation::assess_document_signing(
+            &build_rsa_cert(2048, "ANA PRUEBA (FIRMA)", true, None),
+            now,
+        )
+        .unwrap();
+        let dnie_auth = firmica_validation::assess_document_signing(
+            &build_rsa_cert(
+                2048,
+                "PRUEBA, ANA (AUTENTICACIÓN)",
+                false,
+                Some("2.16.724.1.2.2.2.4"),
+            ),
+            now,
+        )
+        .unwrap();
+
+        let default_ks = KeystoreConfig::default();
+        assert!(default_ks.matches_certificate(&signing_2048, 2048));
+        // Default hides DNIe authentication certs.
+        assert!(!default_ks.matches_certificate(&dnie_auth, 2048));
+        // Raising min_rsa_bits to 3072 rejects a 2048-bit RSA key.
+        assert!(!default_ks.matches_certificate(&signing_2048, 3072));
+
+        let nr_only = KeystoreConfig {
+            hide_dnie_auth: false,
+            only_non_repudiation: true,
+            ..KeystoreConfig::default()
+        };
+        assert!(nr_only.matches_certificate(&signing_2048, 2048));
+        assert!(!nr_only.matches_certificate(&dnie_auth, 2048));
+
+        let qualified_only = KeystoreConfig {
+            only_qualified: true,
+            ..KeystoreConfig::default()
+        };
+        assert!(!qualified_only.matches_certificate(&signing_2048, 2048));
     }
 }

@@ -8,6 +8,7 @@ use crate::signing::{
     keystore::requested_format,
     native::{browser_allows_file, NativeSource},
 };
+use crate::signing_config::{DefaultKeystoreSource, KeystoreConfig};
 use dioxus::prelude::*;
 use firmica_protocol::signing::CertificateStore;
 use firmica_providers::{Authentication, Availability, CertificateCandidate};
@@ -27,6 +28,47 @@ pub(super) enum CertificateSource {
 }
 
 impl CertificateSource {
+    /// Resolve the preferred initial certificate source for local signing from
+    /// `[keystore].default_source`.
+    pub(super) fn default_for_local(config: &KeystoreConfig) -> Self {
+        match config.default_source {
+            DefaultKeystoreSource::Auto => Self::Native(NativeSource::AllLocal),
+            DefaultKeystoreSource::System => {
+                #[cfg(windows)]
+                {
+                    Self::Native(NativeSource::CurrentUser)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Self::Native(NativeSource::Keychain)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Self::Native(NativeSource::SharedNss)
+                }
+            }
+            DefaultKeystoreSource::Nss => Self::Native(NativeSource::Firefox),
+            DefaultKeystoreSource::Pkcs11 => Self::Native(NativeSource::Pkcs11),
+            DefaultKeystoreSource::Pkcs12 => Self::Pkcs12,
+        }
+    }
+
+    /// Smart initial certificate source for a browser request: respects
+    /// `[keystore].use_default_for_browser` when compatible with the browser's
+    /// requested store family, otherwise picks the store requested by AutoScript.
+    pub(super) fn default_for_browser_with_config(
+        store: CertificateStore,
+        config: &KeystoreConfig,
+    ) -> Self {
+        if config.use_default_for_browser {
+            let preferred = Self::default_for_local(config);
+            if preferred.allowed(Some(store)) {
+                return preferred;
+            }
+        }
+        Self::default_for_browser(store)
+    }
+
     /// Smart initial certificate source for a browser request: selects the
     /// requested store family (or the platform's primary native store on
     /// `CertificateStore::Default`) so citizens see their certificates right away.
@@ -499,6 +541,37 @@ mod tests {
         assert_eq!(
             CertificateSource::default_for_browser(CertificateStore::Mozilla),
             CertificateSource::Native(NativeSource::MozillaWithOs)
+        );
+    }
+
+    #[test]
+    fn default_source_respects_keystore_config_and_browser_compatibility() {
+        let mut ks = KeystoreConfig::default();
+        assert_eq!(
+            CertificateSource::default_for_local(&ks),
+            CertificateSource::Native(NativeSource::AllLocal)
+        );
+
+        ks.default_source = DefaultKeystoreSource::Pkcs12;
+        assert_eq!(
+            CertificateSource::default_for_local(&ks),
+            CertificateSource::Pkcs12
+        );
+        // When use_default_for_browser is false, browser keeps its own default.
+        assert_eq!(
+            CertificateSource::default_for_browser_with_config(CertificateStore::Default, &ks),
+            CertificateSource::Native(NativeSource::ALL[0])
+        );
+        // When use_default_for_browser is true and compatible with Default, honors Pkcs12.
+        ks.use_default_for_browser = true;
+        assert_eq!(
+            CertificateSource::default_for_browser_with_config(CertificateStore::Default, &ks),
+            CertificateSource::Pkcs12
+        );
+        // When browser explicitly demands Pkcs11, incompatible Pkcs12 preference falls back safely.
+        assert_eq!(
+            CertificateSource::default_for_browser_with_config(CertificateStore::Pkcs11, &ks),
+            CertificateSource::Native(NativeSource::Pkcs11)
         );
     }
 }

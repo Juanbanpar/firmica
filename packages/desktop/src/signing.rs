@@ -4,9 +4,11 @@
 use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_protocol::signing::{BatchItemResult, BatchItemStatus, BatchResponse, SignResponse};
 use firmica_providers::SigningSession;
-use firmica_signing::format::Format;
+use firmica_signing::format::{Format, SignOperation};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
-use firmica_signing::{SignatureAlgorithm, SigningKey};
+use firmica_signing::{CryptoAgilityPolicy, DigestAlgorithm, SignatureAlgorithm, SigningKey};
+use firmica_transport::proxy::ProxyConfig;
+use firmica_validation::assess_document_signing;
 use secrecy::{ExposeSecretMut, SecretBox};
 use std::{
     collections::HashSet,
@@ -115,6 +117,38 @@ fn worker_beside(application: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
+/// Select and validate a session's [`SignatureAlgorithm`] under the active
+/// [`CryptoAgilityPolicy`].
+///
+/// For local signing (`explicit == None`), selects the best algorithm permitted by
+/// `policy` (respecting `preferred_digest`, `preferred_rsa_padding`, `allowed_algorithms`,
+/// and `min_rsa_bits`). For browser requests (`explicit == Some(alg)`), enforces
+/// `policy` when `enforce_explicit` is enabled (`crypto.enforce_on_browser = true`).
+pub(crate) fn select_session_algorithm(
+    session: &SigningSession,
+    explicit: Option<SignatureAlgorithm>,
+    policy: &CryptoAgilityPolicy,
+    enforce_explicit: bool,
+) -> Result<SignatureAlgorithm, Error> {
+    let rsa_bits = assess_document_signing(
+        &session.identity().certificate_der,
+        std::time::SystemTime::now(),
+    )
+    .ok()
+    .and_then(|a| a.rsa_modulus_bits());
+    match explicit {
+        Some(requested) => {
+            if enforce_explicit && !policy.permits(requested, rsa_bits) {
+                return Err(Error::Approval(ApprovalError::UnsupportedAlgorithm));
+            }
+            Ok(requested)
+        }
+        None => policy
+            .select_algorithm(session.capabilities(), rsa_bits)
+            .ok_or(Error::Approval(ApprovalError::UnsupportedAlgorithm)),
+    }
+}
+
 /// Opaque, single-use signing session with one or more frozen document reviews.
 /// Has no `Clone` or `Debug` implementation.
 pub struct Prepared {
@@ -122,6 +156,8 @@ pub struct Prepared {
     reviews: Vec<SigningReview>,
     native_source: Option<native::NativeSource>,
     tsa_url: Option<String>,
+    tsa_digest: DigestAlgorithm,
+    proxy: Option<ProxyConfig>,
 }
 
 impl Prepared {
@@ -164,12 +200,30 @@ impl Prepared {
             reviews,
             native_source: None,
             tsa_url: None,
+            tsa_digest: DigestAlgorithm::Sha256,
+            proxy: None,
         })
     }
 
     /// Bind an explicit-consent HTTPS RFC 3161 TSA URL to this review session
     /// before displaying the review screen.
-    pub fn with_tsa_url(mut self, url: Option<String>) -> Result<Self, Error> {
+    pub fn with_tsa_url(self, url: Option<String>) -> Result<Self, Error> {
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let tsa_digest = cfg.crypto_agility_policy().tsa_digest;
+        let proxy = cfg.active_proxy();
+        self.with_tsa_options(url, tsa_digest, proxy)
+    }
+
+    /// Bind an explicit-consent HTTPS RFC 3161 TSA URL, imprint digest algorithm,
+    /// and optional explicit HTTP/HTTPS proxy to this review session.
+    pub fn with_tsa_options(
+        mut self,
+        url: Option<String>,
+        tsa_digest: DigestAlgorithm,
+        proxy: Option<ProxyConfig>,
+    ) -> Result<Self, Error> {
+        self.tsa_digest = tsa_digest;
+        self.proxy = proxy;
         let Some(raw) = url
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
@@ -181,14 +235,16 @@ impl Prepared {
             self.cancel()?;
             return Err(Error::Timestamp);
         }
-        let has_cades_countersign = self.reviews.iter().any(|review| {
+        let has_countersign = self.reviews.iter().any(|review| {
             matches!(
                 review.format(),
-                Format::Cades(options)
-                    if options.operation == firmica_signing::format::SignOperation::Countersign
+                Format::Cades(options) if options.operation == SignOperation::Countersign
+            ) || matches!(
+                review.format(),
+                Format::Xades(options) if options.operation == SignOperation::Countersign
             )
         });
-        if has_cades_countersign {
+        if has_countersign {
             self.cancel()?;
             return Err(Error::Timestamp);
         }
@@ -198,6 +254,14 @@ impl Prepared {
 
     pub fn tsa_url(&self) -> Option<&str> {
         self.tsa_url.as_deref()
+    }
+
+    pub fn tsa_digest(&self) -> DigestAlgorithm {
+        self.tsa_digest
+    }
+
+    pub fn proxy_display(&self) -> Option<String> {
+        self.proxy.as_ref().map(ProxyConfig::redacted_url)
     }
 
     pub fn review(&self) -> &SigningReview {
@@ -466,16 +530,18 @@ impl Prepared {
                 }
                 let signed = if let Some(endpoint) = tsa_endpoint.as_ref() {
                     match random_tsa_nonce() {
-                        Ok(nonce) => review.approve().sign_with_timestamp(
+                        Ok(nonce) => review.approve().sign_with_timestamp_digest(
                             &mut session.cancellable_with(inactive),
+                            self.tsa_digest,
                             nonce,
                             |request_der| {
                                 if inactive() {
                                     return Err(ApprovalError::TimestampFailed);
                                 }
-                                firmica_transport::tsa::request_timestamp_blocking(
+                                firmica_transport::tsa::request_timestamp_blocking_with_proxy(
                                     endpoint,
                                     request_der,
+                                    self.proxy.as_ref(),
                                 )
                                 .map_err(|_| ApprovalError::TimestampFailed)
                             },
@@ -564,14 +630,26 @@ pub fn timestamp_pdf_and_save(
     }
     let endpoint =
         firmica_transport::tsa::validate_tsa_url(tsa_url.trim()).map_err(|_| Error::Timestamp)?;
+    let cfg = crate::signing_config::load().unwrap_or_default();
+    let tsa_digest = cfg.crypto_agility_policy().tsa_digest;
+    let proxy = cfg.active_proxy();
     let nonce = random_tsa_nonce()?;
-    let stamped = firmica_core::signing::timestamp_pdf(pdf_bytes, nonce, |request_der| {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(ApprovalError::TimestampFailed);
-        }
-        firmica_transport::tsa::request_timestamp_blocking(&endpoint, request_der)
+    let stamped = firmica_core::signing::timestamp_pdf_with_digest(
+        pdf_bytes,
+        tsa_digest,
+        nonce,
+        |request_der| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ApprovalError::TimestampFailed);
+            }
+            firmica_transport::tsa::request_timestamp_blocking_with_proxy(
+                &endpoint,
+                request_der,
+                proxy.as_ref(),
+            )
             .map_err(|_| ApprovalError::TimestampFailed)
-    })
+        },
+    )
     .map_err(|error| match error {
         ApprovalError::TimestampFailed => Error::Timestamp,
         other => Error::Approval(other),

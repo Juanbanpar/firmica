@@ -20,14 +20,21 @@ pub(super) struct QueuedDocument {
 }
 
 impl QueuedDocument {
-    pub(super) fn new(id: u64, path: Option<PathBuf>, document: SelectedDocument) -> Self {
-        let format = document.default_format();
+    pub(super) fn new_with_config(
+        id: u64,
+        path: Option<PathBuf>,
+        document: SelectedDocument,
+        config: &crate::signing_config::SigningConfig,
+    ) -> Self {
+        let format = config.default_format_for_document(document.name(), document.bytes());
+        let visible_incomplete =
+            config.pades.visible_by_default && matches!(format, Format::Pades(_));
         Self {
             id,
             path,
             document,
             format,
-            visible_incomplete: false,
+            visible_incomplete,
             revision: 0,
         }
     }
@@ -202,14 +209,17 @@ pub(super) fn QueueSignatureWorkspace(
     let active = list[current_index].clone();
     let pdf_count = list.iter().filter(|item| item.is_pdf_target()).count();
     let any_incomplete = list.iter().any(|item| item.visible_incomplete);
-    let has_cades_countersign = list.iter().any(|item| {
+    let has_countersign = list.iter().any(|item| {
         matches!(
             &item.format,
             Format::Cades(opts) if opts.operation == SignOperation::Countersign
+        ) || matches!(
+            &item.format,
+            Format::Xades(opts) if opts.operation == SignOperation::Countersign
         )
     });
     let tsa_url_valid = firmica_transport::tsa::validate_tsa_url(tsa_url.read().trim()).is_ok();
-    let tsa_blocking = tsa_enabled() && (has_cades_countersign || !tsa_url_valid);
+    let tsa_blocking = tsa_enabled() && (has_countersign || !tsa_url_valid);
     let rows: Vec<(u64, String, usize, String, BadgeVariant)> = list
         .iter()
         .map(|item| {
@@ -370,12 +380,12 @@ pub(super) fn QueueSignatureWorkspace(
                         "Only the SHA-256 hash of the signature value (never the document) is sent, and you will confirm the URL on the review step.",
                     )}
                 }
-                if has_cades_countersign {
+                if has_countersign {
                     Alert { variant: AlertVariant::Warning,
                         {tr(
                             es,
-                            "El sellado de tiempo no está disponible para contrafirmas CAdES.",
-                            "Timestamping is not available for CAdES countersignatures.",
+                            "El sellado de tiempo no está disponible para contrafirmas.",
+                            "Timestamping is not available for countersignatures.",
                         )}
                     }
                 } else if !tsa_url_valid {

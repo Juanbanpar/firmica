@@ -1,7 +1,6 @@
 use super::home::{BrowserCompletion, BrowserOperation, BrowserRequest};
 use crate::signing::{
     keystore::{requested_format, FileType, KeyStoreSelection},
-    native::NativeSource,
     read_document, Error, Prepared, MAX_BATCH_DOCUMENTS, MAX_BATCH_TOTAL_BYTES,
 };
 use dioxus::{html::HasFileData, prelude::*};
@@ -99,6 +98,7 @@ pub fn LocalSigning(
     });
     let mut drop_active = use_signal(|| false);
     let mut step = use_signal(|| SigningStep::Document);
+    let initial_config = use_hook(|| crate::signing_config::load().unwrap_or_default());
     let initial_source = browser
         .and_then(|browser| {
             browser
@@ -116,9 +116,11 @@ pub fn LocalSigning(
                     | BrowserRequest::Load(_) => None,
                 })
         })
-        .map_or(
-            CertificateSource::Native(NativeSource::ALL[0]),
-            CertificateSource::default_for_browser,
+        .map_or_else(
+            || CertificateSource::default_for_local(&initial_config.keystore),
+            |store| {
+                CertificateSource::default_for_browser_with_config(store, &initial_config.keystore)
+            },
         );
     let mut input_source = use_signal(|| initial_source);
     let mut certificate = use_signal(|| None::<PathBuf>);
@@ -133,9 +135,8 @@ pub fn LocalSigning(
     let mut busy = use_signal(|| false);
     let acknowledged = use_signal(|| false);
     let mut status = use_signal(|| Status::Idle);
-    let initial_tsa = use_hook(|| crate::tsa_config::load().unwrap_or_default());
-    let tsa_enabled = use_signal(|| initial_tsa.enabled);
-    let tsa_url = use_signal(|| initial_tsa.url.clone().unwrap_or_default());
+    let tsa_enabled = use_signal(|| initial_config.tsa.enabled);
+    let tsa_url = use_signal(|| initial_config.tsa.url.clone());
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let on_unmount = cancelled.clone();
     let unmount_external = browser.is_some();
@@ -328,7 +329,13 @@ pub fn LocalSigning(
         let source = pending
             .native_source()
             .map_or(file, |store| native::source_label(store, spanish));
-        Details::from_reviews(pending.reviews(), source, pending.tsa_url())
+        Details::from_reviews(
+            pending.reviews(),
+            source,
+            pending.tsa_url(),
+            pending.tsa_digest(),
+            pending.proxy_display(),
+        )
     });
     let text = status.read().text(external, spanish);
     let failed = matches!(&*status.read(), Status::Failed(_));
@@ -604,14 +611,16 @@ pub fn LocalSigning(
 
             let (added, first_error) = outcome;
             if !added.is_empty() {
+                let current_cfg = crate::signing_config::load().unwrap_or_default();
                 let mut list = documents.write();
                 for (path, name, bytes) in added {
                     let id = *next_doc_id.peek();
                     *next_doc_id.write() += 1;
-                    list.push(QueuedDocument::new(
+                    list.push(QueuedDocument::new_with_config(
                         id,
                         Some(path),
                         SelectedDocument::new(name, bytes),
+                        &current_cfg,
                     ));
                 }
             }

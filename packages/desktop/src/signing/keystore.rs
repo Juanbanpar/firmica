@@ -1,4 +1,4 @@
-use super::{read_bounded, DocumentInput, Error, Prepared};
+use super::{read_bounded, select_session_algorithm, DocumentInput, Error, Prepared};
 use firmica_core::signing::matches_certificate_filters;
 use firmica_protocol::signing::{CertificateFilters, CertificateStore};
 use firmica_providers::{
@@ -8,7 +8,7 @@ use firmica_providers::{
     Authentication, Availability, CertificateCandidate, Credentials, Provider, Registry, Selection,
     WorkerError,
 };
-use firmica_signing::{format::Format, SignatureAlgorithm, SigningKey};
+use firmica_signing::{format::Format, SignatureAlgorithm};
 use firmica_validation::{assess_document_signing, CertificateAssessment};
 use secrecy::SecretString;
 use std::{path::Path, time::SystemTime};
@@ -115,6 +115,8 @@ impl KeyStoreSelection {
             return Err(firmica_providers::Error::from(WorkerError::InvalidInput).into());
         }
         let now = SystemTime::now();
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let agility = cfg.crypto_agility_policy();
         let entries = provider
             .discover()?
             .into_iter()
@@ -125,19 +127,31 @@ impl KeyStoreSelection {
                     .to_owned();
                 let assessment =
                     assess_document_signing(&candidate.identity().certificate_der, now).ok();
-                let filtered_out = filters.is_some_and(|f| {
+                let browser_filtered_out = filters.is_some_and(|f| {
                     !f.is_empty()
                         && !assessment
                             .as_ref()
                             .is_some_and(|a| matches_certificate_filters(a, f))
                 });
+                let user_filtered_out = !selection_only
+                    && !assessment
+                        .as_ref()
+                        .is_some_and(|a| cfg.keystore.matches_certificate(a, agility.min_rsa_bits));
+                let filtered_out = browser_filtered_out || user_filtered_out;
+                let rsa_bits = assessment.as_ref().and_then(|a| a.rsa_modulus_bits());
                 let eligible = if selection_only {
                     !filtered_out && assessment.is_some()
                 } else {
                     !filtered_out
                         && candidate.availability() != Availability::PublicOnly
                         && candidate.capabilities().iter().any(|capability| {
-                            algorithm.is_none_or(|algorithm| capability.algorithm == algorithm)
+                            if let Some(requested) = algorithm {
+                                capability.algorithm == requested
+                                    && (!cfg.crypto.enforce_on_browser
+                                        || agility.permits(requested, rsa_bits))
+                            } else {
+                                agility.permits(capability.algorithm, rsa_bits)
+                            }
                         })
                         && assessment
                             .as_ref()
@@ -291,7 +305,20 @@ impl KeyStoreSelection {
             credentials,
             cancelled,
         )?;
-        let algorithm = algorithm.unwrap_or_else(|| session.capabilities()[0].algorithm);
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let agility = cfg.crypto_agility_policy();
+        let algorithm = match select_session_algorithm(
+            &session,
+            algorithm,
+            &agility,
+            cfg.crypto.enforce_on_browser,
+        ) {
+            Ok(selected) => selected,
+            Err(error) => {
+                session.close().map_err(Error::Provider)?;
+                return Err(error);
+            }
+        };
         Prepared::prepare_batch(documents, session, algorithm)
     }
 }

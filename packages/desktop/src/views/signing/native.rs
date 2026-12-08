@@ -250,7 +250,12 @@ pub(super) fn CertificatePicker(
     on_selection_change: EventHandler<()>,
     on_refresh: EventHandler<MouseEvent>,
 ) -> Element {
-    let mut show_unavailable = use_signal(|| false);
+    let initial_show_expired = use_hook(|| {
+        crate::signing_config::load()
+            .map(|cfg| cfg.keystore.show_expired)
+            .unwrap_or(false)
+    });
+    let mut show_unavailable = use_signal(move || initial_show_expired);
     let mut detected_drivers = use_signal(Vec::<crate::module_config::DetectedModule>::new);
     let mut authorizing_driver = use_signal(|| false);
     use_effect(move || {
@@ -638,27 +643,43 @@ pub(super) fn load(
             .and_then(|browser| browser.requested.sticky_fingerprint);
         let is_browser = browser.is_some();
         let entries = tokio::task::spawn_blocking(move || {
+            let cfg = crate::signing_config::load().unwrap_or_default();
+            let agility = cfg.crypto_agility_policy();
             discover_if_active(source, &|| {
                 worker_cancellation.load(Ordering::Acquire)
                     || reply.as_ref().is_some_and(|reply| reply.is_closed())
             })
             .map(|result| {
                 (
-                    entries(
+                    entries_with_config(
                         result.certificates,
                         &result.locations,
                         SystemTime::now(),
                         &filters,
+                        (!selection_only).then_some((&cfg.keystore, agility.min_rsa_bits)),
                     )
                     .into_iter()
                     .filter(|entry| {
-                        algorithm.is_none_or(|algorithm| {
-                            let capabilities = entry.candidate.capabilities();
+                        let capabilities = entry.candidate.capabilities();
+                        let rsa_bits = entry.assessment.as_ref().and_then(|a| a.rsa_modulus_bits());
+                        if let Some(requested) = algorithm {
+                            if cfg.crypto.enforce_on_browser
+                                && !agility.permits(requested, rsa_bits)
+                            {
+                                return false;
+                            }
                             capabilities.is_empty()
                                 || capabilities
                                     .iter()
-                                    .any(|capability| capability.algorithm == algorithm)
-                        })
+                                    .any(|capability| capability.algorithm == requested)
+                        } else if selection_only {
+                            true
+                        } else {
+                            capabilities.is_empty()
+                                || capabilities.iter().any(|capability| {
+                                    agility.permits(capability.algorithm, rsa_bits)
+                                })
+                        }
                     })
                     .collect::<Vec<_>>(),
                     result.unavailable,
@@ -770,11 +791,22 @@ fn choose_preselected_index(
     None
 }
 
+#[cfg(test)]
 fn entries(
     candidates: Vec<CertificateCandidate>,
     locations: &HashMap<firmica_providers::ProviderId, ProviderLocation>,
     now: SystemTime,
     filters: &CertificateFilters,
+) -> Vec<Entry> {
+    entries_with_config(candidates, locations, now, filters, None)
+}
+
+fn entries_with_config(
+    candidates: Vec<CertificateCandidate>,
+    locations: &HashMap<firmica_providers::ProviderId, ProviderLocation>,
+    now: SystemTime,
+    filters: &CertificateFilters,
+    user_filter: Option<(&crate::signing_config::KeystoreConfig, u32)>,
 ) -> Vec<Entry> {
     let mut key_counts = HashMap::new();
     for candidate in &candidates {
@@ -790,10 +822,16 @@ fn entries(
                 .is_some_and(|count| *count > 1);
             let assessment =
                 assess_document_signing(&candidate.identity().certificate_der, now).ok();
-            let filtered_out = !filters.is_empty()
+            let browser_filtered = !filters.is_empty()
                 && !assessment
                     .as_ref()
                     .is_some_and(|a| matches_certificate_filters(a, filters));
+            let user_filtered = user_filter.is_some_and(|(ks, min_bits)| {
+                !assessment
+                    .as_ref()
+                    .is_some_and(|a| ks.matches_certificate(a, min_bits))
+            });
+            let filtered_out = browser_filtered || user_filtered;
             Entry {
                 location: locations.get(candidate.reference().provider()).cloned(),
                 candidate,

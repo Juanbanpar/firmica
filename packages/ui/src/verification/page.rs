@@ -1,5 +1,5 @@
 use super::report::{
-    find_matching_original_id, format_json_report, format_markdown_report,
+    find_matching_original_id, format_json_report, format_markdown_report, format_production_place,
     format_verification_summary, js_string_literal, policy_display, report_filename, status_label,
     VerifiedDocumentReport,
 };
@@ -848,6 +848,11 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
         .map(|raw| policy_display(raw, es));
     let roles = (!signature.check.claimed_roles.is_empty())
         .then(|| signature.check.claimed_roles.join(", "));
+    let production_place = signature
+        .check
+        .production_place
+        .as_ref()
+        .and_then(format_production_place);
     let has_technical = signature.check.algorithm.is_some()
         || signature.check.subject.is_some()
         || signature.certificate.is_some();
@@ -910,6 +915,10 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                 if let Some(roles) = roles {
                     dt { {tr(es, "Rol declarado", "Claimed role")} }
                     dd { class: "wrap-value", "{roles}" }
+                }
+                if let Some(place) = production_place {
+                    dt { {tr(es, "Lugar de firma", "Signing location")} }
+                    dd { class: "wrap-value", "{place}" }
                 }
                 if let Some(reason) = &signature.pdf_reason {
                     dt { {tr(es, "Motivo", "Reason")} }

@@ -1,6 +1,6 @@
 use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
 use firmica_core::verification::{DocumentSignature, Verification};
-use firmica_signing::verification::Integrity;
+use firmica_signing::{format::SignatureProductionPlace, verification::Integrity};
 use std::fmt::Write as _;
 
 /// Borrowed view of one verified document for receipt generation.
@@ -37,8 +37,31 @@ pub(super) fn policy_display(raw: &str, es: bool) -> String {
             )
             .to_owned()
         }
+        "http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_0.pdf" => {
+            tr(
+                es,
+                "Política de Firma FacturaE v3.0",
+                "FacturaE v3.0 Signature Policy",
+            )
+            .to_owned()
+        }
         _ => raw.to_owned(),
     }
+}
+
+pub(super) fn format_production_place(place: &SignatureProductionPlace) -> Option<String> {
+    let parts: Vec<&str> = [
+        place.city.as_deref(),
+        place.state_or_province.as_deref(),
+        place.postal_code.as_deref(),
+        place.country_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 pub(super) fn status_label(
@@ -154,6 +177,18 @@ pub(super) fn format_verification_summary(
                 "  {}: {}",
                 tr(es, "Rol declarado", "Claimed role"),
                 sig.check.claimed_roles.join(", ")
+            );
+        }
+        if let Some(place) = sig
+            .check
+            .production_place
+            .as_ref()
+            .and_then(format_production_place)
+        {
+            let _ = writeln!(
+                out,
+                "  {}: {place}",
+                tr(es, "Lugar de firma", "Signing location")
             );
         }
         if let Some(algorithm) = sig.check.algorithm {
@@ -352,6 +387,18 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
                             sig.check.claimed_roles.join(", ")
                         );
                     }
+                    if let Some(place) = sig
+                        .check
+                        .production_place
+                        .as_ref()
+                        .and_then(format_production_place)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {place}",
+                            tr(es, "Lugar de firma", "Signing location")
+                        );
+                    }
                     if let Some(reason) = &sig.pdf_reason {
                         let _ = writeln!(out, "- **{}**: {reason}", tr(es, "Motivo", "Reason"));
                     }
@@ -490,6 +537,38 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                         .map(|r| json_str(r))
                         .collect();
                     let _ = writeln!(out, "          \"claimed_roles\": [{}],", roles.join(", "));
+                }
+                if let Some(place) = &sig.check.production_place {
+                    let fields: Vec<(&str, &str)> = [
+                        ("city", place.city.as_deref()),
+                        ("state_or_province", place.state_or_province.as_deref()),
+                        ("postal_code", place.postal_code.as_deref()),
+                        ("country_name", place.country_name.as_deref()),
+                    ]
+                    .into_iter()
+                    .filter_map(|(key, value)| {
+                        value
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(|v| (key, v))
+                    })
+                    .collect();
+                    if !fields.is_empty() {
+                        out.push_str("          \"production_place\": {\n");
+                        for (field_idx, (key, value)) in fields.iter().enumerate() {
+                            let trailing = if field_idx + 1 < fields.len() {
+                                ","
+                            } else {
+                                ""
+                            };
+                            let _ = writeln!(
+                                out,
+                                "            \"{key}\": {}{trailing}",
+                                json_str(value)
+                            );
+                        }
+                        out.push_str("          },\n");
+                    }
                 }
                 write_opt_str(&mut out, "pdf_reason", sig.pdf_reason.as_deref());
                 write_opt_str(&mut out, "pdf_location", sig.pdf_location.as_deref());
@@ -708,7 +787,12 @@ mod tests {
                 claimed_signing_time: Some("2026-12-07T10:00:00Z".into()),
                 policy: Some("urn:oid:2.16.724.1.3.1.1.2.1.9".into()),
                 claimed_roles: vec!["emisor".into()],
-                production_place: None,
+                production_place: Some(SignatureProductionPlace {
+                    city: Some("Santiago de Compostela".into()),
+                    state_or_province: Some("A Coruña".into()),
+                    postal_code: Some("15701".into()),
+                    country_name: Some("ES".into()),
+                }),
                 is_countersignature: false,
                 is_document_timestamp: false,
                 timestamp: Some(TimestampCheck {
@@ -737,6 +821,7 @@ mod tests {
         assert!(summary.contains("Firma #1: Firma íntegra (XAdES)"));
         assert!(summary.contains("Política de Firma AGE v1.9"));
         assert!(summary.contains("Rol declarado: emisor"));
+        assert!(summary.contains("Lugar de firma: Santiago de Compostela, A Coruña, 15701, ES"));
         assert!(summary.contains("2026-12-07T10:01:00Z"));
         assert!(summary.contains("no verifica cadena de confianza"));
     }
@@ -764,6 +849,7 @@ mod tests {
         assert!(md.contains("# Local Verification Report"));
         assert!(md.contains("## 1. factura.xsig"));
         assert!(md.contains("Spanish AGE Signature Policy v1.9"));
+        assert!(md.contains("Signing location**: Santiago de Compostela, A Coruña, 15701, ES"));
         assert!(md.contains("## 2. borrador.pdf"));
         assert!(md.contains("No digital signatures found"));
 
@@ -771,6 +857,9 @@ mod tests {
         assert!(json.contains("\"schema_version\": 1"));
         assert!(json.contains("\"filename\": \"factura.xsig\""));
         assert!(json.contains("\"subject\": \"CN=Ana \\\"Prueba\\\"\""));
+        assert!(json.contains("\"production_place\": {"));
+        assert!(json.contains("\"city\": \"Santiago de Compostela\""));
+        assert!(json.contains("\"country_name\": \"ES\""));
         assert!(json.contains("\"gen_time\": \"2026-12-07T10:01:00Z\""));
         assert!(json.contains("\"tsa_chain_verified\": false"));
         assert!(json.contains("\"outcome\": \"unsigned\""));

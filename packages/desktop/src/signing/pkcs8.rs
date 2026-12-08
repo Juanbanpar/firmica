@@ -1,4 +1,6 @@
-use super::{read_bounded, read_document, DocumentInput, Error, Prepared};
+use super::{
+    read_bounded, read_document, select_session_algorithm, DocumentInput, Error, Prepared,
+};
 use firmica_providers::{
     pkcs8::{
         Pkcs8Certificates, Pkcs8Provider, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES,
@@ -6,7 +8,7 @@ use firmica_providers::{
     },
     Credentials, Registry, Selection,
 };
-use firmica_signing::{format::Format, SigningKey};
+use firmica_signing::format::Format;
 use secrecy::{ExposeSecretMut, SecretString};
 use std::path::{Path, PathBuf};
 
@@ -91,7 +93,15 @@ impl Prepared {
             Credentials::Password(password),
             cancelled,
         )?;
-        let algorithm = session.capabilities()[0].algorithm;
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let agility = cfg.crypto_agility_policy();
+        let algorithm = match select_session_algorithm(&session, None, &agility, false) {
+            Ok(selected) => selected,
+            Err(error) => {
+                session.close().map_err(Error::Provider)?;
+                return Err(error);
+            }
+        };
         Self::prepare_batch(documents, session, algorithm)
     }
 }
