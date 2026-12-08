@@ -542,6 +542,47 @@ fn random_tsa_nonce() -> Result<u64, Error> {
     Err(Error::Timestamp)
 }
 
+/// Append an explicit-consent RFC 3161 PDF Document Timestamp (`/Type /DocTimeStamp`,
+/// `/SubFilter /ETSI.RFC3161`) to `pdf_bytes` and save privately to `destination`
+/// without overwriting existing files or symlinks.
+///
+/// Only the SHA-256 digest of the PDF byte range is sent to `tsa_url` (never PDF bytes).
+/// Returns the stamped PDF bytes on success so the caller can hand them directly to Verify.
+pub fn timestamp_pdf_and_save(
+    pdf_bytes: &[u8],
+    tsa_url: &str,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, Error> {
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(Error::DestinationExists);
+    }
+    match destination.try_exists() {
+        Ok(true) => return Err(Error::DestinationExists),
+        Err(_) => return Err(Error::Save),
+        Ok(false) => {}
+    }
+    let endpoint =
+        firmica_transport::tsa::validate_tsa_url(tsa_url.trim()).map_err(|_| Error::Timestamp)?;
+    let nonce = random_tsa_nonce()?;
+    let stamped = firmica_core::signing::timestamp_pdf(pdf_bytes, nonce, |request_der| {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ApprovalError::TimestampFailed);
+        }
+        firmica_transport::tsa::request_timestamp_blocking(&endpoint, request_der)
+            .map_err(|_| ApprovalError::TimestampFailed)
+    })
+    .map_err(|error| match error {
+        ApprovalError::TimestampFailed => Error::Timestamp,
+        other => Error::Approval(other),
+    })?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    save_private_file(destination, &stamped, cancelled)?;
+    Ok(stamped)
+}
+
 pub fn read_document(path: &Path) -> Result<(String, Vec<u8>), Error> {
     let mut content = read_bounded(path, MAX_CONTENT_BYTES)?;
     let name = path

@@ -298,3 +298,111 @@ fn approved_signature_produces_verified_cades_pades_and_xades_t_with_openssl_tsa
         .unwrap_err();
     assert_eq!(err, ApprovalError::TimestampFailed);
 }
+
+#[test]
+fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut signer, _, _) = OpenSslKey::generate("Firmica Signer", false);
+    let (_, tsa_cert_pem, tsa_key_pem) = OpenSslKey::generate("Firmica DocTSA", true);
+    let pdf_bytes = include_bytes!("../../../tests/fixtures/documents/document.pdf");
+
+    // 1. Standalone RFC 3161 Document Timestamp on an unsigned PDF.
+    let stamped_unsigned = firmica_core::signing::timestamp_pdf(pdf_bytes, 0xBEEF_0001, |req| {
+        assert!(
+            !req.windows(b"%PDF-".len()).any(|w| w == b"%PDF-"),
+            "TSA query must contain only the SHA-256 ByteRange digest, never PDF bytes"
+        );
+        Ok(openssl_tsa_reply(
+            tmp.path(),
+            &tsa_cert_pem,
+            &tsa_key_pem,
+            req,
+        ))
+    })
+    .unwrap();
+    assert!(stamped_unsigned.starts_with(pdf_bytes));
+
+    let Verification::Signatures(sigs) = verify(&stamped_unsigned, None) else {
+        panic!("expected verified PDF document timestamp");
+    };
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].format, SignatureFormat::Pades);
+    assert_eq!(sigs[0].check.status, Integrity::Valid);
+    assert!(sigs[0].check.is_document_timestamp);
+    assert_eq!(sigs[0].later_pdf_revision, Some(false));
+    let ts = sigs[0].check.timestamp.as_ref().unwrap();
+    assert_eq!(ts.status, Integrity::Valid);
+    assert!(ts.gen_time.is_some());
+    assert!(ts
+        .tsa_subject
+        .as_deref()
+        .is_some_and(|s| s.contains("Firmica DocTSA")));
+
+    // 2. Append a DocTimeStamp revision on top of an already-signed PAdES PDF.
+    let review = SigningReview::prepare(
+        "document.pdf".to_owned(),
+        pdf_bytes.to_vec(),
+        signer.identity(),
+        signer.capabilities(),
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        Format::Pades(PdfOptions::default()),
+    )
+    .unwrap();
+    let signed_pdf = review.approve().sign(&mut signer).unwrap();
+
+    let stamped_signed = firmica_core::signing::timestamp_pdf(&signed_pdf, 0xBEEF_0002, |req| {
+        Ok(openssl_tsa_reply(
+            tmp.path(),
+            &tsa_cert_pem,
+            &tsa_key_pem,
+            req,
+        ))
+    })
+    .unwrap();
+    assert!(stamped_signed.starts_with(&signed_pdf));
+
+    let Verification::Signatures(two_revisions) = verify(&stamped_signed, None) else {
+        panic!("expected two verified revisions (PAdES + DocTimeStamp)");
+    };
+    assert_eq!(two_revisions.len(), 2);
+    let sig_rev = two_revisions
+        .iter()
+        .find(|rev| !rev.check.is_document_timestamp)
+        .expect("expected PAdES signature revision");
+    let ts_rev = two_revisions
+        .iter()
+        .find(|rev| rev.check.is_document_timestamp)
+        .expect("expected DocTimeStamp revision");
+    assert_eq!(sig_rev.check.status, Integrity::Valid);
+    assert_eq!(sig_rev.later_pdf_revision, Some(true));
+    assert_eq!(ts_rev.check.status, Integrity::Valid);
+    assert_eq!(ts_rev.later_pdf_revision, Some(false));
+
+    // 3. Cross-check with Poppler `pdfsig` when available on the host.
+    if let Ok(pdfsig_path) = Command::new("pdfsig").arg("-v").output() {
+        if pdfsig_path.status.success() {
+            let out_pdf = tmp.path().join("stamped.pdf");
+            std::fs::write(&out_pdf, &stamped_signed).unwrap();
+            let pdfsig = Command::new("pdfsig")
+                .args(["-nocert"])
+                .arg(&out_pdf)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&pdfsig.stdout);
+            assert!(
+                stdout.contains("Signature #1:") && stdout.contains("Signature #2:"),
+                "expected Poppler pdfsig to recognize both PAdES signature and DocTimeStamp:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("ETSI.RFC3161") || stdout.contains("Signature is Valid"),
+                "unexpected pdfsig output:\n{stdout}"
+            );
+        }
+    }
+
+    // 4. Zero nonce fails closed immediately.
+    assert_eq!(
+        firmica_core::signing::timestamp_pdf(pdf_bytes, 0, |_| Ok(Vec::new())).unwrap_err(),
+        ApprovalError::TimestampFailed
+    );
+}

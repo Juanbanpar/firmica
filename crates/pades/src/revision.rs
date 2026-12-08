@@ -1,6 +1,6 @@
 use crate::{
     appearance::{self, add_font, add_rubric_image, normalized_rotate},
-    byte_range::embed,
+    byte_range::{embed, embed_doc_timestamp},
     preflight::{
         appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
         resolve_placements, resolve_rotate,
@@ -61,6 +61,126 @@ where
         signing_time,
         Some(timestamp_fn),
     )
+}
+
+/// Append an incremental RFC 3161 Document Timestamp (`/Type /DocTimeStamp`,
+/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned), preserving all prior
+/// bytes verbatim.
+///
+/// `exchange_tsa` receives only a DER-encoded RFC 3161 `TimeStampReq` containing
+/// the SHA-256 digest of the PDF `/ByteRange` (never raw PDF bytes) and must return
+/// the DER `TimeStampResp`. The response status, CMS signature, `messageImprint`,
+/// and `nonce` are cryptographically verified before embedding.
+pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
+    if nonce == 0 {
+        return Err(PadesError::Encoding);
+    }
+    let mut doc = parse(pdf, &PdfOptions::default())?;
+    let reserve: usize = 64 * 1024;
+    let root = doc.trailer.get(b"Root")?.as_reference()?;
+    let mut catalog = doc.catalog()?.clone();
+    let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
+    let mut fields = array_value(&doc, &acroform, b"Fields")?;
+    let page_map = doc.get_pages();
+    let primary_page_id = *page_map.get(&1).ok_or(PadesError::InvalidPdf)?;
+    let mut page_dict = doc.get_dictionary(primary_page_id)?.clone();
+    let mut annotations = array_value(&doc, &page_dict, b"Annots")?;
+
+    let encryption_state = doc.encryption_state.take();
+    let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
+
+    let sig = {
+        let new = &mut update.new_document;
+        let sig_dict = dictionary! {
+            "Type" => "DocTimeStamp",
+            "Filter" => "Adobe.PPKLite",
+            "SubFilter" => "ETSI.RFC3161",
+            "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
+            "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
+        };
+        new.add_object(sig_dict)
+    };
+
+    let mut field_name = format!("FirmicaTimestamp{}", sig.0);
+    while has_field_name(update.get_prev_documents(), &field_name)? {
+        field_name.push('_');
+    }
+    let widget = dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Sig",
+        "T" => Object::string_literal(field_name),
+        "V" => sig,
+        "P" => primary_page_id,
+        "Rect" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+        "F" => 132,
+    };
+    let widget_id = update.new_document.add_object(widget);
+    fields.push(widget_id.into());
+    annotations.push(widget_id.into());
+
+    let flags = acroform
+        .get(b"SigFlags")
+        .and_then(Object::as_i64)
+        .unwrap_or(0);
+    acroform.set("Fields", fields);
+    acroform.set("SigFlags", flags | 3);
+    catalog.set("AcroForm", update.new_document.add_object(acroform));
+    if update.get_prev_documents().version != "2.0" {
+        catalog.set("Version", Object::Name(b"1.7".to_vec()));
+    }
+    let mut extensions = dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
+    if dictionary_value(update.get_prev_documents(), &extensions, b"ADBE")?
+        .get(b"ExtensionLevel")
+        .and_then(Object::as_i64)
+        .unwrap_or(0)
+        < 8
+    {
+        extensions.set(
+            "ADBE",
+            dictionary! {"BaseVersion" => "1.7", "ExtensionLevel" => 8},
+        );
+    }
+    catalog.set("Extensions", extensions);
+    update.new_document.set_object(root, catalog);
+    page_dict.set("Annots", annotations);
+    update.new_document.set_object(primary_page_id, page_dict);
+
+    if let Some(state) = encryption_state {
+        let encrypt_id = state
+            .encrypt_object_id()
+            .ok_or(PadesError::UnsupportedPdf)?;
+        for (&obj_id, obj) in &mut update.new_document.objects {
+            if obj_id == sig {
+                let dict = obj.as_dict_mut().map_err(|_| PadesError::Encoding)?;
+                let placeholder = dict.remove(b"Contents").ok_or(PadesError::Encoding)?;
+                encryption::encrypt_object(&state, obj_id, obj)
+                    .map_err(|_| PadesError::Encoding)?;
+                obj.as_dict_mut()
+                    .map_err(|_| PadesError::Encoding)?
+                    .set("Contents", placeholder);
+            } else {
+                encryption::encrypt_object(&state, obj_id, obj)
+                    .map_err(|_| PadesError::Encoding)?;
+            }
+        }
+        update
+            .new_document
+            .trailer
+            .set(b"Encrypt", Object::Reference(encrypt_id));
+    }
+
+    let mut output = Vec::new();
+    update
+        .save_to(&mut output)
+        .map_err(|_| PadesError::Encoding)?;
+    if output.len() > MAX_SIGNATURE_BYTES {
+        return Err(PadesError::InputTooLarge);
+    }
+    embed_doc_timestamp(output, pdf.len(), sig.0, reserve, nonce, exchange_tsa)
 }
 
 fn sign_inner<F>(

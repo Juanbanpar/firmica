@@ -236,3 +236,36 @@ where
     firmica_cades::extract_verified_timestamp_token(&response_der, signature_bytes, nonce)
         .map_err(|_| ApprovalError::TimestampFailed)
 }
+
+/// Append an incremental RFC 3161 Document Timestamp (`/Type /DocTimeStamp`,
+/// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned) using an explicit
+/// TSA exchange callback.
+///
+/// `exchange_tsa` receives only a DER `TimeStampReq` over the SHA-256 digest of
+/// the PDF byte range (never raw PDF bytes). The returned `TimeStampResp` is
+/// verified cryptographically (status, CMS signature, `messageImprint`, and
+/// `nonce`) before embedding.
+pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    if nonce == 0 {
+        return Err(ApprovalError::TimestampFailed);
+    }
+    let mut tsa_error: Option<ApprovalError> = None;
+    let result =
+        firmica_pades::timestamp_pdf(pdf, nonce, |request_der| match exchange_tsa(request_der) {
+            Ok(resp) => Ok(resp),
+            Err(error) => {
+                tsa_error = Some(error);
+                Err(PadesError::Encoding)
+            }
+        });
+    if let Some(error) = tsa_error {
+        return Err(error);
+    }
+    result.map_err(|error| match error {
+        PadesError::Cades(_) | PadesError::Encoding => ApprovalError::TimestampFailed,
+        other => ApprovalError::Pades(other),
+    })
+}

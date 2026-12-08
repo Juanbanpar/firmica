@@ -1,5 +1,8 @@
 use crate::PadesError;
-use firmica_signing::{format::SignaturePolicy, SignatureAlgorithm, SigningKey};
+use firmica_signing::{
+    format::SignaturePolicy, verification::Integrity, DigestAlgorithm, SignatureAlgorithm,
+    SigningKey,
+};
 
 const RANGE: &[u8] = b"[0 9999999999 9999999999 9999999999]";
 
@@ -18,6 +21,59 @@ pub(super) fn embed<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
+    let (start, end) =
+        locate_and_fill_byte_range(&mut output, previous_length, signature_object, reserve)?;
+    let digest = algorithm
+        .digest()
+        .digest_slices(&[&output[..start], &output[end..]]);
+    let mut cms = firmica_cades::sign_pdf_digest_with_options(
+        key,
+        &digest,
+        algorithm,
+        policy,
+        claimed_roles,
+    )?;
+    if let Some(fetch_timestamp) = timestamp_fn {
+        let sig_value = firmica_cades::latest_signature_value(&cms)?;
+        let token_der = fetch_timestamp(&sig_value)?;
+        cms = firmica_cades::add_timestamp_token(&cms, &token_der)?;
+    }
+    write_hex_contents(&mut output, start, end, reserve, &cms)?;
+    Ok(output)
+}
+
+pub(super) fn embed_doc_timestamp<F>(
+    mut output: Vec<u8>,
+    previous_length: usize,
+    signature_object: u32,
+    reserve: usize,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
+    let (start, end) =
+        locate_and_fill_byte_range(&mut output, previous_length, signature_object, reserve)?;
+    let slices: [&[u8]; 2] = [&output[..start], &output[end..]];
+    let request_der =
+        firmica_cades::build_timestamp_request_slices(DigestAlgorithm::Sha256, &slices, nonce)?;
+    let response_der = exchange_tsa(&request_der)?;
+    let token_der =
+        firmica_cades::extract_verified_timestamp_token_slices(&response_der, &slices, nonce)?;
+    if firmica_cades::verify_pdf_timestamp_slices(&token_der, &slices).status != Integrity::Valid {
+        return Err(PadesError::Encoding);
+    }
+    write_hex_contents(&mut output, start, end, reserve, &token_der)?;
+    Ok(output)
+}
+
+fn locate_and_fill_byte_range(
+    output: &mut [u8],
+    previous_length: usize,
+    signature_object: u32,
+    reserve: usize,
+) -> Result<(usize, usize), PadesError> {
     // Locate only within our own new signature object, never in untrusted original bytes.
     let object_header = format!("\n{} 0 obj", signature_object);
     let object_start =
@@ -50,33 +106,28 @@ where
     }
     output[range_start..range_start + RANGE.len()].fill(b' ');
     output[range_start..range_start + range.len()].copy_from_slice(range.as_bytes());
-    let digest = algorithm
-        .digest()
-        .digest_slices(&[&output[..start], &output[end..]]);
-    let mut cms = firmica_cades::sign_pdf_digest_with_options(
-        key,
-        &digest,
-        algorithm,
-        policy,
-        claimed_roles,
-    )?;
-    if let Some(fetch_timestamp) = timestamp_fn {
-        let sig_value = firmica_cades::latest_signature_value(&cms)?;
-        let token_der = fetch_timestamp(&sig_value)?;
-        cms = firmica_cades::add_timestamp_token(&cms, &token_der)?;
-    }
-    if cms.len() > reserve {
+    Ok((start, end))
+}
+
+fn write_hex_contents(
+    output: &mut [u8],
+    start: usize,
+    end: usize,
+    reserve: usize,
+    payload: &[u8],
+) -> Result<(), PadesError> {
+    if payload.len() > reserve {
         return Err(PadesError::Encoding);
     }
     const HEX: &[u8] = b"0123456789ABCDEF";
-    for (byte, pair) in cms
+    for (byte, pair) in payload
         .iter()
         .zip(output[start + 1..end - 1].as_chunks_mut::<2>().0)
     {
         pair[0] = HEX[(byte >> 4) as usize];
         pair[1] = HEX[(byte & 15) as usize];
     }
-    Ok(output)
+    Ok(())
 }
 
 fn unique(haystack: &[u8], needle: &[u8]) -> Result<usize, PadesError> {

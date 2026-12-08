@@ -58,6 +58,16 @@ pub fn build_timestamp_request(
     data: &[u8],
     nonce: u64,
 ) -> Result<Vec<u8>, CadesError> {
+    build_timestamp_request_slices(digest_alg, &[data], nonce)
+}
+
+/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over the hash of disjoint byte `slices`
+/// (such as a PDF `/ByteRange`), avoiding contiguous copies of large files.
+pub fn build_timestamp_request_slices(
+    digest_alg: DigestAlgorithm,
+    slices: &[&[u8]],
+    nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
     if nonce == 0 {
         return Err(CadesError::InvalidPolicy);
     }
@@ -73,7 +83,7 @@ pub fn build_timestamp_request(
                 oid,
                 parameters: None,
             },
-            hashed_message: OctetString::new(digest_alg.digest(data))?,
+            hashed_message: OctetString::new(digest_alg.digest_slices(slices))?,
         },
         nonce,
         cert_req: true,
@@ -89,6 +99,16 @@ pub fn build_timestamp_request(
 pub fn extract_verified_timestamp_token(
     response_der: &[u8],
     expected_data: &[u8],
+    expected_nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    extract_verified_timestamp_token_slices(response_der, &[expected_data], expected_nonce)
+}
+
+/// Slice-based variant of [`extract_verified_timestamp_token`] for disjoint byte ranges
+/// (such as a PDF `/ByteRange`).
+pub fn extract_verified_timestamp_token_slices(
+    response_der: &[u8],
+    expected_slices: &[&[u8]],
     expected_nonce: u64,
 ) -> Result<Vec<u8>, CadesError> {
     if response_der.is_empty() || response_der.len() > MAX_TIMESTAMP_TOKEN_BYTES + 4096 {
@@ -118,7 +138,7 @@ pub fn extract_verified_timestamp_token(
         return Err(CadesError::InvalidExistingSignature);
     }
     let token_der = token_der.ok_or(CadesError::InvalidExistingSignature)?;
-    let (_, tst) = verify_token_with_tst(&token_der, &[expected_data], false)
+    let (_, tst) = verify_token_with_tst(&token_der, expected_slices, false)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let expected_nonce_bytes = minimal_u64_be(expected_nonce);
     if tst.nonce.as_deref() != Some(expected_nonce_bytes.as_slice()) {

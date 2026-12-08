@@ -1,11 +1,18 @@
 use crate::{
+    signing::{self, Error as SigningError},
     tsa_config::{self, TsaConfig, TsaConfigError},
+    views::file_dialog,
     Route,
 };
 use dioxus::prelude::*;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
+};
 use ui::{
-    tr, Alert, AlertVariant, AppIcon, Button, ButtonVariant, Card, CheckField, Icon, Input,
-    PageHeading,
+    format_bytes, hex_lower, tr, use_verification_input, Alert, AlertVariant, AppIcon, Button,
+    ButtonVariant, Card, CheckField, Icon, Input, PageHeading, SelectedDocument,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,20 +23,61 @@ enum Notice {
     StorageFailed,
 }
 
+enum StampNotice {
+    Stamped {
+        path: PathBuf,
+        document: SelectedDocument,
+    },
+    DestinationExists,
+    InvalidPdf,
+    TsaFailed,
+    ReadFailed,
+    SaveFailed,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    openssl::sha::sha256(bytes).as_slice().pipe_hex()
+}
+
+trait HexPipe {
+    fn pipe_hex(&self) -> String;
+}
+
+impl HexPipe for [u8] {
+    fn pipe_hex(&self) -> String {
+        hex_lower(self)
+    }
+}
+
 #[component]
 pub fn TsaSetup() -> Element {
     let es = ui::use_spanish();
+    let navigator = use_navigator();
+    let mut verification_input = use_verification_input();
     let initial = use_hook(|| tsa_config::load().unwrap_or_default());
     let mut enabled = use_signal(|| initial.enabled);
     let mut url = use_signal(|| initial.url.clone().unwrap_or_default());
     let mut saved_config = use_signal(move || initial);
     let mut notice = use_signal(|| None::<Notice>);
 
+    // Standalone PDF Document Timestamp state (ETSI.RFC3161).
+    let mut stamp_pdf = use_signal(|| None::<(String, Vec<u8>, String)>);
+    let mut stamp_ack = use_signal(|| false);
+    let mut stamp_busy = use_signal(|| false);
+    let mut stamp_notice = use_signal(|| None::<StampNotice>);
+    let stamp_cancel = use_hook(|| Arc::new(AtomicBool::new(false)));
+    let cancel_on_drop = stamp_cancel.clone();
+    use_drop(move || {
+        cancel_on_drop.store(true, Ordering::Release);
+    });
+
     let url_trimmed = url.read().trim().to_owned();
     let url_valid =
         url_trimmed.is_empty() || firmica_transport::tsa::validate_tsa_url(&url_trimmed).is_ok();
+    let has_valid_tsa_url =
+        !url_trimmed.is_empty() && firmica_transport::tsa::validate_tsa_url(&url_trimmed).is_ok();
     let can_save = if enabled() {
-        !url_trimmed.is_empty() && url_valid
+        has_valid_tsa_url
     } else {
         url_valid
     };
@@ -44,8 +92,8 @@ pub fn TsaSetup() -> Element {
                 title: tr(es, "Sellado de tiempo (TSA)", "Timestamping (TSA)").to_owned(),
                 subtitle: tr(
                     es,
-                    "Configura un servidor RFC 3161 opcional para generar firmas CAdES-T, PAdES-T o XAdES-T al firmar localmente.",
-                    "Configure an optional RFC 3161 server to produce CAdES-T, PAdES-T, or XAdES-T signatures when signing locally.",
+                    "Configura un servidor RFC 3161 opcional para generar firmas CAdES-T, PAdES-T o XAdES-T al firmar localmente, o sella un PDF con ETSI.RFC3161.",
+                    "Configure an optional RFC 3161 server to produce CAdES-T, PAdES-T, or XAdES-T signatures when signing locally, or apply a standalone ETSI.RFC3161 PDF document timestamp.",
                 ).to_owned(),
             }
             Card {
@@ -86,6 +134,7 @@ pub fn TsaSetup() -> Element {
                         placeholder: "https://tsa.example.org/tsr".to_owned(),
                         oninput: move |event: FormEvent| {
                             notice.set(None);
+                            stamp_ack.set(false);
                             url.set(event.value());
                         },
                     }
@@ -165,6 +214,209 @@ pub fn TsaSetup() -> Element {
                     Some(Notice::StorageFailed) => rsx! {
                         Alert { variant: AlertVariant::Destructive,
                             {tr(es, "No se pudo guardar la configuración en el directorio privado.", "Could not save settings to the private configuration directory.")}
+                        }
+                    },
+                    None => rsx! {},
+                }
+            }
+
+            Card {
+                h2 { {tr(es, "Sellar un PDF (ETSI.RFC3161)", "Timestamp a PDF (ETSI.RFC3161)")} }
+                p { class: "supporting-text",
+                    {tr(
+                        es,
+                        "Añade un sello de tiempo de documento RFC 3161 (/Type /DocTimeStamp) a un PDF firmado o sin firmar, sin necesidad de certificado personal. Únicamente se envía el resumen SHA-256 al servidor TSA HTTPS indicado arriba.",
+                        "Append an RFC 3161 document timestamp (/Type /DocTimeStamp) to a signed or unsigned PDF without requiring a personal certificate. Only the SHA-256 hash is sent to the HTTPS TSA server above.",
+                    )}
+                }
+                div { class: "actions",
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        id: "tsa-pdf-pick",
+                        disabled: stamp_busy(),
+                        onclick: move |_| {
+                            if stamp_busy() { return; }
+                            stamp_notice.set(None);
+                            stamp_ack.set(false);
+                            spawn(async move {
+                                let picked = file_dialog()
+                                    .set_title(tr(es, "Elegir PDF para sellar", "Choose PDF to timestamp"))
+                                    .add_filter("PDF", &["pdf"])
+                                    .pick_file()
+                                    .await;
+                                let Some(file) = picked else { return; };
+                                let path = file.path().to_owned();
+                                stamp_busy.set(true);
+                                let loaded = tokio::task::spawn_blocking(move || {
+                                    signing::read_document(&path)
+                                        .map(|(name, bytes)| {
+                                            let digest = sha256_hex(&bytes);
+                                            (name, bytes, digest)
+                                        })
+                                })
+                                .await;
+                                match loaded {
+                                    Ok(Ok(doc)) => stamp_pdf.set(Some(doc)),
+                                    _ => stamp_notice.set(Some(StampNotice::ReadFailed)),
+                                }
+                                stamp_busy.set(false);
+                            });
+                        },
+                        {tr(es, "Elegir PDF…", "Choose PDF…")}
+                    }
+                }
+                if let Some((name, bytes, digest)) = stamp_pdf.read().as_ref() {
+                    dl { class: "details",
+                        dt { {tr(es, "Documento", "Document")} }
+                        dd { "{name} · {format_bytes(bytes.len())}" }
+                        dt { "SHA-256" }
+                        dd { class: "technical-value", "{digest}" }
+                        if has_valid_tsa_url {
+                            dt { {tr(es, "Servidor TSA", "TSA server")} }
+                            dd { class: "technical-value wrap-value", "{url_trimmed}" }
+                        }
+                    }
+                    if !has_valid_tsa_url {
+                        Alert { variant: AlertVariant::Warning,
+                            {tr(
+                                es,
+                                "Introduce arriba una URL TSA HTTPS pública válida para sellar este PDF.",
+                                "Enter a valid public HTTPS TSA URL above to timestamp this PDF.",
+                            )}
+                        }
+                    } else {
+                        CheckField {
+                            id: "tsa-pdf-ack".to_owned(),
+                            checked: stamp_ack(),
+                            disabled: stamp_busy(),
+                            on_change: move |checked: bool| stamp_ack.set(checked),
+                            {tr(
+                                es,
+                                "Autorizo enviar únicamente el resumen SHA-256 de este PDF al servidor TSA indicado.",
+                                "I authorize sending only the SHA-256 hash of this PDF to the TSA server shown above.",
+                            )}
+                        }
+                        div { class: "actions",
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                id: "tsa-pdf-stamp",
+                                disabled: stamp_busy() || !stamp_ack(),
+                                onclick: move |_| {
+                                    if stamp_busy() || !stamp_ack() { return; }
+                                    let Some((name, bytes, _)) = stamp_pdf.peek().clone() else { return; };
+                                    let tsa = url.peek().trim().to_owned();
+                                    let suggested = ui::signed_filename(&name, "pdf");
+                                    let cancel = stamp_cancel.clone();
+                                    cancel.store(false, Ordering::Release);
+                                    stamp_busy.set(true);
+                                    stamp_notice.set(None);
+                                    spawn(async move {
+                                        let dest = file_dialog()
+                                            .set_title(tr(es, "Guardar PDF sellado", "Save timestamped PDF"))
+                                            .set_file_name(suggested)
+                                            .add_filter("PDF", &["pdf"])
+                                            .save_file()
+                                            .await
+                                            .map(|file| file.path().to_owned());
+                                        let Some(dest_path) = dest else {
+                                            stamp_busy.set(false);
+                                            return;
+                                        };
+                                        let out_name = dest_path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or(name);
+                                        let saved_path = dest_path.clone();
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            signing::timestamp_pdf_and_save(
+                                                &bytes,
+                                                &tsa,
+                                                &dest_path,
+                                                &cancel,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(Err(SigningError::Task));
+                                        match result {
+                                            Ok(stamped_bytes) => {
+                                                stamp_pdf.set(None);
+                                                stamp_ack.set(false);
+                                                stamp_notice.set(Some(StampNotice::Stamped {
+                                                    path: saved_path,
+                                                    document: SelectedDocument::new(out_name, stamped_bytes),
+                                                }));
+                                            }
+                                            Err(SigningError::DestinationExists) => {
+                                                stamp_notice.set(Some(StampNotice::DestinationExists));
+                                            }
+                                            Err(SigningError::Approval(_)) => {
+                                                stamp_notice.set(Some(StampNotice::InvalidPdf));
+                                            }
+                                            Err(SigningError::Timestamp) => {
+                                                stamp_notice.set(Some(StampNotice::TsaFailed));
+                                            }
+                                            Err(_) => {
+                                                stamp_notice.set(Some(StampNotice::SaveFailed));
+                                            }
+                                        }
+                                        stamp_busy.set(false);
+                                    });
+                                },
+                                if stamp_busy() {
+                                    {tr(es, "Sellando PDF…", "Timestamping PDF…")}
+                                } else {
+                                    {tr(es, "Sellar y guardar…", "Timestamp and save…")}
+                                }
+                            }
+                        }
+                    }
+                }
+                match &*stamp_notice.read() {
+                    Some(StampNotice::Stamped { path, document }) => {
+                        let doc_for_verify = document.clone();
+                        rsx! {
+                            Alert { variant: AlertVariant::Success,
+                                div { class: "stack",
+                                    span {
+                                        {tr(es, "PDF sellado y guardado:", "Timestamped PDF saved:")}
+                                        " "
+                                        span { class: "technical-value", "{path.display()}" }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        onclick: move |_| {
+                                            verification_input.set(Some(doc_for_verify.clone()));
+                                            navigator.push(Route::Verify {});
+                                        },
+                                        {tr(es, "Verificar archivo", "Verify file")}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(StampNotice::DestinationExists) => rsx! {
+                        Alert { variant: AlertVariant::Warning,
+                            {tr(es, "El archivo de destino ya existe. No se ha reemplazado.", "Destination file already exists. It was not overwritten.")}
+                        }
+                    },
+                    Some(StampNotice::InvalidPdf) => rsx! {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(es, "No se puede sellar este PDF (puede estar cifrado con contraseña de apertura, bloqueado contra cambios o contener XFA).", "Cannot timestamp this PDF (it may be password-locked, no-changes certified, or contain XFA).")}
+                        }
+                    },
+                    Some(StampNotice::TsaFailed) => rsx! {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(es, "No se pudo obtener o verificar el sello de tiempo del servidor TSA.", "Could not obtain or verify the timestamp from the TSA server.")}
+                        }
+                    },
+                    Some(StampNotice::ReadFailed) => rsx! {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(es, "No se pudo leer el PDF seleccionado (máximo 16 MiB).", "Could not read the selected PDF (maximum 16 MiB).")}
+                        }
+                    },
+                    Some(StampNotice::SaveFailed) => rsx! {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(es, "No se pudo guardar el PDF sellado.", "Could not save the timestamped PDF.")}
                         }
                     },
                     None => rsx! {},
