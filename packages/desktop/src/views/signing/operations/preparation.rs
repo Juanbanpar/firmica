@@ -141,6 +141,7 @@ impl Operations {
         inputs: Inputs,
         source: CertificateSource,
         browser_store: Option<BrowserStore>,
+        tsa_url: Option<String>,
         open_cancellation: &Arc<AtomicBool>,
     ) {
         let Self {
@@ -341,6 +342,11 @@ impl Operations {
                         return Err(firmica_providers::Error::NotSigningIdentity.into());
                     }
                 }
+                let prepared = if external {
+                    prepared
+                } else {
+                    prepared.with_tsa_url(tsa_url)?
+                };
                 Ok(prepared)
             })
             .await

@@ -17,8 +17,12 @@ mod public_certificates;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod signing;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod tsa_setup;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use pkcs11_setup::Pkcs11Setup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use public_certificates::PublicCertificates;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use signing::{form::file_dialog, SigningDrafts};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use tsa_setup::TsaSetup;

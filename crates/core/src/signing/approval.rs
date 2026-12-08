@@ -3,7 +3,11 @@ use super::{
     ApprovalError, SigningReview,
 };
 use firmica_cades::SigningOptions;
-use firmica_signing::{format::Format, SigningKey};
+use firmica_pades::PadesError;
+use firmica_signing::{
+    format::{Format, SignOperation},
+    DigestAlgorithm, SigningKey,
+};
 use std::time::SystemTime;
 
 /// Approval for one execution attempt. Has no `Clone` or `Debug` implementation.
@@ -28,6 +32,34 @@ impl ApprovedSignature {
         self.sign_at(key, SystemTime::now())
     }
 
+    /// Recheck identity, capability, and certificate constraints, sign, and upgrade
+    /// the signature to **-T** (CAdES-T, PAdES-T, or XAdES-T) using an explicit
+    /// RFC 3161 exchange callback.
+    ///
+    /// `exchange_tsa` receives only a DER-encoded RFC 3161 `TimeStampReq` containing
+    /// the SHA-256 digest of the signature value (never raw document bytes) and must
+    /// return the DER `TimeStampResp`. The response status, CMS signature,
+    /// `messageImprint`, and `nonce` are cryptographically verified before embedding.
+    ///
+    /// **Before publishing any returned bytes**, complete the provider's required
+    /// cleanup and check its result.
+    ///
+    /// # Errors
+    /// Fails closed without invoking the key if `nonce == 0`, if CAdES countersignature
+    /// timestamping is requested, or if preflight checks fail. Returns
+    /// [`ApprovalError::TimestampFailed`] if the TSA exchange or token verification fails.
+    pub fn sign_with_timestamp<F>(
+        self,
+        key: &mut dyn SigningKey,
+        nonce: u64,
+        exchange_tsa: F,
+    ) -> Result<Vec<u8>, ApprovalError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+    {
+        self.sign_at_with_timestamp(key, SystemTime::now(), nonce, exchange_tsa)
+    }
+
     pub(super) fn sign_at(
         self,
         key: &mut dyn SigningKey,
@@ -49,13 +81,13 @@ impl ApprovedSignature {
                     claimed_roles: options.claimed_roles,
                 };
                 match options.operation {
-                    firmica_signing::format::SignOperation::Sign => {
+                    SignOperation::Sign => {
                         firmica_cades::sign(key, &review.document, signing_options)?
                     }
-                    firmica_signing::format::SignOperation::Cosign => {
+                    SignOperation::Cosign => {
                         firmica_cades::cosign(key, &review.document, signing_options)?
                     }
-                    firmica_signing::format::SignOperation::Countersign => {
+                    SignOperation::Countersign => {
                         firmica_cades::countersign(key, &review.document, signing_options)?
                     }
                 }
@@ -68,24 +100,139 @@ impl ApprovedSignature {
                 assessment.assessed_at(),
             )?,
             Format::Xades(options) => match options.operation {
-                firmica_signing::format::SignOperation::Sign => firmica_xades::sign(
+                SignOperation::Sign => firmica_xades::sign(
                     key,
                     &review.document,
                     review.algorithm,
                     options,
                     assessment.assessed_at(),
                 )?,
-                firmica_signing::format::SignOperation::Cosign => firmica_xades::cosign(
+                SignOperation::Cosign => firmica_xades::cosign(
                     key,
                     &review.document,
                     review.algorithm,
                     options,
                     assessment.assessed_at(),
                 )?,
-                firmica_signing::format::SignOperation::Countersign => {
+                SignOperation::Countersign => {
                     return Err(firmica_xades::XadesError::InvalidXml.into());
                 }
             },
         })
     }
+
+    fn sign_at_with_timestamp<F>(
+        self,
+        key: &mut dyn SigningKey,
+        now: SystemTime,
+        nonce: u64,
+        exchange_tsa: F,
+    ) -> Result<Vec<u8>, ApprovalError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+    {
+        let review = self.0;
+        if nonce == 0 {
+            return Err(ApprovalError::TimestampFailed);
+        }
+        if matches!(
+            &review.format,
+            Format::Cades(options) if options.operation == SignOperation::Countersign
+        ) {
+            return Err(ApprovalError::TimestampFailed);
+        }
+        if key.identity() != &review.identity {
+            return Err(ApprovalError::IdentityChanged);
+        }
+        require_capability(key.capabilities(), review.algorithm)?;
+        let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
+        match review.format {
+            Format::Cades(options) => {
+                let signing_options = SigningOptions {
+                    algorithm: review.algorithm,
+                    mode: options.mode,
+                    signing_time: assessment.assessed_at(),
+                    policy: options.policy,
+                    claimed_roles: options.claimed_roles,
+                };
+                let cms = match options.operation {
+                    SignOperation::Sign => {
+                        firmica_cades::sign(key, &review.document, signing_options)?
+                    }
+                    SignOperation::Cosign => {
+                        firmica_cades::cosign(key, &review.document, signing_options)?
+                    }
+                    SignOperation::Countersign => return Err(ApprovalError::TimestampFailed),
+                };
+                let sig_bytes = firmica_cades::latest_signature_value(&cms)
+                    .map_err(|_| ApprovalError::TimestampFailed)?;
+                let token = fetch_verified_token(&sig_bytes, nonce, exchange_tsa)?;
+                firmica_cades::add_timestamp_token(&cms, &token)
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            }
+            Format::Pades(options) => {
+                let mut tsa_error: Option<ApprovalError> = None;
+                let result = firmica_pades::sign_with_timestamp(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    &options,
+                    assessment.assessed_at(),
+                    |sig_bytes| match fetch_verified_token(sig_bytes, nonce, exchange_tsa) {
+                        Ok(token) => Ok(token),
+                        Err(error) => {
+                            tsa_error = Some(error);
+                            Err(PadesError::Encoding)
+                        }
+                    },
+                );
+                if let Some(error) = tsa_error {
+                    return Err(error);
+                }
+                Ok(result?)
+            }
+            Format::Xades(options) => {
+                let xml = match options.operation {
+                    SignOperation::Sign => firmica_xades::sign(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        options,
+                        assessment.assessed_at(),
+                    )?,
+                    SignOperation::Cosign => firmica_xades::cosign(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        options,
+                        assessment.assessed_at(),
+                    )?,
+                    SignOperation::Countersign => {
+                        return Err(firmica_xades::XadesError::InvalidXml.into());
+                    }
+                };
+                let sig_c14n = firmica_xades::latest_signature_value_c14n(&xml)
+                    .map_err(|_| ApprovalError::TimestampFailed)?;
+                let token = fetch_verified_token(&sig_c14n, nonce, exchange_tsa)?;
+                firmica_xades::add_timestamp_token(&xml, &token)
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            }
+        }
+    }
+}
+
+fn fetch_verified_token<F>(
+    signature_bytes: &[u8],
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    let request_der =
+        firmica_cades::build_timestamp_request(DigestAlgorithm::Sha256, signature_bytes, nonce)
+            .map_err(|_| ApprovalError::TimestampFailed)?;
+    let response_der = exchange_tsa(&request_der)?;
+    firmica_cades::extract_verified_timestamp_token(&response_der, signature_bytes, nonce)
+        .map_err(|_| ApprovalError::TimestampFailed)
 }

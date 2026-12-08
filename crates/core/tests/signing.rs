@@ -460,3 +460,59 @@ fn certificate_filters_match_and_reject_assessed_certificates() {
         &decode_filters(&format!("filter=subject.rfc2254:(!(CN=*{cn}*))"))
     ));
 }
+
+#[test]
+fn sign_with_timestamp_fails_closed_before_invoking_key() {
+    use firmica_signing::format::{CadesOptions, SignOperation};
+
+    let mut key = CountingKey::new();
+    let review = SigningReview::prepare(
+        "doc.txt".into(),
+        DOCUMENT.to_vec(),
+        key.identity(),
+        key.capabilities(),
+        EC,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    let mut called_tsa = false;
+    assert_eq!(
+        review.approve().sign_with_timestamp(&mut key, 0, |_| {
+            called_tsa = true;
+            Ok(Vec::new())
+        }),
+        Err(ApprovalError::TimestampFailed)
+    );
+    assert_eq!(key.calls, 0, "zero nonce must fail before calling key");
+    assert!(!called_tsa);
+
+    let mut countersign_format = CadesOptions::new(ContentMode::Attached);
+    countersign_format.operation = SignOperation::Countersign;
+    let fake_cms = b"not-a-cms".to_vec();
+    let _ = fake_cms;
+    // Preflight identity mismatch fails before touching key or TSA.
+    let mut key2 = CountingKey::new();
+    let review2 = SigningReview::prepare(
+        "doc.txt".into(),
+        DOCUMENT.to_vec(),
+        key2.identity(),
+        key2.capabilities(),
+        EC,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    key2.identity
+        .additional_certificates
+        .push(CERTIFICATE.to_vec());
+    assert_eq!(
+        review2
+            .approve()
+            .sign_with_timestamp(&mut key2, 0x1234_5678, |_| {
+                called_tsa = true;
+                Ok(Vec::new())
+            }),
+        Err(ApprovalError::IdentityChanged)
+    );
+    assert_eq!(key2.calls, 0);
+    assert!(!called_tsa);
+}

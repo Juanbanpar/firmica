@@ -49,6 +49,7 @@ pub enum Error {
     AuthorizationTimedOut,
     Task,
     Response,
+    Timestamp,
 }
 
 impl From<firmica_providers::Error> for Error {
@@ -120,6 +121,7 @@ pub struct Prepared {
     session: Option<SigningSession>,
     reviews: Vec<SigningReview>,
     native_source: Option<native::NativeSource>,
+    tsa_url: Option<String>,
 }
 
 impl Prepared {
@@ -161,7 +163,41 @@ impl Prepared {
             session: Some(session),
             reviews,
             native_source: None,
+            tsa_url: None,
         })
+    }
+
+    /// Bind an explicit-consent HTTPS RFC 3161 TSA URL to this review session
+    /// before displaying the review screen.
+    pub fn with_tsa_url(mut self, url: Option<String>) -> Result<Self, Error> {
+        let Some(raw) = url
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            self.tsa_url = None;
+            return Ok(self);
+        };
+        if firmica_transport::tsa::validate_tsa_url(&raw).is_err() {
+            self.cancel()?;
+            return Err(Error::Timestamp);
+        }
+        let has_cades_countersign = self.reviews.iter().any(|review| {
+            matches!(
+                review.format(),
+                Format::Cades(options)
+                    if options.operation == firmica_signing::format::SignOperation::Countersign
+            )
+        });
+        if has_cades_countersign {
+            self.cancel()?;
+            return Err(Error::Timestamp);
+        }
+        self.tsa_url = Some(raw);
+        Ok(self)
+    }
+
+    pub fn tsa_url(&self) -> Option<&str> {
+        self.tsa_url.as_deref()
     }
 
     pub fn review(&self) -> &SigningReview {
@@ -404,6 +440,16 @@ impl Prepared {
         let mut session = self.session.take().expect("live session");
         let certificate = session.identity().certificate_der.clone();
         let reviews = std::mem::take(&mut self.reviews);
+        let tsa_endpoint = match self.tsa_url.as_deref() {
+            Some(url) => match firmica_transport::tsa::validate_tsa_url(url) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => {
+                    session.close_if_active(&inactive)?;
+                    return Err(Error::Timestamp);
+                }
+            },
+            None => None,
+        };
         let result = if cancelled() {
             Err(Error::Cancelled)
         } else {
@@ -418,11 +464,38 @@ impl Prepared {
                     });
                     break;
                 }
-                match review
-                    .approve()
-                    .sign(&mut session.cancellable_with(inactive))
-                {
+                let signed = if let Some(endpoint) = tsa_endpoint.as_ref() {
+                    match random_tsa_nonce() {
+                        Ok(nonce) => review.approve().sign_with_timestamp(
+                            &mut session.cancellable_with(inactive),
+                            nonce,
+                            |request_der| {
+                                if inactive() {
+                                    return Err(ApprovalError::TimestampFailed);
+                                }
+                                firmica_transport::tsa::request_timestamp_blocking(
+                                    endpoint,
+                                    request_der,
+                                )
+                                .map_err(|_| ApprovalError::TimestampFailed)
+                            },
+                        ),
+                        Err(error) => {
+                            signing_error = Some(error);
+                            break;
+                        }
+                    }
+                } else {
+                    review
+                        .approve()
+                        .sign(&mut session.cancellable_with(inactive))
+                };
+                match signed {
                     Ok(signed) => outputs.push(signed),
+                    Err(ApprovalError::TimestampFailed) => {
+                        signing_error = Some(Error::Timestamp);
+                        break;
+                    }
                     Err(error) => {
                         signing_error = Some(Error::Approval(error));
                         break;
@@ -455,6 +528,18 @@ impl Drop for Prepared {
             });
         }
     }
+}
+
+fn random_tsa_nonce() -> Result<u64, Error> {
+    let mut buf = [0u8; 8];
+    for _ in 0..8 {
+        openssl::rand::rand_bytes(&mut buf).map_err(|_| Error::Timestamp)?;
+        let value = u64::from_be_bytes(buf);
+        if value != 0 {
+            return Ok(value);
+        }
+    }
+    Err(Error::Timestamp)
 }
 
 pub fn read_document(path: &Path) -> Result<(String, Vec<u8>), Error> {

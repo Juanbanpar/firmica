@@ -12,7 +12,9 @@ mod invocation;
 #[cfg(target_os = "linux")]
 mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use desktop::{browser_trust, handler_status, local_tls, module_config, nss_config, signing};
+use desktop::{
+    browser_trust, handler_status, local_tls, module_config, nss_config, signing, tsa_config,
+};
 mod views;
 
 #[derive(Debug, Clone, Routable, PartialEq)]
@@ -39,6 +41,9 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/firefox")]
     NssSetup {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/tsa")]
+    TsaSetup {},
 }
 
 fn main() {
@@ -264,6 +269,10 @@ fn Settings() -> Element {
             Item { label: tr(es, "Perfil de Firefox", "Firefox profile").to_owned() }
             AppIcon { icon: Icon::Next }
         }
+        Link { class: "settings-row", to: Route::TsaSetup {},
+            Item { label: tr(es, "Sellado de tiempo (TSA)", "Timestamping (TSA)").to_owned() }
+            AppIcon { icon: Icon::Next }
+        }
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let providers = VNode::empty();
@@ -310,6 +319,12 @@ fn Pkcs11Setup() -> Element {
 #[component]
 fn NssSetup() -> Element {
     rsx! { views::NssSetup {} }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn TsaSetup() -> Element {
+    rsx! { views::TsaSetup {} }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
