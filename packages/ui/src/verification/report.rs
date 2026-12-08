@@ -601,6 +601,71 @@ fn json_str(text: &str) -> String {
     out
 }
 
+const DETACHED_SIGNATURE_SUFFIXES: &[&str] = &[".csig", ".p7s", ".p7m", ".sig", ".pkcs7"];
+
+fn is_detached_signature_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DETACHED_SIGNATURE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+fn strip_signature_suffix(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    for suffix in DETACHED_SIGNATURE_SUFFIXES {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            return Some(&name[..name.len() - suffix.len()]);
+        }
+    }
+    None
+}
+
+/// Find a unique matching original document among already-selected/dropped batch entries
+/// for a detached signature filename (for example `contrato.pdf.csig` → `contrato.pdf`,
+/// or `contrato.csig` → unique `contrato.*`). Never inspects the filesystem.
+pub(super) fn find_matching_original_id(
+    sig_filename: &str,
+    candidates: &[(u64, &str)],
+) -> Option<u64> {
+    let stripped = strip_signature_suffix(sig_filename)?;
+    let stripped_lower = stripped.to_ascii_lowercase();
+
+    // Pass 1: exact case-insensitive match on stripped filename (`doc.pdf.csig` -> `doc.pdf`).
+    let exact: Vec<u64> = candidates
+        .iter()
+        .filter(|(_, name)| !is_detached_signature_name(name))
+        .filter(|(_, name)| name.to_ascii_lowercase() == stripped_lower)
+        .map(|(id, _)| *id)
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    if exact.len() > 1 {
+        return None;
+    }
+
+    // Pass 2: unique stem match (`doc.csig` -> unique `doc.*`, e.g. `doc.pdf`).
+    if !stripped_lower.contains('.') {
+        let stem_matches: Vec<u64> = candidates
+            .iter()
+            .filter(|(_, name)| !is_detached_signature_name(name))
+            .filter(|(_, name)| {
+                let lower = name.to_ascii_lowercase();
+                let stem = lower
+                    .rsplit_once('.')
+                    .map(|(head, _)| head)
+                    .unwrap_or(&lower);
+                stem == stripped_lower
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if stem_matches.len() == 1 {
+            return Some(stem_matches[0]);
+        }
+    }
+    None
+}
+
 pub(super) fn js_string_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -724,6 +789,42 @@ mod tests {
         assert_eq!(
             js_string_literal("a\"b\\c\nd\u{2028}"),
             "\"a\\\"b\\\\c\\nd\\u2028\""
+        );
+    }
+
+    #[test]
+    fn pairs_detached_signatures_with_unique_in_batch_originals() {
+        // Exact stripped suffix match (`contrato.pdf.csig` -> `contrato.pdf`).
+        assert_eq!(
+            find_matching_original_id(
+                "contrato.pdf.csig",
+                &[
+                    (1, "contrato.pdf"),
+                    (2, "otro.pdf"),
+                    (3, "contrato.pdf.p7s")
+                ]
+            ),
+            Some(1)
+        );
+        // Case-insensitive match.
+        assert_eq!(
+            find_matching_original_id("Acuerdo.PDF.P7S", &[(10, "acuerdo.pdf")]),
+            Some(10)
+        );
+        // Unique stem match (`pliego.csig` -> `pliego.pdf`).
+        assert_eq!(
+            find_matching_original_id("pliego.csig", &[(4, "pliego.pdf"), (5, "anexo.pdf")]),
+            Some(4)
+        );
+        // Ambiguous stem match returns None (never guesses).
+        assert_eq!(
+            find_matching_original_id("pliego.csig", &[(4, "pliego.pdf"), (5, "pliego.docx")]),
+            None
+        );
+        // Never pairs with another detached signature file.
+        assert_eq!(
+            find_matching_original_id("pliego.csig", &[(6, "pliego.p7s")]),
+            None
         );
     }
 }

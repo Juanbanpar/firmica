@@ -1,6 +1,7 @@
 use super::report::{
-    format_json_report, format_markdown_report, format_verification_summary, js_string_literal,
-    policy_display, report_filename, status_label, VerifiedDocumentReport,
+    find_matching_original_id, format_json_report, format_markdown_report,
+    format_verification_summary, js_string_literal, policy_display, report_filename, status_label,
+    VerifiedDocumentReport,
 };
 use crate::{
     algorithm_name, format_bytes, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge,
@@ -177,6 +178,7 @@ pub fn VerificationPage(
 
         let mut new_ids = Vec::with_capacity(accepted.len());
         let mut work = Vec::with_capacity(accepted.len());
+        let pool: Vec<(u64, SelectedDocument, Option<Verification>)>;
         {
             let mut list = entries.write();
             if replace {
@@ -195,6 +197,10 @@ pub fn VerificationPage(
                     result: None,
                 });
             }
+            pool = list
+                .iter()
+                .map(|entry| (entry.id, entry.document.clone(), entry.result.clone()))
+                .collect();
             active_index.set(first_new_idx);
         }
 
@@ -202,11 +208,54 @@ pub fn VerificationPage(
         let started = std::thread::Builder::new()
             .name("signature-verification".into())
             .spawn(move || {
-                let outcomes: Vec<(u64, Verification)> = work
+                let mut results: Vec<(u64, Verification, Option<String>)> = work
                     .into_iter()
-                    .map(|(id, doc)| (id, verification::verify(doc.bytes(), None)))
+                    .map(|(id, doc)| (id, verification::verify(doc.bytes(), None), None))
                     .collect();
-                let _ = send.try_send(outcomes);
+
+                // Collect every entry that needs an original (newly verified or previously waiting)
+                // and try pairing ONLY against other documents already loaded in this batch.
+                let mut waiting_ids: Vec<u64> = results
+                    .iter()
+                    .filter(|(_, res, _)| *res == Verification::NeedsOriginal)
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                for (id, _, existing_res) in &pool {
+                    if *existing_res == Some(Verification::NeedsOriginal)
+                        && !waiting_ids.contains(id)
+                    {
+                        waiting_ids.push(*id);
+                    }
+                }
+                for sig_id in waiting_ids {
+                    let Some((_, sig_doc, _)) = pool.iter().find(|(id, _, _)| *id == sig_id) else {
+                        continue;
+                    };
+                    let candidates: Vec<(u64, &str)> = pool
+                        .iter()
+                        .filter(|(id, doc, _)| {
+                            *id != sig_id && doc.bytes().len() <= verification::MAX_ORIGINAL_BYTES
+                        })
+                        .map(|(id, doc, _)| (*id, doc.name()))
+                        .collect();
+                    if let Some(orig_id) = find_matching_original_id(sig_doc.name(), &candidates) {
+                        if let Some((_, orig_doc, _)) =
+                            pool.iter().find(|(id, _, _)| *id == orig_id)
+                        {
+                            let rechecked =
+                                verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
+                            let orig_name = Some(orig_doc.name().to_owned());
+                            if let Some(slot) = results.iter_mut().find(|(id, _, _)| *id == sig_id)
+                            {
+                                slot.1 = rechecked;
+                                slot.2 = orig_name;
+                            } else {
+                                results.push((sig_id, rechecked, orig_name));
+                            }
+                        }
+                    }
+                }
+                let _ = send.try_send(results);
             });
         if started.is_err() {
             busy.set(false);
@@ -217,8 +266,11 @@ pub fn VerificationPage(
             match receive.recv().await {
                 Ok(outcomes) => {
                     let mut list = entries.write();
-                    for (id, checked) in outcomes {
+                    for (id, checked, paired_original) in outcomes {
                         if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+                            if paired_original.is_some() {
+                                entry.original_name = paired_original;
+                            }
                             entry.result = Some(checked);
                         }
                     }
@@ -658,11 +710,57 @@ pub fn VerificationPage(
 
             if let Some(entry) = active {
                 if matches!(entry.result, Some(Verification::NeedsOriginal)) {
-                    Card {
-                        h2 { {tr(es, "Se necesita el documento original", "Original document required")} }
-                        p { class: "supporting-text", {tr(es, "Esta firma va separada del archivo. Selecciona el documento exacto que se firmó.", "This signature is detached. Select the exact file that was signed.")} }
-                        Button { disabled: busy(), onclick: move |_| choose_original(entry.id),
-                            {tr(es, "Elegir original…", "Choose original…")}
+                    {
+                        let entry_id_for_drop = entry.id;
+                        rsx! {
+                            Card {
+                                class: if supports_drop { "drop-zone".to_owned() } else { String::new() },
+                                ondragover: move |event: DragEvent| {
+                                    if supports_drop {
+                                        event.prevent_default();
+                                    }
+                                },
+                                ondrop: move |event: DragEvent| {
+                                    if supports_drop {
+                                        event.prevent_default();
+                                        if let (Some(drop_reader), Some(file)) =
+                                            (on_drop_file, event.files().into_iter().next())
+                                        {
+                                            if *busy.peek() {
+                                                return;
+                                            }
+                                            busy.set(true);
+                                            error.set(false);
+                                            let path = file.path();
+                                            spawn(async move {
+                                                match drop_reader
+                                                    .call((path, verification::MAX_ORIGINAL_BYTES))
+                                                    .await
+                                                {
+                                                    Ok(Some(orig)) => {
+                                                        verify_original_for(entry_id_for_drop, orig);
+                                                        return;
+                                                    }
+                                                    Ok(None) => (),
+                                                    Err(()) => error.set(true),
+                                                }
+                                                busy.set(false);
+                                            });
+                                        }
+                                    }
+                                },
+                                h2 { {tr(es, "Se necesita el documento original", "Original document required")} }
+                                p { class: "supporting-text",
+                                    if supports_drop {
+                                        {tr(es, "Esta firma va separada del archivo. Arrastra o selecciona el documento exacto que se firmó.", "This signature is detached. Drop or select the exact file that was signed.")}
+                                    } else {
+                                        {tr(es, "Esta firma va separada del archivo. Selecciona el documento exacto que se firmó.", "This signature is detached. Select the exact file that was signed.")}
+                                    }
+                                }
+                                Button { disabled: busy(), onclick: move |_| choose_original(entry.id),
+                                    {tr(es, "Elegir original…", "Choose original…")}
+                                }
+                            }
                         }
                     }
                 }
@@ -699,7 +797,10 @@ pub fn VerificationPage(
                                             {tr(es, "Copiar resumen", "Copy summary")}
                                         }
                                     }
-                                    if entry.original_name.is_some() {
+                                    if let Some(orig_name) = entry.original_name.as_deref() {
+                                        span { class: "supporting-text",
+                                            {tr(es, "Original:", "Original:")} " " strong { "{orig_name}" }
+                                        }
                                         Button {
                                             variant: ButtonVariant::Ghost,
                                             size: ButtonSize::Small,

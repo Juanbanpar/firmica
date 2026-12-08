@@ -600,7 +600,7 @@ pub fn appearance_summary(format: &Format, es: bool) -> Option<String> {
     Some(if let Some(appearance) = &options.appearance {
         let pages = appearance.page_numbers();
         let count = appearance.placements.len();
-        if pages.len() == 1 && count == 1 {
+        let mut base = if pages.len() == 1 && count == 1 {
             format!("{} {}", tr(es, "Página", "Page"), pages[0])
         } else if pages.len() == 1 {
             format!(
@@ -616,7 +616,11 @@ pub fn appearance_summary(format: &Format, es: bool) -> Option<String> {
                 tr(es, "páginas", "pages"),
                 tr(es, "marcas", "marks")
             )
+        };
+        if appearance.style.rotation != 0 {
+            base.push_str(&format!(" · {}°", appearance.style.rotation));
         }
+        base
     } else {
         tr(es, "Invisible", "Invisible").to_owned()
     })

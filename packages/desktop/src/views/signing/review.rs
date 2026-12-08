@@ -181,6 +181,20 @@ pub(super) fn Review(
                             dt { {tr(spanish, "Contacto", "Contact")} }
                             dd { class: "wrap-value", "{contact_info}" }
                         }
+                        if let Some(field) = &options.signature_field {
+                            dt { {tr(spanish, "Campo de firma", "Signature field")} }
+                            dd { class: "technical-value wrap-value", "{field}" }
+                        }
+                        if options.allow_certified == Some(true) {
+                            dt { {tr(spanish, "PDF certificado", "Certified PDF")} }
+                            dd {
+                                {tr(
+                                    spanish,
+                                    "Se permite firmar cambios autorizados (DocMDP)",
+                                    "Signing authorized changes permitted (DocMDP)",
+                                )}
+                            }
+                        }
                     }
                     if let Some(policy) = active.format.policy() {
                         dt { {tr(spanish, "Política de firma", "Signature policy")} }
