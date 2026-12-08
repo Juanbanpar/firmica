@@ -92,7 +92,7 @@ fn pdf_and_xml_use_the_controlled_worker_and_cleanup_before_publication() {
             } else {
                 assert!(std::str::from_utf8(&bytes)
                     .unwrap()
-                    .contains("<ds:SignatureValue>"));
+                    .contains("<ds:SignatureValue"));
             }
             #[cfg(target_os = "linux")]
             verify_pdf_or_xml(temp.path(), &format, &bytes);

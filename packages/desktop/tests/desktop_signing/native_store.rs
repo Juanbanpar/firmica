@@ -83,7 +83,7 @@ pub(super) fn exercise(
             Format::Pades(_) => assert!(bytes.starts_with(PDF) && bytes.len() > PDF.len()),
             Format::Xades(_) => assert!(String::from_utf8(bytes)
                 .unwrap()
-                .contains("<ds:SignatureValue>")),
+                .contains("<ds:SignatureValue")),
         }
     }
 

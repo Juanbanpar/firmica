@@ -31,6 +31,9 @@ enum Route {
     Verify {},
     #[route("/settings")]
     Settings {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/settings/preferences")]
+    SigningPreferences {},
     #[route("/diagnostics")]
     Diagnostics {},
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -333,6 +336,17 @@ fn Settings() -> Element {
     let es = ui::use_spanish();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let providers = rsx! {
+        Link { class: "settings-row", to: Route::SigningPreferences {},
+            Item {
+                label: tr(es, "Preferencias de firma y cripto-agilidad", "Signing & crypto-agility preferences").to_owned(),
+                description: tr(
+                    es,
+                    "Algoritmos, políticas, formatos, FacturaE, almacenes y proxy (config.toml)",
+                    "Algorithms, policies, formats, FacturaE, keystores, and proxy (config.toml)",
+                ).to_owned(),
+            }
+            AppIcon { icon: Icon::Next }
+        }
         Link { class: "settings-row", to: Route::BrowserSetup {},
             Item { label: tr(es, "Firma desde el navegador", "Browser signing").to_owned() }
             AppIcon { icon: Icon::Next }
@@ -401,6 +415,12 @@ fn NssSetup() -> Element {
 #[component]
 fn TsaSetup() -> Element {
     rsx! { views::TsaSetup {} }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn SigningPreferences() -> Element {
+    rsx! { views::SigningPreferences {} }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

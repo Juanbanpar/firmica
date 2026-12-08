@@ -867,6 +867,33 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   gap: 0.8rem;
 }
 
+.prefs-tabs-list {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.prefs-tabs-list > .dx-tabs-trigger {
+  flex: 1 1 auto;
+}
+
+.prefs-alg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr));
+  gap: 0.45rem 0.75rem;
+}
+
+.prefs-config-path {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: var(--surface-muted);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Details, lists, text helpers                                               */
 /* -------------------------------------------------------------------------- */
