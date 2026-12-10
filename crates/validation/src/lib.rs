@@ -29,6 +29,6 @@ mod assessment;
 mod restrictions;
 
 pub use assessment::{
-    assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, Restriction,
-    UncheckedCheck,
+    assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
+    Restriction, UncheckedCheck,
 };

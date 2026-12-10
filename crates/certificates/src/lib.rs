@@ -47,14 +47,16 @@ pub enum CertificateError {
 
 /// Classify a public key under its default supported document-signing profile.
 ///
-/// RSA keys (≥ 2048 bits) return [`SignatureAlgorithm::RsaPkcs1v15Sha256`] and
-/// also support SHA-384 and SHA-512 via [`SignatureAlgorithm::supported_for_key`].
+/// RSA keys (2048..=8192 bits, matching the verifier bound) return
+/// [`SignatureAlgorithm::RsaPkcs1v15Sha256`] for `rsaEncryption` or
+/// [`SignatureAlgorithm::RsaPssSha256`] for `id-RSASSA-PSS` keys.
 ///
 /// # Errors
 /// Returns [`CertificateError::UnsupportedKey`] for other key types, sizes or curves.
 pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, CertificateError> {
     match key.id() {
-        Id::RSA if key.bits() >= 2048 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
+        Id::RSA if (2048..=8192).contains(&key.bits()) => Ok(SignatureAlgorithm::RsaPkcs1v15Sha256),
+        Id::RSA_PSS if (2048..=8192).contains(&key.bits()) => Ok(SignatureAlgorithm::RsaPssSha256),
         Id::EC => match key
             .ec_key()
             .map_err(|_| CertificateError::UnsupportedKey)?

@@ -1,9 +1,10 @@
-use crate::{AssessmentError, KeyUsageFlags, Restriction};
+use crate::{AssessmentError, KeyUsageFlags, QcType, Restriction};
 use der::{asn1::ObjectIdentifier, AnyRef, Decode, Encode, Sequence};
 use std::{collections::BTreeSet, time::SystemTime};
 use x509_cert::{
     ext::pkix::{
         BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, PrivateKeyUsagePeriod,
+        SubjectAltName,
     },
     TbsCertificate,
 };
@@ -17,11 +18,14 @@ const DNIE_AUTHENTICATION_POLICY: ObjectIdentifier =
 const QC_STATEMENTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3");
 const QC_COMPLIANCE: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.1");
 const QC_SSCD: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.4");
+const QC_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6");
+const QCT_ESIGN: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.1");
+const QCT_ESEAL: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.2");
+const QCT_WEB: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.3");
 
 #[derive(Sequence)]
 struct QcStatement<'a> {
     statement_id: ObjectIdentifier,
-    #[allow(dead_code)]
     statement_info: Option<AnyRef<'a>>,
 }
 
@@ -32,6 +36,7 @@ pub(super) struct RestrictionReport {
     pub policy_oids: Vec<String>,
     pub is_qualified: bool,
     pub is_qscd: bool,
+    pub qc_types: Vec<QcType>,
 }
 
 pub(super) fn restrictions(
@@ -47,6 +52,7 @@ pub(super) fn restrictions(
     let mut policy_oids = Vec::new();
     let mut is_qualified = false;
     let mut is_qscd = false;
+    let mut qc_types = Vec::new();
     let mut restrict = |restriction| {
         if !restrictions.contains(&restriction) {
             restrictions.push(restriction);
@@ -115,27 +121,52 @@ pub(super) fn restrictions(
                 }
             }
             // Non-critical ETSI QCStatements (RFC 3739 / EN 319 412-5): parse declared
-            // QcCompliance / QcSSCD claims strictly for certificate-selection filters.
+            // QcCompliance / QcSSCD / QcType claims strictly for certificate-selection filters.
             // This does not establish legal qualification or issuer trust.
             QC_STATEMENTS if !extension.critical => {
-                if let Ok(statements) = Vec::<QcStatement<'_>>::from_der(bytes) {
-                    for statement in statements {
-                        if statement.statement_id == QC_COMPLIANCE {
-                            is_qualified = true;
-                        } else if statement.statement_id == QC_SSCD {
-                            is_qscd = true;
+                let statements =
+                    Vec::<QcStatement<'_>>::from_der(bytes).map_err(|_| InvalidCertificate)?;
+                for statement in statements {
+                    if statement.statement_id == QC_COMPLIANCE {
+                        is_qualified = true;
+                    } else if statement.statement_id == QC_SSCD {
+                        is_qscd = true;
+                    } else if statement.statement_id == QC_TYPE {
+                        let info = statement.statement_info.ok_or(InvalidCertificate)?;
+                        let oids: Vec<ObjectIdentifier> =
+                            info.decode_as().map_err(|_| InvalidCertificate)?;
+                        for oid in oids {
+                            let parsed = match oid {
+                                QCT_ESIGN => Some(QcType::Esign),
+                                QCT_ESEAL => Some(QcType::Eseal),
+                                QCT_WEB => Some(QcType::Web),
+                                _ => None,
+                            };
+                            if let Some(kind) = parsed {
+                                if !qc_types.contains(&kind) {
+                                    qc_types.push(kind);
+                                }
+                            }
                         }
                     }
                 }
             }
-            // A local purpose check cannot interpret critical certificate policy
-            // semantics. Leave critical policies to the unhandled-extension rule.
-            <CertificatePolicies as der::oid::AssociatedOid>::OID if !extension.critical => {
+            // RFC 5280 §4.2.1.6: SubjectAltName MUST be critical when Subject DN is empty.
+            <SubjectAltName as der::oid::AssociatedOid>::OID => {
+                let _ = decode_constraint::<SubjectAltName>(bytes)?;
+            }
+            // Parse certificate policies even when marked critical so policy OIDs and
+            // DNIe auth detection remain visible, while preserving fail-closed blocking
+            // for critical policies that a local check cannot interpret.
+            <CertificatePolicies as der::oid::AssociatedOid>::OID => {
                 let identifiers = parse_certificate_policies(bytes)?;
                 if identifiers.contains(&DNIE_AUTHENTICATION_POLICY) {
                     restrict(Restriction::KeyUsage);
                 }
                 policy_oids = identifiers.into_iter().map(|oid| oid.to_string()).collect();
+                if extension.critical {
+                    restrict(Restriction::UnhandledCriticalExtension);
+                }
             }
             <PrivateKeyUsagePeriod as der::oid::AssociatedOid>::OID => {
                 let period = decode_constraint::<PrivateKeyUsagePeriod>(bytes)?;
@@ -164,6 +195,7 @@ pub(super) fn restrictions(
         policy_oids,
         is_qualified,
         is_qscd,
+        qc_types,
     })
 }
 

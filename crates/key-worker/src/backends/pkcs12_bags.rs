@@ -23,6 +23,7 @@ use openssl::{
     error::ErrorStack,
     pkcs12::Pkcs12,
     pkey::{PKey, Public},
+    provider::Provider,
     x509::X509,
 };
 use openssl_sys as ffi;
@@ -32,7 +33,22 @@ use std::{
     ffi::{c_char, c_int},
     ptr::{self, NonNull},
     slice,
+    sync::OnceLock,
 };
+
+/// Lazily load OpenSSL 3's `default` + `legacy` providers on demand so legacy RC2-40-CBC / RC4
+/// PKCS#12 files (common from older FNMT/Windows/Java exports) can be unlocked without affecting
+/// modern containers.
+fn ensure_legacy_provider() -> bool {
+    static LEGACY_PROVIDERS: OnceLock<Option<(Provider, Provider)>> = OnceLock::new();
+    LEGACY_PROVIDERS
+        .get_or_init(|| {
+            let default = Provider::load(None, "default").ok()?;
+            let legacy = Provider::load(None, "legacy").ok()?;
+            Some((default, legacy))
+        })
+        .is_some()
+}
 
 const MAX_BAGS: usize = 128;
 const MAX_DEPTH: usize = 8;
@@ -331,10 +347,13 @@ impl Snapshot {
                         continue;
                     };
                     let (ptr, len) = password.parts();
-                    (
-                        unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) },
-                        Error::UnlockFailed,
-                    )
+                    let mut raw = unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) };
+                    if raw.is_null() && ensure_legacy_provider() {
+                        // Retry once with OpenSSL 3's legacy provider loaded for RC2/RC4 PBE bags.
+                        let _ = ErrorStack::get();
+                        raw = unsafe { PKCS12_unpack_p7encdata(safe.as_ptr(), ptr, len) };
+                    }
+                    (raw, Error::UnlockFailed)
                 }
                 _ => return Err(Error::InvalidContainer),
             };

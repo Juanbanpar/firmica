@@ -21,8 +21,39 @@ pub(super) fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
     Ok((certificate, algorithm))
 }
 
-pub(super) fn capabilities(algorithm: SignatureAlgorithm) -> Vec<SigningCapability> {
-    SigningCapability::for_key(algorithm)
+pub(super) fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
+    match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureDigestPKCS1v15SHA256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureDigestPKCS1v15SHA384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureDigestPKCS1v15SHA512,
+        SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureDigestPSSSHA256,
+        SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureDigestPSSSHA384,
+        SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureDigestPSSSHA512,
+        SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
+        SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
+        SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureDigestX962SHA512,
+    }
+}
+
+/// Probe `SecKeyIsAlgorithmSupported` so CryptoTokenKit smartcards / tokens lacking RSASSA-PSS
+/// only advertise algorithms they actually support (allowing clean fallback to PKCS#1 v1.5).
+pub(super) fn capabilities_for_identity(
+    algorithm: SignatureAlgorithm,
+    identity: &SecIdentity,
+) -> Vec<SigningCapability> {
+    let Ok(key) = identity.private_key() else {
+        return SigningCapability::for_key(algorithm);
+    };
+    let supported: Vec<SignatureAlgorithm> = SignatureAlgorithm::supported_for_key(algorithm)
+        .iter()
+        .copied()
+        .filter(|&alg| native::supports_signing(&key, native_algorithm(alg)))
+        .collect();
+    if supported.is_empty() {
+        SigningCapability::for_key(algorithm)
+    } else {
+        SigningCapability::for_key_algorithms(&supported)
+    }
 }
 
 pub(super) struct KeychainKey {
@@ -39,14 +70,15 @@ impl KeychainKey {
         candidate: &CertificateCandidate,
     ) -> Result<Self, Error> {
         let (certificate, algorithm) = profile(&candidate.identity().certificate_der)?;
-        let key = Self {
+        let mut key = Self {
             keychains: keychains.to_vec(),
             candidate: candidate.clone(),
             certificate,
             algorithm,
-            capabilities: capabilities(algorithm),
+            capabilities: SigningCapability::for_key(algorithm),
         };
-        key.resolve()?;
+        let identity = key.resolve()?;
+        key.capabilities = capabilities_for_identity(algorithm, &identity);
         Ok(key)
     }
 
@@ -137,25 +169,15 @@ impl ProviderKey for KeychainKey {
         let key = identity
             .private_key()
             .map_err(|_| SigningError::BackendFailure)?;
-        let native_algorithm = match algorithm {
-            SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureDigestPKCS1v15SHA256,
-            SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureDigestPKCS1v15SHA384,
-            SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureDigestPKCS1v15SHA512,
-            SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureDigestPSSSHA256,
-            SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureDigestPSSSHA384,
-            SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureDigestPSSSHA512,
-            SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
-            SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
-            SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureDigestX962SHA512,
-        };
-        if !native::supports_signing(&key, native_algorithm) {
+        let native_alg = native_algorithm(algorithm);
+        if !native::supports_signing(&key, native_alg) {
             return Err(SigningError::UnsupportedOperation);
         }
         if !self.matches_public_key(&key)? || cancelled() {
             return Err(SigningError::BackendFailure);
         }
         let value = key
-            .create_signature(native_algorithm, &digest)
+            .create_signature(native_alg, &digest)
             .map_err(|_| SigningError::BackendFailure)?;
         drop(key);
         drop(identity);

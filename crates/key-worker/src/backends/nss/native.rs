@@ -329,7 +329,7 @@ impl Database<'_> {
 
 fn profile(certificate: &Certificate) -> Option<(SignatureAlgorithm, Mechanism)> {
     match certificate.key_kind() {
-        KeyKind::Rsa { bits } if bits >= 2048 => {
+        KeyKind::Rsa { bits } if (2048..=8192).contains(&bits) => {
             Some((SignatureAlgorithm::RsaPkcs1v15Sha256, Mechanism::RsaPkcs1))
         }
         KeyKind::Ec(NamedCurve::P256) => {

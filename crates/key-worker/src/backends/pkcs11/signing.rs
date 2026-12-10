@@ -116,7 +116,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
         }
         let certificate = Certificate::from_der(der).map_err(|_| WorkerError::TokenUnsupported)?;
         let (default_algorithm, mechanisms, curves) = match certificate.key_kind() {
-            KeyKind::Rsa { bits } if bits >= 2048 => (
+            KeyKind::Rsa { bits } if (2048..=8192).contains(&bits) => (
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
                 vec![Mechanism::RsaPkcs1, Mechanism::RsaPss],
                 Vec::new(),

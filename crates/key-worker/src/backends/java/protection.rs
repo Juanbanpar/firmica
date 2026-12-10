@@ -7,11 +7,23 @@ use der::{
     Decode, Sequence, Tag, Tagged,
 };
 use openssl::{
-    hash::{Hasher, MessageDigest},
+    hash::{DigestBytes, Hasher, MessageDigest},
     memcmp,
     symm::{decrypt, Cipher},
 };
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
+
+struct ZeroizingDigest(DigestBytes);
+
+impl Drop for ZeroizingDigest {
+    fn drop(&mut self) {
+        for byte in self.0.as_mut() {
+            // Volatile-free safe zeroing; prevents dead-store elimination via black_box.
+            *byte = 0;
+        }
+        std::hint::black_box(self.0.as_ref());
+    }
+}
 
 const JKS_PROTECTOR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.42.2.17.1.1");
 const JCEKS_PROTECTOR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.42.2.19.1");
@@ -99,8 +111,8 @@ fn jks(ciphertext: &[u8], password: &SecretString) -> Result<SecretBox<Vec<u8>>,
         digest
             .update(pad.expose_secret())
             .map_err(|_| ImportError::BackendFailure)?;
-        pad.expose_secret_mut()
-            .copy_from_slice(&digest.finish().map_err(|_| ImportError::BackendFailure)?);
+        let block = ZeroizingDigest(digest.finish().map_err(|_| ImportError::BackendFailure)?);
+        pad.expose_secret_mut().copy_from_slice(&block.0);
         for (byte, pad) in bytes.iter_mut().zip(pad.expose_secret()) {
             *byte ^= pad;
         }
@@ -111,8 +123,8 @@ fn jks(ciphertext: &[u8], password: &SecretString) -> Result<SecretBox<Vec<u8>>,
     digest
         .update(plaintext.expose_secret())
         .map_err(|_| ImportError::BackendFailure)?;
-    let actual = digest.finish().map_err(|_| ImportError::BackendFailure)?;
-    if !memcmp::eq(&actual, checksum) {
+    let actual = ZeroizingDigest(digest.finish().map_err(|_| ImportError::BackendFailure)?);
+    if !memcmp::eq(&actual.0, checksum) {
         return Err(ImportError::UnlockFailed);
     }
     Ok(plaintext)
@@ -159,7 +171,8 @@ fn jceks(
             digest
                 .update(secret)
                 .map_err(|_| ImportError::BackendFailure)?;
-            output.copy_from_slice(&digest.finish().map_err(|_| ImportError::BackendFailure)?);
+            let block = ZeroizingDigest(digest.finish().map_err(|_| ImportError::BackendFailure)?);
+            output.copy_from_slice(&block.0);
         }
     }
     let (key, iv) = material.expose_secret().split_at(24);

@@ -83,6 +83,19 @@ pub struct KeyUsageFlags {
     pub decipher_only: bool,
 }
 
+/// Declared ETSI EN 319 412-5 `id-etsi-qcs-QcType` (`0.4.0.1862.1.6`) claim.
+///
+/// Unverified certificate statement; does not establish legal qualification or trust.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QcType {
+    /// Electronic signature (`id-etsi-qct-esign`, `0.4.0.1862.1.6.1`).
+    Esign,
+    /// Electronic seal (`id-etsi-qct-eseal`, `0.4.0.1862.1.6.2`).
+    Eseal,
+    /// Website authentication (`id-etsi-qct-web`, `0.4.0.1862.1.6.3`).
+    Web,
+}
+
 /// Immutable certificate claims and local restrictions at one instant.
 ///
 /// Deliberately has no `Debug` implementation to avoid logging personal names.
@@ -108,6 +121,7 @@ pub struct CertificateAssessment {
     policy_oids: Vec<String>,
     is_qualified: bool,
     is_qscd: bool,
+    qc_types: Vec<QcType>,
     rsa_modulus_bits: Option<u32>,
     restrictions: Vec<Restriction>,
 }
@@ -224,6 +238,14 @@ impl CertificateAssessment {
         self.is_qscd
     }
 
+    /// Declared ETSI EN 319 412-5 `QcType` values (`esign`, `eseal`, `web`), when present.
+    ///
+    /// Unverified certificate statements; useful for distinguishing QES (`Esign`) from
+    /// electronic seals (`Eseal`) and website certificates (`Web`).
+    pub fn qc_types(&self) -> &[QcType] {
+        &self.qc_types
+    }
+
     /// RSA public-key modulus length in bits when the certificate uses an RSA key.
     ///
     /// Returns `None` for non-RSA keys (such as ECDSA) or malformed RSA public-key encodings.
@@ -259,6 +281,7 @@ impl CertificateAssessment {
         if self
             .restrictions
             .contains(&Restriction::CertificateAuthority)
+            || !self.key_usage.is_none_or(|ku| ku.digital_signature)
         {
             return false;
         }
@@ -273,7 +296,7 @@ impl CertificateAssessment {
         {
             return true;
         }
-        self.extended_key_usages.is_empty() && self.key_usage.is_none_or(|ku| ku.digital_signature)
+        self.extended_key_usages.is_empty()
     }
 
     /// All detected local restrictions, without duplicates.
@@ -359,6 +382,7 @@ pub fn assess_document_signing(
         policy_oids: report.policy_oids,
         is_qualified: report.is_qualified,
         is_qscd: report.is_qscd,
+        qc_types: report.qc_types,
         rsa_modulus_bits: parse_rsa_modulus_bits(&tbs.subject_public_key_info),
         restrictions: report.restrictions,
     })
@@ -388,27 +412,47 @@ fn parse_rsa_modulus_bits(spki: &SubjectPublicKeyInfoOwned) -> Option<u32> {
         .checked_sub(first.leading_zeros())
 }
 
+/// Decode an RFC 5280 `DirectoryString` or `IA5String` RDN attribute value, including
+/// legacy `TeletexString` (`T61String`) and `BMPString` (UTF-16BE) used by older Spanish/EU CAs.
+fn decode_rdn_string(value: &der::Any) -> Option<String> {
+    use der::asn1::{Ia5StringRef, PrintableStringRef, TeletexStringRef, Utf8StringRef};
+    use der::{Tag, Tagged};
+
+    if let Ok(s) = value.decode_as::<Utf8StringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    if let Ok(s) = value.decode_as::<PrintableStringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    if let Ok(s) = value.decode_as::<Ia5StringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    if let Ok(s) = value.decode_as::<TeletexStringRef<'_>>() {
+        // Legacy CAs commonly store Latin-1 bytes in T61String/TeletexString.
+        return Some(s.as_bytes().iter().map(|&b| char::from(b)).collect());
+    }
+    // ASN.1 BMPString (Universal tag 30 = 0x1E): big-endian UCS-2 / UTF-16 code units.
+    if value.tag() == Tag::BmpString {
+        let raw = value.value();
+        if raw.len().is_multiple_of(2) {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            if let Ok(decoded) = String::from_utf16(&units) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
 fn rdn_attributes(name: &x509_cert::name::Name) -> Vec<(String, String)> {
-    use der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
     let mut attrs = Vec::new();
     for field in name.0.iter().flat_map(|rdn| rdn.0.iter()) {
-        let value = field
-            .value
-            .decode_as::<Utf8StringRef<'_>>()
-            .map(|text| text.as_str())
-            .or_else(|_| {
-                field
-                    .value
-                    .decode_as::<PrintableStringRef<'_>>()
-                    .map(|text| text.as_str())
-            })
-            .or_else(|_| {
-                field
-                    .value
-                    .decode_as::<Ia5StringRef<'_>>()
-                    .map(|text| text.as_str())
-            });
-        if let Ok(value) = value {
+        if let Some(value) = decode_rdn_string(&field.value) {
             let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
             if !text.is_empty() {
                 attrs.push((field.oid.to_string(), text));
@@ -423,7 +467,7 @@ fn display_name(name: &x509_cert::name::Name) -> Option<String> {
 }
 
 fn rdn_attribute(name: &x509_cert::name::Name, oid: &str) -> Option<String> {
-    use der::asn1::{ObjectIdentifier, PrintableStringRef, Utf8StringRef};
+    use der::asn1::ObjectIdentifier;
     let target = ObjectIdentifier::new_unwrap(oid);
     for field in name
         .0
@@ -431,17 +475,7 @@ fn rdn_attribute(name: &x509_cert::name::Name, oid: &str) -> Option<String> {
         .flat_map(|rdn| rdn.0.iter())
         .filter(|field| field.oid == target)
     {
-        let value = field
-            .value
-            .decode_as::<Utf8StringRef<'_>>()
-            .map(|text| text.as_str())
-            .or_else(|_| {
-                field
-                    .value
-                    .decode_as::<PrintableStringRef<'_>>()
-                    .map(|text| text.as_str())
-            });
-        if let Ok(value) = value {
+        if let Some(value) = decode_rdn_string(&field.value) {
             let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
             if !text.is_empty() {
                 return Some(text);

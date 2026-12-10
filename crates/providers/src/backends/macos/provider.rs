@@ -1,5 +1,5 @@
 use super::{
-    key::{capabilities, profile, KeychainKey},
+    key::{capabilities_for_identity, profile, KeychainKey},
     native::{self, certificate_der},
 };
 use crate::{
@@ -38,8 +38,10 @@ impl Provider for KeychainProvider {
             .into_iter()
             .filter_map(|item| {
                 let der = certificate_der(&item.identity).ok()?;
-                let capabilities = profile(&der)
-                    .map_or_else(|_| Vec::new(), |(_, algorithm)| capabilities(algorithm));
+                let capabilities = profile(&der).map_or_else(
+                    |_| Vec::new(),
+                    |(_, algorithm)| capabilities_for_identity(algorithm, &item.identity),
+                );
                 let (authentication, availability) = if capabilities.is_empty() {
                     (Authentication::None, Availability::Unavailable)
                 } else {

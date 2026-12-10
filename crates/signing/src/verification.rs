@@ -137,6 +137,13 @@ pub fn check_signature(
             .and_then(|value| value.decode_as::<ObjectIdentifier>().ok())
     };
     let is_rsa_key = spki.algorithm.oid == RSA_OID || spki.algorithm.oid == RSA_PSS_OID;
+    if spki.algorithm.oid == RSA_PSS_OID {
+        if let Some(params) = spki.algorithm.parameters.as_ref() {
+            if !pss_spki_params_permit(params, algorithm) {
+                return Integrity::Invalid.into();
+            }
+        }
+    }
     if algorithm == SignatureAlgorithm::EcdsaP521Sha512 {
         if spki.algorithm.oid != EC_OID || curve_oid() != Some(P521_OID) {
             return Integrity::Unsupported.into();
@@ -186,6 +193,97 @@ pub fn check_signature(
         return Integrity::Invalid.into();
     }
     valid_check(tbs, algorithm, certificate)
+}
+
+/// Verify RFC 4055 §3.1/§3.3 `RSASSA-PSS-params` present on an `id-RSASSA-PSS` SPKI.
+fn pss_spki_params_permit(params: &der::Any, algorithm: SignatureAlgorithm) -> bool {
+    use der::{Decode, Reader, SliceReader, Tag, Tagged};
+    use x509_cert::spki::AlgorithmIdentifierOwned;
+
+    const SHA256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+    const SHA384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
+    const SHA512_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+    const MGF1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");
+
+    let (expected_hash, expected_salt_len) = match algorithm {
+        SignatureAlgorithm::RsaPssSha256 => (SHA256_OID, 32u32),
+        SignatureAlgorithm::RsaPssSha384 => (SHA384_OID, 48u32),
+        SignatureAlgorithm::RsaPssSha512 => (SHA512_OID, 64u32),
+        _ => return false,
+    };
+    if params.tag() != Tag::Sequence {
+        return false;
+    }
+    let Ok(mut reader) = SliceReader::new(params.value()) else {
+        return false;
+    };
+    let mut hash_oid: Option<ObjectIdentifier> = None;
+    let mut mgf1_hash_oid: Option<ObjectIdentifier> = None;
+    let mut salt_len: u32 = 20; // RFC 4055 §3.1 default when omitted
+    let mut trailer: u8 = 1;
+    while !reader.is_finished() {
+        let Ok(field) = der::Any::decode(&mut reader) else {
+            return false;
+        };
+        match field.tag() {
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 0 => {
+                let Ok(alg) = AlgorithmIdentifierOwned::from_der(field.value()) else {
+                    return false;
+                };
+                if alg.parameters.as_ref().is_some_and(|p| !p.is_null()) {
+                    return false;
+                }
+                hash_oid = Some(alg.oid);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 1 => {
+                let Ok(mgf) = AlgorithmIdentifierOwned::from_der(field.value()) else {
+                    return false;
+                };
+                if mgf.oid != MGF1_OID {
+                    return false;
+                }
+                let Some(mgf_param) = mgf.parameters.as_ref() else {
+                    return false;
+                };
+                let Ok(inner) = mgf_param.decode_as::<AlgorithmIdentifierOwned>() else {
+                    return false;
+                };
+                if inner.parameters.as_ref().is_some_and(|p| !p.is_null()) {
+                    return false;
+                }
+                mgf1_hash_oid = Some(inner.oid);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 2 => {
+                let Ok(val) = u32::from_der(field.value()) else {
+                    return false;
+                };
+                salt_len = val;
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 3 => {
+                let Ok(val) = u8::from_der(field.value()) else {
+                    return false;
+                };
+                trailer = val;
+            }
+            _ => return false,
+        }
+    }
+    hash_oid == Some(expected_hash)
+        && mgf1_hash_oid == Some(expected_hash)
+        && salt_len <= expected_salt_len
+        && trailer == 1
 }
 
 fn verify_p521_sha512(key_bytes: &[u8], message: &[u8], value: &[u8], fixed_ecdsa: bool) -> bool {

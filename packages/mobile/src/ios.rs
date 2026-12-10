@@ -153,7 +153,7 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
         .downcast::<CFNumber>()?
         .to_i64()?;
 
-    if key_type == rsa && bits >= 2048 {
+    if key_type == rsa && (2048..=8192).contains(&bits) {
         Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
     } else if key_type == ec && matches!(bits, 256 | 384 | 521) {
         const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");

@@ -500,20 +500,32 @@ fn rejects_empty_malformed_trailing_and_oversize_der() {
 
 #[test]
 fn parses_qc_statements_and_client_auth_eku_for_selection_filters() {
-    use der::Sequence;
+    use der::{Any, Sequence};
+    use firmica_validation::QcType;
 
     #[derive(Sequence)]
     struct QcStatement {
         statement_id: ObjectIdentifier,
+        statement_info: Option<Any>,
     }
 
     let mut certificate = fixture();
+    let qc_type_oids = vec![
+        ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.1"), // id-etsi-qct-esign
+        ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.2"), // id-etsi-qct-eseal
+    ];
     let statements = vec![
         QcStatement {
             statement_id: ObjectIdentifier::new_unwrap("0.4.0.1862.1.1"), // id-etsi-qcs-QcCompliance
+            statement_info: None,
         },
         QcStatement {
             statement_id: ObjectIdentifier::new_unwrap("0.4.0.1862.1.4"), // id-etsi-qcs-QcSSCD
+            statement_info: None,
+        },
+        QcStatement {
+            statement_id: ObjectIdentifier::new_unwrap("0.4.0.1862.1.6"), // id-etsi-qcs-QcType
+            statement_info: Some(Any::encode_from(&qc_type_oids).unwrap()),
         },
     ];
     raw_extension(
@@ -531,11 +543,41 @@ fn parses_qc_statements_and_client_auth_eku_for_selection_filters() {
     let report = assess_document_signing(&der, instant(NOW)).unwrap();
     assert!(report.is_qualified());
     assert!(report.is_qscd());
+    assert_eq!(report.qc_types(), &[QcType::Esign, QcType::Eseal]);
     assert!(report.is_auth_certificate());
     assert_eq!(report.extended_key_usages(), &["1.3.6.1.5.5.7.3.2"]);
     // ClientAuth-only EKU still restricts local document signing!
     assert!(!report.permits_local_signing());
     assert_eq!(report.restrictions(), &[Restriction::ExtendedKeyUsage]);
+
+    // Malformed QCStatements DER MUST fail closed with InvalidCertificate.
+    let mut bad_qc = fixture();
+    raw_extension(
+        &mut bad_qc,
+        ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3"),
+        vec![0x30, 0x01, 0xff],
+        false,
+    );
+    assert_eq!(
+        assess_document_signing(&bad_qc.to_der().unwrap(), instant(NOW)).err(),
+        Some(AssessmentError::InvalidCertificate)
+    );
+
+    // ClientAuth EKU WITHOUT digitalSignature KU is NOT a valid auth certificate.
+    let mut non_repud_only = fixture();
+    extend(
+        &mut non_repud_only,
+        KeyUsage(KeyUsages::NonRepudiation.into()),
+        true,
+    );
+    extend(
+        &mut non_repud_only,
+        ExtendedKeyUsage(vec![ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2")]),
+        false,
+    );
+    let nr_report =
+        assess_document_signing(&non_repud_only.to_der().unwrap(), instant(NOW)).unwrap();
+    assert!(!nr_report.is_auth_certificate());
 }
 
 #[test]
