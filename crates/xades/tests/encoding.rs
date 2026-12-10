@@ -389,12 +389,12 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
     assert!(
         age_xml.contains("<xades:ClaimedRole>A &amp; &lt;B&gt; &quot;C&quot;</xades:ClaimedRole>")
     );
-    assert!(age_xml.contains("<xades:SignatureProductionPlace><xades:City>Santiago de Compostela</xades:City><xades:StateOrProvince>A Coruña</xades:StateOrProvince><xades:PostalCode>15701</xades:PostalCode><xades:CountryName>ES</xades:CountryName></xades:SignatureProductionPlace>"));
-    // XSD element order: SigningCertificateV2 < SignaturePolicyIdentifier < SignatureProductionPlace < SignerRole
+    assert!(age_xml.contains("<xades:SignatureProductionPlaceV2><xades:City>Santiago de Compostela</xades:City><xades:StateOrProvince>A Coruña</xades:StateOrProvince><xades:PostalCode>15701</xades:PostalCode><xades:CountryName>ES</xades:CountryName></xades:SignatureProductionPlaceV2>"));
+    // XSD element order: SigningCertificateV2 < SignaturePolicyIdentifier < SignatureProductionPlaceV2 < SignerRoleV2
     let pos_cert = age_xml.find("</xades:SigningCertificateV2>").unwrap();
     let pos_pol = age_xml.find("<xades:SignaturePolicyIdentifier>").unwrap();
-    let pos_place = age_xml.find("<xades:SignatureProductionPlace>").unwrap();
-    let pos_role = age_xml.find("<xades:SignerRole>").unwrap();
+    let pos_place = age_xml.find("<xades:SignatureProductionPlaceV2>").unwrap();
+    let pos_role = age_xml.find("<xades:SignerRoleV2>").unwrap();
     assert!(pos_cert < pos_pol && pos_pol < pos_place && pos_place < pos_role);
 
     // 2. FacturaE 3.1 enveloped signature on a realistic FacturaE XML root.
@@ -413,6 +413,17 @@ fn xades_epes_age_policy_facturae_and_xml_escaping_verify() {
         fe_check.policy.as_deref(),
         Some("http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf")
     );
+    // FacturaE uses Inclusive C14N 1.0 (W3C XMLDSig §6.5.1 / FACe).
+    let fe_xml = String::from_utf8(signed_fe.clone()).unwrap();
+    assert!(fe_xml.contains("http://www.w3.org/TR/2001/REC-xml-c14n-20010315"));
+    // W3C XMLDSig §6.6.4: injecting an unsigned sibling <ds:Signature> into a single
+    // #enveloped-signature document MUST invalidate the original signature.
+    let injected = fe_xml.replace(
+        "</fe:Facturae>",
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Object>injected</ds:Object></ds:Signature></fe:Facturae>",
+    );
+    let injected_checks = firmica_xades::verify_all(injected.as_bytes()).unwrap();
+    assert_eq!(injected_checks[0].status, Integrity::Invalid);
     assert_eq!(fe_check.claimed_roles, vec!["emisor".to_owned()]);
     let fe_xml = String::from_utf8(signed_fe).unwrap();
     assert!(fe_xml.contains("<xades:Identifier>http://www.facturae.es/politica_de_firma_formato_facturae/politica_de_firma_formato_facturae_v3_1.pdf</xades:Identifier>"));

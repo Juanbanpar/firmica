@@ -140,20 +140,21 @@ where
     catalog.set("AcroForm", update.new_document.add_object(acroform));
     if update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
+        let mut extensions =
+            dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
+        if dictionary_value(update.get_prev_documents(), &extensions, b"ADBE")?
+            .get(b"ExtensionLevel")
+            .and_then(Object::as_i64)
+            .unwrap_or(0)
+            < 8
+        {
+            extensions.set(
+                "ADBE",
+                dictionary! {"BaseVersion" => "1.7", "ExtensionLevel" => 8},
+            );
+        }
+        catalog.set("Extensions", extensions);
     }
-    let mut extensions = dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
-    if dictionary_value(update.get_prev_documents(), &extensions, b"ADBE")?
-        .get(b"ExtensionLevel")
-        .and_then(Object::as_i64)
-        .unwrap_or(0)
-        < 8
-    {
-        extensions.set(
-            "ADBE",
-            dictionary! {"BaseVersion" => "1.7", "ExtensionLevel" => 8},
-        );
-    }
-    catalog.set("Extensions", extensions);
     update.new_document.set_object(root, catalog);
     page_dict.set("Annots", annotations);
     update.new_document.set_object(primary_page_id, page_dict);
@@ -388,9 +389,19 @@ where
             )),
             _ => None,
         };
+        let custom_rect = placements
+            .first()
+            .map(|p| p.rectangle)
+            .filter(|r| r[2] > r[0] && r[3] > r[1]);
         if field.widget_id == field.field_id {
             if let Some(stream) = stream {
                 field_dict.set("AP", dictionary! { "N" => stream });
+                if let Some(rect) = custom_rect {
+                    field_dict.set(
+                        "Rect",
+                        rect.into_iter().map(Object::Real).collect::<Vec<_>>(),
+                    );
+                }
             }
             update.new_document.set_object(field.field_id, field_dict);
         } else {
@@ -401,6 +412,12 @@ where
                     .get_dictionary(field.widget_id)?
                     .clone();
                 widget_dict.set("AP", dictionary! { "N" => stream });
+                if let Some(rect) = custom_rect {
+                    widget_dict.set(
+                        "Rect",
+                        rect.into_iter().map(Object::Real).collect::<Vec<_>>(),
+                    );
+                }
                 update.new_document.set_object(field.widget_id, widget_dict);
             }
         }
@@ -487,23 +504,29 @@ where
         .unwrap_or(0);
     acroform.set("Fields", fields);
     acroform.set("SigFlags", flags | 3);
+    if options.appearance.is_some() {
+        // ISO 32000-2 §12.7.3.2: NeedAppearances is deprecated and causes viewers to regenerate
+        // appearance streams, undermining visual signature fidelity.
+        acroform.remove(b"NeedAppearances");
+    }
     catalog.set("AcroForm", update.new_document.add_object(acroform));
     if update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
+        let mut extensions =
+            dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
+        if dictionary_value(update.get_prev_documents(), &extensions, b"ESIC")?
+            .get(b"ExtensionLevel")
+            .and_then(Object::as_i64)
+            .unwrap_or(0)
+            < 2
+        {
+            extensions.set(
+                "ESIC",
+                dictionary! {"BaseVersion" => "1.7", "ExtensionLevel" => 2},
+            );
+        }
+        catalog.set("Extensions", extensions);
     }
-    let mut extensions = dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
-    if dictionary_value(update.get_prev_documents(), &extensions, b"ESIC")?
-        .get(b"ExtensionLevel")
-        .and_then(Object::as_i64)
-        .unwrap_or(0)
-        < 2
-    {
-        extensions.set(
-            "ESIC",
-            dictionary! {"BaseVersion" => "1.7", "ExtensionLevel" => 2},
-        );
-    }
-    catalog.set("Extensions", extensions);
     update.new_document.set_object(root, catalog);
     for (page_id, (mut page, annotations)) in touched_pages {
         page.set("Annots", annotations);

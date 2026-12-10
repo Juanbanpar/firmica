@@ -1,8 +1,8 @@
 use crate::{
     CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
     MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1, RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384,
-    RSA_SHA512, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNING_CERTIFICATE_V2,
-    SIGNING_TIME, SIG_POLICY_ID,
+    RSA_SHA512, SHA1, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNER_ATTR_V2,
+    SIGNING_CERTIFICATE_V1, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
 };
 use cms::{
     cert::CertificateChoices,
@@ -14,15 +14,22 @@ use der::{
         GeneralizedTime, Ia5StringRef, ObjectIdentifier, OctetString, PrintableStringRef, UtcTime,
         Utf8StringRef,
     },
-    Decode, Encode, Reader, Sequence, SliceReader,
+    Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{
     format::{MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES},
-    verification::{check_signature, Integrity, SignatureCheck},
+    verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
 use x509_cert::{
-    attr::Attribute, ext::pkix::SubjectKeyIdentifier, spki::AlgorithmIdentifierOwned, time::Time,
+    attr::Attribute,
+    ext::pkix::{
+        name::{GeneralName, GeneralNames},
+        SubjectKeyIdentifier,
+    },
+    serial_number::SerialNumber,
+    spki::AlgorithmIdentifierOwned,
+    time::Time,
     Certificate,
 };
 
@@ -33,6 +40,17 @@ pub enum Verification {
     NeedsOriginal,
     /// Integrity results for all signature records.
     Signatures(Vec<SignatureCheck>),
+}
+
+/// Certificate-binding attribute requirement for a CMS `SignerInfo`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CertBindingPolicy {
+    /// Verify `SigningCertificateV2` or `SigningCertificate` if present; allow omission.
+    Optional,
+    /// Require `SigningCertificateV2` (ETSI EN 319 122-1 §6.3 CAdES-B-B / PAdES-B-B).
+    RequireV2,
+    /// Require either `SigningCertificateV2` or `SigningCertificate` v1 (RFC 3161 §2.4.2 / RFC 5816).
+    RequireV1OrV2,
 }
 
 /// Failure to read a supported CMS container.
@@ -216,7 +234,13 @@ fn check_signer(
     expect_content_type: bool,
 ) -> Result<SignatureCheck, Integrity> {
     let expected_ct = expect_content_type.then_some(DATA);
-    let mut check = check_signed_data_signer(data, signer, content_digest, expected_ct, etsi)?;
+    let binding_policy = if etsi {
+        CertBindingPolicy::RequireV2
+    } else {
+        CertBindingPolicy::Optional
+    };
+    let mut check =
+        check_signed_data_signer(data, signer, content_digest, expected_ct, binding_policy)?;
     check.is_countersignature = !expect_content_type;
     if check.status == Integrity::Valid {
         check.timestamp = crate::timestamp::verify_cades_timestamp(signer);
@@ -229,7 +253,7 @@ pub(crate) fn check_signed_data_signer(
     signer: &SignerInfo,
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     expected_content_type: Option<ObjectIdentifier>,
-    etsi: bool,
+    binding_policy: CertBindingPolicy,
 ) -> Result<SignatureCheck, Integrity> {
     let digest_alg = digest_algorithm(signer.digest_alg.oid).ok_or(Integrity::Unsupported)?;
     if !data
@@ -317,7 +341,8 @@ pub(crate) fn check_signed_data_signer(
     if certificates.next().is_some() {
         return Err(Integrity::Invalid);
     }
-    match attribute(SIGNING_CERTIFICATE_V2)? {
+    let encoded_cert = certificate.to_der().map_err(|_| Integrity::Invalid)?;
+    let has_v2 = match attribute(SIGNING_CERTIFICATE_V2)? {
         Some(value) => {
             let binding = value
                 .decode_as::<CertificateBinding>()
@@ -330,13 +355,38 @@ pub(crate) fn check_signed_data_signer(
                 }
                 Some(_) => return Err(Integrity::Unsupported),
             };
-            let encoded = certificate.to_der().map_err(|_| Integrity::Invalid)?;
-            if first.hash.as_bytes() != cert_digest_alg.digest(&encoded).as_slice() {
+            if first.hash.as_bytes() != cert_digest_alg.digest(&encoded_cert).as_slice() {
                 return Err(Integrity::Invalid);
             }
+            if let Some(issuer_serial) = &first.issuer_serial {
+                verify_issuer_serial(issuer_serial, certificate)?;
+            }
+            true
         }
-        None if etsi => return Err(Integrity::Unsupported),
-        None => (),
+        None => false,
+    };
+    let has_v1 = match attribute(SIGNING_CERTIFICATE_V1)? {
+        Some(value) => {
+            let binding = value
+                .decode_as::<CertificateBindingV1>()
+                .map_err(|_| Integrity::Invalid)?;
+            let first = binding.certs.first().ok_or(Integrity::Invalid)?;
+            if first.hash.as_bytes() != legacy_sha1_digest(&encoded_cert).as_slice() {
+                return Err(Integrity::Invalid);
+            }
+            if let Some(issuer_serial) = &first.issuer_serial {
+                verify_issuer_serial(issuer_serial, certificate)?;
+            }
+            true
+        }
+        None => false,
+    };
+    match binding_policy {
+        CertBindingPolicy::Optional => {}
+        CertBindingPolicy::RequireV2 if !has_v2 => return Err(Integrity::Unsupported),
+        CertBindingPolicy::RequireV2 => {}
+        CertBindingPolicy::RequireV1OrV2 if !has_v2 && !has_v1 => return Err(Integrity::Invalid),
+        CertBindingPolicy::RequireV1OrV2 => {}
     }
     let signed = attrs.to_der().map_err(|_| Integrity::Invalid)?;
     let mut check = check_signature(
@@ -347,29 +397,136 @@ pub(crate) fn check_signed_data_signer(
         false,
     );
     if check.status == Integrity::Valid {
-        check.claimed_signing_time = attribute(SIGNING_TIME)
-            .ok()
-            .flatten()
-            .and_then(|v| {
-                v.decode_as::<UtcTime>()
-                    .map(Time::UtcTime)
-                    .or_else(|_| v.decode_as::<GeneralizedTime>().map(Time::GeneralTime))
-                    .ok()
-            })
-            .and_then(format_cms_time);
-        check.policy = attribute(SIG_POLICY_ID)
-            .ok()
-            .flatten()
-            .and_then(|v| v.decode_as::<SignaturePolicyIdRef>().ok())
-            .map(|policy| policy.sig_policy_id.to_string());
-        check.claimed_roles = attribute(SIGNER_ATTR)
-            .ok()
-            .flatten()
-            .and_then(|v| v.decode_as::<SignerAttributeRef>().ok())
-            .map(extract_claimed_roles)
-            .unwrap_or_default();
+        if let Some(v) = attribute(SIGNING_TIME)? {
+            let parsed = v
+                .decode_as::<UtcTime>()
+                .map(Time::UtcTime)
+                .or_else(|_| v.decode_as::<GeneralizedTime>().map(Time::GeneralTime))
+                .map_err(|_| Integrity::Invalid)?;
+            check.claimed_signing_time = format_cms_time(parsed);
+        }
+        if let Some(v) = attribute(SIG_POLICY_ID)? {
+            let policy = v
+                .decode_as::<SignaturePolicyIdRef>()
+                .map_err(|_| Integrity::Invalid)?;
+            validate_policy_hash(&policy.sig_policy_hash)?;
+            check.policy = Some(policy.sig_policy_id.to_string());
+        }
+        let mut roles = Vec::new();
+        if let Some(v) = attribute(SIGNER_ATTR_V2)? {
+            let parsed = decode_signer_attr_v2(v)?;
+            extend_claimed_roles(&mut roles, parsed);
+        }
+        if let Some(v) = attribute(SIGNER_ATTR)? {
+            let parsed = decode_signer_attr_v1(v)?;
+            extend_claimed_roles(&mut roles, parsed);
+        }
+        check.claimed_roles = roles;
     }
     Ok(check)
+}
+
+fn verify_issuer_serial(raw: &der::Any, cert: &Certificate) -> Result<(), Integrity> {
+    let parsed = raw
+        .decode_as::<IssuerSerialRef>()
+        .map_err(|_| Integrity::Invalid)?;
+    if parsed.serial_number != cert.tbs_certificate.serial_number {
+        return Err(Integrity::Invalid);
+    }
+    let issuer_matches = parsed.issuer.iter().any(|gn| match gn {
+        GeneralName::DirectoryName(name) => *name == cert.tbs_certificate.issuer,
+        _ => false,
+    });
+    if !issuer_matches {
+        return Err(Integrity::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_policy_hash(hash: &OtherHashAlgAndValueRef) -> Result<(), Integrity> {
+    if hash
+        .hash_algorithm
+        .parameters
+        .as_ref()
+        .is_some_and(|p| !p.is_null())
+    {
+        return Err(Integrity::Unsupported);
+    }
+    let expected_len = match hash.hash_algorithm.oid {
+        SHA1 => 20,
+        SHA256 => 32,
+        SHA384 => 48,
+        SHA512 => 64,
+        _ => return Err(Integrity::Unsupported),
+    };
+    if hash.hash_value.as_bytes().len() != expected_len {
+        return Err(Integrity::Invalid);
+    }
+    Ok(())
+}
+
+fn decode_signer_attr_v2(value: &der::Any) -> Result<Vec<Attribute>, Integrity> {
+    if value.tag() != Tag::Sequence {
+        return Err(Integrity::Invalid);
+    }
+    let mut reader = SliceReader::new(value.value()).map_err(|_| Integrity::Invalid)?;
+    let mut claimed = Vec::new();
+    let mut saw_any = false;
+    while !reader.is_finished() {
+        let field = der::Any::decode(&mut reader).map_err(|_| Integrity::Invalid)?;
+        saw_any = true;
+        match field.tag() {
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 0 => {
+                let attrs: Vec<Attribute> =
+                    der::Decode::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                claimed.extend(attrs);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 1 || number.value() == 2 => {}
+            _ => return Err(Integrity::Invalid),
+        }
+    }
+    if !saw_any {
+        return Err(Integrity::Invalid);
+    }
+    Ok(claimed)
+}
+
+fn decode_signer_attr_v1(value: &der::Any) -> Result<Vec<Attribute>, Integrity> {
+    if value.tag() != Tag::Sequence {
+        return Err(Integrity::Invalid);
+    }
+    let mut reader = SliceReader::new(value.value()).map_err(|_| Integrity::Invalid)?;
+    let mut claimed = Vec::new();
+    let mut saw_any = false;
+    while !reader.is_finished() {
+        let item = der::Any::decode(&mut reader).map_err(|_| Integrity::Invalid)?;
+        saw_any = true;
+        match item.tag() {
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 0 => {
+                let attrs: Vec<Attribute> =
+                    der::Decode::from_der(item.value()).map_err(|_| Integrity::Invalid)?;
+                claimed.extend(attrs);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 1 => {}
+            _ => return Err(Integrity::Invalid),
+        }
+    }
+    if !saw_any {
+        return Err(Integrity::Invalid);
+    }
+    Ok(claimed)
 }
 
 fn format_cms_time(time: Time) -> Option<String> {
@@ -388,12 +545,11 @@ fn format_cms_time(time: Time) -> Option<String> {
     ))
 }
 
-fn extract_claimed_roles(attr: SignerAttributeRef) -> Vec<String> {
-    let mut roles = Vec::new();
-    for claimed in attr.claimed_attributes {
+fn extend_claimed_roles(roles: &mut Vec<String>, claimed_attributes: Vec<Attribute>) {
+    for claimed in claimed_attributes {
         for value in claimed.values.iter() {
             if roles.len() >= MAX_CLAIMED_ROLES {
-                return roles;
+                return;
             }
             let text = value
                 .decode_as::<Utf8StringRef<'_>>()
@@ -421,20 +577,37 @@ fn extract_claimed_roles(attr: SignerAttributeRef) -> Vec<String> {
             }
         }
     }
-    roles
+}
+
+#[derive(Sequence)]
+struct OtherHashAlgAndValueRef {
+    hash_algorithm: AlgorithmIdentifierOwned,
+    hash_value: OctetString,
 }
 
 #[derive(Sequence)]
 struct SignaturePolicyIdRef {
     sig_policy_id: ObjectIdentifier,
-    _sig_policy_hash: der::Any,
+    sig_policy_hash: OtherHashAlgAndValueRef,
     _sig_policy_qualifiers: Option<der::Any>,
 }
 
 #[derive(Sequence)]
-struct SignerAttributeRef {
-    #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
-    claimed_attributes: Vec<Attribute>,
+struct IssuerSerialRef {
+    issuer: GeneralNames,
+    serial_number: SerialNumber,
+}
+
+#[derive(Sequence)]
+struct CertificateReferenceV1 {
+    hash: OctetString,
+    issuer_serial: Option<der::Any>,
+}
+
+#[derive(Sequence)]
+struct CertificateBindingV1 {
+    certs: Vec<CertificateReferenceV1>,
+    _policies: Option<der::Any>,
 }
 
 fn matches_certificate(sid: &SignerIdentifier, cert: &Certificate) -> bool {

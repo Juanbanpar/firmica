@@ -133,10 +133,10 @@ pub(super) fn signed_properties(
         None => String::new(),
     };
     let place_xml = match &options.production_place {
-        Some(place) => render_production_place(place)?,
+        Some(place) => render_production_place(place, !options.facturae)?,
         None => String::new(),
     };
-    let roles_xml = render_claimed_roles(&options.claimed_roles)?;
+    let roles_xml = render_claimed_roles(&options.claimed_roles, !options.facturae)?;
     let data_object_format = if options.facturae {
         format!("<xades:DataObjectFormat ObjectReference=\"#{ref_id}\"><xades:Description>facturae</xades:Description><xades:ObjectIdentifier><xades:Identifier Qualifier=\"OIDAsURN\">urn:oid:1.2.840.10003.5.109.10</xades:Identifier></xades:ObjectIdentifier><xades:MimeType>text/xml</xades:MimeType></xades:DataObjectFormat>")
     } else if options.mode == XmlMode::Enveloped {
@@ -190,7 +190,10 @@ fn render_policy(policy: &SignaturePolicy) -> Result<String, XadesError> {
     ))
 }
 
-fn render_production_place(place: &SignatureProductionPlace) -> Result<String, XadesError> {
+fn render_production_place(
+    place: &SignatureProductionPlace,
+    baseline_v2: bool,
+) -> Result<String, XadesError> {
     if place.is_empty() {
         return Ok(String::new());
     }
@@ -208,12 +211,18 @@ fn render_production_place(place: &SignatureProductionPlace) -> Result<String, X
             inner.push_str(&format!("<xades:{tag}>{}</xades:{tag}>", escape_xml(text)));
         }
     }
-    Ok(format!(
-        "<xades:SignatureProductionPlace>{inner}</xades:SignatureProductionPlace>"
-    ))
+    if baseline_v2 {
+        Ok(format!(
+            "<xades:SignatureProductionPlaceV2>{inner}</xades:SignatureProductionPlaceV2>"
+        ))
+    } else {
+        Ok(format!(
+            "<xades:SignatureProductionPlace>{inner}</xades:SignatureProductionPlace>"
+        ))
+    }
 }
 
-fn render_claimed_roles(roles: &[String]) -> Result<String, XadesError> {
+fn render_claimed_roles(roles: &[String], baseline_v2: bool) -> Result<String, XadesError> {
     if roles.is_empty() {
         return Ok(String::new());
     }
@@ -226,9 +235,15 @@ fn render_claimed_roles(roles: &[String]) -> Result<String, XadesError> {
         items.push_str(&escape_xml(role.trim()));
         items.push_str("</xades:ClaimedRole>");
     }
-    Ok(format!(
-        "<xades:SignerRole><xades:ClaimedRoles>{items}</xades:ClaimedRoles></xades:SignerRole>"
-    ))
+    if baseline_v2 {
+        Ok(format!(
+            "<xades:SignerRoleV2><xades:ClaimedRoles>{items}</xades:ClaimedRoles></xades:SignerRoleV2>"
+        ))
+    } else {
+        Ok(format!(
+            "<xades:SignerRole><xades:ClaimedRoles>{items}</xades:ClaimedRoles></xades:SignerRole>"
+        ))
+    }
 }
 
 pub(super) fn reference(
@@ -248,10 +263,24 @@ pub(super) fn reference(
     format!("<ds:Reference URI=\"{uri}\"{kind}><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
 }
 
-pub(super) fn key_info_reference(uri: &str, digest_alg: DigestAlgorithm, hash: &str) -> String {
+pub(super) fn key_info_reference(
+    uri: &str,
+    c14n_uri: &str,
+    digest_alg: DigestAlgorithm,
+    hash: &str,
+) -> String {
     let digest_method = digest_uri(digest_alg);
-    let transforms = transform(crate::EXC);
+    let transforms = transform(c14n_uri);
     format!("<ds:Reference URI=\"{uri}\"><ds:Transforms>{transforms}</ds:Transforms><ds:DigestMethod Algorithm=\"{digest_method}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>")
+}
+
+pub(super) fn xpath_filter2_subtract_signatures_transform() -> String {
+    format!(
+        "<ds:Transform Algorithm=\"{}\"><dsig-xpath:XPath xmlns:dsig-xpath=\"{}\" xmlns:ds=\"{}\" Filter=\"subtract\">/descendant::ds:Signature</dsig-xpath:XPath></ds:Transform>",
+        crate::XPATH_FILTER2,
+        crate::XPATH_FILTER2,
+        crate::DS,
+    )
 }
 
 pub(super) fn countersigned_reference(

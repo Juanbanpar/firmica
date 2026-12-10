@@ -64,11 +64,13 @@ impl Default for CryptoAgilityPolicy {
 
 impl CryptoAgilityPolicy {
     /// Returns `true` when `algorithm` (and optional RSA modulus size) is allowed by this policy.
+    ///
+    /// Fails closed for RSA algorithms when `rsa_bits` is `None` or smaller than `min_rsa_bits`.
     pub fn permits(&self, algorithm: SignatureAlgorithm, rsa_bits: Option<u32>) -> bool {
         if !self.allowed_algorithms.contains(&algorithm) {
             return false;
         }
-        if algorithm.is_rsa() && rsa_bits.is_some_and(|bits| bits < self.min_rsa_bits) {
+        if algorithm.is_rsa() && rsa_bits.is_none_or(|bits| bits < self.min_rsa_bits) {
             return false;
         }
         true
@@ -177,11 +179,12 @@ mod tests {
             Some(SignatureAlgorithm::RsaPssSha384)
         );
 
-        // Enforce minimum RSA modulus size (fail-closed).
+        // Enforce minimum RSA modulus size (fail-closed, including unknown bit length).
         let rsa_3072_min = CryptoAgilityPolicy {
             min_rsa_bits: 3072,
             ..CryptoAgilityPolicy::default()
         };
+        assert_eq!(rsa_3072_min.select_algorithm(&rsa_caps, None), None);
         assert_eq!(rsa_3072_min.select_algorithm(&rsa_caps, Some(2048)), None);
         assert_eq!(
             rsa_3072_min.select_algorithm(&rsa_caps, Some(3072)),

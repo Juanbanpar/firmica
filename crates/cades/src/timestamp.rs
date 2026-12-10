@@ -5,23 +5,25 @@
 //! bytes. Performs no network access, trust-chain validation, or revocation checks.
 
 use crate::{
-    verification::{check_signed_data_signer, digest_algorithm},
-    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, SHA256, SHA384, SHA512,
-    SIGNED_DATA,
+    verification::{check_signed_data_signer, digest_algorithm, CertBindingPolicy},
+    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, ID_KP_TIMESTAMPING, SHA256,
+    SHA384, SHA512, SIGNED_DATA,
 };
 use cms::{
     content_info::ContentInfo,
     signed_data::{SignedData, SignerInfo, SignerInfos, UnsignedAttributes},
 };
 use der::{
-    asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec, UintRef},
-    Any, Decode, Encode, Reader, Sequence, SliceReader, Tagged,
+    asn1::{ObjectIdentifier, OctetString, SetOfVec, UintRef},
+    Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{
     verification::{Integrity, TimestampCheck},
     DigestAlgorithm,
 };
-use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned};
+use x509_cert::{
+    attr::Attribute, ext::pkix::ExtendedKeyUsage, spki::AlgorithmIdentifierOwned, Certificate,
+};
 
 /// Maximum accepted DER size of an RFC 3161 `TimeStampToken` (256 KiB).
 pub const MAX_TIMESTAMP_TOKEN_BYTES: usize = 256 * 1024;
@@ -172,6 +174,21 @@ pub fn latest_signature_value(cades_der: &[u8]) -> Result<Vec<u8>, CadesError> {
 /// RFC 3161 `TimeStampToken` into the last `SignerInfo`'s `unsignedAttrs`
 /// (`id-aa-signatureTimeStampToken`, `1.2.840.113549.1.9.16.2.14`).
 pub fn add_timestamp_token(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>, CadesError> {
+    let target = latest_signature_value(cades_der)?;
+    add_timestamp_token_for_signature(cades_der, &target, token_der)
+}
+
+/// Upgrade a DER CAdES `SignedData` to CAdES-T by embedding a cryptographically verified
+/// RFC 3161 `TimeStampToken` into the exact `SignerInfo` whose signature value equals
+/// `target_signature_value`.
+///
+/// Preferred over [`add_timestamp_token`] after co-signing, where canonical DER
+/// `SET OF SignerInfo` sorting can place the newly added signer before an existing signer.
+pub fn add_timestamp_token_for_signature(
+    cades_der: &[u8],
+    target_signature_value: &[u8],
+    token_der: &[u8],
+) -> Result<Vec<u8>, CadesError> {
     let content =
         ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
     if content.content_type != SIGNED_DATA {
@@ -182,10 +199,13 @@ pub fn add_timestamp_token(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>
         .decode_as()
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut infos: Vec<SignerInfo> = sd.signer_infos.0.as_slice().to_vec();
-    let last = infos
-        .last_mut()
+    let target_signer = infos
+        .iter_mut()
+        .find(|info| info.signature.as_bytes() == target_signature_value)
         .ok_or(CadesError::InvalidExistingSignature)?;
-    if verify_timestamp_token(token_der, &[last.signature.as_bytes()]).status != Integrity::Valid {
+    if verify_timestamp_token(token_der, &[target_signer.signature.as_bytes()]).status
+        != Integrity::Valid
+    {
         return Err(CadesError::InvalidExistingSignature);
     }
     let token_any = Any::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
@@ -193,13 +213,13 @@ pub fn add_timestamp_token(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>
         oid: ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
         values: SetOfVec::try_from(vec![token_any])?,
     };
-    let mut unsigned: Vec<Attribute> = last
+    let mut unsigned: Vec<Attribute> = target_signer
         .unsigned_attrs
         .take()
         .map(|attrs| attrs.as_slice().to_vec())
         .unwrap_or_default();
     unsigned.push(ts_attr);
-    last.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
+    target_signer.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos(SetOfVec::try_from(infos)?);
     Ok(ContentInfo {
         content_type: SIGNED_DATA,
@@ -303,16 +323,23 @@ fn verify_token_with_tst(
         .0
         .get(0)
         .ok_or(Integrity::Invalid)?;
+    // RFC 3161 §2.4.2 & RFC 5816 §2.2.1: TSA SignerInfo MUST carry SigningCertificate or SigningCertificateV2.
     let sig_check = check_signed_data_signer(
         &signed_data,
         signer,
         &|alg| Ok(alg.digest(tst_info_bytes)),
         Some(ID_CT_TST_INFO),
-        false,
+        CertBindingPolicy::RequireV1OrV2,
     )?;
     if sig_check.status != Integrity::Valid {
         return Err(sig_check.status);
     }
+    // RFC 3161 §2.3: TSA certificate MUST include ExtendedKeyUsage id-kp-timeStamping (1.3.6.1.5.5.7.3.8).
+    let tsa_cert_der = sig_check
+        .certificate_der
+        .as_deref()
+        .ok_or(Integrity::Invalid)?;
+    verify_tsa_certificate_eku(tsa_cert_der)?;
     let tst = parse_tst_info(tst_info_bytes)?;
     let expected = tst.hash_algorithm.digest_slices(slices);
     if tst.hashed_message.as_slice() != expected.as_slice() {
@@ -325,10 +352,77 @@ fn verify_token_with_tst(
             tsa_subject: sig_check.subject,
             tsa_issuer: sig_check.issuer,
             policy_oid: Some(tst.policy_oid.clone()),
+            hash_algorithm: Some(tst.hash_algorithm),
             certificate_der: sig_check.certificate_der,
         },
         tst,
     ))
+}
+
+fn verify_tsa_certificate_eku(cert_der: &[u8]) -> Result<(), Integrity> {
+    let cert = Certificate::from_der(cert_der).map_err(|_| Integrity::Invalid)?;
+    let eku = cert
+        .tbs_certificate
+        .get::<ExtendedKeyUsage>()
+        .map_err(|_| Integrity::Invalid)?
+        .ok_or(Integrity::Invalid)?
+        .1;
+    if !eku.0.contains(&ID_KP_TIMESTAMPING) {
+        return Err(Integrity::Invalid);
+    }
+    Ok(())
+}
+
+/// Parse an RFC 3161 §2.4.2 `GeneralizedTime` UTC string (`YYYYMMDDHHMMSS[.digits]Z`),
+/// allowing optional fractional seconds (permitted by RFC 3161 §2.4.2 unlike RFC 5280).
+fn parse_rfc3161_gen_time(raw: &[u8]) -> Result<String, Integrity> {
+    let text = std::str::from_utf8(raw).map_err(|_| Integrity::Invalid)?;
+    let body = text.strip_suffix('Z').ok_or(Integrity::Invalid)?;
+    if body.len() < 14 || !body.is_ascii() {
+        return Err(Integrity::Invalid);
+    }
+    let (base, frac) = match body.split_once('.') {
+        Some((b, f)) => {
+            if f.is_empty() || f.len() > 9 || !f.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(Integrity::Invalid);
+            }
+            (b, Some(f))
+        }
+        None => (body, None),
+    };
+    if base.len() != 14 || !base.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Integrity::Invalid);
+    }
+    let year: u16 = base[0..4].parse().map_err(|_| Integrity::Invalid)?;
+    let month: u8 = base[4..6].parse().map_err(|_| Integrity::Invalid)?;
+    let day: u8 = base[6..8].parse().map_err(|_| Integrity::Invalid)?;
+    let hour: u8 = base[8..10].parse().map_err(|_| Integrity::Invalid)?;
+    let minute: u8 = base[10..12].parse().map_err(|_| Integrity::Invalid)?;
+    let second: u8 = base[12..14].parse().map_err(|_| Integrity::Invalid)?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return Err(Integrity::Invalid);
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(Integrity::Invalid),
+    };
+    if day == 0 || day > max_day {
+        return Err(Integrity::Invalid);
+    }
+    Ok(match frac {
+        Some(f) => format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{f}Z"),
+        None => format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
+    })
 }
 
 pub(crate) fn parse_tst_info(bytes: &[u8]) -> Result<ParsedTstInfo, Integrity> {
@@ -342,7 +436,7 @@ pub(crate) fn parse_tst_info(bytes: &[u8]) -> Result<ParsedTstInfo, Integrity> {
             let policy = ObjectIdentifier::decode(reader)?;
             let imprint = MessageImprint::decode(reader)?;
             let _serial = UintRef::decode(reader)?;
-            let gen_time = GeneralizedTime::decode(reader)?;
+            let gen_time_any = der::Any::decode(reader)?;
             let mut nonce = None;
             // Drain optional trailing fields (accuracy, ordering, nonce, [0] tsa, [1] extensions).
             while !reader.is_finished() {
@@ -353,16 +447,20 @@ pub(crate) fn parse_tst_info(bytes: &[u8]) -> Result<ParsedTstInfo, Integrity> {
                     }
                 }
             }
-            Ok((version, policy, imprint, gen_time, nonce))
+            Ok((version, policy, imprint, gen_time_any, nonce))
         })
         .map_err(|_| Integrity::Invalid)?;
     if !outer.is_finished() {
         return Err(Integrity::Invalid);
     }
-    let (version, policy, imprint, gen_time, nonce) = parsed;
+    let (version, policy, imprint, gen_time_any, nonce) = parsed;
     if version != 1 {
         return Err(Integrity::Unsupported);
     }
+    if gen_time_any.tag() != Tag::GeneralizedTime {
+        return Err(Integrity::Invalid);
+    }
+    let gen_time_str = parse_rfc3161_gen_time(gen_time_any.value())?;
     if imprint
         .hash_algorithm
         .parameters
@@ -373,16 +471,6 @@ pub(crate) fn parse_tst_info(bytes: &[u8]) -> Result<ParsedTstInfo, Integrity> {
     }
     let hash_algorithm =
         digest_algorithm(imprint.hash_algorithm.oid).ok_or(Integrity::Unsupported)?;
-    let dt = gen_time.to_date_time();
-    let gen_time_str = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minutes(),
-        dt.seconds()
-    );
     Ok(ParsedTstInfo {
         policy_oid: policy.to_string(),
         hash_algorithm,

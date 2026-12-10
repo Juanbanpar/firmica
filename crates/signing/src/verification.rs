@@ -1,7 +1,18 @@
-use crate::{format::SignatureProductionPlace, SignatureAlgorithm};
+use crate::{format::SignatureProductionPlace, DigestAlgorithm, SignatureAlgorithm};
 use der::{asn1::ObjectIdentifier, Encode};
-use ring::signature;
+use ring::{digest, signature};
 use x509_cert::Certificate;
+
+/// Compute a legacy SHA-1 digest exclusively for verifying existing v1
+/// `SigningCertificate` (RFC 2634 / RFC 3161 §2.4.2 / XAdES 1.3.2) certificate bindings.
+///
+/// Never used for signing or creating new signatures.
+pub fn legacy_sha1_digest(data: &[u8]) -> [u8; 20] {
+    let out = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+    let mut bytes = [0u8; 20];
+    bytes.copy_from_slice(out.as_ref());
+    bytes
+}
 
 /// Offline cryptographic check of an embedded RFC 3161 `TimeStampToken`.
 ///
@@ -20,6 +31,8 @@ pub struct TimestampCheck {
     pub tsa_issuer: Option<String>,
     /// Policy OID declared in `TSTInfo.policy`, when verified.
     pub policy_oid: Option<String>,
+    /// Digest algorithm used in `TSTInfo.messageImprint`, when verified.
+    pub hash_algorithm: Option<DigestAlgorithm>,
     /// DER-encoded TSA signing certificate, when verified.
     pub certificate_der: Option<Vec<u8>>,
 }
@@ -32,6 +45,7 @@ impl From<Integrity> for TimestampCheck {
             tsa_subject: None,
             tsa_issuer: None,
             policy_oid: None,
+            hash_algorithm: None,
             certificate_der: None,
         }
     }

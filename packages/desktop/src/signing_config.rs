@@ -774,12 +774,15 @@ impl SigningConfig {
         };
         let tsa_digest = DigestAlgorithm::from_config_id(self.crypto.tsa_digest.trim())
             .unwrap_or(DigestAlgorithm::Sha256);
-        let allowed_algorithms = self
-            .crypto
-            .allowed_algorithms
-            .iter()
-            .filter_map(|id| SignatureAlgorithm::from_config_id(id.trim()))
-            .collect();
+        let allowed_algorithms = if self.crypto.allowed_algorithms.is_empty() {
+            SignatureAlgorithm::ALL.to_vec()
+        } else {
+            self.crypto
+                .allowed_algorithms
+                .iter()
+                .filter_map(|id| SignatureAlgorithm::from_config_id(id.trim()))
+                .collect()
+        };
         CryptoAgilityPolicy {
             preferred_digest,
             preferred_rsa_padding,

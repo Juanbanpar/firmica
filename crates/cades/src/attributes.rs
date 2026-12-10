@@ -1,6 +1,7 @@
 use crate::{
     CadesError, CONTENT_TYPE, COUNTERSIGNATURE, DATA, ID_AT_TITLE, MESSAGE_DIGEST, SHA1, SHA256,
-    SHA384, SHA512, SIGNER_ATTR, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID, SPQ_ETS_URI,
+    SHA384, SHA512, SIGNER_ATTR_V2, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
+    SPQ_ETS_URI,
 };
 use cms::signed_data::{SignedAttributes, SignerInfo};
 use der::{
@@ -49,9 +50,9 @@ struct SignaturePolicyId {
     sig_policy_qualifiers: Option<Vec<SigPolicyQualifierInfo>>,
 }
 
-// RFC 5126 §5.11.1 / ETSI TS 101 733: id-aa-ets-signerAttr with claimedAttributes.
+// ETSI EN 319 122-1 §5.2.6.1: id-aa-ets-signerAttrV2 (0.4.0.19122.1.1) with claimedAttributes.
 #[derive(Sequence)]
-struct SignerAttribute {
+struct SignerAttributeV2 {
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
     claimed_attributes: Vec<Attribute>,
 }
@@ -104,7 +105,7 @@ pub(super) fn signed_attributes(
     }
     if !claimed_roles.is_empty() {
         let encoded = encode_claimed_roles(claimed_roles)?;
-        attributes.push(attribute(SIGNER_ATTR, Any::encode_from(&encoded)?)?);
+        attributes.push(attribute(SIGNER_ATTR_V2, Any::encode_from(&encoded)?)?);
     }
     Ok(SignedAttributes::try_from(attributes)?)
 }
@@ -161,7 +162,7 @@ fn encode_policy(policy: &SignaturePolicy) -> Result<SignaturePolicyId, CadesErr
     })
 }
 
-fn encode_claimed_roles(roles: &[String]) -> Result<SignerAttribute, CadesError> {
+fn encode_claimed_roles(roles: &[String]) -> Result<SignerAttributeV2, CadesError> {
     if roles.len() > MAX_CLAIMED_ROLES || roles.iter().any(|r| !is_valid_claimed_role(r)) {
         return Err(CadesError::InvalidPolicy);
     }
@@ -170,7 +171,7 @@ fn encode_claimed_roles(roles: &[String]) -> Result<SignerAttribute, CadesError>
         let value = Utf8StringRef::new(role.trim()).map_err(|_| CadesError::InvalidPolicy)?;
         claimed.push(attribute(ID_AT_TITLE, Any::encode_from(&value)?)?);
     }
-    Ok(SignerAttribute {
+    Ok(SignerAttributeV2 {
         claimed_attributes: claimed,
     })
 }

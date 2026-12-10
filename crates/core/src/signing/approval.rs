@@ -181,19 +181,22 @@ impl ApprovedSignature {
                     policy: options.policy,
                     claimed_roles: options.claimed_roles,
                 };
-                let cms = match options.operation {
+                let (cms, sig_bytes) = match options.operation {
                     SignOperation::Sign => {
-                        firmica_cades::sign(key, &review.document, signing_options)?
+                        let cms = firmica_cades::sign(key, &review.document, signing_options)?;
+                        let sig = firmica_cades::latest_signature_value(&cms)
+                            .map_err(|_| ApprovalError::TimestampFailed)?;
+                        (cms, sig)
                     }
-                    SignOperation::Cosign => {
-                        firmica_cades::cosign(key, &review.document, signing_options)?
-                    }
+                    SignOperation::Cosign => firmica_cades::cosign_with_signature_value(
+                        key,
+                        &review.document,
+                        signing_options,
+                    )?,
                     SignOperation::Countersign => return Err(ApprovalError::TimestampFailed),
                 };
-                let sig_bytes = firmica_cades::latest_signature_value(&cms)
-                    .map_err(|_| ApprovalError::TimestampFailed)?;
                 let token = fetch_verified_token(tsa_digest, &sig_bytes, nonce, exchange_tsa)?;
-                firmica_cades::add_timestamp_token(&cms, &token)
+                firmica_cades::add_timestamp_token_for_signature(&cms, &sig_bytes, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
             Format::Pades(options) => {

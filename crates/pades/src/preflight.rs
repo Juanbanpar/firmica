@@ -18,6 +18,8 @@ pub(super) struct ExistingSignatureField {
     pub(super) page_id: ObjectId,
     /// Widget `/Rect` in page user-space coordinates (`[x0, y0, x1, y1]`).
     pub(super) rect: [f32; 4],
+    /// Fully qualified AcroForm field name (`Parent.Child`) per ISO 32000-1 §12.7.3.2.
+    pub(super) qualified_name: String,
 }
 
 /// Validate the PDF and appearance without accessing a private key.
@@ -209,11 +211,21 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         return Err(PadesError::UnsupportedPdf);
     }
     let doc_mdp_level = inspect_perms(&doc, catalog)?;
-    inspect_objects(&doc, doc_mdp_level, options.signature_field.as_deref())?;
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Err(PadesError::InvalidPdf);
     }
+    let mut target_field_names: Vec<String> = Vec::new();
+    if let Some(field_name) = &options.signature_field {
+        target_field_names.push(field_name.clone());
+        if let Ok(resolved) = find_signature_field(&doc, &pages, field_name) {
+            if resolved.qualified_name != *field_name {
+                target_field_names.push(resolved.qualified_name);
+            }
+        }
+    }
+    let target_refs: Vec<&str> = target_field_names.iter().map(String::as_str).collect();
+    inspect_objects(&doc, doc_mdp_level, &target_refs)?;
     for value in [&options.reason, &options.location, &options.contact_info]
         .into_iter()
         .flatten()
@@ -505,6 +517,7 @@ pub(super) fn find_signature_field(
                 page_number,
                 page_id,
                 rect,
+                qualified_name: qualified,
             });
         }
 
@@ -671,7 +684,7 @@ pub(super) fn has_field_name(doc: &Document, target: &str) -> Result<bool, Pades
 fn inspect_objects(
     doc: &Document,
     doc_mdp_level: Option<i64>,
-    target_field: Option<&str>,
+    target_fields: &[&str],
 ) -> Result<(), PadesError> {
     let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
     let mut count = 0;
@@ -701,7 +714,7 @@ fn inspect_objects(
                 }
             }
             if let Ok(lock_obj) = dictionary.get(b"Lock") {
-                inspect_lock(doc, dictionary, lock_obj, target_field)?;
+                inspect_lock(doc, dictionary, lock_obj, target_fields)?;
             }
             stack.extend(dictionary.iter().map(|(_, value)| (value, depth + 1)));
         }
@@ -713,7 +726,7 @@ fn inspect_lock(
     doc: &Document,
     owner_dict: &Dictionary,
     lock_obj: &Object,
-    target_field: Option<&str>,
+    target_fields: &[&str],
 ) -> Result<(), PadesError> {
     let lock = doc
         .dereference(lock_obj)?
@@ -745,14 +758,12 @@ fn inspect_lock(
                 .1
                 .as_array()
                 .map_err(|_| PadesError::UnsupportedPdf)?;
-            if let Some(target) = target_field {
+            if !target_fields.is_empty() {
                 for f in fields {
-                    if lopdf::decode_text_string(doc.dereference(f)?.1)
-                        .ok()
-                        .as_deref()
-                        == Some(target)
-                    {
-                        return Err(PadesError::UnsupportedPdf);
+                    if let Ok(name) = lopdf::decode_text_string(doc.dereference(f)?.1) {
+                        if target_fields.iter().any(|t| *t == name) {
+                            return Err(PadesError::UnsupportedPdf);
+                        }
                     }
                 }
             }
@@ -767,15 +778,14 @@ fn inspect_lock(
                 .1
                 .as_array()
                 .map_err(|_| PadesError::UnsupportedPdf)?;
-            let Some(target) = target_field else {
+            if target_fields.is_empty() {
                 return Err(PadesError::UnsupportedPdf);
-            };
+            }
             let allowed = fields.iter().any(|f| {
                 doc.dereference(f)
                     .ok()
                     .and_then(|(_, v)| lopdf::decode_text_string(v).ok())
-                    .as_deref()
-                    == Some(target)
+                    .is_some_and(|name| target_fields.iter().any(|t| *t == name))
             });
             if allowed {
                 Ok(())

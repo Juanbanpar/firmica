@@ -45,17 +45,17 @@ mod verification;
 use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
-    cosign, countersign, countersign_with_target, preflight_cosign, preflight_countersign, sign,
-    sign_pdf_digest, sign_pdf_digest_with_options, SigningOptions,
+    cosign, cosign_with_signature_value, countersign, countersign_with_target, preflight_cosign,
+    preflight_countersign, sign, sign_pdf_digest, sign_pdf_digest_with_options, SigningOptions,
 };
 pub use error::CadesError;
 pub use firmica_signing::format::{ContentMode, CountersignTarget, SignaturePolicy};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use timestamp::{
-    add_timestamp_token, build_timestamp_request, build_timestamp_request_slices,
-    extract_verified_timestamp_token, extract_verified_timestamp_token_slices,
-    latest_signature_value, verify_pdf_timestamp_slices, verify_timestamp_token,
-    MAX_TIMESTAMP_TOKEN_BYTES,
+    add_timestamp_token, add_timestamp_token_for_signature, build_timestamp_request,
+    build_timestamp_request_slices, extract_verified_timestamp_token,
+    extract_verified_timestamp_token_slices, latest_signature_value, verify_pdf_timestamp_slices,
+    verify_timestamp_token, MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
     verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,
@@ -72,13 +72,17 @@ const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1
 const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
 const COUNTERSIGNATURE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.6");
 const ID_CT_TST_INFO: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
+const SIGNING_CERTIFICATE_V1: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.12");
 const ID_AA_SIGNATURE_TIMESTAMP_TOKEN: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 const SIG_POLICY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.15");
 const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.18");
+const SIGNER_ATTR_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.1");
 const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
+const ID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 const ID_AT_TITLE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.12");
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const MGF1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");

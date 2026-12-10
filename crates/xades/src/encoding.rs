@@ -1,15 +1,16 @@
 use crate::{
-    canonical::{self, digest, subtree, subtree_at},
+    canonical::{self, digest, subtree_at_with_mode, subtree_with_mode},
     markup::{
         countersigned_reference, key_info_reference, reference, signed_properties, transform,
-        EnvelopeSplit,
+        xpath_filter2_subtract_signatures_transform, EnvelopeSplit,
     },
     preflight::{self, plan_countersign},
-    XadesError, XadesOptions, XmlMode, BASE64, DS, DSIG11, ECDSA_SHA256, ECDSA_SHA384,
+    XadesError, XadesOptions, XmlMode, BASE64, C14N_10, DS, DSIG11, ECDSA_SHA256, ECDSA_SHA384,
     ECDSA_SHA512, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384,
     RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bergshamra_c14n::C14nMode;
 use der::{
     asn1::{ObjectIdentifier, UintRef},
     Decode, Encode, Sequence,
@@ -67,12 +68,26 @@ pub fn sign(
         "Firmica-Properties",
         "Firmica-Reference",
     )?;
+    let (c14n_uri, c14n_mode) = if options.facturae {
+        // Spanish FacturaE 3.0/3.1 (FACe / AutoFirma) expects Inclusive C14N 1.0 (W3C XMLDSig §6.5.1).
+        (C14N_10, C14nMode::Inclusive)
+    } else {
+        (EXC, C14nMode::Exclusive)
+    };
     let (uri, transforms, content_hash) = if mode == XmlMode::Enveloped {
         let text = std::str::from_utf8(content).map_err(|_| XadesError::InvalidXml)?;
-        let canonical = canonical::document(text)?;
+        let canonical = canonical::document_with_mode(text, c14n_mode)?;
+        let env_transform = if options.facturae {
+            // Single-signature FacturaE uses standard enveloped-signature transform.
+            transform(ENVELOPED)
+        } else {
+            // Co-signable enveloped XAdES uses W3C XPath Filter 2.0 subtract per XMLDSig §6.6.4
+            // so sibling signatures can be appended without invalidating prior signatures.
+            xpath_filter2_subtract_signatures_transform()
+        };
         (
             "",
-            format!("{}{}", transform(ENVELOPED), transform(EXC)),
+            format!("{}{}", env_transform, transform(c14n_uri)),
             digest(digest_alg, &canonical),
         )
     } else {
@@ -95,12 +110,12 @@ pub fn sign(
     };
     let build = |property_hash: &str, key_info_hash: Option<&str>, value: &str| -> String {
         let key_info_ref = key_info_hash
-            .map(|h| key_info_reference("#Firmica-KeyInfo", digest_alg, h))
+            .map(|h| key_info_reference("#Firmica-KeyInfo", c14n_uri, digest_alg, h))
             .unwrap_or_default();
         let info = format!(
-            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}{key_info_ref}</ds:SignedInfo>",
+            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{c14n_uri}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{}{}{key_info_ref}</ds:SignedInfo>",
             reference(uri, &transforms, digest_alg, &content_hash, false, "Firmica-Reference"),
-            reference("#Firmica-Properties", &transform(EXC), digest_alg, property_hash, true, "Firmica-Reference")
+            reference("#Firmica-Properties", &transform(c14n_uri), digest_alg, property_hash, true, "Firmica-Reference")
         );
         let sig = format!(
             "<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"Firmica-Signature\">{info}<ds:SignatureValue Id=\"Firmica-SignatureValue\">{value}</ds:SignatureValue><ds:KeyInfo{key_info_id_attr}><ds:X509Data>{certificates}</ds:X509Data>{key_value}</ds:KeyInfo>{}<ds:Object><xades:QualifyingProperties Target=\"#Firmica-Signature\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature>",
@@ -116,9 +131,15 @@ pub fn sign(
         }
     };
     let skeleton = build("", None, "");
-    let properties_hash = digest(digest_alg, &subtree(&skeleton, XADES, "SignedProperties")?);
+    let properties_hash = digest(
+        digest_alg,
+        &subtree_with_mode(&skeleton, XADES, "SignedProperties", c14n_mode)?,
+    );
     let key_info_hash = if options.facturae {
-        Some(digest(digest_alg, &subtree(&skeleton, DS, "KeyInfo")?))
+        Some(digest(
+            digest_alg,
+            &subtree_with_mode(&skeleton, DS, "KeyInfo", c14n_mode)?,
+        ))
     } else {
         None
     };
@@ -126,7 +147,7 @@ pub fn sign(
     if template.len() + 128 * 1024 > MAX_SIGNATURE_BYTES {
         return Err(XadesError::InputTooLarge);
     }
-    let signed_info = subtree(&template, DS, "SignedInfo")?;
+    let signed_info = subtree_with_mode(&template, DS, "SignedInfo", c14n_mode)?;
     let signature = input_kind.sign_message(key, algorithm, &signed_info)?;
     if signature.algorithm != algorithm
         || signature.value.is_empty()
@@ -171,9 +192,13 @@ pub fn cosign(
         &ref_id,
     )?;
     let unsigned_xml = strip_ranges(text, &ctx.sig_ranges);
-    let canonical_doc = canonical::document(&unsigned_xml)?;
+    let canonical_doc = canonical::document_with_mode(&unsigned_xml, C14nMode::Exclusive)?;
     let content_hash = digest(digest_alg, &canonical_doc);
-    let transforms = format!("{}{}", transform(ENVELOPED), transform(EXC));
+    let transforms = format!(
+        "{}{}",
+        xpath_filter2_subtract_signatures_transform(),
+        transform(EXC)
+    );
     let method = signature_method_uri(algorithm);
     let props_uri = format!("#{props_id}");
     let target_uri = format!("#{sig_id}");
@@ -191,18 +216,25 @@ pub fn cosign(
     };
     let properties_hash = digest(
         digest_alg,
-        &subtree_at(
+        &subtree_at_with_mode(
             &build("", ""),
             XADES,
             "SignedProperties",
             ctx.signed_props_count,
+            C14nMode::Exclusive,
         )?,
     );
     let template = build(&properties_hash, "");
     if template.len() + 128 * 1024 > MAX_SIGNATURE_BYTES {
         return Err(XadesError::InputTooLarge);
     }
-    let signed_info = subtree_at(&template, DS, "SignedInfo", ctx.signed_info_count)?;
+    let signed_info = subtree_at_with_mode(
+        &template,
+        DS,
+        "SignedInfo",
+        ctx.signed_info_count,
+        C14nMode::Exclusive,
+    )?;
     let signature = input_kind.sign_message(key, algorithm, &signed_info)?;
     if signature.algorithm != algorithm
         || signature.value.is_empty()
@@ -252,7 +284,13 @@ pub fn countersign(
     for target_sig_val_id in &plan.target_sig_value_ids {
         let (target_sig_val_idx, insert_at, wrap_unsigned_props, wrap_unsigned_sig_props) =
             locate_countersign_insertion(&current, target_sig_val_id)?;
-        let target_c14n = subtree_at(&current, DS, "SignatureValue", target_sig_val_idx)?;
+        let target_c14n = subtree_at_with_mode(
+            &current,
+            DS,
+            "SignatureValue",
+            target_sig_val_idx,
+            C14nMode::Exclusive,
+        )?;
         let target_hash = digest(digest_alg, &target_c14n);
         let (sig_id, sig_val_id, props_id, ref_id) =
             allocate_unique_ids(&mut plan.existing_ids, "CounterSig", &mut next_index);
@@ -275,12 +313,12 @@ pub fn countersign(
                 reference(&props_uri, &transform(EXC), digest_alg, property_hash, true, &ref_id),
             );
             let inner = format!(
-                "<xades:CounterSignature><ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"{sig_id}\">{info}<ds:SignatureValue Id=\"{sig_val_id}\">{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo><ds:Object><xades:QualifyingProperties Target=\"{sig_target_uri}\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature></xades:CounterSignature>"
+                "<xades:CounterSignature xmlns:xades=\"{XADES}\"><ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"{sig_id}\">{info}<ds:SignatureValue Id=\"{sig_val_id}\">{value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo><ds:Object><xades:QualifyingProperties Target=\"{sig_target_uri}\">{properties}</xades:QualifyingProperties></ds:Object></ds:Signature></xades:CounterSignature>"
             );
             let fragment = if wrap_unsigned_props {
-                format!("<xades:UnsignedProperties><xades:UnsignedSignatureProperties>{inner}</xades:UnsignedSignatureProperties></xades:UnsignedProperties>")
+                format!("<xades:UnsignedProperties xmlns:xades=\"{XADES}\"><xades:UnsignedSignatureProperties>{inner}</xades:UnsignedSignatureProperties></xades:UnsignedProperties>")
             } else if wrap_unsigned_sig_props {
-                format!("<xades:UnsignedSignatureProperties>{inner}</xades:UnsignedSignatureProperties>")
+                format!("<xades:UnsignedSignatureProperties xmlns:xades=\"{XADES}\">{inner}</xades:UnsignedSignatureProperties>")
             } else {
                 inner
             };
@@ -295,13 +333,25 @@ pub fn countersign(
         let (props_idx, signed_info_idx) = locate_new_indices(&skeleton, &props_id, &sig_id)?;
         let properties_hash = digest(
             digest_alg,
-            &subtree_at(&skeleton, XADES, "SignedProperties", props_idx)?,
+            &subtree_at_with_mode(
+                &skeleton,
+                XADES,
+                "SignedProperties",
+                props_idx,
+                C14nMode::Exclusive,
+            )?,
         );
         let template = build(&properties_hash, "");
         if template.len() + 128 * 1024 > MAX_SIGNATURE_BYTES {
             return Err(XadesError::InputTooLarge);
         }
-        let signed_info = subtree_at(&template, DS, "SignedInfo", signed_info_idx)?;
+        let signed_info = subtree_at_with_mode(
+            &template,
+            DS,
+            "SignedInfo",
+            signed_info_idx,
+            C14nMode::Exclusive,
+        )?;
         let signature = input_kind.sign_message(key, algorithm, &signed_info)?;
         if signature.algorithm != algorithm
             || signature.value.is_empty()
@@ -453,8 +503,8 @@ fn build_key_value_xml(certificate_der: &[u8]) -> Result<String, XadesError> {
     }
 }
 
-/// Compute the exclusive-C14N bytes of the last `<ds:SignatureValue>` element in a
-/// signed XAdES XML document, suitable as the RFC 3161 `TimeStampReq` imprint target.
+/// Compute the exclusive-C14N bytes of the last top-level `<ds:Signature>`'s
+/// `<ds:SignatureValue>` element, suitable as the RFC 3161 `TimeStampReq` imprint target.
 pub fn latest_signature_value_c14n(signed_xml: &[u8]) -> Result<Vec<u8>, XadesError> {
     if signed_xml.len() > MAX_SIGNATURE_BYTES {
         return Err(XadesError::InputTooLarge);
@@ -468,18 +518,30 @@ pub fn latest_signature_value_c14n(signed_xml: &[u8]) -> Result<Vec<u8>, XadesEr
         },
     )
     .map_err(|_| XadesError::InvalidXml)?;
-    let count = doc
+    let top_sig = doc
+        .descendants()
+        .rfind(|n| {
+            n.has_tag_name((DS, "Signature"))
+                && !n
+                    .ancestors()
+                    .skip(1)
+                    .any(|a| a.has_tag_name((DS, "Signature")))
+        })
+        .ok_or(XadesError::InvalidXml)?;
+    let target_val = top_sig
+        .children()
+        .find(|n| n.has_tag_name((DS, "SignatureValue")))
+        .ok_or(XadesError::InvalidXml)?;
+    let val_idx = doc
         .descendants()
         .filter(|n| n.has_tag_name((DS, "SignatureValue")))
-        .count();
-    if count == 0 {
-        return Err(XadesError::InvalidXml);
-    }
-    subtree_at(text, DS, "SignatureValue", count - 1)
+        .position(|n| n.id() == target_val.id())
+        .ok_or(XadesError::InvalidXml)?;
+    subtree_at_with_mode(text, DS, "SignatureValue", val_idx, C14nMode::Exclusive)
 }
 
 /// Upgrade a signed XAdES XML document to **XAdES-T** by embedding a DER-encoded
-/// RFC 3161 `TimeStampToken` inside `<xades:UnsignedProperties>` of the last
+/// RFC 3161 `TimeStampToken` inside `<xades:UnsignedProperties>` of the last top-level
 /// `<ds:Signature>` without altering any signed subtree.
 pub fn add_timestamp_token(signed_xml: &[u8], token_der: &[u8]) -> Result<Vec<u8>, XadesError> {
     if token_der.is_empty() || token_der.len() > 256 * 1024 {
@@ -497,29 +559,72 @@ pub fn add_timestamp_token(signed_xml: &[u8], token_der: &[u8]) -> Result<Vec<u8
         },
     )
     .map_err(|_| XadesError::InvalidXml)?;
-    let qualifying = doc
+    let top_sig = doc
         .descendants()
-        .rfind(|n| n.has_tag_name((XADES, "QualifyingProperties")))
+        .rfind(|n| {
+            n.has_tag_name((DS, "Signature"))
+                && !n
+                    .ancestors()
+                    .skip(1)
+                    .any(|a| a.has_tag_name((DS, "Signature")))
+        })
         .ok_or(XadesError::InvalidXml)?;
-    if qualifying
+    let qualifying = top_sig
         .children()
-        .any(|n| n.has_tag_name((XADES, "UnsignedProperties")))
-    {
-        return Err(XadesError::InvalidXml);
-    }
-    let range = qualifying.range();
-    let close_rel = text[range.clone()]
-        .rfind("</")
+        .filter(|n| n.has_tag_name((DS, "Object")))
+        .find_map(|obj| {
+            obj.children()
+                .find(|n| n.has_tag_name((XADES, "QualifyingProperties")))
+        })
         .ok_or(XadesError::InvalidXml)?;
-    let insert_at = range.start + close_rel;
-    let unsigned_xml = format!(
-        "<xades:UnsignedProperties><xades:UnsignedSignatureProperties><xades:SignatureTimeStamp><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><xades:EncapsulatedTimeStamp>{}</xades:EncapsulatedTimeStamp></xades:SignatureTimeStamp></xades:UnsignedSignatureProperties></xades:UnsignedProperties>",
+    let close_offset = |node: roxmltree::Node<'_, '_>| -> Result<usize, XadesError> {
+        let range = node.range();
+        let rel = text[range.clone()]
+            .rfind("</")
+            .ok_or(XadesError::InvalidXml)?;
+        Ok(range.start + rel)
+    };
+    let ts_xml = format!(
+        "<xades:SignatureTimeStamp xmlns:xades=\"{XADES}\" xmlns:ds=\"{DS}\"><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><xades:EncapsulatedTimeStamp>{}</xades:EncapsulatedTimeStamp></xades:SignatureTimeStamp>",
         B64.encode(token_der)
     );
-    let mut out = String::with_capacity(text.len() + unsigned_xml.len());
+    let (insert_at, fragment) = if let Some(up) = qualifying
+        .children()
+        .find(|n| n.has_tag_name((XADES, "UnsignedProperties")))
+    {
+        if let Some(usp) = up
+            .children()
+            .find(|n| n.has_tag_name((XADES, "UnsignedSignatureProperties")))
+        {
+            (close_offset(usp)?, ts_xml)
+        } else {
+            (
+                close_offset(up)?,
+                format!(
+                    "<xades:UnsignedSignatureProperties xmlns:xades=\"{XADES}\">{ts_xml}</xades:UnsignedSignatureProperties>"
+                ),
+            )
+        }
+    } else {
+        (
+            close_offset(qualifying)?,
+            format!(
+                "<xades:UnsignedProperties xmlns:xades=\"{XADES}\"><xades:UnsignedSignatureProperties>{ts_xml}</xades:UnsignedSignatureProperties></xades:UnsignedProperties>"
+            ),
+        )
+    };
+    let mut out = String::with_capacity(text.len() + fragment.len());
     out.push_str(&text[..insert_at]);
-    out.push_str(&unsigned_xml);
+    out.push_str(&fragment);
     out.push_str(&text[insert_at..]);
+    roxmltree::Document::parse_with_options(
+        &out,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+        },
+    )
+    .map_err(|_| XadesError::InvalidXml)?;
     Ok(out.into_bytes())
 }
 

@@ -3,7 +3,7 @@ use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{Integrity, SignatureCheck},
 };
-use lopdf::{encryption, xref::XrefEntry, Dictionary, Document, LoadOptions, Object, StringFormat};
+use lopdf::{encryption, Dictionary, Document, LoadOptions, Object, StringFormat};
 use std::collections::BTreeSet;
 
 const MAX_REVISIONS: usize = 32;
@@ -81,12 +81,11 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 .map_err(|_| VerificationError::Invalid)?;
             let id = field.as_reference().ok();
             let byte_range = range(signature).ok();
-            let offset = id.and_then(|id| match document.reference_table.get(id.0)? {
-                XrefEntry::Normal { offset, generation } if *generation == id.1 => Some(*offset),
-                _ => None,
-            });
             if let Some(id) = id {
-                if !seen.insert((id, byte_range, offset)) {
+                // Deduplicate on (id, byte_range) rather than xref offset so an unsigned later
+                // incremental update rewriting the signature dictionary cannot spoof metadata
+                // or emit duplicate signature entries.
+                if !seen.insert((id, byte_range)) {
                     continue;
                 }
             }
@@ -106,20 +105,11 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
-            let (mut check_result, later_revision) =
-                check.unwrap_or_else(|status| (status.into(), false));
-            let (reason, location, contact_info) = if check_result.status == Integrity::Valid {
-                if check_result.claimed_signing_time.is_none() {
-                    check_result.claimed_signing_time =
-                        pdf_text_field(document, signature, b"M").and_then(parse_pdf_date);
+            let (check_result, later_revision, reason, location, contact_info) = match check {
+                Ok((sig, later, meta)) => {
+                    (sig, later, meta.reason, meta.location, meta.contact_info)
                 }
-                (
-                    pdf_text_field(document, signature, b"Reason"),
-                    pdf_text_field(document, signature, b"Location"),
-                    pdf_text_field(document, signature, b"ContactInfo"),
-                )
-            } else {
-                (None, None, None)
+                Err(status) => (status.into(), false, None, None, None),
             };
             result.push(PdfSignatureCheck {
                 signature: check_result,
@@ -207,7 +197,11 @@ fn signature_values(doc: &Document) -> Result<Vec<&Object>, VerificationError> {
             .map_or(inherited, |name| name == b"Sig");
         if signed {
             if let Ok(value) = dict.get(b"V") {
-                if !value.is_null() {
+                let resolved_non_null = doc
+                    .dereference(value)
+                    .map(|(_, resolved)| !resolved.is_null())
+                    .unwrap_or(!value.is_null());
+                if resolved_non_null {
                     values.push(value);
                 }
             }
@@ -249,6 +243,12 @@ fn range(signature: &Dictionary) -> Result<[usize; 3], Integrity> {
     Ok([start, end, size])
 }
 
+struct SignedPdfMetadata {
+    reason: Option<String>,
+    location: Option<String>,
+    contact_info: Option<String>,
+}
+
 fn check_pdf(
     pdf: &[u8],
     id: lopdf::ObjectId,
@@ -257,7 +257,7 @@ fn check_pdf(
     start: usize,
     end: usize,
     size: usize,
-) -> Result<(SignatureCheck, bool), Integrity> {
+) -> Result<(SignatureCheck, bool, SignedPdfMetadata), Integrity> {
     let subfilter = signature
         .get(b"SubFilter")
         .and_then(Object::as_name)
@@ -349,7 +349,11 @@ fn check_pdf(
     {
         return Err(Integrity::Invalid);
     }
-    let signature = if subfilter == b"ETSI.RFC3161" {
+    let mut signature = if subfilter == b"ETSI.RFC3161" {
+        // ISO 32000-2 §12.8.5: Document timestamps must carry /Type /DocTimeStamp.
+        if dict.get(b"Type").and_then(Object::as_name).ok() != Some(b"DocTimeStamp") {
+            return Err(Integrity::Invalid);
+        }
         let ts = firmica_cades::verify_pdf_timestamp_slices(
             &raw_contents,
             &[&revision[..start], &revision[end..]],
@@ -369,19 +373,44 @@ fn check_pdf(
             timestamp: Some(ts),
         }
     } else {
+        let is_etsi_cades = subfilter == b"ETSI.CAdES.detached";
         let checks = firmica_cades::verify_pdf_slices(
             &raw_contents,
             &[&revision[..start], &revision[end..]],
-            subfilter == b"ETSI.CAdES.detached",
+            is_etsi_cades,
         )
         .map_err(|error| match error {
             firmica_cades::VerificationError::Invalid => Integrity::Invalid,
             firmica_cades::VerificationError::Unsupported => Integrity::Unsupported,
         })?;
-        checks.into_iter().next().ok_or(Integrity::Invalid)?
+        let check = checks.into_iter().next().ok_or(Integrity::Invalid)?;
+        // ETSI EN 319 142-1 §6.3: ETSI.CAdES.detached signatures must NOT carry CMS signing-time.
+        if is_etsi_cades && check.claimed_signing_time.is_some() {
+            return Err(Integrity::Invalid);
+        }
+        check
+    };
+    let metadata = if signature.status == Integrity::Valid {
+        // Read /M, /Reason, /Location, /ContactInfo exclusively from the signed revision's
+        // dictionary (`doc`, `dict`), never from an untrusted later incremental update.
+        if !signature.is_document_timestamp && signature.claimed_signing_time.is_none() {
+            signature.claimed_signing_time =
+                pdf_text_field(&doc, dict, b"M").and_then(parse_pdf_date);
+        }
+        SignedPdfMetadata {
+            reason: pdf_text_field(&doc, dict, b"Reason"),
+            location: pdf_text_field(&doc, dict, b"Location"),
+            contact_info: pdf_text_field(&doc, dict, b"ContactInfo"),
+        }
+    } else {
+        SignedPdfMetadata {
+            reason: None,
+            location: None,
+            contact_info: None,
+        }
     };
     let later = signature.status == Integrity::Valid && !pdf[size..].trim_ascii().is_empty();
-    Ok((signature, later))
+    Ok((signature, later, metadata))
 }
 
 fn pdf_text_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {

@@ -105,6 +105,20 @@ pub fn cosign(
     existing: &[u8],
     options: SigningOptions,
 ) -> Result<Vec<u8>, CadesError> {
+    cosign_with_signature_value(key, existing, options).map(|(cms, _)| cms)
+}
+
+/// Add a parallel CAdES cosignature and also return the exact raw signature bytes
+/// of the newly added `SignerInfo`.
+///
+/// Returning the exact signature value allows callers upgrading to CAdES-T to bind
+/// an RFC 3161 timestamp to the newly added `SignerInfo` even after canonical DER
+/// `SET OF SignerInfo` sorting reorders elements.
+pub fn cosign_with_signature_value(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    options: SigningOptions,
+) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
     let mut data = parse_existing_signed_data(existing)?;
     if data.signer_infos.0.len() >= MAX_COSIGNERS {
         return Err(CadesError::InputTooLarge);
@@ -123,16 +137,18 @@ pub fn cosign(
         &options.claimed_roles,
         true,
     )?;
+    let new_signature_value = signer_info.signature.as_bytes().to_vec();
     merge_digest_algorithm(&mut data, digest_algorithm)?;
     merge_certificates(&mut data, new_certs)?;
     let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
     infos.push(signer_info);
     data.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
+    let der = ContentInfo {
         content_type: SIGNED_DATA,
         content: Any::encode_from(&data)?,
     }
-    .to_der()?)
+    .to_der()?;
+    Ok((der, new_signature_value))
 }
 
 /// Validate an existing CMS `SignedData` container before countersigning.

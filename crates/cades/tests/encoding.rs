@@ -777,7 +777,7 @@ fn cades_epes_encodes_age_policy_and_claimed_roles_and_verifies() {
     let uri_bytes = b"https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
     assert!(policy_der.windows(uri_bytes.len()).any(|w| w == uri_bytes));
 
-    let signer_attr = attribute(&data, "1.2.840.113549.1.9.16.2.18");
+    let signer_attr = attribute(&data, "0.4.0.19122.1.1");
     let signer_der = signer_attr.to_der().unwrap();
     assert!(signer_der
         .windows(b"Apoderado".len())
@@ -955,7 +955,78 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
         nonce: u64,
     }
 
-    let mut tsa = fixture_with_identity(RSA, "Firmica Test TSA", 99);
+    #[derive(Sequence)]
+    struct EssCertIdV2Test {
+        cert_hash: OctetString,
+    }
+    #[derive(Sequence)]
+    struct SigningCertV2Test {
+        certs: Vec<EssCertIdV2Test>,
+    }
+
+    // Build an RFC 3161 §2.3 compliant TSA cert (critical ExtendedKeyUsage: timeStamping).
+    let build_tsa = |with_eku: bool| -> Fixture {
+        let private = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509Name::builder().unwrap();
+        name.append_entry_by_nid(Nid::COMMONNAME, "Firmica Test TSA")
+            .unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(99).unwrap()).unwrap())
+            .unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.set_pubkey(&private).unwrap();
+        builder
+            .append_extension(KeyUsage::new().digital_signature().build().unwrap())
+            .unwrap();
+        if with_eku {
+            builder
+                .append_extension(
+                    openssl::x509::extension::ExtendedKeyUsage::new()
+                        .critical()
+                        .time_stamping()
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        builder.sign(&private, MessageDigest::sha256()).unwrap();
+        let certificate = builder.build();
+        let pfx = Pkcs12::builder()
+            .pkey(&private)
+            .cert(&certificate)
+            .build2("synthetic-test")
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let der = certificate.to_der().unwrap();
+        let provider = SoftwareKey::with_certificate(
+            private.clone(),
+            firmica_signing::CertificateIdentity {
+                certificate_der: der,
+                additional_certificates: Vec::new(),
+            },
+        )
+        .unwrap();
+        Fixture {
+            provider,
+            certificate,
+            private_pem: private.private_key_to_pem_pkcs8().unwrap(),
+            pkcs12: pfx,
+        }
+    };
+
+    let mut tsa = build_tsa(true);
+    let mut non_tsa = build_tsa(false);
     let tsa_cert = Certificate::from_der(&tsa.provider.identity().certificate_der).unwrap();
     let sha256_oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
     let rsa_sha256_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
@@ -963,30 +1034,67 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
     let tst_info_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
     let ct_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
     let md_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+    let signing_cert_v2_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
     let sig_ts_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
     let tsa_policy_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.6");
 
-    let build_tst_token = |tsa_key: &mut dyn SigningKey, target: &[u8]| -> Vec<u8> {
+    let build_tst_token_opts = |tsa_key: &mut dyn SigningKey,
+                                target: &[u8],
+                                include_cert_binding: bool,
+                                frac_time_bytes: Option<&[u8]>|
+     -> Vec<u8> {
+        let cert_der = tsa_key.identity().certificate_der.clone();
+        let signer_cert = Certificate::from_der(&cert_der).unwrap();
         let digest_bytes = DigestAlgorithm::Sha256.digest(target);
-        let gen_time =
-            GeneralizedTime::from_date_time(der::DateTime::new(2026, 12, 7, 12, 34, 56).unwrap());
-        let tst_info = TstInfo {
-            version: 1,
-            policy: tsa_policy_oid,
-            imprint: MsgImprint {
-                hash_alg: AlgorithmIdentifierOwned {
-                    oid: sha256_oid,
-                    parameters: None,
+        let tst_der = if let Some(raw_time) = frac_time_bytes {
+            #[derive(Sequence)]
+            struct TstInfoAnyTime {
+                version: u8,
+                policy: ObjectIdentifier,
+                imprint: MsgImprint,
+                serial: u64,
+                gen_time: Any,
+                nonce: u64,
+            }
+            TstInfoAnyTime {
+                version: 1,
+                policy: tsa_policy_oid,
+                imprint: MsgImprint {
+                    hash_alg: AlgorithmIdentifierOwned {
+                        oid: sha256_oid,
+                        parameters: None,
+                    },
+                    digest: OctetString::new(digest_bytes).unwrap(),
                 },
-                digest: OctetString::new(digest_bytes).unwrap(),
-            },
-            serial: 0x0102,
-            gen_time,
-            nonce: 0x4243,
+                serial: 0x0102,
+                gen_time: Any::new(der::Tag::GeneralizedTime, raw_time).unwrap(),
+                nonce: 0x4243,
+            }
+            .to_der()
+            .unwrap()
+        } else {
+            let gen_time = GeneralizedTime::from_date_time(
+                der::DateTime::new(2026, 12, 7, 12, 34, 56).unwrap(),
+            );
+            TstInfo {
+                version: 1,
+                policy: tsa_policy_oid,
+                imprint: MsgImprint {
+                    hash_alg: AlgorithmIdentifierOwned {
+                        oid: sha256_oid,
+                        parameters: None,
+                    },
+                    digest: OctetString::new(digest_bytes).unwrap(),
+                },
+                serial: 0x0102,
+                gen_time,
+                nonce: 0x4243,
+            }
+            .to_der()
+            .unwrap()
         };
-        let tst_der = tst_info.to_der().unwrap();
         let tst_hash = DigestAlgorithm::Sha256.digest(&tst_der);
-        let signed_attrs = SignedAttributes::try_from(vec![
+        let mut attr_vec = vec![
             Attribute {
                 oid: ct_oid,
                 values: SetOfVec::try_from(vec![Any::encode_from(&tst_info_oid).unwrap()]).unwrap(),
@@ -999,14 +1107,25 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
                 .unwrap()])
                 .unwrap(),
             },
-        ])
-        .unwrap();
+        ];
+        if include_cert_binding {
+            let scv2 = SigningCertV2Test {
+                certs: vec![EssCertIdV2Test {
+                    cert_hash: OctetString::new(DigestAlgorithm::Sha256.digest(&cert_der)).unwrap(),
+                }],
+            };
+            attr_vec.push(Attribute {
+                oid: signing_cert_v2_oid,
+                values: SetOfVec::try_from(vec![Any::encode_from(&scv2).unwrap()]).unwrap(),
+            });
+        }
+        let signed_attrs = SignedAttributes::try_from(attr_vec).unwrap();
         let to_sign = signed_attrs.to_der().unwrap();
         let input_kind = SigningCapability::preferred_input(tsa_key.capabilities(), RSA).unwrap();
         let sig = input_kind.sign_message(tsa_key, RSA, &to_sign).unwrap();
         let sid = SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
-            issuer: tsa_cert.tbs_certificate.issuer.clone(),
-            serial_number: tsa_cert.tbs_certificate.serial_number.clone(),
+            issuer: signer_cert.tbs_certificate.issuer.clone(),
+            serial_number: signer_cert.tbs_certificate.serial_number.clone(),
         });
         let signer_info = SignerInfo {
             version: CmsVersion::V1,
@@ -1035,8 +1154,7 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
                 econtent: Some(Any::encode_from(&OctetString::new(tst_der).unwrap()).unwrap()),
             },
             certificates: Some(cms::signed_data::CertificateSet(
-                SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())])
-                    .unwrap(),
+                SetOfVec::try_from(vec![CertificateChoices::Certificate(signer_cert)]).unwrap(),
             )),
             crls: None,
             signer_infos: SignerInfos(SetOfVec::try_from(vec![signer_info]).unwrap()),
@@ -1048,17 +1166,50 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
         .to_der()
         .unwrap()
     };
+    let build_tst_token = |tsa_key: &mut dyn SigningKey, target: &[u8]| -> Vec<u8> {
+        build_tst_token_opts(tsa_key, target, true, None)
+    };
+    let _ = &tsa_cert;
 
-    // 1. Direct TimeStampToken verification (unpadded + PDF zero-padded + wrong data).
+    // 1. Direct TimeStampToken verification (unpadded + fractional seconds + PDF zero-padded + RFC 3161 rejections).
     let direct_token = build_tst_token(&mut tsa.provider, b"hello-rfc3161");
     let ts_check = firmica_cades::verify_timestamp_token(&direct_token, &[b"hello-", b"rfc3161"]);
     assert_eq!(ts_check.status, Integrity::Valid);
     assert_eq!(ts_check.gen_time.as_deref(), Some("2026-12-07T12:34:56Z"));
     assert_eq!(ts_check.policy_oid.as_deref(), Some("1.2.3.4.5.6"));
+    assert_eq!(ts_check.hash_algorithm, Some(DigestAlgorithm::Sha256));
     assert!(ts_check
         .tsa_subject
         .as_deref()
         .is_some_and(|s| s.contains("Firmica Test TSA")));
+
+    // RFC 3161 §2.4.2 permits fractional seconds in TSTInfo.genTime.
+    let frac_token = build_tst_token_opts(
+        &mut tsa.provider,
+        b"hello-rfc3161",
+        true,
+        Some(b"20261207123456.789Z"),
+    );
+    let frac_check = firmica_cades::verify_timestamp_token(&frac_token, &[b"hello-rfc3161"]);
+    assert_eq!(frac_check.status, Integrity::Valid);
+    assert_eq!(
+        frac_check.gen_time.as_deref(),
+        Some("2026-12-07T12:34:56.789Z")
+    );
+
+    // RFC 3161 §2.4.2 / RFC 5816: missing SigningCertificate(V2) MUST be rejected.
+    let no_binding_token = build_tst_token_opts(&mut tsa.provider, b"hello-rfc3161", false, None);
+    assert_eq!(
+        firmica_cades::verify_timestamp_token(&no_binding_token, &[b"hello-rfc3161"]).status,
+        Integrity::Invalid
+    );
+
+    // RFC 3161 §2.3: non-TSA cert lacking id-kp-timeStamping EKU MUST be rejected.
+    let no_eku_token = build_tst_token(&mut non_tsa.provider, b"hello-rfc3161");
+    assert_eq!(
+        firmica_cades::verify_timestamp_token(&no_eku_token, &[b"hello-rfc3161"]).status,
+        Integrity::Invalid
+    );
 
     let mut padded = direct_token.clone();
     padded.extend_from_slice(&[0u8; 32]);

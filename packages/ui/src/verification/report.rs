@@ -801,6 +801,7 @@ mod tests {
                     tsa_subject: Some("CN=Firmica Test TSA".into()),
                     tsa_issuer: None,
                     policy_oid: None,
+                    hash_algorithm: Some(firmica_signing::DigestAlgorithm::Sha256),
                     certificate_der: None,
                 }),
                 certificate_der: None,

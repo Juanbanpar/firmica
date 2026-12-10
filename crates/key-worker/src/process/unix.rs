@@ -24,16 +24,26 @@ pub(crate) struct Process {
 
 impl Process {
     pub(crate) fn spawn(executable: &Path) -> Result<Self, WorkerError> {
-        Self::start(&mut Command::new(executable))
+        let mut command = Command::new(executable);
+        Self::sanitize_env(&mut command, false);
+        Self::start(&mut command)
     }
 
     pub(crate) fn spawn_nss(executable: &Path) -> Result<Self, WorkerError> {
         let mut command = Command::new(executable);
         // NSS loads companion libraries itself, after the worker starts.
+        Self::sanitize_env(&mut command, true);
+        Self::start(&mut command)
+    }
+
+    fn sanitize_env(command: &mut Command, nss_fallback_path: bool) {
         command.current_dir("/");
         #[cfg(target_os = "linux")]
-        for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"] {
-            command.env_remove(name);
+        {
+            let _ = nss_fallback_path;
+            for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"] {
+                command.env_remove(name);
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -42,9 +52,10 @@ impl Process {
                     command.env_remove(name);
                 }
             }
-            command.env("DYLD_FALLBACK_LIBRARY_PATH", "/usr/lib");
+            if nss_fallback_path {
+                command.env("DYLD_FALLBACK_LIBRARY_PATH", "/usr/lib");
+            }
         }
-        Self::start(&mut command)
     }
 
     fn start(command: &mut Command) -> Result<Self, WorkerError> {

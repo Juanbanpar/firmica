@@ -1,16 +1,18 @@
 use crate::{
-    canonical, preflight::countersign_parent, BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
-    ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512,
-    RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA256, SHA384, SHA512, XADES, XADES_COUNTERSIGNED_TYPE,
-    XADES_TYPE,
+    canonical::{self, parse_c14n_mode},
+    preflight::countersign_parent,
+    BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ENVELOPED, MAX_SIGNATURE_BYTES,
+    RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA1,
+    SHA256, SHA384, SHA512, XADES, XADES_COUNTERSIGNED_TYPE, XADES_TYPE, XPATH_10, XPATH_FILTER2,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bergshamra_c14n::C14nMode;
 use der::Decode;
 use firmica_signing::{
     format::{
         SignatureProductionPlace, MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES, MAX_POLICY_TEXT_BYTES,
     },
-    verification::{check_signature, Integrity, SignatureCheck},
+    verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
 use roxmltree::{Document, Node};
@@ -205,9 +207,13 @@ fn check<'a, 'i>(
 ) -> Result<(SignatureCheck, Option<ExtractedTimestamp>), Integrity> {
     let info = child(signature, DS, "SignedInfo")?;
     let c14n = child(info, DS, "CanonicalizationMethod")?;
-    if c14n.attribute("Algorithm") != Some(EXC) || c14n.children().any(|n| n.is_element()) {
+    if c14n.children().any(|n| n.is_element()) {
         return Err(Integrity::Unsupported);
     }
+    let signed_info_c14n = c14n
+        .attribute("Algorithm")
+        .and_then(parse_c14n_mode)
+        .ok_or(Integrity::Unsupported)?;
     let method = child(info, DS, "SignatureMethod")?;
     if method.children().any(|n| n.is_element()) {
         return Err(Integrity::Unsupported);
@@ -271,37 +277,35 @@ fn check<'a, 'i>(
         || !qualifying.parent_element().is_some_and(|node| {
             node.has_tag_name((DS, "Object")) && node.parent_element() == Some(signature)
         })
-        || transforms(props_ref)? != [EXC]
     {
         return Err(Integrity::Unsupported);
     }
+    let props_c14n = optional_single_c14n_transform(props_ref)?;
     let props_idx = signed_props
         .iter()
         .position(|&id| id == properties.id())
         .ok_or(Integrity::Unsupported)?;
-    let props = canonical::subtree_at(xml, XADES, "SignedProperties", props_idx)
-        .map_err(|_| Integrity::Unsupported)?;
+    let props =
+        canonical::subtree_at_with_mode(xml, XADES, "SignedProperties", props_idx, props_c14n)
+            .map_err(|_| Integrity::Unsupported)?;
     verify_digest(props_ref, &props)?;
 
     if let Some(ki_ref) = key_info_ref {
-        if child(ki_ref, DS, "Transforms").is_ok() && transforms(ki_ref)? != [EXC] {
-            return Err(Integrity::Unsupported);
-        }
+        let ki_c14n = optional_single_c14n_transform(ki_ref)?;
         let ki_idx = key_infos
             .iter()
             .position(|&id| id == key_info.id())
             .ok_or(Integrity::Unsupported)?;
-        let ki_bytes = canonical::subtree_at(xml, DS, "KeyInfo", ki_idx)
+        let ki_bytes = canonical::subtree_at_with_mode(xml, DS, "KeyInfo", ki_idx, ki_c14n)
             .map_err(|_| Integrity::Unsupported)?;
         verify_digest(ki_ref, &ki_bytes)?;
     }
 
     let content = if let Some(parent) = parent_sig {
-        if document_ref.attribute("Type") != Some(XADES_COUNTERSIGNED_TYPE)
-            || transforms(document_ref)? != [EXC]
-        {
+        if document_ref.attribute("Type") != Some(XADES_COUNTERSIGNED_TYPE) {
             return Err(Integrity::Unsupported);
         }
+        let target_c14n = optional_single_c14n_transform(document_ref)?;
         let target = resolve(uri(document_ref)?)?;
         let parent_sig_val = child(parent, DS, "SignatureValue")?;
         if target != parent_sig_val {
@@ -311,20 +315,24 @@ fn check<'a, 'i>(
             .iter()
             .position(|&id| id == parent_sig_val.id())
             .ok_or(Integrity::Unsupported)?;
-        canonical::subtree_at(xml, DS, "SignatureValue", val_idx)
+        canonical::subtree_at_with_mode(xml, DS, "SignatureValue", val_idx, target_c14n)
             .map_err(|_| Integrity::Unsupported)?
     } else {
         if document_ref.attribute("Type").is_some() {
             return Err(Integrity::Unsupported);
         }
         match uri(document_ref)? {
-            "" if transforms(document_ref)? == [ENVELOPED, EXC]
-                && signature.parent_element().is_some() =>
-            {
-                let outside = strip_ranges(xml, top_level_sig_ranges);
-                canonical::document(&outside).map_err(|_| Integrity::Invalid)?
+            "" if signature.parent_element().is_some() => {
+                let (strip_all_sigs, doc_c14n) = parse_enveloped_transforms(document_ref)?;
+                let outside = if strip_all_sigs {
+                    strip_ranges(xml, top_level_sig_ranges)
+                } else {
+                    // W3C XMLDSig 1.1 §6.6.4: #enveloped-signature strips ONLY the enclosing signature.
+                    strip_ranges(xml, &[signature.range()])
+                };
+                canonical::document_with_mode(&outside, doc_c14n).map_err(|_| Integrity::Invalid)?
             }
-            value if transforms(document_ref)? == [BASE64] => {
+            value if simple_transforms(document_ref)? == [BASE64] => {
                 let target = resolve(value)?;
                 let holder = signature.parent_element();
                 if !target.has_tag_name((DS, "Object"))
@@ -341,23 +349,39 @@ fn check<'a, 'i>(
     };
     verify_digest(document_ref, &content)?;
     let signed = child(properties, XADES, "SignedSignatureProperties")?;
-    let signing_certs = child(signed, XADES, "SigningCertificateV2")?;
-    let binding = child(child(signing_certs, XADES, "Cert")?, XADES, "CertDigest")?;
-    let data = child(key_info, DS, "X509Data")?;
-    let mut matching = None;
-    for element in data
+    let (signing_certs, allow_sha1_cert_digest) =
+        if let Ok(v2) = child(signed, XADES, "SigningCertificateV2") {
+            (v2, false)
+        } else if let Ok(v1) = child(signed, XADES, "SigningCertificate") {
+            (v1, true)
+        } else {
+            return Err(Integrity::Invalid);
+        };
+    // ETSI EN 319 132-1 §5.2.2 permits multiple <xades:Cert> entries (leaf first, chain following).
+    let leaf_cert_ref = signing_certs
         .children()
-        .filter(|node| node.has_tag_name((DS, "X509Certificate")))
+        .find(|n| n.has_tag_name((XADES, "Cert")))
+        .ok_or(Integrity::Invalid)?;
+    let binding = child(leaf_cert_ref, XADES, "CertDigest")?;
+    let mut matching = None;
+    for data in key_info
+        .children()
+        .filter(|node| node.has_tag_name((DS, "X509Data")))
     {
-        let der = decode_text(element)?;
-        if der.len() > firmica_signing::limits::MAX_CERTIFICATE_BYTES {
-            return Err(Integrity::Unsupported);
-        }
-        match verify_digest(binding, &der) {
-            Ok(()) if matching.is_none() => matching = Some(der),
-            Ok(()) => return Err(Integrity::Invalid),
-            Err(Integrity::Invalid) => (),
-            Err(status) => return Err(status),
+        for element in data
+            .children()
+            .filter(|node| node.has_tag_name((DS, "X509Certificate")))
+        {
+            let der = decode_text(element)?;
+            if der.len() > firmica_signing::limits::MAX_CERTIFICATE_BYTES {
+                return Err(Integrity::Unsupported);
+            }
+            match verify_digest_maybe_sha1(binding, &der, allow_sha1_cert_digest) {
+                Ok(()) if matching.is_none() => matching = Some(der),
+                Ok(()) => return Err(Integrity::Invalid),
+                Err(Integrity::Invalid) => (),
+                Err(status) => return Err(status),
+            }
         }
     }
     let der = matching.ok_or(Integrity::Invalid)?;
@@ -368,8 +392,9 @@ fn check<'a, 'i>(
         .iter()
         .position(|&id| id == info.id())
         .ok_or(Integrity::Unsupported)?;
-    let info_bytes = canonical::subtree_at(xml, DS, "SignedInfo", info_idx)
-        .map_err(|_| Integrity::Unsupported)?;
+    let info_bytes =
+        canonical::subtree_at_with_mode(xml, DS, "SignedInfo", info_idx, signed_info_c14n)
+            .map_err(|_| Integrity::Unsupported)?;
     let mut result = check_signature(&certificate, algorithm, &info_bytes, &value, true);
     result.is_countersignature = parent_sig.is_some();
     let mut timestamp = None;
@@ -398,14 +423,18 @@ fn extract_signature_timestamp(
         .find(|n| n.has_tag_name((XADES, "SignatureTimeStamp")))?;
     let encapsulated = child(ts_node, XADES, "EncapsulatedTimeStamp").ok()?;
     let token_der = decode_text(encapsulated).ok()?;
-    // Respect explicit CanonicalizationMethod when present (require exclusive C14N or omitted default).
-    if let Ok(c14n) = child(ts_node, DS, "CanonicalizationMethod") {
-        if c14n.attribute("Algorithm") != Some(EXC) {
+    // ETSI EN 319 132-1 §4.5 / W3C XMLDSig §4.4.3.2: omitted CanonicalizationMethod defaults to Inclusive C14N 1.0.
+    let ts_c14n = if let Ok(c14n) = child(ts_node, DS, "CanonicalizationMethod") {
+        if c14n.children().any(|n| n.is_element()) {
             return None;
         }
-    }
+        parse_c14n_mode(c14n.attribute("Algorithm")?)?
+    } else {
+        C14nMode::Inclusive
+    };
     let val_idx = sig_values.iter().position(|&id| id == sig_val_node.id())?;
-    let target_bytes = canonical::subtree_at(xml, DS, "SignatureValue", val_idx).ok()?;
+    let target_bytes =
+        canonical::subtree_at_with_mode(xml, DS, "SignatureValue", val_idx, ts_c14n).ok()?;
     Some(ExtractedTimestamp {
         token_der,
         target_bytes,
@@ -465,7 +494,9 @@ fn extract_roles(signed: Node<'_, '_>) -> Vec<String> {
 }
 
 fn extract_production_place(signed: Node<'_, '_>) -> Option<SignatureProductionPlace> {
-    let place_node = child(signed, XADES, "SignatureProductionPlace").ok()?;
+    let place_node = child(signed, XADES, "SignatureProductionPlaceV2")
+        .or_else(|_| child(signed, XADES, "SignatureProductionPlace"))
+        .ok()?;
     let limit = SignatureProductionPlace::MAX_FIELD_CHARS;
     let place = SignatureProductionPlace {
         city: child(place_node, XADES, "City")
@@ -494,8 +525,24 @@ fn child<'a, 'i>(node: Node<'a, 'i>, ns: &str, name: &str) -> Result<Node<'a, 'i
     }
 }
 
-fn transforms<'a>(node: Node<'a, '_>) -> Result<Vec<&'a str>, Integrity> {
-    child(node, DS, "Transforms")?
+fn optional_single_c14n_transform(node: Node<'_, '_>) -> Result<C14nMode, Integrity> {
+    let Ok(container) = child(node, DS, "Transforms") else {
+        // W3C XMLDSig §4.4.3.2: omitted Transforms defaults to Inclusive C14N 1.0.
+        return Ok(C14nMode::Inclusive);
+    };
+    let list = simple_transforms_from(container)?;
+    if list.len() != 1 {
+        return Err(Integrity::Unsupported);
+    }
+    parse_c14n_mode(list[0]).ok_or(Integrity::Unsupported)
+}
+
+fn simple_transforms<'a>(node: Node<'a, '_>) -> Result<Vec<&'a str>, Integrity> {
+    simple_transforms_from(child(node, DS, "Transforms")?)
+}
+
+fn simple_transforms_from<'a>(container: Node<'a, '_>) -> Result<Vec<&'a str>, Integrity> {
+    container
         .children()
         .filter(Node::is_element)
         .map(|child| {
@@ -505,6 +552,77 @@ fn transforms<'a>(node: Node<'a, '_>) -> Result<Vec<&'a str>, Integrity> {
             child.attribute("Algorithm").ok_or(Integrity::Unsupported)
         })
         .collect()
+}
+
+/// Parse transforms for an enveloped XML `<ds:Reference URI="">`.
+///
+/// Returns `(strip_all_signatures, c14n_mode)`.
+/// - Plain `#enveloped-signature` (optionally followed by C14N) returns `strip_all_signatures = false`
+///   per W3C XMLDSig 1.1 §6.6.4 (strips ONLY the enclosing signature).
+/// - W3C XPath Filter 2.0 `Filter="subtract"` `/descendant::ds:Signature` or XPath 1.0
+///   `not(ancestor-or-self::ds:Signature)` returns `strip_all_signatures = true` (parallel co-signing).
+fn parse_enveloped_transforms(node: Node<'_, '_>) -> Result<(bool, C14nMode), Integrity> {
+    let container = child(node, DS, "Transforms")?;
+    let elems: Vec<Node<'_, '_>> = container.children().filter(Node::is_element).collect();
+    if elems.is_empty() || elems.len() > 3 {
+        return Err(Integrity::Unsupported);
+    }
+    let mut saw_enveloped = false;
+    let mut strip_all_sigs = false;
+    let mut c14n_mode: Option<C14nMode> = None;
+
+    for t in elems {
+        if !t.has_tag_name((DS, "Transform")) {
+            return Err(Integrity::Unsupported);
+        }
+        let alg = t.attribute("Algorithm").ok_or(Integrity::Unsupported)?;
+        if alg == ENVELOPED {
+            if t.children().any(|n| n.is_element()) || c14n_mode.is_some() || saw_enveloped {
+                return Err(Integrity::Unsupported);
+            }
+            saw_enveloped = true;
+        } else if alg == XPATH_FILTER2 {
+            if c14n_mode.is_some() || strip_all_sigs {
+                return Err(Integrity::Unsupported);
+            }
+            let xp = child(t, XPATH_FILTER2, "XPath")?;
+            let expr = clean_text(xp, 128).ok_or(Integrity::Unsupported)?;
+            let is_sig_subtract = xp.attribute("Filter") == Some("subtract")
+                && matches!(
+                    expr.as_str(),
+                    "/descendant::ds:Signature" | "//ds:Signature" | "descendant::ds:Signature"
+                )
+                && xp.lookup_namespace_uri(Some("ds")) == Some(DS);
+            if !is_sig_subtract {
+                return Err(Integrity::Unsupported);
+            }
+            strip_all_sigs = true;
+        } else if alg == XPATH_10 {
+            if c14n_mode.is_some() || strip_all_sigs {
+                return Err(Integrity::Unsupported);
+            }
+            let xp = child(t, DS, "XPath")?;
+            let expr = clean_text(xp, 128).ok_or(Integrity::Unsupported)?;
+            let normalized: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+            let prefix_matches_ds = normalized == "not(ancestor-or-self::ds:Signature)"
+                && xp.lookup_namespace_uri(Some("ds")) == Some(DS);
+            if !prefix_matches_ds {
+                return Err(Integrity::Unsupported);
+            }
+            strip_all_sigs = true;
+        } else if let Some(mode) = parse_c14n_mode(alg) {
+            if t.children().any(|n| n.is_element()) || c14n_mode.is_some() {
+                return Err(Integrity::Unsupported);
+            }
+            c14n_mode = Some(mode);
+        } else {
+            return Err(Integrity::Unsupported);
+        }
+    }
+    if !saw_enveloped && !strip_all_sigs {
+        return Err(Integrity::Unsupported);
+    }
+    Ok((strip_all_sigs, c14n_mode.unwrap_or(C14nMode::Inclusive)))
 }
 
 fn decode_text(node: Node<'_, '_>) -> Result<Vec<u8>, Integrity> {
@@ -522,19 +640,41 @@ fn decode_text(node: Node<'_, '_>) -> Result<Vec<u8>, Integrity> {
 }
 
 fn verify_digest(node: Node<'_, '_>, bytes: &[u8]) -> Result<(), Integrity> {
+    verify_digest_maybe_sha1(node, bytes, false)
+}
+
+fn verify_digest_maybe_sha1(
+    node: Node<'_, '_>,
+    bytes: &[u8],
+    allow_legacy_sha1: bool,
+) -> Result<(), Integrity> {
     let method = child(node, DS, "DigestMethod")?;
     if method.children().any(|n| n.is_element()) {
         return Err(Integrity::Unsupported);
     }
-    let digest_alg = match method.attribute("Algorithm") {
-        Some(SHA256) => DigestAlgorithm::Sha256,
-        Some(SHA384) => DigestAlgorithm::Sha384,
-        Some(SHA512) => DigestAlgorithm::Sha512,
-        _ => return Err(Integrity::Unsupported),
-    };
     let claimed = decode_text(child(node, DS, "DigestValue")?)?;
-    if claimed != digest_alg.digest(bytes).as_slice() {
-        return Err(Integrity::Invalid);
+    match method.attribute("Algorithm") {
+        Some(SHA256) => {
+            if claimed != DigestAlgorithm::Sha256.digest(bytes).as_slice() {
+                return Err(Integrity::Invalid);
+            }
+        }
+        Some(SHA384) => {
+            if claimed != DigestAlgorithm::Sha384.digest(bytes).as_slice() {
+                return Err(Integrity::Invalid);
+            }
+        }
+        Some(SHA512) => {
+            if claimed != DigestAlgorithm::Sha512.digest(bytes).as_slice() {
+                return Err(Integrity::Invalid);
+            }
+        }
+        Some(SHA1) if allow_legacy_sha1 => {
+            if claimed != legacy_sha1_digest(bytes).as_slice() {
+                return Err(Integrity::Invalid);
+            }
+        }
+        _ => return Err(Integrity::Unsupported),
     }
     Ok(())
 }
