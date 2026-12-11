@@ -110,36 +110,20 @@ pub(super) fn apply_to_all_pdfs(
             continue;
         }
         total += 1;
-        let (reason, location, contact_info, policy) = match &item.format {
-            Format::Pades(existing) => (
-                shared_reason.clone().or_else(|| existing.reason.clone()),
-                shared_location
-                    .clone()
-                    .or_else(|| existing.location.clone()),
-                shared_contact
-                    .clone()
-                    .or_else(|| existing.contact_info.clone()),
-                shared_policy.clone().or_else(|| existing.policy.clone()),
-            ),
-            _ => (
-                shared_reason.clone(),
-                shared_location.clone(),
-                shared_contact.clone(),
-                shared_policy.clone(),
-            ),
+        let mut base = match &item.format {
+            Format::Pades(existing) => existing.clone(),
+            _ => PdfOptions::default(),
         };
+        base.reason = shared_reason.clone().or(base.reason);
+        base.location = shared_location.clone().or(base.location);
+        base.contact_info = shared_contact.clone().or(base.contact_info);
+        base.policy = shared_policy.clone().or(base.policy);
+        base.deferred_pages.clear();
         match &blueprint {
             Some(bp) => {
                 if let Some(appearance) = bp.apply_to_pdf(item.document.bytes()) {
-                    item.format = Format::Pades(PdfOptions {
-                        appearance: Some(appearance),
-                        deferred_pages: Vec::new(),
-                        reason,
-                        location,
-                        contact_info,
-                        policy,
-                        ..PdfOptions::default()
-                    });
+                    base.appearance = Some(appearance);
+                    item.format = Format::Pades(base);
                     item.visible_incomplete = false;
                     if index != active_index {
                         item.revision += 1;
@@ -148,15 +132,8 @@ pub(super) fn apply_to_all_pdfs(
                 }
             }
             None => {
-                item.format = Format::Pades(PdfOptions {
-                    appearance: None,
-                    deferred_pages: Vec::new(),
-                    reason,
-                    location,
-                    contact_info,
-                    policy,
-                    ..PdfOptions::default()
-                });
+                base.appearance = None;
+                item.format = Format::Pades(base);
                 item.visible_incomplete = false;
                 if index != active_index {
                     item.revision += 1;
@@ -199,6 +176,17 @@ pub(super) fn QueueSignatureWorkspace(
     on_remove: EventHandler<usize>,
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
+    let tsa_digest_label = use_hook(|| {
+        let digest = crate::signing_config::load()
+            .unwrap_or_default()
+            .crypto_agility_policy()
+            .tsa_digest;
+        match digest {
+            firmica_signing::DigestAlgorithm::Sha256 => "SHA-256",
+            firmica_signing::DigestAlgorithm::Sha384 => "SHA-384",
+            firmica_signing::DigestAlgorithm::Sha512 => "SHA-512",
+        }
+    });
     let mut apply_notice = use_signal(|| None::<String>);
     let list = documents.read();
     let count = list.len();
@@ -374,11 +362,11 @@ pub(super) fn QueueSignatureWorkspace(
                     }
                 }
                 p { class: "supporting-text",
-                    {tr(
-                        es,
-                        "Solo se envía el resumen SHA-256 de la firma (nunca el documento) y confirmarás la URL en el paso de revisión.",
-                        "Only the SHA-256 hash of the signature value (never the document) is sent, and you will confirm the URL on the review step.",
-                    )}
+                    if es {
+                        "Solo se envía el resumen {tsa_digest_label} de la firma (nunca el documento) y confirmarás la URL en el paso de revisión."
+                    } else {
+                        "Only the {tsa_digest_label} hash of the signature value (never the document) is sent, and you will confirm the URL on the review step."
+                    }
                 }
                 if has_countersign {
                     Alert { variant: AlertVariant::Warning,

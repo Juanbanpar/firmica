@@ -4,8 +4,8 @@ use crate::{
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
-    CadesOptions, ContentMode, Format, PdfOptions, SignOperation, SignaturePolicy, TemplateFields,
-    XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
+    CadesOptions, ContentMode, CountersignTarget, Format, PdfOptions, SignOperation,
+    SignaturePolicy, TemplateFields, XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
 };
 use std::sync::Arc;
 
@@ -333,25 +333,133 @@ pub fn SignatureStep(
         emit_format(format, on_format_change, Format::Pades(options), visible());
     };
     let choose = move |event: FormEvent| {
+        let prev = format.peek().clone();
         let next = match event.value().as_str() {
-            "pades" => Format::Pades(PdfOptions::default()),
-            "detached" => Format::cades(ContentMode::Detached),
-            "cosign-cades" => Format::Cades(CadesOptions {
-                operation: SignOperation::Cosign,
-                ..CadesOptions::new(ContentMode::Attached)
-            }),
-            "countersign-cades" => Format::Cades(CadesOptions {
-                operation: SignOperation::Countersign,
-                ..CadesOptions::new(ContentMode::Attached)
-            }),
-            "xml" => Format::xades(XmlMode::Enveloped),
-            "cosign-xades" => Format::Xades(XadesOptions {
-                operation: SignOperation::Cosign,
-                ..XadesOptions::new(XmlMode::Enveloped)
-            }),
-            "facturae" if desktop => Format::Xades(XadesOptions::facturae()),
-            "enveloping" if desktop => Format::xades(XmlMode::Enveloping),
-            "internal" if desktop => Format::xades(XmlMode::Detached),
+            "pades" => match prev {
+                Format::Pades(mut opts) => {
+                    opts.appearance = None;
+                    opts.deferred_pages.clear();
+                    Format::Pades(opts)
+                }
+                other => Format::Pades(PdfOptions {
+                    policy: other.policy().filter(|p| p.oid().is_some()).cloned(),
+                    ..PdfOptions::default()
+                }),
+            },
+            "attached" => match prev {
+                Format::Cades(mut opts) => {
+                    opts.mode = ContentMode::Attached;
+                    opts.operation = SignOperation::Sign;
+                    Format::Cades(opts)
+                }
+                other => Format::Cades(CadesOptions {
+                    policy: other.policy().filter(|p| p.oid().is_some()).cloned(),
+                    ..CadesOptions::new(ContentMode::Attached)
+                }),
+            },
+            "detached" => match prev {
+                Format::Cades(mut opts) => {
+                    opts.mode = ContentMode::Detached;
+                    opts.operation = SignOperation::Sign;
+                    Format::Cades(opts)
+                }
+                other => Format::Cades(CadesOptions {
+                    policy: other.policy().filter(|p| p.oid().is_some()).cloned(),
+                    ..CadesOptions::new(ContentMode::Detached)
+                }),
+            },
+            "cosign-cades" => match prev {
+                Format::Cades(mut opts) => {
+                    opts.operation = SignOperation::Cosign;
+                    Format::Cades(opts)
+                }
+                other => Format::Cades(CadesOptions {
+                    operation: SignOperation::Cosign,
+                    policy: other.policy().filter(|p| p.oid().is_some()).cloned(),
+                    ..CadesOptions::new(ContentMode::Attached)
+                }),
+            },
+            "countersign-cades" => match prev {
+                Format::Cades(mut opts) => {
+                    opts.operation = SignOperation::Countersign;
+                    Format::Cades(opts)
+                }
+                other => Format::Cades(CadesOptions {
+                    operation: SignOperation::Countersign,
+                    policy: other.policy().filter(|p| p.oid().is_some()).cloned(),
+                    ..CadesOptions::new(ContentMode::Attached)
+                }),
+            },
+            "xml" => match prev {
+                Format::Xades(mut opts) => {
+                    opts.mode = XmlMode::Enveloped;
+                    opts.operation = SignOperation::Sign;
+                    opts.facturae = false;
+                    Format::Xades(opts)
+                }
+                other => Format::Xades(XadesOptions {
+                    policy: other.policy().cloned(),
+                    ..XadesOptions::new(XmlMode::Enveloped)
+                }),
+            },
+            "cosign-xades" => match prev {
+                Format::Xades(mut opts) => {
+                    opts.mode = XmlMode::Enveloped;
+                    opts.operation = SignOperation::Cosign;
+                    opts.facturae = false;
+                    Format::Xades(opts)
+                }
+                other => Format::Xades(XadesOptions {
+                    operation: SignOperation::Cosign,
+                    policy: other.policy().cloned(),
+                    ..XadesOptions::new(XmlMode::Enveloped)
+                }),
+            },
+            "countersign-xades" => match prev {
+                Format::Xades(mut opts) => {
+                    opts.mode = XmlMode::Enveloped;
+                    opts.operation = SignOperation::Countersign;
+                    opts.facturae = false;
+                    Format::Xades(opts)
+                }
+                other => Format::Xades(XadesOptions {
+                    operation: SignOperation::Countersign,
+                    policy: other.policy().cloned(),
+                    ..XadesOptions::new(XmlMode::Enveloped)
+                }),
+            },
+            "facturae" => match prev {
+                Format::Xades(opts) if opts.facturae => Format::Xades(opts),
+                Format::Xades(opts) => Format::Xades(XadesOptions {
+                    production_place: opts.production_place,
+                    ..XadesOptions::facturae()
+                }),
+                _ => Format::Xades(XadesOptions::facturae()),
+            },
+            "enveloping" if desktop => match prev {
+                Format::Xades(mut opts) => {
+                    opts.mode = XmlMode::Enveloping;
+                    opts.operation = SignOperation::Sign;
+                    opts.facturae = false;
+                    Format::Xades(opts)
+                }
+                other => Format::Xades(XadesOptions {
+                    policy: other.policy().cloned(),
+                    ..XadesOptions::new(XmlMode::Enveloping)
+                }),
+            },
+            "internal" if desktop => match prev {
+                Format::Xades(mut opts) => {
+                    opts.mode = XmlMode::Detached;
+                    opts.operation = SignOperation::Sign;
+                    opts.facturae = false;
+                    Format::Xades(opts)
+                }
+                other => Format::Xades(XadesOptions {
+                    policy: other.policy().cloned(),
+                    ..XadesOptions::new(XmlMode::Detached)
+                }),
+            },
             _ => Format::cades(ContentMode::Attached),
         };
         visible.set(false);
@@ -366,9 +474,19 @@ pub fn SignatureStep(
         Format::Cades(_) => "detached",
         Format::Xades(opts) if opts.facturae => "facturae",
         Format::Xades(opts) if opts.operation == SignOperation::Cosign => "cosign-xades",
+        Format::Xades(opts) if opts.operation == SignOperation::Countersign => "countersign-xades",
         Format::Xades(opts) if opts.mode == XmlMode::Enveloped => "xml",
         Format::Xades(opts) if opts.mode == XmlMode::Enveloping => "enveloping",
         Format::Xades(_) => "internal",
+    };
+    let countersign_target = match &current {
+        Format::Cades(opts) if opts.operation == SignOperation::Countersign => {
+            Some(opts.countersign_target)
+        }
+        Format::Xades(opts) if opts.operation == SignOperation::Countersign => {
+            Some(opts.countersign_target)
+        }
+        _ => None,
     };
     let is_facturae = matches!(&current, Format::Xades(opts) if opts.facturae);
     let facturae_role = match &current {
@@ -524,10 +642,43 @@ pub fn SignatureStep(
                         option { value: "countersign-cades", selected: format_value == "countersign-cades", {tr(es, "Contrafirma CAdES (.csig)", "CAdES countersign (.csig)")} }
                         option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
                         option { value: "cosign-xades", selected: format_value == "cosign-xades", {tr(es, "Cofirma XAdES en XML (.xsig)", "XAdES co-sign (.xsig)")} }
+                        option { value: "countersign-xades", selected: format_value == "countersign-xades", {tr(es, "Contrafirma XAdES (.xsig)", "XAdES countersign (.xsig)")} }
+                        option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE (XAdES, .xsig)", "FacturaE (XAdES, .xsig)")} }
                         if desktop {
-                            option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE 3.1 (XAdES, .xsig)", "FacturaE 3.1 (XAdES, .xsig)")} }
                             option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
                             option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
+                        }
+                    }
+                }
+                if let Some(target) = countersign_target {
+                    label { class: "field-label", {tr(es, "Objetivo de contrafirma", "Countersignature target")}
+                        select {
+                            id: "sign-countersign-target",
+                            class: "dx-input",
+                            disabled: busy,
+                            onchange: move |event: FormEvent| {
+                                let next_target = match event.value().as_str() {
+                                    "tree" => CountersignTarget::Tree,
+                                    _ => CountersignTarget::Leafs,
+                                };
+                                let mut next = format.peek().clone();
+                                match &mut next {
+                                    Format::Cades(opts) => opts.countersign_target = next_target,
+                                    Format::Xades(opts) => opts.countersign_target = next_target,
+                                    Format::Pades(_) => {}
+                                }
+                                emit_format(format, on_format_change, next, visible());
+                            },
+                            option {
+                                value: "leafs",
+                                selected: target == CountersignTarget::Leafs,
+                                {tr(es, "Solo nodos hoja (leafs)", "Leaf nodes only (leafs)")}
+                            }
+                            option {
+                                value: "tree",
+                                selected: target == CountersignTarget::Tree,
+                                {tr(es, "Todo el árbol (tree)", "Full signature tree (tree)")}
+                            }
                         }
                     }
                 }

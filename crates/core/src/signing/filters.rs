@@ -38,6 +38,7 @@ fn matches_one(assessment: &CertificateAssessment, filter: &CertificateFilter) -
         }
         CertificateFilter::NonQualified => !assessment.is_qualified(),
         CertificateFilter::Sscd => assessment.is_qscd(),
+        CertificateFilter::Pseudonym { only } => !only || assessment.is_pseudonym(),
         CertificateFilter::SubjectContains(needle) => assessment
             .subject()
             .to_lowercase()

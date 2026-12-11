@@ -352,21 +352,26 @@ fn operation_name(operation: Operation) -> Result<&'static str, MobileError> {
 
 fn signing(operation: Operation, mut fields: Fields) -> Result<SignRequest, MobileError> {
     let expected_op = operation_name(operation)?;
-    if fields.remove("ver").as_deref() != Some("4")
-        || fields.remove("op").as_deref() != Some(expected_op)
-    {
+    let ver = fields.remove("ver").ok_or(MobileError::Unsupported)?;
+    let version = ver
+        .parse::<ProtocolVersion>()
+        .map_err(|_| MobileError::Unsupported)?;
+    if version.major != 4 || fields.remove("op").as_deref() != Some(expected_op) {
         return Err(MobileError::Unsupported);
     }
     if fields.contains_key("idsession")
         || fields
             .get("dat")
             .is_some_and(|data| data.len() > MAX_INLINE_BASE64_BYTES)
+        || fields
+            .get("properties")
+            .is_some_and(|props| props.len() > crate::envelope::MAX_PROPERTIES_BASE64_BYTES)
     {
         return Err(MobileError::Invalid);
     }
     Ok(SignRequest::decode(&ProtocolRequest {
         operation,
-        version: ProtocolVersion { major: 4, minor: 0 },
+        version,
         parameters: fields,
     })?)
 }
@@ -402,7 +407,11 @@ fn xml_fields(bytes: &[u8], operation: Operation) -> Result<Fields, MobileError>
         }
         let key = element.attribute("k").ok_or(MobileError::Invalid)?;
         let value = element.attribute("v").ok_or(MobileError::Invalid)?;
-        if key != "dat" {
+        if key == "properties" {
+            if value.len() > crate::envelope::MAX_PROPERTIES_BASE64_BYTES {
+                return Err(MobileError::Invalid);
+            }
+        } else if key != "dat" {
             metadata += key.len() + value.len();
             if metadata > MAX_URI_BYTES {
                 return Err(MobileError::Invalid);

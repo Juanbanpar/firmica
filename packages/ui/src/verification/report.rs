@@ -1,6 +1,10 @@
 use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
 use firmica_core::verification::{DocumentSignature, Verification};
-use firmica_signing::{format::SignatureProductionPlace, verification::Integrity};
+use firmica_signing::{
+    format::SignatureProductionPlace,
+    verification::{Integrity, TimestampCheck},
+    DigestAlgorithm,
+};
 use std::fmt::Write as _;
 
 /// Borrowed view of one verified document for receipt generation.
@@ -46,6 +50,45 @@ pub(super) fn policy_display(raw: &str, es: bool) -> String {
             .to_owned()
         }
         _ => raw.to_owned(),
+    }
+}
+
+pub(super) fn digest_label(digest: DigestAlgorithm) -> &'static str {
+    match digest {
+        DigestAlgorithm::Sha256 => "SHA-256",
+        DigestAlgorithm::Sha384 => "SHA-384",
+        DigestAlgorithm::Sha512 => "SHA-512",
+    }
+}
+
+pub(super) fn format_timestamp_details(ts: &TimestampCheck, es: bool) -> String {
+    match ts.status {
+        Integrity::Valid => {
+            let time = ts.gen_time.as_deref().unwrap_or("");
+            let mut meta = Vec::new();
+            if let Some(hash) = ts.hash_algorithm {
+                meta.push(digest_label(hash).to_owned());
+            }
+            if let Some(policy) = ts.policy_oid.as_deref() {
+                meta.push(format!("OID {policy}"));
+            }
+            if let Some(tsa) = ts.tsa_subject.as_deref().filter(|s| !s.is_empty()) {
+                meta.push(tsa.to_owned());
+            }
+            meta.push(tr(es, "cadena TSA no verificada", "TSA chain not verified").to_owned());
+            format!(
+                "{time} · {} ({})",
+                tr(es, "íntegro", "intact"),
+                meta.join("; ")
+            )
+        }
+        Integrity::Invalid => tr(es, "Sello de tiempo no válido", "Invalid timestamp").to_owned(),
+        Integrity::Unsupported => tr(
+            es,
+            "Presente (formato o algoritmo no compatible)",
+            "Present (unsupported format or algorithm)",
+        )
+        .to_owned(),
     }
 }
 
@@ -136,23 +179,11 @@ pub(super) fn format_verification_summary(
             let _ = writeln!(out, "  {}: {issuer}", tr(es, "Emisor", "Issuer"));
         }
         if let Some(ts) = &sig.check.timestamp {
-            let ts_desc = match ts.status {
-                Integrity::Valid => format!(
-                    "{} ({})",
-                    ts.gen_time.as_deref().unwrap_or(""),
-                    tr(
-                        es,
-                        "íntegro, cadena TSA no verificada",
-                        "intact, TSA chain not verified"
-                    )
-                ),
-                Integrity::Invalid => tr(es, "no válido", "invalid").to_owned(),
-                Integrity::Unsupported => tr(es, "no compatible", "unsupported").to_owned(),
-            };
             let _ = writeln!(
                 out,
-                "  {}: {ts_desc}",
-                tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")
+                "  {}: {}",
+                tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)"),
+                format_timestamp_details(ts, es)
             );
         }
         if let Some(time) = &sig.check.claimed_signing_time {
@@ -345,22 +376,11 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
                         let _ = writeln!(out, "- **{}**: {issuer}", tr(es, "Emisor", "Issuer"));
                     }
                     if let Some(ts) = &sig.check.timestamp {
-                        let ts_text = match ts.status {
-                            Integrity::Valid => format!(
-                                "{} · {} ({})",
-                                ts.gen_time.as_deref().unwrap_or(""),
-                                tr(es, "íntegro", "intact"),
-                                tr(es, "cadena TSA no verificada", "TSA chain not verified")
-                            ),
-                            Integrity::Invalid => tr(es, "no válido", "invalid").to_owned(),
-                            Integrity::Unsupported => {
-                                tr(es, "no compatible", "unsupported").to_owned()
-                            }
-                        };
                         let _ = writeln!(
                             out,
-                            "- **{}**: {ts_text}",
-                            tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")
+                            "- **{}**: {}",
+                            tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)"),
+                            format_timestamp_details(ts, es)
                         );
                     }
                     if let Some(time) = &sig.check.claimed_signing_time {
@@ -591,6 +611,17 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                     if let Some(gen_time) = ts.gen_time.as_deref() {
                         let _ = writeln!(out, "            \"gen_time\": {},", json_str(gen_time));
                     }
+                    if let Some(hash) = ts.hash_algorithm {
+                        let _ = writeln!(
+                            out,
+                            "            \"hash_algorithm\": {},",
+                            json_str(digest_label(hash))
+                        );
+                    }
+                    if let Some(policy_oid) = ts.policy_oid.as_deref() {
+                        let _ =
+                            writeln!(out, "            \"policy_oid\": {},", json_str(policy_oid));
+                    }
                     if let Some(tsa_subject) = ts.tsa_subject.as_deref() {
                         let _ = writeln!(
                             out,
@@ -800,8 +831,8 @@ mod tests {
                     gen_time: Some("2026-12-07T10:01:00Z".into()),
                     tsa_subject: Some("CN=Firmica Test TSA".into()),
                     tsa_issuer: None,
-                    policy_oid: None,
-                    hash_algorithm: Some(firmica_signing::DigestAlgorithm::Sha256),
+                    policy_oid: Some("1.2.3.4.5".into()),
+                    hash_algorithm: Some(firmica_signing::DigestAlgorithm::Sha384),
                     certificate_der: None,
                 }),
                 certificate_der: None,
@@ -824,6 +855,8 @@ mod tests {
         assert!(summary.contains("Rol declarado: emisor"));
         assert!(summary.contains("Lugar de firma: Santiago de Compostela, A Coruña, 15701, ES"));
         assert!(summary.contains("2026-12-07T10:01:00Z"));
+        assert!(summary.contains("SHA-384"));
+        assert!(summary.contains("OID 1.2.3.4.5"));
         assert!(summary.contains("no verifica cadena de confianza"));
     }
 
@@ -862,6 +895,8 @@ mod tests {
         assert!(json.contains("\"city\": \"Santiago de Compostela\""));
         assert!(json.contains("\"country_name\": \"ES\""));
         assert!(json.contains("\"gen_time\": \"2026-12-07T10:01:00Z\""));
+        assert!(json.contains("\"hash_algorithm\": \"SHA-384\""));
+        assert!(json.contains("\"policy_oid\": \"1.2.3.4.5\""));
         assert!(json.contains("\"tsa_chain_verified\": false"));
         assert!(json.contains("\"outcome\": \"unsigned\""));
 

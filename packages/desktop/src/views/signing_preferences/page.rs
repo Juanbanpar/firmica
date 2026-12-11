@@ -44,12 +44,14 @@ pub fn SigningPreferences() -> Element {
     let mut draft = use_signal(|| initial.0.clone());
     let mut banner = use_signal(|| initial.1.clone().map(Banner::Error));
     let mut busy = use_signal(|| false);
+    let mut confirm_reset = use_signal(|| false);
 
     let dirty = *draft.read() != *saved.read();
     let path_for_copy = config_path_display.clone();
 
     let clear_banner = EventHandler::new(move |()| {
         banner.set(None);
+        confirm_reset.set(false);
     });
 
     rsx! {
@@ -172,13 +174,18 @@ pub fn SigningPreferences() -> Element {
                                 "Configuration reloaded and validated from disk.",
                             ).to_owned();
                             spawn(async move {
-                                let res = tokio::task::spawn_blocking(signing_config::load)
-                                    .await
-                                    .unwrap_or_else(|_| Err(SigningConfigError::Storage("reload task failed".into())));
+                                let res = tokio::task::spawn_blocking(|| {
+                                    let loaded = signing_config::load()?;
+                                    sync_legacy_tsa(&loaded);
+                                    Ok::<SigningConfig, SigningConfigError>(loaded)
+                                })
+                                .await
+                                .unwrap_or_else(|_| Err(SigningConfigError::Storage("reload task failed".into())));
                                 match res {
                                     Ok(loaded) => {
                                         draft.set(loaded.clone());
                                         saved.set(loaded);
+                                        confirm_reset.set(false);
                                         banner.set(Some(Banner::Success(ok_msg)));
                                     }
                                     Err(err) => {
@@ -267,37 +274,56 @@ pub fn SigningPreferences() -> Element {
                         },
                         {tr(es, "Exportar…", "Export…")}
                     }
-                    Button {
-                        variant: ButtonVariant::Ghost,
-                        disabled: busy(),
-                        onclick: move |_| {
-                            busy.set(true);
-                            banner.set(None);
-                            let ok_msg = tr(
-                                es,
-                                "Valores predeterminados restaurados.",
-                                "Default preferences restored.",
-                            ).to_owned();
-                            spawn(async move {
-                                let res = tokio::task::spawn_blocking(|| {
-                                    let defaults = signing_config::reset()?;
-                                    sync_legacy_tsa(&defaults);
-                                    Ok::<SigningConfig, SigningConfigError>(defaults)
-                                })
-                                .await
-                                .unwrap_or_else(|_| Err(SigningConfigError::Storage("reset task failed".into())));
-                                match res {
-                                    Ok(defaults) => {
-                                        draft.set(defaults.clone());
-                                        saved.set(defaults);
-                                        banner.set(Some(Banner::Success(ok_msg)));
+                    if confirm_reset() {
+                        Button {
+                            variant: ButtonVariant::Destructive,
+                            disabled: busy(),
+                            onclick: move |_| {
+                                busy.set(true);
+                                confirm_reset.set(false);
+                                banner.set(None);
+                                let ok_msg = tr(
+                                    es,
+                                    "Valores predeterminados restaurados.",
+                                    "Default preferences restored.",
+                                ).to_owned();
+                                spawn(async move {
+                                    let res = tokio::task::spawn_blocking(|| {
+                                        let defaults = signing_config::reset()?;
+                                        sync_legacy_tsa(&defaults);
+                                        Ok::<SigningConfig, SigningConfigError>(defaults)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| Err(SigningConfigError::Storage("reset task failed".into())));
+                                    match res {
+                                        Ok(defaults) => {
+                                            draft.set(defaults.clone());
+                                            saved.set(defaults);
+                                            banner.set(Some(Banner::Success(ok_msg)));
+                                        }
+                                        Err(err) => banner.set(Some(Banner::Error(err.to_string()))),
                                     }
-                                    Err(err) => banner.set(Some(Banner::Error(err.to_string()))),
-                                }
-                                busy.set(false);
-                            });
-                        },
-                        {tr(es, "Restaurar", "Restore defaults")}
+                                    busy.set(false);
+                                });
+                            },
+                            {tr(es, "Confirmar restauración", "Confirm reset")}
+                        }
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            disabled: busy(),
+                            onclick: move |_| confirm_reset.set(false),
+                            {tr(es, "Cancelar", "Cancel")}
+                        }
+                    } else {
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            disabled: busy(),
+                            onclick: move |_| {
+                                banner.set(None);
+                                confirm_reset.set(true);
+                            },
+                            {tr(es, "Restaurar", "Restore defaults")}
+                        }
                     }
                 }
             }

@@ -75,6 +75,8 @@ pub enum CertificateFilter {
     NonQualified,
     /// Require the `id-etsi-qcs-QcSSCD` claim (`sscd:`).
     Sscd,
+    /// Spanish civil-servant pseudonym filter (`pseudonym:only` or `pseudonym:andothers`).
+    Pseudonym { only: bool },
     /// Case-insensitive substring match against the subject DN (`subject.contains:`).
     SubjectContains(String),
     /// Case-insensitive substring match against the issuer DN (`issuer.contains:`).
@@ -102,6 +104,7 @@ impl std::fmt::Debug for CertificateFilter {
             Self::NonExpired => f.write_str("NonExpired"),
             Self::SigningCert => f.write_str("SigningCert"),
             Self::AuthCert => f.write_str("AuthCert"),
+            Self::Pseudonym { only } => f.debug_struct("Pseudonym").field("only", only).finish(),
             Self::Qualified(ca) => f.debug_tuple("Qualified").field(&ca.is_some()).finish(),
             Self::NonQualified => f.write_str("NonQualified"),
             Self::Sscd => f.write_str("Sscd"),
@@ -276,6 +279,11 @@ fn parse_subfilter(token: &str) -> Result<Option<CertificateFilter>, RequestErro
             }
             Ok(Some(CertificateFilter::Sscd))
         }
+        "pseudonym" => match raw_value.to_ascii_lowercase().as_str() {
+            "only" => Ok(Some(CertificateFilter::Pseudonym { only: true })),
+            "andothers" => Ok(Some(CertificateFilter::Pseudonym { only: false })),
+            _ => Err(RequestError::Unsupported),
+        },
         "subject.contains" => {
             validate_pattern(raw_value)?;
             Ok(Some(CertificateFilter::SubjectContains(

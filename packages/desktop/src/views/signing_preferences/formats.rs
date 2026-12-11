@@ -421,9 +421,9 @@ pub(super) fn FacturaeTab(
                             draft.write().facturae.role = e.value();
                             on_edit.call(());
                         },
-                        option { value: "emisor", {tr(es, "Emisor (supplier)", "Emisor (issuer/supplier)")} }
-                        option { value: "receptor", {tr(es, "Receptor (customer)", "Receptor (recipient)")} }
-                        option { value: "tercero", {tr(es, "Tercero (third party)", "Tercero (third party)")} }
+                        option { value: "emisor", {tr(es, "Emisor (proveedor)", "Supplier (emisor)")} }
+                        option { value: "receptor", {tr(es, "Receptor (cliente)", "Customer (receptor)")} }
+                        option { value: "tercero", {tr(es, "Tercero", "Third party (tercero)")} }
                     }
                 }
             }

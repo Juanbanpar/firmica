@@ -166,7 +166,9 @@ fn unescape_property(raw: &str) -> Result<String, RequestError> {
                 let decoded = char::from_u32(code).ok_or(RequestError::Invalid)?;
                 out.push(decoded);
             }
-            _ => return Err(RequestError::Unsupported),
+            // Java Properties.load() treats unrecognized backslash escapes as literal characters
+            // (e.g. `\.`, `\-`, `\(`, `\)`, `\*` in regex/RFC 2254 filters).
+            other => out.push(other),
         }
     }
     Ok(out)
@@ -489,7 +491,12 @@ pub(super) fn validate_deferred_format(
     if name.trim().eq_ignore_ascii_case("auto") {
         // Defer exact format resolution until the local file is picked, but still
         // fail closed now if the properties are invalid for every AUTO candidate.
-        let candidates: [&[u8]; 3] = [b"%PDF-1.4", b"<root/>", b"binary"];
+        let candidates: [&[u8]; 4] = [
+            b"%PDF-1.4",
+            b"<fe:Facturae xmlns:fe=\"http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml\"/>",
+            b"<root/>",
+            b"binary",
+        ];
         let mut first_err = RequestError::Unsupported;
         for sample in candidates {
             match decode_format("auto", properties.clone(), sample, operation) {

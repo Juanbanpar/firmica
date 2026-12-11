@@ -96,12 +96,16 @@ pub(crate) fn BrowserSelectCert(
     mut browser: Signal<Option<BrowserOperation>>,
     completion: Signal<Option<BrowserCompletion>>,
 ) -> Element {
+    let initial_config = use_hook(|| crate::signing_config::load().unwrap_or_default());
     let initial_source = browser
         .peek()
         .as_ref()
         .and_then(|operation| match &operation.request {
             BrowserRequest::SelectCert(request) => {
-                Some(CertificateSource::default_for_browser(request.store()))
+                Some(CertificateSource::default_for_browser_with_config(
+                    request.store(),
+                    &initial_config.keystore,
+                ))
             }
             _ => None,
         })
@@ -181,7 +185,10 @@ pub(crate) fn BrowserSelectCert(
     } else if input_source().allowed(Some(browser_store.store)) {
         input_source()
     } else {
-        CertificateSource::default_for_browser(browser_store.store)
+        CertificateSource::default_for_browser_with_config(
+            browser_store.store,
+            &initial_config.keystore,
+        )
     };
     let java_mode = source == CertificateSource::Java;
     let use_pkcs12 = source == CertificateSource::Pkcs12;

@@ -1,7 +1,7 @@
 use super::report::{
     find_matching_original_id, format_json_report, format_markdown_report, format_production_place,
-    format_verification_summary, js_string_literal, policy_display, report_filename, status_label,
-    VerifiedDocumentReport,
+    format_timestamp_details, format_verification_summary, js_string_literal, policy_display,
+    report_filename, status_label, VerifiedDocumentReport,
 };
 use crate::{
     algorithm_name, format_bytes, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge,
@@ -889,19 +889,7 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                 if let Some(ts) = &signature.check.timestamp {
                     dt { {tr(es, "Sello de tiempo (RFC 3161)", "Timestamp (RFC 3161)")} }
                     dd { class: "wrap-value",
-                        match ts.status {
-                            Integrity::Valid => {
-                                let time = ts.gen_time.as_deref().unwrap_or("");
-                                let tsa = ts.tsa_subject.as_deref().unwrap_or("");
-                                if tsa.is_empty() {
-                                    format!("{time} · {}", tr(es, "íntegro (cadena TSA no verificada)", "intact (TSA chain not verified)"))
-                                } else {
-                                    format!("{time} · {} ({tsa}; {})", tr(es, "íntegro", "intact"), tr(es, "cadena TSA no verificada", "TSA chain not verified"))
-                                }
-                            }
-                            Integrity::Invalid => tr(es, "Sello de tiempo no válido", "Invalid timestamp").to_owned(),
-                            Integrity::Unsupported => tr(es, "Presente (formato o algoritmo no compatible)", "Present (unsupported format or algorithm)").to_owned(),
-                        }
+                        {format_timestamp_details(ts, es)}
                     }
                 }
                 if let Some(time) = &signature.check.claimed_signing_time {

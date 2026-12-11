@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 // The indirect request is encrypted XML containing a single Base64 document.
 // Allow both decoded metadata and bounded XML markup within the same limit.
-pub(super) const MAX_XML_BYTES: usize = MAX_INLINE_BASE64_BYTES + MAX_URI_BYTES;
+pub(super) const MAX_XML_BYTES: usize =
+    MAX_INLINE_BASE64_BYTES + crate::envelope::MAX_PROPERTIES_BASE64_BYTES + MAX_URI_BYTES;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Cipher {

@@ -768,10 +768,9 @@ fn validate_mcv(value: Option<&str>) -> Result<(), RequestError> {
         let number = part.parse::<u16>().map_err(|_| RequestError::Invalid)?;
         parsed.push(number);
     }
-    // Advertise compatibility with AutoFirma 1.x requests up to 1.9.x.
+    // Advertise compatibility with AutoFirma 1.x requests.
     let major = parsed[0];
-    let minor = parsed.get(1).copied().unwrap_or(0);
-    if major > 1 || (major == 1 && minor > 9) {
+    if major > 1 {
         return Err(RequestError::Unsupported);
     }
     Ok(())

@@ -254,10 +254,10 @@ pub(super) fn KeystoreAndPoliciesTab(
                                 builder_error.set(None);
                                 new_hash_alg.set(e.value());
                             },
-                            option { value: "sha256", "SHA-256 (recomendado)" }
+                            option { value: "sha256", {tr(es, "SHA-256 (recomendado)", "SHA-256 (recommended)")} }
                             option { value: "sha384", "SHA-384" }
                             option { value: "sha512", "SHA-512" }
-                            option { value: "sha1", "SHA-1 (legacy)" }
+                            option { value: "sha1", {tr(es, "SHA-1 (heredado)", "SHA-1 (legacy)")} }
                         }
                     }
                     label { class: "field-label",
@@ -348,9 +348,21 @@ pub(super) fn KeystoreAndPoliciesTab(
                                 qualifier: new_qualifier().trim().to_owned(),
                                 description: new_description().trim().to_owned(),
                             };
-                            let mut probe = draft.read().clone();
-                            probe.policies.insert(slug.clone(), entry.clone());
-                            if let Err(err) = probe.validate() {
+                            let (allow_sha1, existing_count, is_update) = {
+                                let guard = draft.read();
+                                (
+                                    guard.crypto.allow_legacy_policy_sha1,
+                                    guard.policies.len(),
+                                    guard.policies.contains_key(&slug),
+                                )
+                            };
+                            if let Err(err) = signing_config::validate_custom_policy_entry(
+                                &slug,
+                                &entry,
+                                allow_sha1,
+                                existing_count,
+                                is_update,
+                            ) {
                                 builder_error.set(Some(err.to_string()));
                                 return;
                             }

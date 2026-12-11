@@ -54,10 +54,14 @@ fn receive_invocation(uri: &str) -> bool {
         return false;
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    if request.operation == firmica_protocol::Operation::Sign
-        && ["id", "rid", "fileid", "rtservlet", "stservlet", "cipher"]
-            .into_iter()
-            .any(|field| request.parameter(field).is_some())
+    if matches!(
+        request.operation,
+        firmica_protocol::Operation::Sign
+            | firmica_protocol::Operation::Cosign
+            | firmica_protocol::Operation::Countersign
+    ) && ["id", "rid", "fileid", "rtservlet", "stservlet", "cipher"]
+        .into_iter()
+        .any(|field| request.parameter(field).is_some())
     {
         return browser_signing::receive(request);
     }

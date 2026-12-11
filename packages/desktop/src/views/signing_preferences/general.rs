@@ -38,7 +38,27 @@ pub(super) fn GeneralTab(
     mut on_edit: EventHandler<()>,
 ) -> Element {
     let cfg = draft.read().clone();
-    let no_proxy_text = cfg.network.proxy.no_proxy.join(", ");
+    let mut no_proxy_raw = use_signal(|| cfg.network.proxy.no_proxy.join(", "));
+    let current_no_proxy = cfg.network.proxy.no_proxy.clone();
+    use_effect(move || {
+        let model = draft.read().network.proxy.no_proxy.clone();
+        let parsed_raw: Vec<String> = no_proxy_raw
+            .peek()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if parsed_raw != model {
+            no_proxy_raw.set(model.join(", "));
+        }
+    });
+    let _ = current_no_proxy;
+    let active_alg_count = if cfg.crypto.allowed_algorithms.is_empty() {
+        SignatureAlgorithm::ALL.len()
+    } else {
+        cfg.crypto.allowed_algorithms.len()
+    };
 
     rsx! {
         Card {
@@ -128,6 +148,7 @@ pub(super) fn GeneralTab(
                                     key: "alg-{config_id}",
                                     id: format!("prefs-alg-{config_id}"),
                                     checked,
+                                    disabled: checked && active_alg_count <= 1,
                                     on_change: move |next: bool| {
                                         let mut guard = draft.write();
                                         if guard.crypto.allowed_algorithms.is_empty() {
@@ -140,7 +161,7 @@ pub(super) fn GeneralTab(
                                             if !guard.crypto.allowed_algorithms.iter().any(|id| id == &id_for_change) {
                                                 guard.crypto.allowed_algorithms.push(id_for_change.clone());
                                             }
-                                        } else {
+                                        } else if guard.crypto.allowed_algorithms.len() > 1 {
                                             guard.crypto.allowed_algorithms.retain(|id| id != &id_for_change);
                                         }
                                         on_edit.call(());
@@ -345,16 +366,17 @@ pub(super) fn GeneralTab(
                     {tr(es, "Exclusiones (no_proxy, separadas por comas)", "Bypass hosts (no_proxy, comma-separated)")}
                     Input {
                         id: "prefs-proxy-noproxy".to_owned(),
-                        value: no_proxy_text,
+                        value: no_proxy_raw(),
                         placeholder: "localhost, .internal.example".to_owned(),
                         oninput: move |e: FormEvent| {
-                            let list = e
-                                .value()
+                            let raw = e.value();
+                            let list = raw
                                 .split(',')
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(ToOwned::to_owned)
                                 .collect();
+                            no_proxy_raw.set(raw);
                             draft.write().network.proxy.no_proxy = list;
                             on_edit.call(());
                         },

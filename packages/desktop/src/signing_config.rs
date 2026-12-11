@@ -872,7 +872,48 @@ impl SigningConfig {
 
     /// Resolve the default [`Format`] for a newly selected local document according to
     /// `[formats]` and the per-format defaults (`[pades]`, `[cades]`, `[xades]`, `[facturae]`).
+    ///
+    /// Already-signed CAdES containers (`.csig`/`.p7s`/`.p7m`) and XMLDSig/XAdES documents
+    /// automatically use the configured `multisign_operation` (`cosign`, `countersign_leafs`,
+    /// or `countersign_tree`).
     pub fn default_format_for_document(&self, filename: &str, bytes: &[u8]) -> Format {
+        if looks_like_signed_cms(filename, bytes) {
+            let (operation, countersign_target) =
+                multisign_to_operation(self.cades.multisign_operation);
+            return Format::Cades(CadesOptions {
+                mode: if self.cades.attached {
+                    ContentMode::Attached
+                } else {
+                    ContentMode::Detached
+                },
+                operation,
+                countersign_target,
+                policy: self.resolve_policy(&self.cades.policy).ok().flatten(),
+                claimed_roles: Vec::new(),
+            });
+        }
+        if looks_like_signed_xml(bytes) {
+            let (operation, countersign_target) =
+                multisign_to_operation(self.xades.multisign_operation);
+            let claimed_roles = {
+                let trimmed = self.xades.claimed_role.trim();
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trimmed.to_owned()]
+                }
+            };
+            return Format::Xades(XadesOptions {
+                mode: XmlMode::Enveloped,
+                operation,
+                countersign_target,
+                policy: self.resolve_policy(&self.xades.policy).ok().flatten(),
+                claimed_roles,
+                production_place: self.xades_production_place(),
+                facturae: false,
+            });
+        }
+
         let choice = self.format_choice_for_document(filename, bytes);
         match choice {
             FileFormatChoice::Pades => {
@@ -917,38 +958,34 @@ impl SigningConfig {
                 production_place: self.facturae_production_place(),
                 facturae: true,
             }),
-            FileFormatChoice::XadesEnveloped
-            | FileFormatChoice::XadesEnveloping
-            | FileFormatChoice::XadesDetached => {
-                let mode = match choice {
-                    FileFormatChoice::XadesEnveloped => XmlMode::Enveloped,
-                    FileFormatChoice::XadesEnveloping => XmlMode::Enveloping,
-                    FileFormatChoice::XadesDetached => XmlMode::Detached,
-                    _ => self.xades.mode.to_xml_mode(),
-                };
-                let claimed_roles = {
-                    let trimmed = self.xades.claimed_role.trim();
-                    if trimmed.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![trimmed.to_owned()]
-                    }
-                };
-                Format::Xades(XadesOptions {
-                    mode,
-                    operation: SignOperation::Sign,
-                    countersign_target: self
-                        .xades
-                        .multisign_operation
-                        .countersign_target()
-                        .unwrap_or(CountersignTarget::Leafs),
-                    policy: self.resolve_policy(&self.xades.policy).ok().flatten(),
-                    claimed_roles,
-                    production_place: self.xades_production_place(),
-                    facturae: false,
-                })
-            }
+            FileFormatChoice::XadesEnveloped => self.build_xades_format(XmlMode::Enveloped),
+            FileFormatChoice::XadesEnveloping => self.build_xades_format(XmlMode::Enveloping),
+            FileFormatChoice::XadesDetached => self.build_xades_format(XmlMode::Detached),
         }
+    }
+
+    fn build_xades_format(&self, mode: XmlMode) -> Format {
+        let claimed_roles = {
+            let trimmed = self.xades.claimed_role.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_owned()]
+            }
+        };
+        Format::Xades(XadesOptions {
+            mode,
+            operation: SignOperation::Sign,
+            countersign_target: self
+                .xades
+                .multisign_operation
+                .countersign_target()
+                .unwrap_or(CountersignTarget::Leafs),
+            policy: self.resolve_policy(&self.xades.policy).ok().flatten(),
+            claimed_roles,
+            production_place: self.xades_production_place(),
+            facturae: false,
+        })
     }
 
     fn format_choice_for_document(&self, filename: &str, bytes: &[u8]) -> FileFormatChoice {
@@ -1404,6 +1441,51 @@ fn parse_padding_id(raw: &str) -> Result<RsaPaddingPreference, SigningConfigErro
     }
 }
 
+/// Validate a single custom policy entry independently of unrelated config fields.
+pub fn validate_custom_policy_entry(
+    slug: &str,
+    entry: &CustomPolicyEntry,
+    allow_legacy_sha1: bool,
+    existing_count: usize,
+    is_update: bool,
+) -> Result<SignaturePolicy, SigningConfigError> {
+    validate_policy_slug(slug)?;
+    if !is_update && existing_count >= MAX_CUSTOM_POLICIES {
+        return Err(SigningConfigError::Validation(format!(
+            "at most {MAX_CUSTOM_POLICIES} custom policies are allowed"
+        )));
+    }
+    build_custom_policy(slug, entry, allow_legacy_sha1)
+}
+
+fn multisign_to_operation(op: MultisignOperation) -> (SignOperation, CountersignTarget) {
+    match op {
+        MultisignOperation::Cosign => (SignOperation::Cosign, CountersignTarget::Leafs),
+        MultisignOperation::CountersignLeafs => {
+            (SignOperation::Countersign, CountersignTarget::Leafs)
+        }
+        MultisignOperation::CountersignTree => {
+            (SignOperation::Countersign, CountersignTarget::Tree)
+        }
+    }
+}
+
+fn looks_like_signed_cms(filename: &str, bytes: &[u8]) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    (lower.ends_with(".csig") || lower.ends_with(".p7s") || lower.ends_with(".p7m"))
+        && bytes.first() == Some(&0x30)
+}
+
+fn looks_like_signed_xml(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with('<')
+        && text.contains("http://www.w3.org/2000/09/xmldsig#")
+        && (text.contains("<ds:Signature") || text.contains("<Signature"))
+}
+
 fn build_custom_policy(
     slug: &str,
     entry: &CustomPolicyEntry,
@@ -1798,7 +1880,29 @@ mod tests {
         let bin_fmt = cfg.default_format_for_document("archivo.bin", b"\x00\x01\x02");
         assert!(matches!(
             bin_fmt,
-            Format::Cades(ref o) if o.mode == ContentMode::Detached
+            Format::Cades(ref o) if o.mode == ContentMode::Detached && o.operation == SignOperation::Sign
+        ));
+
+        // Already-signed CMS/XAdES honor configured multisign_operation.
+        cfg.cades.multisign_operation = MultisignOperation::CountersignTree;
+        cfg.xades.multisign_operation = MultisignOperation::CountersignLeafs;
+        let signed_cms =
+            cfg.default_format_for_document("contrato.csig", &[0x30, 0x82, 0x01, 0x00]);
+        assert!(matches!(
+            signed_cms,
+            Format::Cades(ref o)
+                if o.operation == SignOperation::Countersign
+                    && o.countersign_target == CountersignTarget::Tree
+        ));
+        let signed_xml = cfg.default_format_for_document(
+            "firmado.xsig",
+            br#"<doc><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/></doc>"#,
+        );
+        assert!(matches!(
+            signed_xml,
+            Format::Xades(ref o)
+                if o.operation == SignOperation::Countersign
+                    && o.countersign_target == CountersignTarget::Leafs
         ));
     }
 

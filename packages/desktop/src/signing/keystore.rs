@@ -117,6 +117,11 @@ impl KeyStoreSelection {
         let now = SystemTime::now();
         let cfg = crate::signing_config::load().unwrap_or_default();
         let agility = cfg.crypto_agility_policy();
+        let effective_min_rsa = if algorithm.is_some() && !cfg.crypto.enforce_on_browser {
+            2048
+        } else {
+            agility.min_rsa_bits
+        };
         let entries = provider
             .discover()?
             .into_iter()
@@ -136,7 +141,7 @@ impl KeyStoreSelection {
                 let user_filtered_out = !selection_only
                     && !assessment
                         .as_ref()
-                        .is_some_and(|a| cfg.keystore.matches_certificate(a, agility.min_rsa_bits));
+                        .is_some_and(|a| cfg.keystore.matches_certificate(a, effective_min_rsa));
                 let filtered_out = browser_filtered_out || user_filtered_out;
                 let rsa_bits = assessment.as_ref().and_then(|a| a.rsa_modulus_bits());
                 let eligible = if selection_only {

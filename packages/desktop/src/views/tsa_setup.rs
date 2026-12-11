@@ -54,14 +54,24 @@ pub fn TsaSetup() -> Element {
     let es = ui::use_spanish();
     let navigator = use_navigator();
     let mut verification_input = use_verification_input();
-    let initial = use_hook(|| {
+    let (initial, tsa_digest_label, active_proxy_display) = use_hook(|| {
         if let Ok(cfg) = crate::signing_config::load() {
-            TsaConfig {
-                enabled: cfg.tsa.enabled,
-                url: (!cfg.tsa.url.trim().is_empty()).then_some(cfg.tsa.url),
-            }
+            let digest_label = match cfg.crypto_agility_policy().tsa_digest {
+                firmica_signing::DigestAlgorithm::Sha256 => "SHA-256",
+                firmica_signing::DigestAlgorithm::Sha384 => "SHA-384",
+                firmica_signing::DigestAlgorithm::Sha512 => "SHA-512",
+            };
+            let proxy = cfg.active_proxy().map(|p| p.redacted_url());
+            (
+                TsaConfig {
+                    enabled: cfg.tsa.enabled,
+                    url: (!cfg.tsa.url.trim().is_empty()).then_some(cfg.tsa.url),
+                },
+                digest_label,
+                proxy,
+            )
         } else {
-            tsa_config::load().unwrap_or_default()
+            (tsa_config::load().unwrap_or_default(), "SHA-256", None)
         }
     });
     let mut enabled = use_signal(|| initial.enabled);
@@ -149,11 +159,11 @@ pub fn TsaSetup() -> Element {
                     }
                 }
                 p { class: "supporting-text",
-                    {tr(
-                        es,
-                        "Solo se admiten direcciones públicas https:// sin credenciales incrustadas. Al firmar únicamente se envía el resumen SHA-256 de la firma, nunca el documento, y la respuesta se verifica criptográficamente (firma, resumen y nonce) antes de incrustarla.",
-                        "Only public https:// endpoints without embedded credentials are accepted. Only the SHA-256 digest of the signature value is sent (never the document), and the response is cryptographically verified (signature, digest, and nonce) before embedding.",
-                    )}
+                    if es {
+                        "Solo se admiten direcciones públicas https:// sin credenciales incrustadas. Al firmar únicamente se envía el resumen {tsa_digest_label} de la firma, nunca el documento, y la respuesta se verifica criptográficamente (firma, resumen y nonce) antes de incrustarla."
+                    } else {
+                        "Only public https:// endpoints without embedded credentials are accepted. Only the {tsa_digest_label} digest of the signature value is sent (never the document), and the response is cryptographically verified (signature, digest, and nonce) before embedding."
+                    }
                 }
                 if !url_valid {
                     Alert { variant: AlertVariant::Warning,
@@ -242,11 +252,11 @@ pub fn TsaSetup() -> Element {
             Card {
                 h2 { {tr(es, "Sellar un PDF (ETSI.RFC3161)", "Timestamp a PDF (ETSI.RFC3161)")} }
                 p { class: "supporting-text",
-                    {tr(
-                        es,
-                        "Añade un sello de tiempo de documento RFC 3161 (/Type /DocTimeStamp) a un PDF firmado o sin firmar, sin necesidad de certificado personal. Únicamente se envía el resumen SHA-256 al servidor TSA HTTPS indicado arriba.",
-                        "Append an RFC 3161 document timestamp (/Type /DocTimeStamp) to a signed or unsigned PDF without requiring a personal certificate. Only the SHA-256 hash is sent to the HTTPS TSA server above.",
-                    )}
+                    if es {
+                        "Añade un sello de tiempo de documento RFC 3161 (/Type /DocTimeStamp) a un PDF firmado o sin firmar, sin necesidad de certificado personal. Únicamente se envía el resumen {tsa_digest_label} al servidor TSA HTTPS indicado arriba."
+                    } else {
+                        "Append an RFC 3161 document timestamp (/Type /DocTimeStamp) to a signed or unsigned PDF without requiring a personal certificate. Only the {tsa_digest_label} hash is sent to the HTTPS TSA server above."
+                    }
                 }
                 div { class: "actions",
                     Button {
@@ -292,7 +302,11 @@ pub fn TsaSetup() -> Element {
                         dd { class: "technical-value", "{digest}" }
                         if has_valid_tsa_url {
                             dt { {tr(es, "Servidor TSA", "TSA server")} }
-                            dd { class: "technical-value wrap-value", "{url_trimmed}" }
+                            dd { class: "technical-value wrap-value", "{url_trimmed} ({tsa_digest_label})" }
+                            if let Some(proxy) = &active_proxy_display {
+                                dt { {tr(es, "Proxy HTTP(S)", "HTTP(S) proxy")} }
+                                dd { class: "technical-value wrap-value", "{proxy}" }
+                            }
                         }
                     }
                     if !has_valid_tsa_url {
@@ -309,11 +323,11 @@ pub fn TsaSetup() -> Element {
                             checked: stamp_ack(),
                             disabled: stamp_busy(),
                             on_change: move |checked: bool| stamp_ack.set(checked),
-                            {tr(
-                                es,
-                                "Autorizo enviar únicamente el resumen SHA-256 de este PDF al servidor TSA indicado.",
-                                "I authorize sending only the SHA-256 hash of this PDF to the TSA server shown above.",
-                            )}
+                            if es {
+                                "Autorizo enviar únicamente el resumen {tsa_digest_label} de este PDF al servidor TSA indicado."
+                            } else {
+                                "I authorize sending only the {tsa_digest_label} hash of this PDF to the TSA server shown above."
+                            }
                         }
                         div { class: "actions",
                             Button {

@@ -300,7 +300,10 @@ pub fn LocalSigning(
         if input_source().allowed(Some(requested.store)) {
             input_source()
         } else {
-            CertificateSource::default_for_browser(requested.store)
+            CertificateSource::default_for_browser_with_config(
+                requested.store,
+                &initial_config.keystore,
+            )
         }
     } else {
         input_source()

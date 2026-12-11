@@ -518,7 +518,7 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
         })()
         .ok_or(Failure::Unavailable),
         4 => Ok(Reply::Exported(bounded_string(&mut env, &label))),
-        5..=10 | 16..=18 => {
+        5..=10 | 16..=21 => {
             let (algorithm, managed, imported) = match outcome {
                 5 => (SignatureAlgorithm::RsaPkcs1v15Sha256, false, false),
                 6 => (SignatureAlgorithm::EcdsaP256Sha256, false, false),
@@ -528,7 +528,10 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportSigningResult<'a>
                 10 => (SignatureAlgorithm::EcdsaP256Sha256, true, true),
                 16 => (SignatureAlgorithm::EcdsaP384Sha384, false, false),
                 17 => (SignatureAlgorithm::EcdsaP384Sha384, true, false),
-                _ => (SignatureAlgorithm::EcdsaP384Sha384, true, true),
+                18 => (SignatureAlgorithm::EcdsaP384Sha384, true, true),
+                19 => (SignatureAlgorithm::EcdsaP521Sha512, false, false),
+                20 => (SignatureAlgorithm::EcdsaP521Sha512, true, false),
+                _ => (SignatureAlgorithm::EcdsaP521Sha512, true, true),
             };
             decode_identity(
                 &mut env,
@@ -605,13 +608,7 @@ fn decode_identity<'a>(
             certificate_der,
             additional_certificates: certificates.collect(),
         },
-        capabilities: if algorithm.is_rsa() {
-            SigningCapability::message_only_for_key_algorithms(
-                SignatureAlgorithm::supported_rsa_pkcs1v15_only(),
-            )
-        } else {
-            SigningCapability::message_only_for_key(algorithm)
-        },
+        capabilities: SigningCapability::message_only_for_key(algorithm),
         cancelled: Arc::new(AtomicBool::new(false)),
         deadline: None,
     })

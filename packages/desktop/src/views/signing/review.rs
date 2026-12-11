@@ -2,7 +2,10 @@ use super::tr;
 use dioxus::prelude::*;
 use firmica_core::signing::SigningReview;
 use firmica_signing::{
-    format::{Format, SignatureProductionPlace, XmlMode},
+    format::{
+        CountersignTarget, Format, PolicyDigestAlgorithm, SignOperation, SignaturePolicy,
+        SignatureProductionPlace, XmlMode,
+    },
     DigestAlgorithm, SignatureAlgorithm,
 };
 use ui::{
@@ -170,6 +173,8 @@ pub(super) fn Review(
                 dd { "{issuer_display}" }
                 dt { {tr(spanish, "Origen", "Source")} }
                 dd { id: "sign-review-source", "{source}" }
+                dt { {tr(spanish, "Algoritmo de firma", "Signature algorithm")} }
+                dd { id: "sign-review-algorithm", {algorithm_name(chosen_algorithm)} }
                 if let Some(url) = tsa_url.as_deref() {
                     dt { {tr(spanish, "Sello de tiempo (TSA)", "Timestamp authority (TSA)")} }
                     dd { id: "sign-review-tsa", class: "technical-value wrap-value",
@@ -183,6 +188,10 @@ pub(super) fn Review(
                 if !is_batch {
                     dt { {tr(spanish, "Formato", "Format")} }
                     dd { id: "sign-review-format", "{active.format.label()}" }
+                    if let Some(target_label) = countersign_target_label(&active.format, spanish) {
+                        dt { {tr(spanish, "Objetivo de contrafirma", "Countersignature target")} }
+                        dd { id: "sign-review-countersign-target", "{target_label}" }
+                    }
                     if let Some(mark) = appearance_summary(&active.format, spanish) {
                         dt { {tr(spanish, "Marca visible", "Visible mark")} }
                         dd { id: "sign-review-appearance", "{mark}" }
@@ -218,7 +227,7 @@ pub(super) fn Review(
                     if let Some(policy) = active.format.policy() {
                         dt { {tr(spanish, "Política de firma", "Signature policy")} }
                         dd { id: "sign-review-policy", class: "wrap-value",
-                            "{policy.description.as_deref().unwrap_or(&policy.identifier)}"
+                            {format_policy_summary(policy)}
                         }
                     }
                     if !active.format.claimed_roles().is_empty() {
@@ -314,6 +323,56 @@ pub(super) fn Review(
                             "{format_bytes(active.size)} · {active.format.label()}"
                         }
                     }
+                    dl { class: "details",
+                        if let Some(target_label) = countersign_target_label(&active.format, spanish) {
+                            dt { {tr(spanish, "Objetivo de contrafirma", "Countersignature target")} }
+                            dd { "{target_label}" }
+                        }
+                        if let Some(mark) = appearance_summary(&active.format, spanish) {
+                            dt { {tr(spanish, "Marca visible", "Visible mark")} }
+                            dd { "{mark}" }
+                        }
+                        if let Format::Pades(options) = &active.format {
+                            if let Some(reason) = &options.reason {
+                                dt { {tr(spanish, "Motivo", "Reason")} }
+                                dd { class: "wrap-value", "{reason}" }
+                            }
+                            if let Some(location) = &options.location {
+                                dt { {tr(spanish, "Ubicación", "Location")} }
+                                dd { class: "wrap-value", "{location}" }
+                            }
+                            if let Some(contact_info) = &options.contact_info {
+                                dt { {tr(spanish, "Contacto", "Contact")} }
+                                dd { class: "wrap-value", "{contact_info}" }
+                            }
+                            if let Some(field) = &options.signature_field {
+                                dt { {tr(spanish, "Campo de firma", "Signature field")} }
+                                dd { class: "technical-value wrap-value", "{field}" }
+                            }
+                            if options.allow_certified == Some(true) {
+                                dt { {tr(spanish, "PDF certificado", "Certified PDF")} }
+                                dd {
+                                    {tr(
+                                        spanish,
+                                        "Se permite firmar cambios autorizados (DocMDP)",
+                                        "Signing authorized changes permitted (DocMDP)",
+                                    )}
+                                }
+                            }
+                        }
+                        if let Some(policy) = active.format.policy() {
+                            dt { {tr(spanish, "Política de firma", "Signature policy")} }
+                            dd { class: "wrap-value", {format_policy_summary(policy)} }
+                        }
+                        if !active.format.claimed_roles().is_empty() {
+                            dt { {tr(spanish, "Rol declarado", "Claimed role")} }
+                            dd { class: "wrap-value", {active.format.claimed_roles().join(", ")} }
+                        }
+                        if let Some(place) = active.format.production_place() {
+                            dt { {tr(spanish, "Lugar de firma", "Signing location")} }
+                            dd { class: "wrap-value", {format_production_place(place)} }
+                        }
+                    }
                     if let Some((bytes, pages)) = active_preview.clone() {
                         for preview_key in [active_index] {
                             ui::ReviewAppearance {
@@ -403,6 +462,45 @@ pub(super) fn Review(
             }
         }
     }
+}
+
+fn format_policy_summary(policy: &SignaturePolicy) -> String {
+    let digest = match policy.hash_algorithm {
+        PolicyDigestAlgorithm::Sha1 => "SHA-1",
+        PolicyDigestAlgorithm::Sha256 => "SHA-256",
+        PolicyDigestAlgorithm::Sha384 => "SHA-384",
+        PolicyDigestAlgorithm::Sha512 => "SHA-512",
+    };
+    match policy.description.as_deref() {
+        Some(desc) if !desc.trim().is_empty() => {
+            format!("{desc} ({}, {digest})", policy.identifier)
+        }
+        _ => format!("{} ({digest})", policy.identifier),
+    }
+}
+
+fn countersign_target_label(format: &Format, spanish: bool) -> Option<&'static str> {
+    let target = match format {
+        Format::Cades(opts) if opts.operation == SignOperation::Countersign => {
+            opts.countersign_target
+        }
+        Format::Xades(opts) if opts.operation == SignOperation::Countersign => {
+            opts.countersign_target
+        }
+        _ => return None,
+    };
+    Some(match target {
+        CountersignTarget::Leafs => tr(
+            spanish,
+            "Solo nodos hoja (leafs)",
+            "Leaf nodes only (leafs)",
+        ),
+        CountersignTarget::Tree => tr(
+            spanish,
+            "Todo el árbol (tree)",
+            "Full signature tree (tree)",
+        ),
+    })
 }
 
 fn format_production_place(place: &SignatureProductionPlace) -> String {

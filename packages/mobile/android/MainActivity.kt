@@ -524,6 +524,7 @@ class MainActivity : WryActivity() {
             RSA_SIGNATURE -> if (imported) IMPORTED_RSA else if (managed) MANAGED_RSA else IDENTITY_RSA
             EC_SIGNATURE -> if (imported) IMPORTED_EC else if (managed) MANAGED_EC else IDENTITY_EC
             EC384_SIGNATURE -> if (imported) IMPORTED_EC384 else if (managed) MANAGED_EC384 else IDENTITY_EC384
+            EC521_SIGNATURE -> if (imported) IMPORTED_EC521 else if (managed) MANAGED_EC521 else IDENTITY_EC521
             else -> return reportSigningResult(request, FAILED, null, null, null)
         }
         check(entry.chain.size in 1..32)
@@ -625,6 +626,9 @@ class MainActivity : WryActivity() {
         const val IDENTITY_EC384 = 16
         const val MANAGED_EC384 = 17
         const val IMPORTED_EC384 = 18
+        const val IDENTITY_EC521 = 19
+        const val MANAGED_EC521 = 20
+        const val IMPORTED_EC521 = 21
     }
 
     private external fun attachSigningActivity(): Long
@@ -657,6 +661,7 @@ private const val MANAGED_PREFIX = "firmica.pkcs12."
 private const val RSA_SIGNATURE = "SHA256withRSA"
 private const val EC_SIGNATURE = "SHA256withECDSA"
 private const val EC384_SIGNATURE = "SHA384withECDSA"
+private const val EC521_SIGNATURE = "SHA512withECDSA"
 private val managedLock = Any()
 private class DocumentTooLarge : Exception()
 
@@ -729,10 +734,11 @@ private class AndroidSigningKeys(
     private val context get() = activity.applicationContext
 
     fun algorithm(certificate: X509Certificate): String? = when (val key = certificate.publicKey) {
-        is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() >= 2048 }
+        is RSAPublicKey -> RSA_SIGNATURE.takeIf { key.modulus.bitLength() in 2048..8192 }
         is ECPublicKey -> when {
             isCurve(key.params, "secp256r1") -> EC_SIGNATURE
             isCurve(key.params, "secp384r1") -> EC384_SIGNATURE
+            isCurve(key.params, "secp521r1") -> EC521_SIGNATURE
             else -> null
         }
         else -> null
@@ -741,7 +747,14 @@ private class AndroidSigningKeys(
     private fun supports(certificate: X509Certificate, requested: String): Boolean {
         val default = algorithm(certificate) ?: return false
         return if (default == RSA_SIGNATURE) {
-            requested in setOf("SHA256withRSA", "SHA384withRSA", "SHA512withRSA")
+            requested in setOf(
+                "SHA256withRSA",
+                "SHA384withRSA",
+                "SHA512withRSA",
+                "SHA256withRSA/PSS",
+                "SHA384withRSA/PSS",
+                "SHA512withRSA/PSS",
+            )
         } else {
             default == requested
         }
@@ -866,7 +879,10 @@ internal object ManagedSigningKeys {
             protection.setUserAuthenticationValidityDurationSeconds(AUTH_SECONDS)
         }
         if (algorithm == "SHA256withRSA") {
-            protection.setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+            protection.setSignaturePaddings(
+                KeyProperties.SIGNATURE_PADDING_RSA_PKCS1,
+                KeyProperties.SIGNATURE_PADDING_RSA_PSS,
+            )
         }
         store.setEntry(alias, entry, protection.build())
         val key = store.getKey(alias, null) as? PrivateKey ?: error("Key unavailable after import")

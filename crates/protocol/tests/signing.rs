@@ -308,15 +308,27 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
         "signatureProductionCity=A Coru\\u00f1a\n",
         "contactInfo=soporte\\@ejemplo.es\n",
     );
-    // Unknown escape `\@` must fail closed.
-    let bad = URL_SAFE.encode(props);
+    // Java Properties.load() treats unknown backslash escapes like `\@` as the literal char.
+    let encoded_lit = URL_SAFE.encode(props);
+    let lit_decoded = SignRequest::decode(&request_with(&[
+        ("format", Some("PAdES")),
+        ("properties", Some(&encoded_lit)),
+    ]))
+    .unwrap();
+    let Format::Pades(lit_opts) = lit_decoded.format() else {
+        panic!("expected PAdES");
+    };
+    assert_eq!(lit_opts.contact_info.as_deref(), Some("soporte@ejemplo.es"));
+
+    // Malformed `\u` unicode escape must still fail closed.
+    let bad = URL_SAFE.encode("signatureReason=bad\\uZZZZ\n");
     assert_eq!(
         SignRequest::decode(&request_with(&[
             ("format", Some("PAdES")),
             ("properties", Some(&bad)),
         ]))
         .err(),
-        Some(RequestError::Unsupported)
+        Some(RequestError::Invalid)
     );
 
     let props = concat!(
@@ -1676,4 +1688,52 @@ fn wave_4d_portal_polish_font_color_certification_level_and_facturae_role() {
         let bad = request_with(&[("format", Some(fmt)), ("properties", Some(&encoded))]);
         assert!(SignRequest::decode(&bad).is_err(), "{fmt}: {prop}");
     }
+}
+
+#[test]
+fn decodes_pseudonym_filters_java_backslash_escapes_mcv_1_10_and_deferred_auto_facturae() {
+    use firmica_protocol::signing::{CertificateFilter, SignInput};
+    let props = URL_SAFE.encode(
+        "filters=pseudonym:only;nonexpired:\n\
+         signatureReason=Art\\. 12\\, Párrafo 1\n",
+    );
+    let uri = format!(
+        "afirma://sign?ver=4&op=sign&format=PAdES&algorithm=SHA256withRSA&mcv=1.10&properties={props}&dat={}",
+        URL_SAFE.encode(b"%PDF-1.7\n")
+    );
+    let parsed = ProtocolRequest::parse(&uri).unwrap();
+    let decoded = SignRequest::decode(&parsed).unwrap();
+    assert_eq!(
+        decoded.filters().clauses(),
+        &[vec![
+            CertificateFilter::Pseudonym { only: true },
+            CertificateFilter::NonExpired,
+        ]]
+    );
+    let Format::Pades(opts) = decoded.format() else {
+        panic!("expected PAdES");
+    };
+    assert_eq!(opts.reason.as_deref(), Some("Art. 12, Párrafo 1"));
+
+    // pseudonym:andothers also parses cleanly.
+    let props_both = URL_SAFE.encode("filters=pseudonym:andothers");
+    let req_both = request_with(&[("properties", Some(&props_both))]);
+    assert_eq!(
+        SignRequest::decode(&req_both).unwrap().filters().clauses(),
+        &[vec![CertificateFilter::Pseudonym { only: false }]]
+    );
+
+    // Deferred format=AUTO resolves FacturaE XML to Format::Xades { facturae: true }.
+    let deferred_uri = "afirma://sign?ver=4&op=sign&format=AUTO&algorithm=SHA256withRSA&mcv=1.10";
+    let parsed_def = ProtocolRequest::parse(deferred_uri).unwrap();
+    let SignInput::NeedsDocument(deferred) = SignRequest::decode_or_defer(&parsed_def).unwrap()
+    else {
+        panic!("expected NeedsDocument");
+    };
+    let invoice = br#"<?xml version="1.0" encoding="UTF-8"?><fe:Facturae xmlns:fe="http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml"><FileHeader/></fe:Facturae>"#;
+    let resolved = deferred.with_document(invoice.to_vec()).unwrap();
+    let Format::Xades(xopts) = resolved.format() else {
+        panic!("expected FacturaE XAdES");
+    };
+    assert!(xopts.facturae);
 }

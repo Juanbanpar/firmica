@@ -645,6 +645,11 @@ pub(super) fn load(
         let entries = tokio::task::spawn_blocking(move || {
             let cfg = crate::signing_config::load().unwrap_or_default();
             let agility = cfg.crypto_agility_policy();
+            let effective_min_rsa = if is_browser && !cfg.crypto.enforce_on_browser {
+                2048
+            } else {
+                agility.min_rsa_bits
+            };
             discover_if_active(source, &|| {
                 worker_cancellation.load(Ordering::Acquire)
                     || reply.as_ref().is_some_and(|reply| reply.is_closed())
@@ -656,7 +661,7 @@ pub(super) fn load(
                         &result.locations,
                         SystemTime::now(),
                         &filters,
-                        (!selection_only).then_some((&cfg.keystore, agility.min_rsa_bits)),
+                        (!selection_only).then_some((&cfg.keystore, effective_min_rsa)),
                     )
                     .into_iter()
                     .filter(|entry| {

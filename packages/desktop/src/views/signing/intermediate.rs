@@ -24,6 +24,12 @@ pub(crate) fn BrowserIntermediate(
     let mut busy = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
 
+    let active_proxy = use_hook(|| {
+        crate::signing_config::load()
+            .ok()
+            .and_then(|cfg| cfg.active_proxy())
+    });
+    let proxy_display = active_proxy.as_ref().map(|p| p.redacted_url());
     let spanish = ui::use_spanish();
     let meta = browser.read().as_ref().and_then(|operation| {
         let BrowserRequest::Intermediate(pending) = &operation.request else {
@@ -90,7 +96,12 @@ pub(crate) fn BrowserIntermediate(
                 }
             };
             let session = match MobileSession::authorize(invocation, &endpoints, received) {
-                Ok(session) => Arc::new(session),
+                Ok(session) => {
+                    let proxy = crate::signing_config::load()
+                        .ok()
+                        .and_then(|cfg| cfg.active_proxy());
+                    Arc::new(session.with_proxy(proxy))
+                }
                 Err(_) => {
                     completion.set(Some(BrowserCompletion::Expired));
                     browser.set(None);
@@ -116,7 +127,7 @@ pub(crate) fn BrowserIntermediate(
                     }
                     let (reply_tx, reply_rx) = async_channel::bounded::<ReviewOutcome>(1);
                     let bridge_session = Arc::clone(&session);
-                    tokio::spawn(async move {
+                    spawn(async move {
                         let deadline = bridge_session.deadline();
                         let outcome = tokio::time::timeout_at(deadline, reply_rx.recv())
                             .await
@@ -134,7 +145,9 @@ pub(crate) fn BrowserIntermediate(
                             }
                             Some(_) => bridge_session.invocation().encode_unsupported(),
                         };
-                        let _ = bridge_session.deliver(Arc::new(delivery)).await;
+                        if bridge_session.deliver(Arc::new(delivery)).await.is_err() {
+                            completion.set(Some(BrowserCompletion::Failed));
+                        }
                     });
                     let mut slot = browser.write();
                     if let Some(op) = slot.as_mut() {
@@ -204,6 +217,10 @@ pub(crate) fn BrowserIntermediate(
                     }
                     dt { {tr(spanish, "Servidor de entrega (HTTPS)", "Storage servlet (HTTPS)")} }
                     dd { class: "technical-value wrap-value", "{storage_url}" }
+                    if let Some(proxy) = &proxy_display {
+                        dt { {tr(spanish, "Proxy HTTP(S)", "HTTP(S) proxy")} }
+                        dd { class: "technical-value wrap-value", "{proxy}" }
+                    }
                 }
                 ui::CheckField {
                     id: "intermediate-authorize".to_owned(),

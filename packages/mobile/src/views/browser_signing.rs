@@ -144,10 +144,15 @@ pub(super) fn BrowserSigning(mut active_review: Signal<bool>) -> Element {
             };
             match result {
                 Ok(data) if authorized.check_active().is_ok() => {
-                    if !matches!(
-                        signing_request(&authorized, data.as_deref()).map(SignRequest::store),
-                        Some(CertificateStore::Default | CertificateStore::Pkcs12)
-                    ) {
+                    let store_ok = match signing_request(&authorized, data.as_deref())
+                        .map(SignRequest::store)
+                    {
+                        Some(CertificateStore::Default | CertificateStore::Pkcs12) => true,
+                        #[cfg(target_os = "ios")]
+                        Some(CertificateStore::Apple) => true,
+                        _ => false,
+                    };
+                    if !store_ok {
                         let message = Arc::new(authorized.invocation().encode_unsupported());
                         let _ = deliver(Arc::clone(&authorized), message).await;
                         finish(Status::Failed);
