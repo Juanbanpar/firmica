@@ -18,7 +18,9 @@ use der::{
 };
 use firmica_signing::{
     format::{SignatureProductionPlace, MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES},
-    verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
+    verification::{
+        check_ecdsa_with_digest, check_signature, legacy_sha1_digest, Integrity, SignatureCheck,
+    },
     DigestAlgorithm, SignatureAlgorithm,
 };
 use x509_cert::{
@@ -273,36 +275,41 @@ pub(crate) fn check_signed_data_signer(
         .parameters
         .as_ref()
         .is_none_or(|p| p.is_null());
+    enum VerifierAlgorithm {
+        Standard(SignatureAlgorithm),
+        Ecdsa(DigestAlgorithm),
+    }
     let algorithm = match (digest_alg, signer.signature_algorithm.oid) {
         (DigestAlgorithm::Sha256, RSA_ENCRYPTION | RSA_SHA256) if rsa_params_ok => {
-            SignatureAlgorithm::RsaPkcs1v15Sha256
+            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha256)
         }
         (DigestAlgorithm::Sha384, RSA_ENCRYPTION | RSA_SHA384) if rsa_params_ok => {
-            SignatureAlgorithm::RsaPkcs1v15Sha384
+            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha384)
         }
         (DigestAlgorithm::Sha512, RSA_ENCRYPTION | RSA_SHA512) if rsa_params_ok => {
-            SignatureAlgorithm::RsaPkcs1v15Sha512
+            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha512)
         }
-        (_, RSASSA_PSS) => {
-            decode_rsassa_pss_algorithm(digest_alg, signer.signature_algorithm.parameters.as_ref())?
-        }
+        (_, RSASSA_PSS) => VerifierAlgorithm::Standard(decode_rsassa_pss_algorithm(
+            digest_alg,
+            signer.signature_algorithm.parameters.as_ref(),
+        )?),
         (DigestAlgorithm::Sha256, ECDSA_SHA256)
             if signer.signature_algorithm.parameters.is_none() =>
         {
-            SignatureAlgorithm::EcdsaP256Sha256
+            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha256)
         }
         (DigestAlgorithm::Sha384, ECDSA_SHA384)
             if signer.signature_algorithm.parameters.is_none() =>
         {
-            SignatureAlgorithm::EcdsaP384Sha384
+            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha384)
         }
         (DigestAlgorithm::Sha512, ECDSA_SHA512)
             if signer.signature_algorithm.parameters.is_none() =>
         {
-            SignatureAlgorithm::EcdsaP521Sha512
+            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha512)
         }
         (DigestAlgorithm::Sha512, ED25519) if signer.signature_algorithm.parameters.is_none() => {
-            SignatureAlgorithm::Ed25519
+            VerifierAlgorithm::Standard(SignatureAlgorithm::Ed25519)
         }
         _ => return Err(Integrity::Unsupported),
     };
@@ -392,13 +399,22 @@ pub(crate) fn check_signed_data_signer(
         CertBindingPolicy::RequireV1OrV2 => {}
     }
     let signed = attrs.to_der().map_err(|_| Integrity::Invalid)?;
-    let mut check = check_signature(
-        certificate,
-        algorithm,
-        &signed,
-        signer.signature.as_bytes(),
-        false,
-    );
+    let mut check = match algorithm {
+        VerifierAlgorithm::Standard(alg) => check_signature(
+            certificate,
+            alg,
+            &signed,
+            signer.signature.as_bytes(),
+            false,
+        ),
+        VerifierAlgorithm::Ecdsa(digest) => check_ecdsa_with_digest(
+            certificate,
+            digest,
+            &signed,
+            signer.signature.as_bytes(),
+            false,
+        ),
+    };
     if check.status == Integrity::Valid {
         if let Some(v) = attribute(SIGNING_TIME)? {
             let parsed = v

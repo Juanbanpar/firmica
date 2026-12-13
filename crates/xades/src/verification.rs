@@ -13,7 +13,9 @@ use firmica_signing::{
     format::{
         SignatureProductionPlace, MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES, MAX_POLICY_TEXT_BYTES,
     },
-    verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
+    verification::{
+        check_ecdsa_with_digest, check_signature, legacy_sha1_digest, Integrity, SignatureCheck,
+    },
     DigestAlgorithm, SignatureAlgorithm,
 };
 use roxmltree::{Document, Node};
@@ -21,6 +23,9 @@ use std::collections::BTreeMap;
 use x509_cert::Certificate;
 
 const MAX_XML_SIGNATURES: usize = 32;
+const PSS_NS: &str = "http://www.w3.org/2007/05/xmldsig-more#";
+const RSA_PSS_GENERIC: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-pss";
+const MGF1_GENERIC: &str = "http://www.w3.org/2007/05/xmldsig-more#MGF1";
 
 /// Raw RFC 3161 `TimeStampToken` extracted from `<xades:SignatureTimeStamp>`
 /// together with the canonicalized `<ds:SignatureValue>` bytes it covers.
@@ -215,22 +220,43 @@ fn check<'a, 'i>(
         .attribute("Algorithm")
         .and_then(parse_c14n_mode)
         .ok_or(Integrity::Unsupported)?;
-    let method = child(info, DS, "SignatureMethod")?;
-    if method.children().any(|n| n.is_element()) {
-        return Err(Integrity::Unsupported);
+    enum VerifierAlgorithm {
+        Standard(SignatureAlgorithm),
+        Ecdsa(DigestAlgorithm),
     }
+    let method = child(info, DS, "SignatureMethod")?;
     let algorithm = match method.attribute("Algorithm") {
-        Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
-        Some(RSA_SHA384) => SignatureAlgorithm::RsaPkcs1v15Sha384,
-        Some(RSA_SHA512) => SignatureAlgorithm::RsaPkcs1v15Sha512,
-        Some(RSA_PSS_SHA256) => SignatureAlgorithm::RsaPssSha256,
-        Some(RSA_PSS_SHA384) => SignatureAlgorithm::RsaPssSha384,
-        Some(RSA_PSS_SHA512) => SignatureAlgorithm::RsaPssSha512,
-        Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
-        Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
-        Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
-        Some(EDDSA_ED25519) => SignatureAlgorithm::Ed25519,
-        _ => return Err(Integrity::Unsupported),
+        Some(RSA_PSS_GENERIC) => VerifierAlgorithm::Standard(parse_rfc9231_rsa_pss_params(method)?),
+        other => {
+            if method.children().any(|n| n.is_element()) {
+                return Err(Integrity::Unsupported);
+            }
+            match other {
+                Some(RSA_SHA256) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha256)
+                }
+                Some(RSA_SHA384) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha384)
+                }
+                Some(RSA_SHA512) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha512)
+                }
+                Some(RSA_PSS_SHA256) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPssSha256)
+                }
+                Some(RSA_PSS_SHA384) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPssSha384)
+                }
+                Some(RSA_PSS_SHA512) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPssSha512)
+                }
+                Some(ECDSA_SHA256) => VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha256),
+                Some(ECDSA_SHA384) => VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha384),
+                Some(ECDSA_SHA512) => VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha512),
+                Some(EDDSA_ED25519) => VerifierAlgorithm::Standard(SignatureAlgorithm::Ed25519),
+                _ => return Err(Integrity::Unsupported),
+            }
+        }
     };
     let key_info = child(signature, DS, "KeyInfo")?;
     let uri = |node: Node<'a, 'i>| node.attribute("URI").ok_or(Integrity::Unsupported);
@@ -397,7 +423,14 @@ fn check<'a, 'i>(
     let info_bytes =
         canonical::subtree_at_with_mode(xml, DS, "SignedInfo", info_idx, signed_info_c14n)
             .map_err(|_| Integrity::Unsupported)?;
-    let mut result = check_signature(&certificate, algorithm, &info_bytes, &value, true);
+    let mut result = match algorithm {
+        VerifierAlgorithm::Standard(alg) => {
+            check_signature(&certificate, alg, &info_bytes, &value, true)
+        }
+        VerifierAlgorithm::Ecdsa(digest) => {
+            check_ecdsa_with_digest(&certificate, digest, &info_bytes, &value, true)
+        }
+    };
     result.is_countersignature = parent_sig.is_some();
     let mut timestamp = None;
     if result.status == Integrity::Valid {
@@ -679,4 +712,78 @@ fn verify_digest_maybe_sha1(
         _ => return Err(Integrity::Unsupported),
     }
     Ok(())
+}
+
+/// Parse RFC 9231 §2.3.9 parameterized `<ds:SignatureMethod Algorithm="...#rsa-pss">`
+/// carrying `<pss:RSAPSSParams>` and map supported SHA-256/384/512 configurations to
+/// [`SignatureAlgorithm`].
+fn parse_rfc9231_rsa_pss_params(method: Node<'_, '_>) -> Result<SignatureAlgorithm, Integrity> {
+    let mut children = method.children().filter(|n| n.is_element());
+    let params = children.next().ok_or(Integrity::Unsupported)?;
+    if children.next().is_some() || !params.has_tag_name((PSS_NS, "RSAPSSParams")) {
+        return Err(Integrity::Unsupported);
+    }
+
+    let parse_sha2 = |uri: Option<&str>| match uri {
+        Some(SHA256) => Ok(DigestAlgorithm::Sha256),
+        Some(SHA384) => Ok(DigestAlgorithm::Sha384),
+        Some(SHA512) => Ok(DigestAlgorithm::Sha512),
+        _ => Err(Integrity::Unsupported),
+    };
+
+    let mut digest: Option<DigestAlgorithm> = None;
+    let mut mgf_digest: Option<DigestAlgorithm> = None;
+    let mut salt_len: Option<u32> = None;
+    let mut trailer: Option<u8> = None;
+
+    for elem in params.children().filter(|n| n.is_element()) {
+        if elem.has_tag_name((DS, "DigestMethod")) {
+            if digest.is_some() || elem.children().any(|n| n.is_element()) {
+                return Err(Integrity::Unsupported);
+            }
+            digest = Some(parse_sha2(elem.attribute("Algorithm"))?);
+        } else if elem.has_tag_name((PSS_NS, "MaskGenerationFunction")) {
+            if mgf_digest.is_some() || elem.attribute("Algorithm") != Some(MGF1_GENERIC) {
+                return Err(Integrity::Unsupported);
+            }
+            let mut inner = elem.children().filter(|n| n.is_element());
+            let inner_dm = inner.next().ok_or(Integrity::Unsupported)?;
+            if inner.next().is_some()
+                || !inner_dm.has_tag_name((DS, "DigestMethod"))
+                || inner_dm.children().any(|n| n.is_element())
+            {
+                return Err(Integrity::Unsupported);
+            }
+            mgf_digest = Some(parse_sha2(inner_dm.attribute("Algorithm"))?);
+        } else if elem.has_tag_name((PSS_NS, "SaltLength")) {
+            if salt_len.is_some() || elem.children().any(|n| n.is_element()) {
+                return Err(Integrity::Unsupported);
+            }
+            let raw = elem.text().ok_or(Integrity::Unsupported)?.trim();
+            salt_len = Some(raw.parse::<u32>().map_err(|_| Integrity::Unsupported)?);
+        } else if elem.has_tag_name((PSS_NS, "TrailerField")) {
+            if trailer.is_some() || elem.children().any(|n| n.is_element()) {
+                return Err(Integrity::Unsupported);
+            }
+            let raw = elem.text().ok_or(Integrity::Unsupported)?.trim();
+            trailer = Some(raw.parse::<u8>().map_err(|_| Integrity::Unsupported)?);
+        } else {
+            return Err(Integrity::Unsupported);
+        }
+    }
+
+    // RFC 9231 §2.3.9 defaults omitted DigestMethod or MGF1 to SHA-1, which Firmica rejects.
+    let digest = digest.ok_or(Integrity::Unsupported)?;
+    if mgf_digest != Some(digest) {
+        return Err(Integrity::Unsupported);
+    }
+    let expected_salt = digest.digest_len() as u32;
+    if salt_len.unwrap_or(expected_salt) != expected_salt || trailer.unwrap_or(1) != 1 {
+        return Err(Integrity::Unsupported);
+    }
+    Ok(match digest {
+        DigestAlgorithm::Sha256 => SignatureAlgorithm::RsaPssSha256,
+        DigestAlgorithm::Sha384 => SignatureAlgorithm::RsaPssSha384,
+        DigestAlgorithm::Sha512 => SignatureAlgorithm::RsaPssSha512,
+    })
 }

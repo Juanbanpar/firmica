@@ -1,0 +1,24 @@
+[package]
+name = "firmica-jades"
+description = "ETSI TS 119 182-1 JAdES-B-B and JAdES-B-T signing and offline verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+der = { workspace = true, features = ["derive"] }
+firmica-cades.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+cms = { version = "0.2.3", features = ["std"] }
+firmica-certificates.workspace = true
+openssl.workspace = true

@@ -824,3 +824,140 @@ fn xades_b_lt_and_b_lta_validation_values_and_archive_timestamp_round_trip() {
     assert_eq!(summary.archive_timestamps[0].token_der, synthetic_der);
     assert_eq!(summary.archive_timestamps[0].target_bytes, archive_input);
 }
+
+#[test]
+fn verifies_rfc9231_parameterized_rsa_pss_signature_method() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use firmica_signing::verification::Integrity;
+    use openssl::{
+        hash::MessageDigest,
+        rsa::Padding,
+        sign::{RsaPssSaltlen, Signer as OsslSigner},
+    };
+
+    // Start from a valid Firmica RSA-PSS SHA-256 enveloped signature, rewrite
+    // <ds:SignatureMethod> to RFC 9231 §2.3.9 parameterized #rsa-pss with <pss:RSAPSSParams>,
+    // and re-sign the canonicalized <ds:SignedInfo> with the same RSA key.
+    let rsa = Rsa::generate(2048).unwrap();
+    let private = PKey::from_rsa(rsa).unwrap();
+    let mut name = X509Name::builder().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "RFC 9231 PSS Signer")
+        .unwrap();
+    let name = name.build();
+    let mut cert_builder = X509::builder().unwrap();
+    cert_builder.set_version(2).unwrap();
+    let serial = Asn1Integer::from_bn(&BigNum::from_u32(88).unwrap()).unwrap();
+    cert_builder.set_serial_number(&serial).unwrap();
+    cert_builder.set_subject_name(&name).unwrap();
+    cert_builder.set_issuer_name(&name).unwrap();
+    cert_builder.set_pubkey(&private).unwrap();
+    cert_builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert_builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    cert_builder
+        .sign(&private, MessageDigest::sha256())
+        .unwrap();
+    let cert_der = cert_builder.build().to_der().unwrap();
+    let mut signer = SoftwareKey::with_certificate(
+        private.clone(),
+        CertificateIdentity {
+            certificate_der: cert_der,
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let signed = sign(
+        &mut signer,
+        b"<doc><value>42</value></doc>",
+        SignatureAlgorithm::RsaPssSha256,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let xml = String::from_utf8(signed).unwrap();
+
+    let parameterized_method = concat!(
+        r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2007/05/xmldsig-more#rsa-pss">"#,
+        r#"<pss:RSAPSSParams xmlns:pss="http://www.w3.org/2007/05/xmldsig-more#">"#,
+        r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>"#,
+        r#"<pss:MaskGenerationFunction Algorithm="http://www.w3.org/2007/05/xmldsig-more#MGF1">"#,
+        r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>"#,
+        r#"</pss:MaskGenerationFunction>"#,
+        r#"<pss:SaltLength>32</pss:SaltLength>"#,
+        r#"<pss:TrailerField>1</pss:TrailerField>"#,
+        r#"</pss:RSAPSSParams>"#,
+        r#"</ds:SignatureMethod>"#,
+    );
+    let old_method = r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1"/>"#;
+    assert!(xml.contains(old_method));
+    let mut rewritten = xml.replacen(old_method, parameterized_method, 1);
+
+    // Canonicalize the rewritten <ds:SignedInfo> with the same Exclusive C14N mode
+    // emitted by `sign` and replace <ds:SignatureValue> with a fresh RSA-PSS SHA-256 signature.
+    let doc = bergshamra_xml::uppsala::parse(&rewritten).unwrap();
+    let signed_info_node = bergshamra_xml::XmlDocument::find_elements(
+        &doc,
+        "http://www.w3.org/2000/09/xmldsig#",
+        "SignedInfo",
+    )[0];
+    let nodes = bergshamra_xml::NodeSet::tree_without_comments(signed_info_node, &doc);
+    let canonical_signed_info = bergshamra_c14n::canonicalize_doc::<&str>(
+        &doc,
+        bergshamra_c14n::C14nMode::Exclusive,
+        Some(&nodes),
+        &[],
+    )
+    .unwrap();
+
+    let mut ossl_signer = OsslSigner::new(MessageDigest::sha256(), &private).unwrap();
+    ossl_signer.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+    ossl_signer
+        .set_rsa_mgf1_md(MessageDigest::sha256())
+        .unwrap();
+    ossl_signer
+        .set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)
+        .unwrap();
+    ossl_signer.update(&canonical_signed_info).unwrap();
+    let new_sig_b64 = B64.encode(ossl_signer.sign_to_vec().unwrap());
+
+    let val_open = rewritten.find("<ds:SignatureValue").unwrap();
+    let val_start = rewritten[val_open..].find('>').unwrap() + val_open + 1;
+    let val_end = rewritten[val_start..].find("</ds:SignatureValue>").unwrap() + val_start;
+    rewritten.replace_range(val_start..val_end, &new_sig_b64);
+
+    let check = firmica_xades::verify(rewritten.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(check.status, Integrity::Valid);
+    assert_eq!(check.algorithm, Some(SignatureAlgorithm::RsaPssSha256));
+
+    // Reject mismatched SaltLength -> Unsupported.
+    let bad_salt = rewritten.replace(
+        "<pss:SaltLength>32</pss:SaltLength>",
+        "<pss:SaltLength>20</pss:SaltLength>",
+    );
+    assert_eq!(
+        firmica_xades::verify(bad_salt.as_bytes())
+            .unwrap()
+            .unwrap()
+            .status,
+        Integrity::Unsupported
+    );
+
+    // Reject non-standard TrailerField -> Unsupported.
+    let bad_trailer = rewritten.replace(
+        "<pss:TrailerField>1</pss:TrailerField>",
+        "<pss:TrailerField>2</pss:TrailerField>",
+    );
+    assert_eq!(
+        firmica_xades::verify(bad_trailer.as_bytes())
+            .unwrap()
+            .unwrap()
+            .status,
+        Integrity::Unsupported
+    );
+}

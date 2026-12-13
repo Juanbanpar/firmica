@@ -152,7 +152,7 @@ pub fn check_signature(
         if !verify_p521_sha512(key, message, value, fixed_ecdsa) {
             return Integrity::Invalid.into();
         }
-        return valid_check(tbs, algorithm, certificate);
+        return valid_check(tbs, Some(algorithm), certificate);
     }
     let verifier: &dyn signature::VerificationAlgorithm = match algorithm {
         SignatureAlgorithm::RsaPkcs1v15Sha256 if spki.algorithm.oid == RSA_OID => {
@@ -198,7 +198,131 @@ pub fn check_signature(
     {
         return Integrity::Invalid.into();
     }
-    valid_check(tbs, algorithm, certificate)
+    valid_check(tbs, Some(algorithm), certificate)
+}
+
+/// Check an ECDSA signature against `certificate`'s public key using any RFC 5753 /
+/// XMLDSig curve-and-digest pairing supported by the verifier (including decoupled
+/// pairs such as P-256 with SHA-384 and P-384 with SHA-256).
+///
+/// Sets `SignatureCheck.algorithm` when the pairing maps to a standard
+/// [`SignatureAlgorithm`] variant and `None` for decoupled curve/digest pairings.
+pub fn check_ecdsa_with_digest(
+    certificate: &Certificate,
+    digest: DigestAlgorithm,
+    message: &[u8],
+    value: &[u8],
+    fixed_ecdsa: bool,
+) -> SignatureCheck {
+    const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+    const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+    const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+
+    let tbs = &certificate.tbs_certificate;
+    let spki = &tbs.subject_public_key_info;
+    let Some(key) = spki.subject_public_key.as_bytes() else {
+        return Integrity::Invalid.into();
+    };
+    if spki.algorithm.oid != EC_OID {
+        return Integrity::Unsupported.into();
+    }
+    let Some(curve) = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|v| v.decode_as::<ObjectIdentifier>().ok())
+    else {
+        return Integrity::Unsupported.into();
+    };
+    if curve == P521_OID && digest == DigestAlgorithm::Sha512 {
+        if !verify_p521_sha512(key, message, value, fixed_ecdsa) {
+            return Integrity::Invalid.into();
+        }
+        return valid_check(tbs, Some(SignatureAlgorithm::EcdsaP521Sha512), certificate);
+    }
+    let mut converted_der = None;
+    let (verifier, matched_alg): (
+        &dyn signature::VerificationAlgorithm,
+        Option<SignatureAlgorithm>,
+    ) = match (curve, digest) {
+        (c, DigestAlgorithm::Sha256) if c == P256_OID => (
+            if fixed_ecdsa {
+                &signature::ECDSA_P256_SHA256_FIXED
+            } else {
+                &signature::ECDSA_P256_SHA256_ASN1
+            },
+            Some(SignatureAlgorithm::EcdsaP256Sha256),
+        ),
+        (c, DigestAlgorithm::Sha384) if c == P256_OID => {
+            if fixed_ecdsa {
+                let Some(der_sig) = fixed_ecdsa_to_der(value, 32) else {
+                    return Integrity::Invalid.into();
+                };
+                converted_der = Some(der_sig);
+            }
+            (&signature::ECDSA_P256_SHA384_ASN1, None)
+        }
+        (c, DigestAlgorithm::Sha256) if c == P384_OID => {
+            if fixed_ecdsa {
+                let Some(der_sig) = fixed_ecdsa_to_der(value, 48) else {
+                    return Integrity::Invalid.into();
+                };
+                converted_der = Some(der_sig);
+            }
+            (&signature::ECDSA_P384_SHA256_ASN1, None)
+        }
+        (c, DigestAlgorithm::Sha384) if c == P384_OID => (
+            if fixed_ecdsa {
+                &signature::ECDSA_P384_SHA384_FIXED
+            } else {
+                &signature::ECDSA_P384_SHA384_ASN1
+            },
+            Some(SignatureAlgorithm::EcdsaP384Sha384),
+        ),
+        _ => return Integrity::Unsupported.into(),
+    };
+    let verify_bytes = converted_der.as_deref().unwrap_or(value);
+    if signature::UnparsedPublicKey::new(verifier, key)
+        .verify(message, verify_bytes)
+        .is_err()
+    {
+        return Integrity::Invalid.into();
+    }
+    valid_check(tbs, matched_alg, certificate)
+}
+
+fn fixed_ecdsa_to_der(raw: &[u8], coord_len: usize) -> Option<Vec<u8>> {
+    use der::asn1::UintRef;
+
+    if raw.len() != coord_len * 2 {
+        return None;
+    }
+    fn trim(slice: &[u8]) -> &[u8] {
+        let first_nz = slice
+            .iter()
+            .position(|&b| b != 0)
+            .unwrap_or(slice.len() - 1);
+        &slice[first_nz..]
+    }
+    let r = UintRef::new(trim(&raw[..coord_len])).ok()?;
+    let s = UintRef::new(trim(&raw[coord_len..])).ok()?;
+    let r_der = r.to_der().ok()?;
+    let s_der = s.to_der().ok()?;
+    let body_len = r_der.len() + s_der.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.push(0x30);
+    if body_len < 128 {
+        out.push(body_len as u8);
+    } else if body_len < 256 {
+        out.push(0x81);
+        out.push(body_len as u8);
+    } else {
+        return None;
+    }
+    out.extend_from_slice(&r_der);
+    out.extend_from_slice(&s_der);
+    Some(out)
 }
 
 /// Verify RFC 4055 §3.1/§3.3 `RSASSA-PSS-params` present on an `id-RSASSA-PSS` SPKI.
@@ -311,14 +435,14 @@ fn verify_p521_sha512(key_bytes: &[u8], message: &[u8], value: &[u8], fixed_ecds
 
 fn valid_check(
     tbs: &x509_cert::TbsCertificate,
-    algorithm: SignatureAlgorithm,
+    algorithm: Option<SignatureAlgorithm>,
     certificate: &Certificate,
 ) -> SignatureCheck {
     SignatureCheck {
         subject: Some(tbs.subject.to_string()),
         issuer: Some(tbs.issuer.to_string()),
         status: Integrity::Valid,
-        algorithm: Some(algorithm),
+        algorithm,
         claimed_signing_time: None,
         policy: None,
         claimed_roles: Vec::new(),

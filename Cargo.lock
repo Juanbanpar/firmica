@@ -2435,6 +2435,7 @@ dependencies = [
  "der 0.7.10",
  "firmica-asic",
  "firmica-cades",
+ "firmica-jades",
  "firmica-pades",
  "firmica-protocol",
  "firmica-signing",
@@ -2442,6 +2443,23 @@ dependencies = [
  "firmica-xades",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "firmica-jades"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cms",
+ "der 0.7.10",
+ "firmica-cades",
+ "firmica-certificates",
+ "firmica-signing",
+ "openssl",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]

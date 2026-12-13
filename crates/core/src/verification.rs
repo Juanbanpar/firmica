@@ -24,6 +24,8 @@ pub enum SignatureFormat {
     AsicS,
     /// Associated Signature Container — Extended (ETSI EN 319 162-1 ASiC-E).
     AsicE,
+    /// JSON Advanced Electronic Signature (ETSI TS 119 182-1 JAdES).
+    Jades,
 }
 
 impl SignatureFormat {
@@ -35,6 +37,7 @@ impl SignatureFormat {
             Self::Xades => "XAdES",
             Self::AsicS => "ASiC-S",
             Self::AsicE => "ASiC-E",
+            Self::Jades => "JAdES",
         }
     }
 }
@@ -259,6 +262,34 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
             ),
             Err(firmica_cades::VerificationError::Invalid) => Verification::Invalid,
             Err(firmica_cades::VerificationError::Unsupported) => Verification::Unsupported,
+        };
+    }
+    if text.starts_with(b"{") || text.starts_with(b"eyJ") {
+        return match firmica_jades::verify(bytes) {
+            Ok(signatures) => Verification::Signatures(
+                signatures
+                    .into_iter()
+                    .map(|check| {
+                        let certificate = check
+                            .certificate_der
+                            .as_deref()
+                            .and_then(|der| CertificateSummary::from_der(der, now));
+                        DocumentSignature {
+                            format: SignatureFormat::Jades,
+                            check,
+                            certificate,
+                            later_pdf_revision: None,
+                            pdf_later_revision_kind: None,
+                            pdf_has_dss: false,
+                            pdf_reason: None,
+                            pdf_location: None,
+                            pdf_contact_info: None,
+                        }
+                    })
+                    .collect(),
+            ),
+            Err(firmica_jades::VerificationError::Invalid) => Verification::Invalid,
+            Err(firmica_jades::VerificationError::Unsupported) => Verification::Unsupported,
         };
     }
     Verification::Unsupported

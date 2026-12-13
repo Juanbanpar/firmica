@@ -17,6 +17,7 @@ members = [
     "crates/pdf-preview",
     "crates/xades",
     "crates/asic",
+    "crates/jades",
     "crates/key-worker",
     "crates/validation",
 ]
@@ -43,6 +44,7 @@ firmica-cades = { path = "crates/cades" }
 firmica-pades = { path = "crates/pades" }
 firmica-xades = { path = "crates/xades" }
 firmica-asic = { path = "crates/asic" }
+firmica-jades = { path = "crates/jades" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { path = "crates/validation" }
 

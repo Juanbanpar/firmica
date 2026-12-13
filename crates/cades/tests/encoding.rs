@@ -1555,3 +1555,139 @@ fn cades_signer_location_and_ltv_validation_data_round_trip() {
     assert_eq!(imprint_a, imprint_b);
     assert!(!imprint_a.is_empty());
 }
+
+#[test]
+fn verifies_rfc5753_decoupled_ecdsa_curve_and_digest_pairs() {
+    use cms::{
+        cert::CertificateChoices,
+        content_info::{CmsVersion, ContentInfo},
+        signed_data::{
+            EncapsulatedContentInfo, SignedAttributes, SignedData, SignerIdentifier, SignerInfo,
+            SignerInfos,
+        },
+    };
+    use der::{
+        asn1::{OctetString, SetOfVec},
+        Any,
+    };
+    use firmica_signing::{verification::Integrity, DigestAlgorithm};
+    use openssl::sign::Signer as OsslSigner;
+    use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned, Certificate};
+
+    let pairs = [
+        (
+            Nid::X9_62_PRIME256V1,
+            MessageDigest::sha384(),
+            DigestAlgorithm::Sha384,
+            "2.16.840.1.101.3.4.2.2",
+            "1.2.840.10045.4.3.3",
+        ),
+        (
+            Nid::SECP384R1,
+            MessageDigest::sha256(),
+            DigestAlgorithm::Sha256,
+            "2.16.840.1.101.3.4.2.1",
+            "1.2.840.10045.4.3.2",
+        ),
+    ];
+
+    for (curve, ossl_md, digest_alg, digest_oid, sig_oid) in pairs {
+        let group = EcGroup::from_curve_name(curve).unwrap();
+        let private = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509Name::builder().unwrap();
+        name.append_entry_by_nid(Nid::COMMONNAME, "Decoupled ECDSA Signer")
+            .unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = Asn1Integer::from_bn(&BigNum::from_u32(77).unwrap()).unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&private).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        builder.sign(&private, ossl_md).unwrap();
+        let cert_der = builder.build().to_der().unwrap();
+        let cert = Certificate::from_der(&cert_der).unwrap();
+
+        let digest_alg_id = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap(digest_oid),
+            parameters: None,
+        };
+        let sig_alg_id = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap(sig_oid),
+            parameters: None,
+        };
+        let content_type_attr = Attribute {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3"),
+            values: SetOfVec::try_from(vec![Any::encode_from(&ObjectIdentifier::new_unwrap(
+                "1.2.840.113549.1.7.1",
+            ))
+            .unwrap()])
+            .unwrap(),
+        };
+        let msg_digest_attr = Attribute {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4"),
+            values: SetOfVec::try_from(vec![Any::encode_from(
+                &OctetString::new(digest_alg.digest(MESSAGE)).unwrap(),
+            )
+            .unwrap()])
+            .unwrap(),
+        };
+        let signed_attrs =
+            SignedAttributes::try_from(vec![content_type_attr, msg_digest_attr]).unwrap();
+        let signed_attrs_der = signed_attrs.to_der().unwrap();
+
+        let mut ossl_signer = OsslSigner::new(ossl_md, &private).unwrap();
+        ossl_signer.update(&signed_attrs_der).unwrap();
+        let sig_bytes = ossl_signer.sign_to_vec().unwrap();
+
+        let signer_info = SignerInfo {
+            version: CmsVersion::V1,
+            sid: SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
+                issuer: cert.tbs_certificate.issuer.clone(),
+                serial_number: cert.tbs_certificate.serial_number.clone(),
+            }),
+            digest_alg: digest_alg_id.clone(),
+            signed_attrs: Some(signed_attrs),
+            signature_algorithm: sig_alg_id,
+            signature: OctetString::new(sig_bytes).unwrap(),
+            unsigned_attrs: None,
+        };
+        let sd = SignedData {
+            version: CmsVersion::V1,
+            digest_algorithms: SetOfVec::try_from(vec![digest_alg_id]).unwrap(),
+            encap_content_info: EncapsulatedContentInfo {
+                econtent_type: ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1"),
+                econtent: Some(
+                    Any::encode_from(&OctetString::new(MESSAGE.to_vec()).unwrap()).unwrap(),
+                ),
+            },
+            certificates: Some(cms::signed_data::CertificateSet(
+                SetOfVec::try_from(vec![CertificateChoices::Certificate(cert)]).unwrap(),
+            )),
+            crls: None,
+            signer_infos: SignerInfos::try_from(vec![signer_info]).unwrap(),
+        };
+        let der_cms = ContentInfo {
+            content_type: ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2"),
+            content: Any::encode_from(&sd).unwrap(),
+        }
+        .to_der()
+        .unwrap();
+
+        let firmica_cades::Verification::Signatures(checks) =
+            firmica_cades::verify(&der_cms, None).unwrap()
+        else {
+            panic!("expected verified CMS signatures");
+        };
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Integrity::Valid);
+        assert_eq!(checks[0].algorithm, None);
+    }
+}
