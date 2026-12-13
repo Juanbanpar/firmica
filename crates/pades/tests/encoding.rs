@@ -3,7 +3,9 @@ use firmica_pades::{
     page_transforms, preflight, sign, Appearance, AppearanceStyle, DrawingPosition, PadesError,
     PdfOptions, SignaturePlacement,
 };
-use firmica_signing::{CertificateIdentity, SignatureAlgorithm};
+use firmica_signing::{
+    verification::Integrity, CertificateIdentity, SignatureAlgorithm, SigningKey,
+};
 use lopdf::{dictionary, Document, Object, Stream};
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
@@ -1397,4 +1399,96 @@ fn pades_t_embeds_and_verifies_openssl_rfc3161_timestamp_token() {
         .tsa_subject
         .as_deref()
         .is_some_and(|s| s.contains("Firmica OpenSSL Test TSA")));
+}
+
+#[test]
+fn pades_b_lt_dss_vri_and_shadow_attack_classification() {
+    use firmica_pades::{add_dss, inspect_dss, LaterRevisionKind, ValidationData};
+    use lopdf::{IncrementalDocument, Object, Stream};
+
+    let original = two_page_pdf();
+    let mut signer1 = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
+    let cert_der = signer1.identity().certificate_der.clone();
+
+    let signed1 = sign(
+        &mut signer1,
+        &original,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        &PdfOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let checks1 = firmica_pades::verify(&signed1).unwrap();
+    assert_eq!(checks1.len(), 1);
+    assert_eq!(checks1[0].later_revision_kind, LaterRevisionKind::None);
+    assert!(!checks1[0].has_dss);
+
+    // 1. Add PAdES-B-LT /DSS + /VRI incremental update.
+    let synthetic_der_seq = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+    let ltv_pdf = add_dss(
+        &signed1,
+        &ValidationData {
+            certificates: vec![cert_der.clone()],
+            crls: vec![synthetic_der_seq.clone()],
+            ocsps: vec![synthetic_der_seq],
+        },
+    )
+    .unwrap();
+    let dss = inspect_dss(&ltv_pdf).unwrap().expect("expected /DSS");
+    assert_eq!(dss.cert_count, 1);
+    assert_eq!(dss.crl_count, 1);
+    assert_eq!(dss.ocsp_count, 1);
+    assert_eq!(dss.vri_keys.len(), 1);
+    assert_eq!(dss.vri_keys[0].len(), 40);
+
+    let ltv_checks = firmica_pades::verify(&ltv_pdf).unwrap();
+    assert_eq!(ltv_checks.len(), 1);
+    assert_eq!(ltv_checks[0].signature.status, Integrity::Valid);
+    assert!(ltv_checks[0].later_revision);
+    assert!(ltv_checks[0].has_dss);
+    assert_eq!(
+        ltv_checks[0].later_revision_kind,
+        LaterRevisionKind::PermittedLtvOrTimestamp
+    );
+
+    // 2. Append a legitimate co-signature -> classified as LaterRevisionKind::Cosignature.
+    let mut signer2 = key(SignatureAlgorithm::EcdsaP256Sha256);
+    let cosigned = sign(
+        &mut signer2,
+        &signed1,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        &PdfOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let cosig_checks = firmica_pades::verify(&cosigned).unwrap();
+    assert_eq!(cosig_checks.len(), 2);
+    assert!(cosig_checks
+        .iter()
+        .any(|c| c.later_revision_kind == LaterRevisionKind::None));
+    assert!(cosig_checks
+        .iter()
+        .any(|c| c.later_revision_kind == LaterRevisionKind::Cosignature));
+
+    // 3. Append a malicious incremental update altering page /Contents (PDF Shadow Attack!).
+    let doc = Document::load_mem(&signed1).unwrap();
+    let page1_id = *doc.get_pages().get(&1).unwrap();
+    let mut page1_dict = doc.get_dictionary(page1_id).unwrap().clone();
+    let mut inc = IncrementalDocument::create_from(signed1.clone(), doc);
+    let evil_stream_id = inc.new_document.add_object(Stream::new(
+        lopdf::dictionary! {},
+        b"BT /F1 12 Tf (EVIL) Tj ET".to_vec(),
+    ));
+    page1_dict.set("Contents", Object::Reference(evil_stream_id));
+    inc.new_document.set_object(page1_id, page1_dict);
+    let mut shadow_pdf = Vec::new();
+    inc.save_to(&mut shadow_pdf).unwrap();
+
+    let shadow_checks = firmica_pades::verify(&shadow_pdf).unwrap();
+    assert_eq!(shadow_checks.len(), 1);
+    assert_eq!(shadow_checks[0].signature.status, Integrity::Valid);
+    assert_eq!(
+        shadow_checks[0].later_revision_kind,
+        LaterRevisionKind::SuspiciousContentChange
+    );
 }

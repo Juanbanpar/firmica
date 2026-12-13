@@ -3,8 +3,9 @@ use der::{asn1::ObjectIdentifier, AnyRef, Decode, Encode, Sequence};
 use std::{collections::BTreeSet, time::SystemTime};
 use x509_cert::{
     ext::pkix::{
-        BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, PrivateKeyUsagePeriod,
-        SubjectAltName,
+        name::{DistributionPointName, GeneralName},
+        AuthorityInfoAccessSyntax, BasicConstraints, CertificatePolicies, CrlDistributionPoints,
+        ExtendedKeyUsage, KeyUsage, PrivateKeyUsagePeriod, SubjectAltName,
     },
     TbsCertificate,
 };
@@ -22,6 +23,10 @@ const QC_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6")
 const QCT_ESIGN: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.1");
 const QCT_ESEAL: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.2");
 const QCT_WEB: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1862.1.6.3");
+const ID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
+const ID_AD_CA_ISSUERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2");
+const MAX_AIA_OR_CDP_URLS: usize = 8;
+const MAX_REVOCATION_URL_LEN: usize = 512;
 
 #[derive(Sequence)]
 struct QcStatement<'a> {
@@ -37,6 +42,9 @@ pub(super) struct RestrictionReport {
     pub is_qualified: bool,
     pub is_qscd: bool,
     pub qc_types: Vec<QcType>,
+    pub ocsp_urls: Vec<String>,
+    pub crl_urls: Vec<String>,
+    pub ca_issuer_urls: Vec<String>,
 }
 
 pub(super) fn restrictions(
@@ -53,6 +61,9 @@ pub(super) fn restrictions(
     let mut is_qualified = false;
     let mut is_qscd = false;
     let mut qc_types = Vec::new();
+    let mut ocsp_urls = Vec::new();
+    let mut crl_urls = Vec::new();
+    let mut ca_issuer_urls = Vec::new();
     let mut restrict = |restriction| {
         if !restrictions.contains(&restriction) {
             restrictions.push(restriction);
@@ -151,6 +162,43 @@ pub(super) fn restrictions(
                     }
                 }
             }
+            // Non-critical RFC 5280 §4.2.2.1 AuthorityInfoAccess: extract OCSP & CA Issuers HTTP(S) URLs
+            // purely as read-only metadata (never fetched implicitly).
+            <AuthorityInfoAccessSyntax as der::oid::AssociatedOid>::OID if !extension.critical => {
+                if let Ok(aia) = AuthorityInfoAccessSyntax::from_der(bytes) {
+                    for desc in aia.0 {
+                        if let GeneralName::UniformResourceIdentifier(uri) = desc.access_location {
+                            let url = uri.as_str().trim();
+                            if is_http_or_https_uri(url) {
+                                if desc.access_method == ID_AD_OCSP {
+                                    push_bounded_url(&mut ocsp_urls, url);
+                                } else if desc.access_method == ID_AD_CA_ISSUERS {
+                                    push_bounded_url(&mut ca_issuer_urls, url);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Non-critical RFC 5280 §4.2.1.13 CRLDistributionPoints: extract HTTP(S) CRL URLs
+            // purely as read-only metadata (never fetched implicitly).
+            <CrlDistributionPoints as der::oid::AssociatedOid>::OID if !extension.critical => {
+                if let Ok(cdp) = CrlDistributionPoints::from_der(bytes) {
+                    for dp in cdp.0 {
+                        if let Some(DistributionPointName::FullName(names)) = dp.distribution_point
+                        {
+                            for name in names {
+                                if let GeneralName::UniformResourceIdentifier(uri) = name {
+                                    let url = uri.as_str().trim();
+                                    if is_http_or_https_uri(url) {
+                                        push_bounded_url(&mut crl_urls, url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // RFC 5280 §4.2.1.6: SubjectAltName MUST be critical when Subject DN is empty.
             <SubjectAltName as der::oid::AssociatedOid>::OID => {
                 let _ = decode_constraint::<SubjectAltName>(bytes)?;
@@ -196,7 +244,26 @@ pub(super) fn restrictions(
         is_qualified,
         is_qscd,
         qc_types,
+        ocsp_urls,
+        crl_urls,
+        ca_issuer_urls,
     })
+}
+
+fn is_http_or_https_uri(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= MAX_REVOCATION_URL_LEN
+        && url.is_ascii()
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        && (url.starts_with("http://") || url.starts_with("https://"))
+}
+
+fn push_bounded_url(list: &mut Vec<String>, url: &str) {
+    if list.len() < MAX_AIA_OR_CDP_URLS && !list.iter().any(|existing| existing == url) {
+        list.push(url.to_owned());
+    }
 }
 
 // Extension OCTET STRING contents are opaque to the outer certificate decoder.

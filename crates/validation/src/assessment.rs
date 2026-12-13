@@ -122,6 +122,9 @@ pub struct CertificateAssessment {
     is_qualified: bool,
     is_qscd: bool,
     qc_types: Vec<QcType>,
+    ocsp_urls: Vec<String>,
+    crl_urls: Vec<String>,
+    ca_issuer_urls: Vec<String>,
     rsa_modulus_bits: Option<u32>,
     restrictions: Vec<Restriction>,
 }
@@ -299,6 +302,21 @@ impl CertificateAssessment {
         self.extended_key_usages.is_empty()
     }
 
+    /// Declared `id-ad-ocsp` HTTP(S) responder URLs from `AuthorityInfoAccess` (read-only metadata).
+    pub fn ocsp_urls(&self) -> &[String] {
+        &self.ocsp_urls
+    }
+
+    /// Declared HTTP(S) CRL distribution point URLs from `CRLDistributionPoints` (read-only metadata).
+    pub fn crl_urls(&self) -> &[String] {
+        &self.crl_urls
+    }
+
+    /// Declared `id-ad-caIssuers` HTTP(S) URLs from `AuthorityInfoAccess` (read-only metadata).
+    pub fn ca_issuer_urls(&self) -> &[String] {
+        &self.ca_issuer_urls
+    }
+
     /// All detected local restrictions, without duplicates.
     pub fn restrictions(&self) -> &[Restriction] {
         &self.restrictions
@@ -383,6 +401,9 @@ pub fn assess_document_signing(
         is_qualified: report.is_qualified,
         is_qscd: report.is_qscd,
         qc_types: report.qc_types,
+        ocsp_urls: report.ocsp_urls,
+        crl_urls: report.crl_urls,
+        ca_issuer_urls: report.ca_issuer_urls,
         rsa_modulus_bits: parse_rsa_modulus_bits(&tbs.subject_public_key_info),
         restrictions: report.restrictions,
     })

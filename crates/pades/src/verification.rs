@@ -1,13 +1,30 @@
-use crate::MAX_SIGNATURE_BYTES;
+use crate::{dss::inspect_dss_document, MAX_SIGNATURE_BYTES};
 use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{Integrity, SignatureCheck},
 };
-use lopdf::{encryption, Dictionary, Document, LoadOptions, Object, StringFormat};
+use lopdf::{encryption, Dictionary, Document, LoadOptions, Object, ObjectId, StringFormat};
 use std::collections::BTreeSet;
 
 const MAX_REVISIONS: usize = 32;
 const MAX_SIGNATURES: usize = 32;
+
+/// Classification of incremental PDF updates appended after a verified signature revision.
+///
+/// Helps distinguish standard PAdES-B-LT / B-LTA upgrades (`/DSS` + `/DocTimeStamp`) and
+/// parallel co-signatures from modifications to page content, resources, or non-signature
+/// annotations (potential PDF Shadow Attacks).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaterRevisionKind {
+    /// Signature covers the entire PDF (no bytes other than trailing whitespace follow).
+    None,
+    /// Later incremental updates only add `/DSS` validation data and/or `/DocTimeStamp` (`ETSI.RFC3161`) revisions.
+    PermittedLtvOrTimestamp,
+    /// Later incremental updates add another signature (plus optional `/DSS`/`/DocTimeStamp`) without modifying existing page content or resources.
+    Cosignature,
+    /// Later incremental updates modify existing page content, resources, non-signature annotations, or unrecognized objects.
+    SuspiciousContentChange,
+}
 
 /// One signature and its relation to the opened PDF.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,6 +33,10 @@ pub struct PdfSignatureCheck {
     pub signature: SignatureCheck,
     /// True when bytes other than trailing whitespace follow a verified revision.
     pub later_revision: bool,
+    /// Classification of any incremental updates following this signature's revision.
+    pub later_revision_kind: LaterRevisionKind,
+    /// True when the final PDF catalog contains a Document Security Store (`/DSS`).
+    pub has_dss: bool,
     /// Optional `/Reason` claimed in the PDF `/Sig` dictionary.
     pub reason: Option<String>,
     /// Optional `/Location` claimed in the PDF `/Sig` dictionary.
@@ -44,6 +65,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
         return Err(VerificationError::Unsupported);
     }
     let final_document = load(pdf)?;
+    let has_dss = inspect_dss_document(&final_document)?.is_some();
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     let mut revisions = 0;
@@ -95,6 +117,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
             let check = match (id, byte_range) {
                 (Some(id), Some([start, end, size])) => check_pdf(
                     pdf,
+                    &final_document,
                     id,
                     signature,
                     document.encryption_state.as_ref(),
@@ -105,15 +128,30 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
-            let (check_result, later_revision, reason, location, contact_info) = match check {
-                Ok((sig, later, meta)) => {
-                    (sig, later, meta.reason, meta.location, meta.contact_info)
-                }
-                Err(status) => (status.into(), false, None, None, None),
-            };
+            let (check_result, later_revision, later_revision_kind, reason, location, contact_info) =
+                match check {
+                    Ok((sig, later, kind, meta)) => (
+                        sig,
+                        later,
+                        kind,
+                        meta.reason,
+                        meta.location,
+                        meta.contact_info,
+                    ),
+                    Err(status) => (
+                        status.into(),
+                        false,
+                        LaterRevisionKind::None,
+                        None,
+                        None,
+                        None,
+                    ),
+                };
             result.push(PdfSignatureCheck {
                 signature: check_result,
                 later_revision,
+                later_revision_kind,
+                has_dss,
                 reason,
                 location,
                 contact_info,
@@ -249,15 +287,17 @@ struct SignedPdfMetadata {
     contact_info: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_pdf(
     pdf: &[u8],
+    final_document: &Document,
     id: lopdf::ObjectId,
     signature: &Dictionary,
     encryption_state: Option<&encryption::EncryptionState>,
     start: usize,
     end: usize,
     size: usize,
-) -> Result<(SignatureCheck, bool, SignedPdfMetadata), Integrity> {
+) -> Result<(SignatureCheck, bool, LaterRevisionKind, SignedPdfMetadata), Integrity> {
     let subfilter = signature
         .get(b"SubFilter")
         .and_then(Object::as_name)
@@ -410,7 +450,293 @@ fn check_pdf(
         }
     };
     let later = signature.status == Integrity::Valid && !pdf[size..].trim_ascii().is_empty();
-    Ok((signature, later, metadata))
+    let later_kind = if later {
+        classify_later_revisions(&doc, final_document, id, &raw_contents)
+    } else {
+        LaterRevisionKind::None
+    };
+    Ok((signature, later, later_kind, metadata))
+}
+
+/// Classify incremental updates between the verified signed revision `signed_doc` and
+/// `final_doc` to flag potential PDF Shadow Attacks while recognizing legitimate
+/// PAdES-B-LT (`/DSS`), PAdES-B-LTA (`/DocTimeStamp`), and parallel co-signatures.
+fn classify_later_revisions(
+    signed_doc: &Document,
+    final_doc: &Document,
+    sig_id: ObjectId,
+    sig_raw_contents: &[u8],
+) -> LaterRevisionKind {
+    let Ok(signed_root_id) = signed_doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+    else {
+        return LaterRevisionKind::SuspiciousContentChange;
+    };
+    let Ok(final_root_id) = final_doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+    else {
+        return LaterRevisionKind::SuspiciousContentChange;
+    };
+    if signed_root_id != final_root_id {
+        return LaterRevisionKind::SuspiciousContentChange;
+    }
+
+    let signed_pages: BTreeSet<ObjectId> = signed_doc.get_pages().into_values().collect();
+    let final_pages: BTreeSet<ObjectId> = final_doc.get_pages().into_values().collect();
+    if signed_pages != final_pages {
+        return LaterRevisionKind::SuspiciousContentChange;
+    }
+
+    let signed_acroform_id = signed_doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok())
+        .and_then(|o| o.as_reference().ok());
+    let signed_dss_id = signed_doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"DSS").ok())
+        .and_then(|o| o.as_reference().ok());
+    let mut signed_annot_array_ids = BTreeSet::new();
+    for &page_id in &signed_pages {
+        if let Ok(page_dict) = signed_doc.get_dictionary(page_id) {
+            if let Ok(annots_ref) = page_dict.get(b"Annots").and_then(Object::as_reference) {
+                signed_annot_array_ids.insert(annots_ref);
+            }
+        }
+    }
+
+    let mut saw_cosignature = false;
+
+    for (&obj_id, final_obj) in &final_doc.objects {
+        if let Some(old_obj) = signed_doc.objects.get(&obj_id) {
+            if old_obj == final_obj {
+                continue;
+            }
+            // `signed_doc` was parsed from `proof`, where only `sig_id`'s `/Contents` was
+            // replaced with the sentinel marker. Confirm every other key is unchanged and
+            // `/Contents` in `final_doc` still matches the verified `sig_raw_contents`.
+            if obj_id == sig_id {
+                let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                };
+                if only_allowed_dict_changes(old_d, new_d, &[b"Contents"])
+                    && new_d.get(b"Contents").and_then(Object::as_str).ok()
+                        == Some(sig_raw_contents)
+                {
+                    continue;
+                }
+                return LaterRevisionKind::SuspiciousContentChange;
+            }
+            if obj_id == signed_root_id {
+                let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                };
+                if !only_allowed_dict_changes(
+                    old_d,
+                    new_d,
+                    &[b"DSS", b"AcroForm", b"Extensions", b"Version", b"Metadata"],
+                ) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                continue;
+            }
+            if Some(obj_id) == signed_acroform_id {
+                let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                };
+                if !only_allowed_dict_changes(
+                    old_d,
+                    new_d,
+                    &[b"Fields", b"SigFlags", b"NeedAppearances", b"DR", b"DA"],
+                ) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                if !array_is_append_only(
+                    signed_doc,
+                    final_doc,
+                    old_d.get(b"Fields").ok(),
+                    new_d.get(b"Fields").ok(),
+                ) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                continue;
+            }
+            if Some(obj_id) == signed_dss_id {
+                let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                };
+                if !only_allowed_dict_changes(old_d, new_d, &[b"Certs", b"CRLs", b"OCSPs", b"VRI"])
+                {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                continue;
+            }
+            if signed_pages.contains(&obj_id) {
+                let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                };
+                if !only_allowed_dict_changes(old_d, new_d, &[b"Annots"]) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                if !verify_added_annots_are_signature_widgets(
+                    signed_doc,
+                    final_doc,
+                    old_d.get(b"Annots").ok(),
+                    new_d.get(b"Annots").ok(),
+                    &mut saw_cosignature,
+                ) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                continue;
+            }
+            if signed_annot_array_ids.contains(&obj_id) {
+                if !verify_added_annots_are_signature_widgets(
+                    signed_doc,
+                    final_doc,
+                    Some(old_obj),
+                    Some(final_obj),
+                    &mut saw_cosignature,
+                ) {
+                    return LaterRevisionKind::SuspiciousContentChange;
+                }
+                continue;
+            }
+            // Allow filling a pre-existing unsigned /FT /Sig field with a later signature.
+            if let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) {
+                let is_unsigned_sig_field = old_d.get(b"FT").and_then(Object::as_name).ok()
+                    == Some(b"Sig")
+                    && old_d.get(b"V").is_err();
+                if is_unsigned_sig_field
+                    && only_allowed_dict_changes(old_d, new_d, &[b"V", b"AP", b"Rect", b"F"])
+                {
+                    if let Ok(v) = new_d.get(b"V") {
+                        if let Ok((_, Object::Dictionary(sig_d))) = final_doc.dereference(v) {
+                            if sig_d.get(b"SubFilter").and_then(Object::as_name).ok()
+                                != Some(b"ETSI.RFC3161")
+                            {
+                                saw_cosignature = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Any other modification to a pre-existing object (e.g. page /Contents, /Resources,
+            // /XObject, /Font, /Pages, or another signature) flags a potential Shadow Attack.
+            return LaterRevisionKind::SuspiciousContentChange;
+        } else if let Ok(dict) = final_obj.as_dict() {
+            // Check newly added signature dictionaries to distinguish DocTimeStamp vs co-signature.
+            if dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"Sig")
+                && dict.get(b"SubFilter").and_then(Object::as_name).ok() != Some(b"ETSI.RFC3161")
+            {
+                saw_cosignature = true;
+            }
+        }
+    }
+
+    if saw_cosignature {
+        LaterRevisionKind::Cosignature
+    } else {
+        LaterRevisionKind::PermittedLtvOrTimestamp
+    }
+}
+
+fn only_allowed_dict_changes(old: &Dictionary, new: &Dictionary, allowed_keys: &[&[u8]]) -> bool {
+    for (k, v) in old.iter() {
+        if allowed_keys.contains(&k.as_slice()) {
+            continue;
+        }
+        if new.get(k).ok() != Some(v) {
+            return false;
+        }
+    }
+    for (k, v) in new.iter() {
+        if allowed_keys.contains(&k.as_slice()) {
+            continue;
+        }
+        if old.get(k).ok() != Some(v) {
+            return false;
+        }
+    }
+    true
+}
+
+fn array_is_append_only(
+    signed_doc: &Document,
+    final_doc: &Document,
+    old_obj: Option<&Object>,
+    new_obj: Option<&Object>,
+) -> bool {
+    let old_items: Vec<&Object> = old_obj
+        .and_then(|o| signed_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_array().ok())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let Some(new_items) = new_obj
+        .and_then(|o| final_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_array().ok())
+    else {
+        return old_items.is_empty();
+    };
+    new_items.len() >= old_items.len()
+        && old_items
+            .iter()
+            .all(|old_item| new_items.iter().any(|new_item| new_item == *old_item))
+}
+
+fn verify_added_annots_are_signature_widgets(
+    signed_doc: &Document,
+    final_doc: &Document,
+    old_obj: Option<&Object>,
+    new_obj: Option<&Object>,
+    saw_cosignature: &mut bool,
+) -> bool {
+    if !array_is_append_only(signed_doc, final_doc, old_obj, new_obj) {
+        return false;
+    }
+    let old_items: Vec<&Object> = old_obj
+        .and_then(|o| signed_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_array().ok())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let Some(new_items) = new_obj
+        .and_then(|o| final_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_array().ok())
+    else {
+        return true;
+    };
+    for item in new_items {
+        if old_items.contains(&item) {
+            continue;
+        }
+        let Ok((_, Object::Dictionary(annot))) = final_doc.dereference(item) else {
+            return false;
+        };
+        let subtype = annot.get(b"Subtype").and_then(Object::as_name).ok();
+        let ft = annot.get(b"FT").and_then(Object::as_name).ok();
+        if subtype == Some(b"Widget") && ft == Some(b"Sig") {
+            let is_doc_ts = annot
+                .get(b"V")
+                .ok()
+                .and_then(|v| final_doc.dereference(v).ok())
+                .and_then(|(_, o)| o.as_dict().ok())
+                .and_then(|d| d.get(b"SubFilter").ok())
+                .and_then(|o| o.as_name().ok())
+                == Some(b"ETSI.RFC3161");
+            if !is_doc_ts {
+                *saw_cosignature = true;
+            }
+        } else {
+            // Non-signature annotations (e.g. Stamp/FreeText/Link overlays) could obscure signed content.
+            return false;
+        }
+    }
+    true
 }
 
 fn pdf_text_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {

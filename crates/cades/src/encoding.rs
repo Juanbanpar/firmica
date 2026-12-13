@@ -17,7 +17,7 @@ use der::{
     Any, Decode, Encode, Reader, Sequence, SliceReader,
 };
 use firmica_signing::{
-    format::{CountersignTarget, SignaturePolicy},
+    format::{CountersignTarget, SignaturePolicy, SignatureProductionPlace},
     DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
 use std::time::SystemTime;
@@ -64,6 +64,17 @@ pub fn sign(
     content: &[u8],
     options: SigningOptions,
 ) -> Result<Vec<u8>, CadesError> {
+    sign_with_location(key, content, options, None)
+}
+
+/// Encode a CAdES signature with an optional ETSI EN 319 122-1 §5.2.5
+/// `id-aa-ets-signerLocation` (`1.2.840.113549.1.9.16.2.17`) signed attribute.
+pub fn sign_with_location(
+    key: &mut dyn SigningKey,
+    content: &[u8],
+    options: SigningOptions,
+    production_place: Option<&SignatureProductionPlace>,
+) -> Result<Vec<u8>, CadesError> {
     if content.len() > MAX_CONTENT_BYTES {
         return Err(CadesError::InputTooLarge);
     }
@@ -77,6 +88,7 @@ pub fn sign(
         Some(options.signing_time),
         options.policy.as_ref(),
         &options.claimed_roles,
+        production_place,
     )
 }
 
@@ -136,6 +148,7 @@ pub fn cosign_with_signature_value(
         Some(options.signing_time),
         options.policy.as_ref(),
         &options.claimed_roles,
+        None,
         true,
     )?;
     let new_signature_value = signer_info.signature.as_bytes().to_vec();
@@ -310,6 +323,7 @@ fn apply_countersign_tree(
             Some(options.signing_time),
             options.policy.as_ref(),
             &options.claimed_roles,
+            None,
             false,
         )?;
         *merged_digest_alg = Some(digest_algorithm);
@@ -366,6 +380,7 @@ pub fn sign_pdf_digest_with_options(
         None,
         policy,
         claimed_roles,
+        None,
     )
 }
 
@@ -379,6 +394,7 @@ fn encode(
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
+    production_place: Option<&SignatureProductionPlace>,
 ) -> Result<Vec<u8>, CadesError> {
     // Prepare the potentially large content encoding before touching the private key.
     let econtent = match mode {
@@ -392,6 +408,7 @@ fn encode(
         signing_time,
         policy,
         claimed_roles,
+        production_place,
         true,
     )?;
     let signed_data = SignedData {
@@ -420,6 +437,7 @@ fn build_signer_info(
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
+    production_place: Option<&SignatureProductionPlace>,
     include_content_type: bool,
 ) -> Result<
     (
@@ -453,6 +471,7 @@ fn build_signer_info(
         signing_time,
         policy,
         claimed_roles,
+        production_place,
         include_content_type,
     )?;
     let signed_bytes = attrs.to_der()?;

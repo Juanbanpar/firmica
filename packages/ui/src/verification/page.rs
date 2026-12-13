@@ -1,7 +1,8 @@
 use super::report::{
     find_matching_original_id, format_json_report, format_markdown_report, format_production_place,
-    format_timestamp_details, format_verification_summary, js_string_literal, policy_display,
-    report_filename, status_label, VerifiedDocumentReport,
+    format_timestamp_details, format_verification_summary, js_string_literal,
+    pdf_coverage_description, policy_display, report_filename, status_label,
+    VerifiedDocumentReport,
 };
 use crate::{
     algorithm_name, format_bytes, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge,
@@ -869,6 +870,9 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                     if signature.check.is_document_timestamp {
                         Badge { variant: BadgeVariant::Secondary, {tr(es, "Sello de tiempo", "Document timestamp")} }
                     }
+                    if signature.pdf_has_dss {
+                        Badge { variant: BadgeVariant::Secondary, "LTV (/DSS)" }
+                    }
                 }
             }
             dl { class: "details",
@@ -923,8 +927,7 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                 if let Some(later) = signature.later_pdf_revision {
                     dt { {tr(es, "Cobertura", "Coverage")} }
                     dd {
-                        if later { {tr(es, "Hay contenido añadido tras esta firma.", "Content was added after this signature.")} }
-                        else { {tr(es, "Cubre la versión actual del PDF.", "Covers the current PDF version.")} }
+                        {pdf_coverage_description(later, signature.pdf_later_revision_kind, es)}
                     }
                 }
                 if let Some(cert) = &signature.certificate {

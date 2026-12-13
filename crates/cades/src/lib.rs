@@ -39,6 +39,7 @@
 mod attributes;
 mod encoding;
 mod error;
+mod ltv;
 mod timestamp;
 mod verification;
 
@@ -46,11 +47,18 @@ use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
     cosign, cosign_with_signature_value, countersign, countersign_with_target, preflight_cosign,
-    preflight_countersign, sign, sign_pdf_digest, sign_pdf_digest_with_options, SigningOptions,
+    preflight_countersign, sign, sign_pdf_digest, sign_pdf_digest_with_options, sign_with_location,
+    SigningOptions,
 };
 pub use error::CadesError;
-pub use firmica_signing::format::{ContentMode, CountersignTarget, SignaturePolicy};
+pub use firmica_signing::format::{
+    ContentMode, CountersignTarget, SignaturePolicy, SignatureProductionPlace,
+};
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
+pub use ltv::{
+    add_archive_timestamp_v3, add_validation_data, build_archive_timestamp_v3_input, inspect_ltv,
+    CadesLtvSummary, CadesValidationData,
+};
 pub use timestamp::{
     add_timestamp_token, add_timestamp_token_for_signature, build_timestamp_request,
     build_timestamp_request_slices, extract_verified_timestamp_token,
@@ -77,8 +85,13 @@ const SIGNING_CERTIFICATE_V1: ObjectIdentifier =
 const ID_AA_SIGNATURE_TIMESTAMP_TOKEN: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 const SIG_POLICY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.15");
+const SIGNER_LOCATION: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.17");
 const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.18");
 const SIGNER_ATTR_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.1");
+const ID_AA_ETS_ARCHIVE_TIMESTAMP_V3: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("0.4.0.1733.2.4");
+const ID_RI_OCSP_RESPONSE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.16.2");
 const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");

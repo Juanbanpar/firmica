@@ -1,5 +1,6 @@
 //! Format dispatch for offline, read-only document signature verification.
 
+use firmica_pades::LaterRevisionKind;
 use firmica_signing::verification::{Integrity, SignatureCheck};
 use firmica_validation::{assess_document_signing, Restriction};
 use std::time::SystemTime;
@@ -80,6 +81,9 @@ impl CertificateSummary {
     }
 }
 
+/// Re-exported PDF incremental-update classification (shadow-attack / LTV / co-signature).
+pub use firmica_pades::LaterRevisionKind as PdfLaterRevisionKind;
+
 /// A check and, for PDF, coverage and dictionary metadata of the opened file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentSignature {
@@ -91,6 +95,10 @@ pub struct DocumentSignature {
     pub certificate: Option<CertificateSummary>,
     /// Whether a PDF has content after the signed revision, if determined.
     pub later_pdf_revision: Option<bool>,
+    /// Classification of any incremental PDF updates after this signature (LTV, co-signature, or suspicious).
+    pub pdf_later_revision_kind: Option<LaterRevisionKind>,
+    /// True when the PDF catalog contains a Document Security Store (`/DSS`) for LTV.
+    pub pdf_has_dss: bool,
     /// Optional `/Reason` claimed in a PDF `/Sig` dictionary.
     pub pdf_reason: Option<String>,
     /// Optional `/Location` claimed in a PDF `/Sig` dictionary.
@@ -134,6 +142,9 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             format: SignatureFormat::Pades,
                             later_pdf_revision: (pdf.signature.status == Integrity::Valid)
                                 .then_some(pdf.later_revision),
+                            pdf_later_revision_kind: (pdf.signature.status == Integrity::Valid)
+                                .then_some(pdf.later_revision_kind),
+                            pdf_has_dss: pdf.has_dss,
                             certificate,
                             check: pdf.signature,
                             pdf_reason: pdf.reason,
@@ -173,6 +184,8 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             check,
                             certificate,
                             later_pdf_revision: None,
+                            pdf_later_revision_kind: None,
+                            pdf_has_dss: false,
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
@@ -205,6 +218,8 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                                 check: entry.signature,
                                 certificate,
                                 later_pdf_revision: None,
+                                pdf_later_revision_kind: None,
+                                pdf_has_dss: false,
                                 pdf_reason: None,
                                 pdf_location: None,
                                 pdf_contact_info: None,
@@ -233,6 +248,8 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             check,
                             certificate,
                             later_pdf_revision: None,
+                            pdf_later_revision_kind: None,
+                            pdf_has_dss: false,
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,

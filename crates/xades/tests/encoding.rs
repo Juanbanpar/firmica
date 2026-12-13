@@ -778,3 +778,49 @@ fn xades_ed25519_rfc9231_round_trips_and_rejects_tampering() {
         Integrity::Invalid
     );
 }
+
+#[test]
+fn xades_b_lt_and_b_lta_validation_values_and_archive_timestamp_round_trip() {
+    use firmica_signing::verification::Integrity;
+    use firmica_xades::{
+        add_archive_timestamp, add_validation_data, archive_timestamp_input, inspect_ltv, verify,
+        XadesValidationData,
+    };
+
+    let mut signer = key(SignatureAlgorithm::RsaPssSha256);
+    let cert_der = signer.identity().certificate_der.clone();
+    let signed = sign(
+        &mut signer,
+        b"<doc><id>1</id></doc>",
+        SignatureAlgorithm::RsaPssSha256,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+
+    let synthetic_der = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+    let lt_xml = add_validation_data(
+        &signed,
+        &XadesValidationData {
+            certificates: vec![cert_der],
+            crls: vec![synthetic_der.clone()],
+            ocsps: vec![synthetic_der.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(verify(&lt_xml).unwrap().unwrap().status, Integrity::Valid);
+
+    let archive_input = archive_timestamp_input(&lt_xml).unwrap();
+    assert!(!archive_input.is_empty());
+
+    let lta_xml = add_archive_timestamp(&lt_xml, &synthetic_der).unwrap();
+    assert_eq!(verify(&lta_xml).unwrap().unwrap().status, Integrity::Valid);
+
+    let summary = inspect_ltv(&lta_xml).unwrap();
+    assert_eq!(summary.certificate_value_count, 1);
+    assert_eq!(summary.crl_value_count, 1);
+    assert_eq!(summary.ocsp_value_count, 1);
+    assert_eq!(summary.archive_timestamps.len(), 1);
+    assert_eq!(summary.archive_timestamps[0].token_der, synthetic_der);
+    assert_eq!(summary.archive_timestamps[0].target_bytes, archive_input);
+}

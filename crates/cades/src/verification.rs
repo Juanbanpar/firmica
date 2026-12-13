@@ -2,7 +2,7 @@ use crate::{
     CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ED25519,
     MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1, RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384,
     RSA_SHA512, SHA1, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNER_ATTR_V2,
-    SIGNING_CERTIFICATE_V1, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
+    SIGNER_LOCATION, SIGNING_CERTIFICATE_V1, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
 };
 use cms::{
     cert::CertificateChoices,
@@ -17,7 +17,7 @@ use der::{
     Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{
-    format::{MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES},
+    format::{SignatureProductionPlace, MAX_CLAIMED_ROLES, MAX_CLAIMED_ROLE_BYTES},
     verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm,
 };
@@ -425,8 +425,85 @@ pub(crate) fn check_signed_data_signer(
             extend_claimed_roles(&mut roles, parsed);
         }
         check.claimed_roles = roles;
+        if let Some(v) = attribute(SIGNER_LOCATION)? {
+            check.production_place = decode_signer_location(v)?;
+        }
     }
     Ok(check)
+}
+
+fn decode_signer_location(value: &der::Any) -> Result<Option<SignatureProductionPlace>, Integrity> {
+    if value.tag() != Tag::Sequence {
+        return Err(Integrity::Invalid);
+    }
+    let mut reader = SliceReader::new(value.value()).map_err(|_| Integrity::Invalid)?;
+    let mut country_name = None;
+    let mut city = None;
+    let mut postal_lines: Vec<String> = Vec::new();
+    while !reader.is_finished() {
+        let field = der::Any::decode(&mut reader).map_err(|_| Integrity::Invalid)?;
+        match field.tag() {
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 0 => {
+                let inner = der::Any::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                country_name = decode_dir_string(&inner);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 1 => {
+                let inner = der::Any::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                city = decode_dir_string(&inner);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 2 => {
+                let lines: Vec<der::Any> =
+                    der::Decode::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                if lines.is_empty() || lines.len() > 6 {
+                    return Err(Integrity::Invalid);
+                }
+                for line in lines {
+                    if let Some(text) = decode_dir_string(&line) {
+                        postal_lines.push(text);
+                    }
+                }
+            }
+            _ => return Err(Integrity::Invalid),
+        }
+    }
+    let state_or_province = postal_lines.first().cloned();
+    let postal_code = postal_lines.get(1).cloned();
+    let place = SignatureProductionPlace {
+        city,
+        state_or_province,
+        postal_code,
+        country_name,
+    };
+    Ok((!place.is_empty() && place.is_valid()).then_some(place))
+}
+
+fn decode_dir_string(raw: &der::Any) -> Option<String> {
+    let text = raw
+        .decode_as::<Utf8StringRef<'_>>()
+        .map(|s| s.as_str().to_owned())
+        .or_else(|_| {
+            raw.decode_as::<PrintableStringRef<'_>>()
+                .map(|s| s.as_str().to_owned())
+        })
+        .or_else(|_| {
+            raw.decode_as::<Ia5StringRef<'_>>()
+                .map(|s| s.as_str().to_owned())
+        })
+        .ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= SignatureProductionPlace::MAX_FIELD_CHARS
+        && !trimmed.chars().any(char::is_control))
+    .then(|| trimmed.to_owned())
 }
 
 fn verify_issuer_serial(raw: &der::Any, cert: &Certificate) -> Result<(), Integrity> {

@@ -1493,3 +1493,65 @@ fn cades_ed25519_rfc8419_round_trips_and_verifies_with_openssl() {
     // Verify with OpenSSL CMS!
     assert_eq!(verify(&cms, &cert, None, true).unwrap(), MESSAGE);
 }
+
+#[test]
+fn cades_signer_location_and_ltv_validation_data_round_trip() {
+    use firmica_cades::{
+        add_validation_data, build_archive_timestamp_v3_input, inspect_ltv, sign_with_location,
+        CadesValidationData, SignatureProductionPlace,
+    };
+    use firmica_signing::{verification::Integrity, DigestAlgorithm};
+
+    let mut signer = fixture(RSA);
+    let extra = fixture_with_identity(EC, "Intermediate CA", 99);
+    let place = SignatureProductionPlace {
+        city: Some("Santiago de Compostela".into()),
+        state_or_province: Some("A Coruña".into()),
+        postal_code: Some("15701".into()),
+        country_name: Some("ES".into()),
+    };
+
+    let cms = sign_with_location(
+        &mut signer.provider,
+        MESSAGE,
+        options(RSA, ContentMode::Attached),
+        Some(&place),
+    )
+    .unwrap();
+    let firmica_cades::Verification::Signatures(checks) =
+        firmica_cades::verify(&cms, None).unwrap()
+    else {
+        panic!("expected attached CMS");
+    };
+    assert_eq!(checks[0].status, Integrity::Valid);
+    assert_eq!(checks[0].production_place.as_ref(), Some(&place));
+
+    // Upgrade to CAdES-B-LT by embedding an extra certificate + synthetic OCSP response.
+    let synthetic_ocsp = vec![0x30, 0x03, 0x0A, 0x01, 0x00];
+    let ltv_cms = add_validation_data(
+        &cms,
+        &CadesValidationData {
+            certificates: vec![extra.certificate.to_der().unwrap()],
+            crls: Vec::new(),
+            ocsps: vec![synthetic_ocsp],
+        },
+    )
+    .unwrap();
+    let firmica_cades::Verification::Signatures(ltv_checks) =
+        firmica_cades::verify(&ltv_cms, None).unwrap()
+    else {
+        panic!("expected attached CMS");
+    };
+    assert_eq!(ltv_checks[0].status, Integrity::Valid);
+    let summary = inspect_ltv(&ltv_cms, None).unwrap();
+    assert_eq!(summary.certificate_count, 2);
+    assert_eq!(summary.ocsp_count, 1);
+
+    // Archive timestamp v3 input builds deterministically over ATSHashIndexV3.
+    let imprint_a =
+        build_archive_timestamp_v3_input(&ltv_cms, None, DigestAlgorithm::Sha256).unwrap();
+    let imprint_b =
+        build_archive_timestamp_v3_input(&ltv_cms, None, DigestAlgorithm::Sha256).unwrap();
+    assert_eq!(imprint_a, imprint_b);
+    assert!(!imprint_a.is_empty());
+}

@@ -16,6 +16,8 @@ pub mod proxy;
 #[cfg(any(feature = "mobile", feature = "tsa"))]
 mod public_ip;
 #[cfg(feature = "tsa")]
+pub mod revocation;
+#[cfg(feature = "tsa")]
 pub mod tsa;
 
 #[cfg(all(test, any(feature = "mobile", feature = "tsa")))]

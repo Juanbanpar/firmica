@@ -1,5 +1,5 @@
 use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
-use firmica_core::verification::{DocumentSignature, Verification};
+use firmica_core::verification::{DocumentSignature, PdfLaterRevisionKind, Verification};
 use firmica_signing::{
     format::SignatureProductionPlace,
     verification::{Integrity, TimestampCheck},
@@ -107,12 +107,76 @@ pub(super) fn format_production_place(place: &SignatureProductionPlace) -> Optio
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+pub(super) fn pdf_coverage_description(
+    later: bool,
+    kind: Option<PdfLaterRevisionKind>,
+    es: bool,
+) -> &'static str {
+    if !later {
+        return tr(
+            es,
+            "Cubre la versión actual del PDF.",
+            "Covers the current PDF version.",
+        );
+    }
+    match kind {
+        Some(PdfLaterRevisionKind::PermittedLtvOrTimestamp) => tr(
+            es,
+            "Solo se añadieron datos LTV (/DSS) o sellos de tiempo de documento tras esta firma.",
+            "Only LTV validation data (/DSS) or document timestamps were added after this signature.",
+        ),
+        Some(PdfLaterRevisionKind::Cosignature) => tr(
+            es,
+            "Se añadió una cofirma posterior sin modificar el contenido existente de las páginas.",
+            "A later co-signature was added without modifying existing page content.",
+        ),
+        Some(PdfLaterRevisionKind::SuspiciousContentChange) => tr(
+            es,
+            "Aviso: se modificó contenido, recursos o anotaciones no firmadas tras esta firma (posible ataque de sombra / shadow attack).",
+            "Warning: page content, resources, or non-signature annotations changed after this signature (possible PDF shadow attack).",
+        ),
+        _ => tr(
+            es,
+            "Hay contenido añadido tras esta firma.",
+            "Content was added after this signature.",
+        ),
+    }
+}
+
 pub(super) fn status_label(
     signature: &DocumentSignature,
     es: bool,
 ) -> (&'static str, BadgeVariant) {
-    match (signature.check.status, signature.later_pdf_revision) {
-        (Integrity::Valid, Some(true)) => (
+    match (
+        signature.check.status,
+        signature.later_pdf_revision,
+        signature.pdf_later_revision_kind,
+    ) {
+        (Integrity::Valid, Some(true), Some(PdfLaterRevisionKind::PermittedLtvOrTimestamp)) => (
+            tr(
+                es,
+                "Íntegra (LTV / sello posterior)",
+                "Intact (LTV / later timestamp)",
+            ),
+            BadgeVariant::Success,
+        ),
+        (Integrity::Valid, Some(true), Some(PdfLaterRevisionKind::Cosignature)) => (
+            tr(
+                es,
+                "Íntegra (cofirmado posteriormente)",
+                "Intact (later co-signature)",
+            ),
+            BadgeVariant::Success,
+        ),
+        (Integrity::Valid, Some(true), Some(PdfLaterRevisionKind::SuspiciousContentChange)) => (
+            tr(
+                es,
+                "Alerta: cambios de contenido posteriores",
+                "Warning: later content changes",
+            ),
+            BadgeVariant::Destructive,
+        ),
+        (Integrity::Valid, Some(true), _) => (
             tr(
                 es,
                 "Íntegra (con cambios posteriores)",
@@ -120,15 +184,15 @@ pub(super) fn status_label(
             ),
             BadgeVariant::Warning,
         ),
-        (Integrity::Valid, _) => (
+        (Integrity::Valid, _, _) => (
             tr(es, "Firma íntegra", "Signature intact"),
             BadgeVariant::Success,
         ),
-        (Integrity::Invalid, _) => (
+        (Integrity::Invalid, _, _) => (
             tr(es, "Firma no válida", "Invalid signature"),
             BadgeVariant::Destructive,
         ),
-        (Integrity::Unsupported, _) => (
+        (Integrity::Unsupported, _, _) => (
             tr(es, "Firma no compatible", "Unsupported signature"),
             BadgeVariant::Secondary,
         ),
@@ -434,19 +498,7 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
                             out,
                             "- **{}**: {}",
                             tr(es, "Cobertura PDF", "PDF coverage"),
-                            if later {
-                                tr(
-                                    es,
-                                    "Hay contenido añadido tras esta firma",
-                                    "Content was added after this signature",
-                                )
-                            } else {
-                                tr(
-                                    es,
-                                    "Cubre la versión actual del PDF",
-                                    "Covers the current PDF version",
-                                )
-                            }
+                            pdf_coverage_description(later, sig.pdf_later_revision_kind, es)
                         );
                     }
                     if let Some(alg) = sig.check.algorithm {
@@ -599,6 +651,26 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                 );
                 if let Some(later) = sig.later_pdf_revision {
                     let _ = writeln!(out, "          \"later_pdf_revision\": {later},");
+                }
+                if let Some(kind) = sig.pdf_later_revision_kind {
+                    let label = match kind {
+                        PdfLaterRevisionKind::None => "none",
+                        PdfLaterRevisionKind::PermittedLtvOrTimestamp => {
+                            "permitted_ltv_or_timestamp"
+                        }
+                        PdfLaterRevisionKind::Cosignature => "cosignature",
+                        PdfLaterRevisionKind::SuspiciousContentChange => {
+                            "suspicious_content_change"
+                        }
+                    };
+                    let _ = writeln!(
+                        out,
+                        "          \"pdf_later_revision_kind\": {},",
+                        json_str(label)
+                    );
+                }
+                if sig.pdf_has_dss {
+                    let _ = writeln!(out, "          \"pdf_has_dss\": true,");
                 }
                 if let Some(ts) = &sig.check.timestamp {
                     let ts_status = match ts.status {
@@ -839,6 +911,8 @@ mod tests {
             },
             certificate: None,
             later_pdf_revision: None,
+            pdf_later_revision_kind: None,
+            pdf_has_dss: false,
             pdf_reason: None,
             pdf_location: None,
             pdf_contact_info: None,

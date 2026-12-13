@@ -664,3 +664,45 @@ fn reports_rsa_modulus_bits_non_repudiation_dnie_auth_and_pseudonym_claims() {
     assert!(!ec_report.is_dnie_auth());
     assert!(!ec_report.is_pseudonym());
 }
+
+#[test]
+fn extracts_aia_ocsp_ca_issuers_and_cdp_crl_urls_read_only() {
+    use x509_cert::ext::pkix::{
+        crl::dp::DistributionPoint,
+        name::{DistributionPointName, GeneralName},
+        AccessDescription, AuthorityInfoAccessSyntax, CrlDistributionPoints,
+    };
+
+    let mut cert = fixture();
+    let aia = AuthorityInfoAccessSyntax(vec![
+        AccessDescription {
+            access_method: ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1"),
+            access_location: GeneralName::UniformResourceIdentifier(
+                Ia5String::new("http://ocsp.dnie.es/ocsp").unwrap(),
+            ),
+        },
+        AccessDescription {
+            access_method: ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2"),
+            access_location: GeneralName::UniformResourceIdentifier(
+                Ia5String::new("https://ca.dnie.es/issuer.crt").unwrap(),
+            ),
+        },
+    ]);
+    extend(&mut cert, aia, false);
+
+    let cdp = CrlDistributionPoints(vec![DistributionPoint {
+        distribution_point: Some(DistributionPointName::FullName(vec![
+            GeneralName::UniformResourceIdentifier(
+                Ia5String::new("http://crl.dnie.es/ca.crl").unwrap(),
+            ),
+        ])),
+        reasons: None,
+        crl_issuer: None,
+    }]);
+    extend(&mut cert, cdp, false);
+
+    let report = assess_document_signing(&cert.to_der().unwrap(), instant(NOW)).unwrap();
+    assert_eq!(report.ocsp_urls(), &["http://ocsp.dnie.es/ocsp"]);
+    assert_eq!(report.ca_issuer_urls(), &["https://ca.dnie.es/issuer.crt"]);
+    assert_eq!(report.crl_urls(), &["http://crl.dnie.es/ca.crl"]);
+}

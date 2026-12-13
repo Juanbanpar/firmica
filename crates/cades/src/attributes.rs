@@ -1,7 +1,7 @@
 use crate::{
     CadesError, CONTENT_TYPE, COUNTERSIGNATURE, DATA, ID_AT_TITLE, MESSAGE_DIGEST, SHA1, SHA256,
-    SHA384, SHA512, SIGNER_ATTR_V2, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
-    SPQ_ETS_URI,
+    SHA384, SHA512, SIGNER_ATTR_V2, SIGNER_LOCATION, SIGNING_CERTIFICATE_V2, SIGNING_TIME,
+    SIG_POLICY_ID, SPQ_ETS_URI,
 };
 use cms::signed_data::{SignedAttributes, SignerInfo};
 use der::{
@@ -12,7 +12,10 @@ use der::{
 };
 use firmica_signing::{
     certificate_fingerprint,
-    format::{is_valid_claimed_role, PolicyDigestAlgorithm, SignaturePolicy, MAX_CLAIMED_ROLES},
+    format::{
+        is_valid_claimed_role, PolicyDigestAlgorithm, SignaturePolicy, SignatureProductionPlace,
+        MAX_CLAIMED_ROLES,
+    },
 };
 use std::time::SystemTime;
 use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned, time::Time};
@@ -57,12 +60,24 @@ struct SignerAttributeV2 {
     claimed_attributes: Vec<Attribute>,
 }
 
+// ETSI EN 319 122-1 §5.2.5 / RFC 5126 §5.11.2: id-aa-ets-signerLocation (1.2.840.113549.1.9.16.2.17).
+#[derive(Sequence)]
+struct SignerLocation {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    country_name: Option<Any>,
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+    locality_name: Option<Any>,
+    #[asn1(context_specific = "2", tag_mode = "EXPLICIT", optional = "true")]
+    postal_address: Option<Vec<Any>>,
+}
+
 pub(super) fn signed_attributes(
     certificate: &[u8],
     content_digest: &[u8],
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
+    production_place: Option<&SignatureProductionPlace>,
     include_content_type: bool,
 ) -> Result<SignedAttributes, CadesError> {
     let time = signing_time
@@ -106,6 +121,10 @@ pub(super) fn signed_attributes(
     if !claimed_roles.is_empty() {
         let encoded = encode_claimed_roles(claimed_roles)?;
         attributes.push(attribute(SIGNER_ATTR_V2, Any::encode_from(&encoded)?)?);
+    }
+    if let Some(place) = production_place.filter(|p| !p.is_empty()) {
+        let encoded = encode_signer_location(place)?;
+        attributes.push(attribute(SIGNER_LOCATION, Any::encode_from(&encoded)?)?);
     }
     Ok(SignedAttributes::try_from(attributes)?)
 }
@@ -173,6 +192,44 @@ fn encode_claimed_roles(roles: &[String]) -> Result<SignerAttributeV2, CadesErro
     }
     Ok(SignerAttributeV2 {
         claimed_attributes: claimed,
+    })
+}
+
+fn encode_signer_location(place: &SignatureProductionPlace) -> Result<SignerLocation, CadesError> {
+    if !place.is_valid() {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let encode_utf8 = |text: &str| -> Result<Any, CadesError> {
+        let utf8 = Utf8StringRef::new(text.trim()).map_err(|_| CadesError::InvalidPolicy)?;
+        Ok(Any::encode_from(&utf8)?)
+    };
+    let country_name = place
+        .country_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(encode_utf8)
+        .transpose()?;
+    let locality_name = place
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(encode_utf8)
+        .transpose()?;
+    let mut postal_lines = Vec::new();
+    for part in [
+        place.state_or_province.as_deref(),
+        place.postal_code.as_deref(),
+    ] {
+        if let Some(trimmed) = part.map(str::trim).filter(|s| !s.is_empty()) {
+            postal_lines.push(encode_utf8(trimmed)?);
+        }
+    }
+    Ok(SignerLocation {
+        country_name,
+        locality_name,
+        postal_address: (!postal_lines.is_empty()).then_some(postal_lines),
     })
 }
 
