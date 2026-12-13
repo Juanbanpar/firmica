@@ -130,6 +130,7 @@ pub fn check_signature(
     const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
     const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
     const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+    const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
     let curve_oid = || {
         spki.algorithm
             .parameters
@@ -183,6 +184,11 @@ pub fn check_signature(
             } else {
                 &signature::ECDSA_P384_SHA384_ASN1
             }
+        }
+        SignatureAlgorithm::Ed25519
+            if spki.algorithm.oid == ED25519_OID && spki.algorithm.parameters.is_none() =>
+        {
+            &signature::ED25519
         }
         _ => return Integrity::Unsupported.into(),
     };

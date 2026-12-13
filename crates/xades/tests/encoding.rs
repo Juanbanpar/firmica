@@ -301,6 +301,7 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
+        SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_text("CN", "Firmica synthetic PDF test")
@@ -317,7 +318,12 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
-    cert.sign(&private, MessageDigest::sha256()).unwrap();
+    let md = if algorithm.is_ed25519() {
+        MessageDigest::null()
+    } else {
+        MessageDigest::sha256()
+    };
+    cert.sign(&private, md).unwrap();
     SoftwareKey::with_certificate(
         private,
         CertificateIdentity {
@@ -708,4 +714,67 @@ fn xades_recursive_countersign_distinguishes_leafs_and_tree_and_detects_tamperin
     assert_eq!(tampered_checks.len(), 2);
     assert_eq!(tampered_checks[0].status, Integrity::Invalid);
     assert_eq!(tampered_checks[1].status, Integrity::Invalid);
+}
+
+#[test]
+fn xades_ed25519_rfc9231_round_trips_and_rejects_tampering() {
+    use firmica_certificates::SoftwareKey;
+    use firmica_signing::{verification::Integrity, CertificateIdentity};
+    use firmica_xades::verify;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        x509::{X509Builder, X509NameBuilder},
+    };
+
+    let pkey = PKey::generate_ed25519().unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "Ed25519 XAdES Signer")
+        .unwrap();
+    let name = name.build();
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder
+        .set_serial_number(&BigNum::from_u32(78).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&pkey).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    builder.sign(&pkey, MessageDigest::null()).unwrap();
+    let mut key = SoftwareKey::with_certificate(
+        pkey,
+        CertificateIdentity {
+            certificate_der: builder.build().to_der().unwrap(),
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let signed = sign(
+        &mut key,
+        b"<document><amount>42</amount></document>",
+        SignatureAlgorithm::Ed25519,
+        XmlMode::Enveloped,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let xml = std::str::from_utf8(&signed).unwrap();
+    assert!(xml.contains("http://www.w3.org/2021/04/xmldsig-more#eddsa-ed25519"));
+    let check = verify(&signed).unwrap().unwrap();
+    assert_eq!(check.status, Integrity::Valid);
+    assert_eq!(check.algorithm, Some(SignatureAlgorithm::Ed25519));
+
+    let tampered = xml.replace("<amount>42</amount>", "<amount>99</amount>");
+    assert_eq!(
+        verify(tampered.as_bytes()).unwrap().unwrap().status,
+        Integrity::Invalid
+    );
 }

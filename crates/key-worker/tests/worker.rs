@@ -101,6 +101,7 @@ mod native {
                 EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
             )
             .unwrap(),
+            SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
         };
         let mut name = X509Name::builder().unwrap();
         name.append_entry_by_nid(Nid::COMMONNAME, "Firmica synthetic worker")
@@ -123,7 +124,12 @@ mod native {
         certificate
             .append_extension(KeyUsage::new().digital_signature().build().unwrap())
             .unwrap();
-        certificate.sign(&key, MessageDigest::sha256()).unwrap();
+        let md = if algorithm.is_ed25519() {
+            MessageDigest::null()
+        } else {
+            MessageDigest::sha256()
+        };
+        certificate.sign(&key, md).unwrap();
         (key, certificate.build())
     }
 

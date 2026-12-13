@@ -91,6 +91,7 @@ fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
+        SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
@@ -112,7 +113,12 @@ fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -
     certificate
         .append_extension(KeyUsage::new().digital_signature().build().unwrap())
         .unwrap();
-    certificate.sign(&private, MessageDigest::sha256()).unwrap();
+    let md = if algorithm.is_ed25519() {
+        MessageDigest::null()
+    } else {
+        MessageDigest::sha256()
+    };
+    certificate.sign(&private, md).unwrap();
     let certificate = certificate.build();
     let pfx = Pkcs12::builder()
         .pkey(&private)
@@ -1423,4 +1429,67 @@ fn cades_recursive_countersign_distinguishes_leafs_and_tree() {
         3
     );
     assert!(tree_checks.iter().all(|c| c.status == Integrity::Valid));
+}
+
+#[test]
+fn cades_ed25519_rfc8419_round_trips_and_verifies_with_openssl() {
+    use firmica_certificates::SoftwareKey;
+    use firmica_signing::verification::Integrity;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        x509::{X509Builder, X509NameBuilder},
+    };
+
+    let pkey = PKey::generate_ed25519().unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "Ed25519 CAdES Signer")
+        .unwrap();
+    let name = name.build();
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder
+        .set_serial_number(&BigNum::from_u32(77).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&pkey).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    builder.sign(&pkey, MessageDigest::null()).unwrap();
+    let cert = builder.build();
+    let cert_der = cert.to_der().unwrap();
+    let mut key = SoftwareKey::with_certificate(
+        pkey,
+        firmica_signing::CertificateIdentity {
+            certificate_der: cert_der,
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let cms = sign(
+        &mut key,
+        MESSAGE,
+        options(SignatureAlgorithm::Ed25519, ContentMode::Attached),
+    )
+    .unwrap();
+    // Verify with Firmica's offline verifier.
+    let firmica_cades::Verification::Signatures(checks) =
+        firmica_cades::verify(&cms, None).unwrap()
+    else {
+        panic!("expected attached CMS");
+    };
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].status, Integrity::Valid);
+    assert_eq!(checks[0].algorithm, Some(SignatureAlgorithm::Ed25519));
+
+    // Verify with OpenSSL CMS!
+    assert_eq!(verify(&cms, &cert, None, true).unwrap(), MESSAGE);
 }

@@ -33,6 +33,7 @@ pub(super) fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
+        SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
     }
 }
 
@@ -79,6 +80,26 @@ pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message
     .unwrap();
     fs::write(&value, &signature.value).unwrap();
     fs::write(&document, message).unwrap();
+    if signature.algorithm.is_ed25519() {
+        if message.is_empty() {
+            // OpenSSL 3's `pkeyutl -rawin` CLI refuses 0-byte `-in` files ("Could not allocate 0 bytes").
+            // Verify empty-message PureEd25519 directly through OpenSSL's EVP_DigestVerify oneshot API.
+            let pubkey = certificate.public_key().unwrap();
+            let mut verifier = openssl::sign::Verifier::new_without_digest(&pubkey).unwrap();
+            return verifier.verify_oneshot(&signature.value, message).unwrap();
+        }
+        let output = Command::new("openssl")
+            .args(["pkeyutl", "-verify", "-pubin", "-inkey"])
+            .arg(public)
+            .arg("-rawin")
+            .arg("-in")
+            .arg(document)
+            .arg("-sigfile")
+            .arg(value)
+            .output()
+            .expect("OpenSSL CLI is required for provider integration tests");
+        return output.status.success();
+    }
     let digest_flag = match signature.algorithm.digest() {
         DigestAlgorithm::Sha256 => "-sha256",
         DigestAlgorithm::Sha384 => "-sha384",

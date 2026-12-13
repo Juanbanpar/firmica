@@ -805,6 +805,7 @@ fn parse_algorithm(raw: Option<&str>) -> Result<SignatureAlgorithm, RequestError
         "sha256withecdsa" | "sha-256withecdsa" => Ok(SignatureAlgorithm::EcdsaP256Sha256),
         "sha384withecdsa" | "sha-384withecdsa" => Ok(SignatureAlgorithm::EcdsaP384Sha384),
         "sha512withecdsa" | "sha-512withecdsa" => Ok(SignatureAlgorithm::EcdsaP521Sha512),
+        "ed25519" | "sha512withed25519" | "pureed25519" => Ok(SignatureAlgorithm::Ed25519),
         _ => Err(RequestError::Unsupported),
     }
 }

@@ -1,9 +1,10 @@
 use crate::{
     canonical::{self, parse_c14n_mode},
     preflight::countersign_parent,
-    BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ENVELOPED, MAX_SIGNATURE_BYTES,
-    RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA1,
-    SHA256, SHA384, SHA512, XADES, XADES_COUNTERSIGNED_TYPE, XADES_TYPE, XPATH_10, XPATH_FILTER2,
+    BASE64, DS, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, EDDSA_ED25519, ENVELOPED,
+    MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384,
+    RSA_SHA512, SHA1, SHA256, SHA384, SHA512, XADES, XADES_COUNTERSIGNED_TYPE, XADES_TYPE,
+    XPATH_10, XPATH_FILTER2,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::C14nMode;
@@ -228,6 +229,7 @@ fn check<'a, 'i>(
         Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
         Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
         Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
+        Some(EDDSA_ED25519) => SignatureAlgorithm::Ed25519,
         _ => return Err(Integrity::Unsupported),
     };
     let key_info = child(signature, DS, "KeyInfo")?;

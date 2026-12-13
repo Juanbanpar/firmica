@@ -37,6 +37,7 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
+        SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_text("CN", "Firmica synthetic PDF test")
@@ -53,7 +54,12 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
-    cert.sign(&private, MessageDigest::sha256()).unwrap();
+    let md = if algorithm.is_ed25519() {
+        MessageDigest::null()
+    } else {
+        MessageDigest::sha256()
+    };
+    cert.sign(&private, md).unwrap();
     SoftwareKey::with_certificate(
         private,
         CertificateIdentity {

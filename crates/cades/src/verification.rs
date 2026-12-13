@@ -1,5 +1,5 @@
 use crate::{
-    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
+    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ED25519,
     MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1, RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384,
     RSA_SHA512, SHA1, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNER_ATTR_V2,
     SIGNING_CERTIFICATE_V1, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
@@ -300,6 +300,9 @@ pub(crate) fn check_signed_data_signer(
             if signer.signature_algorithm.parameters.is_none() =>
         {
             SignatureAlgorithm::EcdsaP521Sha512
+        }
+        (DigestAlgorithm::Sha512, ED25519) if signer.signature_algorithm.parameters.is_none() => {
+            SignatureAlgorithm::Ed25519
         }
         _ => return Err(Integrity::Unsupported),
     };

@@ -18,6 +18,9 @@ pub(super) fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
         .public_key()
         .map_err(|_| Error::NotSigningIdentity)?;
     let algorithm = signature_algorithm(&key).map_err(|_| Error::NotSigningIdentity)?;
+    if algorithm.is_ed25519() {
+        return Err(Error::NotSigningIdentity);
+    }
     Ok((certificate, algorithm))
 }
 
@@ -32,6 +35,9 @@ pub(super) fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
         SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
         SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
         SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureDigestX962SHA512,
+        SignatureAlgorithm::Ed25519 => {
+            unreachable!("Ed25519 is rejected in macOS Keychain profile()")
+        }
     }
 }
 

@@ -16,6 +16,7 @@ members = [
     "crates/pades",
     "crates/pdf-preview",
     "crates/xades",
+    "crates/asic",
     "crates/key-worker",
     "crates/validation",
 ]
@@ -41,6 +42,7 @@ firmica-providers = { path = "crates/providers" }
 firmica-cades = { path = "crates/cades" }
 firmica-pades = { path = "crates/pades" }
 firmica-xades = { path = "crates/xades" }
+firmica-asic = { path = "crates/asic" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { path = "crates/validation" }
 
@@ -74,3 +76,4 @@ url = "2"
 windows-sys = "0.61"
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 zeroize = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

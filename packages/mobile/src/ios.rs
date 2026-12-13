@@ -177,17 +177,18 @@ fn signing_algorithm(key: &SecKey, certificate: &[u8]) -> Option<SignatureAlgori
     }
 }
 
-fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
+fn native_algorithm(algorithm: SignatureAlgorithm) -> Result<Algorithm, SigningError> {
     match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureMessagePKCS1v15SHA256,
-        SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureMessagePKCS1v15SHA384,
-        SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureMessagePKCS1v15SHA512,
-        SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureMessagePSSSHA256,
-        SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureMessagePSSSHA384,
-        SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureMessagePSSSHA512,
-        SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureMessageX962SHA256,
-        SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureMessageX962SHA384,
-        SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureMessageX962SHA512,
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => Ok(Algorithm::RSASignatureMessagePKCS1v15SHA256),
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => Ok(Algorithm::RSASignatureMessagePKCS1v15SHA384),
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => Ok(Algorithm::RSASignatureMessagePKCS1v15SHA512),
+        SignatureAlgorithm::RsaPssSha256 => Ok(Algorithm::RSASignatureMessagePSSSHA256),
+        SignatureAlgorithm::RsaPssSha384 => Ok(Algorithm::RSASignatureMessagePSSSHA384),
+        SignatureAlgorithm::RsaPssSha512 => Ok(Algorithm::RSASignatureMessagePSSSHA512),
+        SignatureAlgorithm::EcdsaP256Sha256 => Ok(Algorithm::ECDSASignatureMessageX962SHA256),
+        SignatureAlgorithm::EcdsaP384Sha384 => Ok(Algorithm::ECDSASignatureMessageX962SHA384),
+        SignatureAlgorithm::EcdsaP521Sha512 => Ok(Algorithm::ECDSASignatureMessageX962SHA512),
+        SignatureAlgorithm::Ed25519 => Err(SigningError::UnsupportedOperation),
     }
 }
 
@@ -238,7 +239,7 @@ fn sign_and_verify(
     algorithm: SignatureAlgorithm,
     message: &[u8],
 ) -> Result<Signature, SigningError> {
-    let native_algorithm = native_algorithm(algorithm);
+    let native_algorithm = native_algorithm(algorithm)?;
     let value = key
         .create_signature(native_algorithm, message)
         .map_err(|_| SigningError::BackendFailure)?;

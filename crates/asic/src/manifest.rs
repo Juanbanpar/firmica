@@ -1,0 +1,184 @@
+use crate::{zip_io::validate_entry_name, AsicError, AsicPayload, ASIC_NS};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use firmica_signing::DigestAlgorithm;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use roxmltree::{Document, Node};
+use std::collections::BTreeMap;
+
+const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+const SHA256_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
+const SHA384_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
+const SHA512_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha512";
+
+/// RFC 3986 path segment character set kept unencoded in ASiC ZIP URIs.
+const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'/');
+
+/// Parsed `<asic:ASiCManifest>` entry linking one signature file to its covered data objects.
+pub(crate) struct ParsedManifest {
+    pub(crate) sig_uri: String,
+    pub(crate) covered_files: Vec<String>,
+}
+
+/// Percent-encode a validated ZIP entry path for XML `URI="..."` attributes.
+pub(crate) fn encode_zip_uri(path: &str) -> String {
+    utf8_percent_encode(path, URI_ENCODE_SET).to_string()
+}
+
+/// Percent-decode and strictly validate a relative ZIP entry URI.
+pub(crate) fn decode_zip_uri(uri: &str) -> Result<String, AsicError> {
+    if uri.is_empty()
+        || uri.starts_with('#')
+        || uri.contains("://")
+        || uri.contains('?')
+        || uri.contains('#')
+    {
+        return Err(AsicError::InvalidContainer);
+    }
+    let decoded = percent_decode_str(uri)
+        .decode_utf8()
+        .map_err(|_| AsicError::InvalidContainer)?
+        .into_owned();
+    validate_entry_name(&decoded, false, false).map_err(|_| AsicError::InvalidContainer)?;
+    Ok(decoded)
+}
+
+pub(crate) fn digest_method_uri(digest: DigestAlgorithm) -> &'static str {
+    match digest {
+        DigestAlgorithm::Sha256 => SHA256_URI,
+        DigestAlgorithm::Sha384 => SHA384_URI,
+        DigestAlgorithm::Sha512 => SHA512_URI,
+    }
+}
+
+pub(crate) fn parse_digest_method_uri(uri: &str) -> Option<DigestAlgorithm> {
+    match uri {
+        SHA256_URI => Some(DigestAlgorithm::Sha256),
+        SHA384_URI => Some(DigestAlgorithm::Sha384),
+        SHA512_URI => Some(DigestAlgorithm::Sha512),
+        _ => None,
+    }
+}
+
+pub(crate) fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build an ETSI EN 319 162-1 §A.4 `<asic:ASiCManifest>` XML document for CAdES ASiC-E.
+pub(crate) fn build_asic_manifest(
+    sig_uri: &str,
+    payloads: &[AsicPayload<'_>],
+    digest: DigestAlgorithm,
+) -> Vec<u8> {
+    let digest_uri = digest_method_uri(digest);
+    let mut xml = String::with_capacity(512 + payloads.len() * 192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    xml.push_str(&format!(
+        "<asic:ASiCManifest xmlns:asic=\"{ASIC_NS}\" xmlns:ds=\"{DS}\">"
+    ));
+    xml.push_str(&format!(
+        "<asic:SigReference URI=\"{}\" MimeType=\"application/pkcs7-signature\"/>",
+        escape_xml_attr(&encode_zip_uri(sig_uri))
+    ));
+    for payload in payloads {
+        let mime = payload.mime_type.unwrap_or("application/octet-stream");
+        let hash = B64.encode(digest.digest(payload.bytes));
+        xml.push_str(&format!(
+            "<asic:DataObjectReference URI=\"{}\" MimeType=\"{}\"><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{hash}</ds:DigestValue></asic:DataObjectReference>",
+            escape_xml_attr(&encode_zip_uri(payload.name)),
+            escape_xml_attr(mime),
+        ));
+    }
+    xml.push_str("</asic:ASiCManifest>");
+    xml.into_bytes()
+}
+
+/// Parse and verify every `<asic:DataObjectReference>` in an `<asic:ASiCManifest>` XML
+/// against the exact bytes stored in `entries`.
+pub(crate) fn parse_and_verify_manifest(
+    manifest_bytes: &[u8],
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> Result<ParsedManifest, AsicError> {
+    let xml = std::str::from_utf8(manifest_bytes).map_err(|_| AsicError::InvalidContainer)?;
+    let doc = Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 10_000,
+        },
+    )
+    .map_err(|_| AsicError::InvalidContainer)?;
+    let root = doc.root_element();
+    if !root.has_tag_name((ASIC_NS, "ASiCManifest")) {
+        return Err(AsicError::InvalidContainer);
+    }
+
+    let mut sig_uri = None;
+    let mut covered_files = Vec::new();
+
+    for child in root.children().filter(Node::is_element) {
+        if child.has_tag_name((ASIC_NS, "SigReference")) {
+            let raw_uri = child.attribute("URI").ok_or(AsicError::InvalidContainer)?;
+            let decoded = decode_zip_uri(raw_uri)?;
+            if !decoded.starts_with("META-INF/") || sig_uri.replace(decoded).is_some() {
+                return Err(AsicError::InvalidContainer);
+            }
+        } else if child.has_tag_name((ASIC_NS, "DataObjectReference")) {
+            let raw_uri = child.attribute("URI").ok_or(AsicError::InvalidContainer)?;
+            let decoded = decode_zip_uri(raw_uri)?;
+            if decoded == "mimetype" || decoded.starts_with("META-INF/") {
+                return Err(AsicError::InvalidContainer);
+            }
+            if covered_files.contains(&decoded) {
+                return Err(AsicError::InvalidContainer);
+            }
+            let digest_method = child
+                .children()
+                .find(|n| n.has_tag_name((DS, "DigestMethod")))
+                .and_then(|n| n.attribute("Algorithm"))
+                .ok_or(AsicError::InvalidContainer)?;
+            let digest_alg =
+                parse_digest_method_uri(digest_method).ok_or(AsicError::UnsupportedContainer)?;
+            let digest_value = child
+                .children()
+                .find(|n| n.has_tag_name((DS, "DigestValue")))
+                .and_then(|n| n.text())
+                .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .ok_or(AsicError::InvalidContainer)?;
+            let expected = B64
+                .decode(digest_value)
+                .map_err(|_| AsicError::InvalidContainer)?;
+            let Some(entry_bytes) = entries.get(&decoded) else {
+                return Err(AsicError::InvalidContainer);
+            };
+            if expected.as_slice() != digest_alg.digest(entry_bytes).as_slice() {
+                return Err(AsicError::InvalidContainer);
+            }
+            covered_files.push(decoded);
+        }
+    }
+
+    let sig_uri = sig_uri.ok_or(AsicError::InvalidContainer)?;
+    if covered_files.is_empty() {
+        return Err(AsicError::InvalidContainer);
+    }
+    Ok(ParsedManifest {
+        sig_uri,
+        covered_files,
+    })
+}

@@ -1,0 +1,27 @@
+[package]
+name = "firmica-asic"
+description = "ETSI EN 319 162-1 ASiC-S and ASiC-E signature container encoding and offline verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+firmica-signing = { workspace = true, features = ["verification"] }
+firmica-cades.workspace = true
+firmica-xades.workspace = true
+base64.workspace = true
+bergshamra-c14n = "0.11.0"
+bergshamra-xml = "0.11.0"
+der = { workspace = true, features = ["derive"] }
+percent-encoding.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+x509-cert.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+firmica-certificates.workspace = true
+openssl.workspace = true

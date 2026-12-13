@@ -21,7 +21,7 @@ use openssl::{
     pkey::{Id, PKeyRef, Public},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
-    sign::RsaPssSaltlen,
+    sign::{RsaPssSaltlen, Verifier},
     x509::X509,
 };
 
@@ -68,6 +68,7 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
             Some(Nid::SECP521R1) => Ok(SignatureAlgorithm::EcdsaP521Sha512),
             _ => Err(CertificateError::UnsupportedKey),
         },
+        Id::ED25519 => Ok(SignatureAlgorithm::Ed25519),
         _ => Err(CertificateError::UnsupportedKey),
     }
 }
@@ -104,7 +105,7 @@ pub fn verify_digest_signature(
     digest: &[u8],
     signature: &[u8],
 ) -> Result<(), SigningError> {
-    if digest.len() != algorithm.digest().digest_len() {
+    if algorithm.is_ed25519() || digest.len() != algorithm.digest().digest_len() {
         return Err(SigningError::InvalidSignature);
     }
     let check = || {
@@ -121,6 +122,30 @@ pub fn verify_digest_signature(
             context.set_rsa_padding(Padding::PKCS1)?;
         }
         context.verify(digest, signature)
+    };
+    match check() {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(SigningError::InvalidSignature),
+    }
+}
+
+/// Verify a PureEd25519 signature directly over raw `message` bytes against `certificate`.
+///
+/// # Errors
+/// Returns [`SigningError::InvalidSignature`] when verification fails or `algorithm` is not Ed25519.
+pub fn verify_ed25519_signature(
+    certificate: &X509,
+    algorithm: SignatureAlgorithm,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), SigningError> {
+    if !algorithm.is_ed25519() || signature.len() != 64 {
+        return Err(SigningError::InvalidSignature);
+    }
+    let check = || {
+        let key = certificate.public_key()?;
+        let mut verifier = Verifier::new_without_digest(&key)?;
+        verifier.verify_oneshot(signature, message)
     };
     match check() {
         Ok(true) => Ok(()),

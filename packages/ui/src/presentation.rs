@@ -21,6 +21,7 @@ pub fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
         SignatureAlgorithm::EcdsaP384Sha384 => "ECDSA P-384 / SHA-384",
         SignatureAlgorithm::EcdsaP521Sha512 => "ECDSA P-521 / SHA-512",
+        SignatureAlgorithm::Ed25519 => "Ed25519 (PureEdDSA)",
     }
 }
 

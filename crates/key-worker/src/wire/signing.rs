@@ -46,6 +46,7 @@ pub(super) fn algorithm_code(algorithm: SignatureAlgorithm) -> u8 {
         SignatureAlgorithm::RsaPssSha384 => 7,
         SignatureAlgorithm::RsaPssSha512 => 8,
         SignatureAlgorithm::EcdsaP521Sha512 => 9,
+        SignatureAlgorithm::Ed25519 => 10,
     }
 }
 pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerError> {
@@ -59,6 +60,7 @@ pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerErr
         7 => Ok(SignatureAlgorithm::RsaPssSha384),
         8 => Ok(SignatureAlgorithm::RsaPssSha512),
         9 => Ok(SignatureAlgorithm::EcdsaP521Sha512),
+        10 => Ok(SignatureAlgorithm::Ed25519),
         _ => Err(WorkerError::Protocol),
     }
 }

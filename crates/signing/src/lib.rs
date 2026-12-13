@@ -115,6 +115,8 @@ pub enum SignatureAlgorithm {
     EcdsaP384Sha384,
     /// ECDSA on NIST P-521 with SHA-512.
     EcdsaP521Sha512,
+    /// PureEdDSA on Curve25519 (RFC 8410 / RFC 8419 / RFC 9231 §2.3.11).
+    Ed25519,
 }
 
 /// Wire representation of the cryptographic signature, before a format embeds it.
@@ -124,6 +126,8 @@ pub enum SignatureEncoding {
     RsaBigEndian,
     /// DER SEQUENCE of positive INTEGERs r and s; never PKCS#11's raw r || s.
     EcdsaDer,
+    /// Fixed 64-byte raw Ed25519 signature (`R || S`, RFC 8032).
+    Ed25519Raw,
 }
 
 impl SignatureAlgorithm {
@@ -138,6 +142,7 @@ impl SignatureAlgorithm {
         Self::EcdsaP256Sha256,
         Self::EcdsaP384Sha384,
         Self::EcdsaP521Sha512,
+        Self::Ed25519,
     ];
 
     /// Canonical lowercase configuration identifier.
@@ -152,6 +157,7 @@ impl SignatureAlgorithm {
             Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
             Self::EcdsaP384Sha384 => "ecdsa_p384_sha384",
             Self::EcdsaP521Sha512 => "ecdsa_p521_sha512",
+            Self::Ed25519 => "ed25519",
         }
     }
 
@@ -167,11 +173,15 @@ impl SignatureAlgorithm {
             "ecdsa_p256_sha256" => Some(Self::EcdsaP256Sha256),
             "ecdsa_p384_sha384" => Some(Self::EcdsaP384Sha384),
             "ecdsa_p521_sha512" => Some(Self::EcdsaP521Sha512),
+            "ed25519" => Some(Self::Ed25519),
             _ => None,
         }
     }
 
     /// Digest algorithm paired with this signature algorithm.
+    ///
+    /// For [`Self::Ed25519`], returns [`DigestAlgorithm::Sha512`] as required by
+    /// RFC 8419 §3.1 for CMS `SignedData` (`signedAttrs`) and XMLDSig references.
     pub const fn digest(self) -> DigestAlgorithm {
         match self {
             Self::RsaPkcs1v15Sha256 | Self::RsaPssSha256 | Self::EcdsaP256Sha256 => {
@@ -180,9 +190,10 @@ impl SignatureAlgorithm {
             Self::RsaPkcs1v15Sha384 | Self::RsaPssSha384 | Self::EcdsaP384Sha384 => {
                 DigestAlgorithm::Sha384
             }
-            Self::RsaPkcs1v15Sha512 | Self::RsaPssSha512 | Self::EcdsaP521Sha512 => {
-                DigestAlgorithm::Sha512
-            }
+            Self::RsaPkcs1v15Sha512
+            | Self::RsaPssSha512
+            | Self::EcdsaP521Sha512
+            | Self::Ed25519 => DigestAlgorithm::Sha512,
         }
     }
 
@@ -198,6 +209,7 @@ impl SignatureAlgorithm {
             Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 | Self::EcdsaP521Sha512 => {
                 SignatureEncoding::EcdsaDer
             }
+            Self::Ed25519 => SignatureEncoding::Ed25519Raw,
         }
     }
 
@@ -214,7 +226,12 @@ impl SignatureAlgorithm {
         )
     }
 
-    /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA.
+    /// Whether this algorithm is PureEd25519 (signs raw message bytes directly).
+    pub const fn is_ed25519(self) -> bool {
+        matches!(self, Self::Ed25519)
+    }
+
+    /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA/Ed25519.
     pub const fn ecdsa_coord_len(self) -> Option<usize> {
         match self {
             Self::EcdsaP256Sha256 => Some(32),
@@ -225,7 +242,8 @@ impl SignatureAlgorithm {
             | Self::RsaPkcs1v15Sha512
             | Self::RsaPssSha256
             | Self::RsaPssSha384
-            | Self::RsaPssSha512 => None,
+            | Self::RsaPssSha512
+            | Self::Ed25519 => None,
         }
     }
 
@@ -269,6 +287,7 @@ impl SignatureAlgorithm {
             Self::EcdsaP256Sha256 => &[Self::EcdsaP256Sha256],
             Self::EcdsaP384Sha384 => &[Self::EcdsaP384Sha384],
             Self::EcdsaP521Sha512 => &[Self::EcdsaP521Sha512],
+            Self::Ed25519 => &[Self::Ed25519],
         }
     }
 
@@ -306,6 +325,7 @@ impl InputKind {
     ) -> Result<Signature, SigningError> {
         match self {
             Self::Message => key.sign(algorithm, SigningInput::Message(message)),
+            _ if algorithm.is_ed25519() => Err(SigningError::UnsupportedOperation),
             Self::Sha256Digest if algorithm.digest() == DigestAlgorithm::Sha256 => {
                 let digest: [u8; 32] = Sha256::digest(message).into();
                 key.sign(algorithm, SigningInput::Sha256Digest(&digest))
@@ -405,11 +425,21 @@ impl SigningCapability {
     }
 
     /// All message and digest capabilities for an explicit slice of algorithms.
+    ///
+    /// PureEd25519 advertises message-only input (RFC 8032 / RFC 8419).
     pub fn for_key_algorithms(algorithms: &[SignatureAlgorithm]) -> Vec<Self> {
-        algorithms
-            .iter()
-            .flat_map(|&algorithm| Self::both_inputs(algorithm))
-            .collect()
+        let mut out = Vec::with_capacity(algorithms.len() * 2);
+        for &algorithm in algorithms {
+            if algorithm.is_ed25519() {
+                out.push(Self {
+                    algorithm,
+                    input: InputKind::Message,
+                });
+            } else {
+                out.extend(Self::both_inputs(algorithm));
+            }
+        }
+        out
     }
 
     /// All message and digest capabilities for a key whose default profile is `default`.
@@ -438,6 +468,14 @@ impl SigningCapability {
         capabilities: &[Self],
         algorithm: SignatureAlgorithm,
     ) -> Option<InputKind> {
+        if algorithm.is_ed25519() {
+            return capabilities
+                .contains(&Self {
+                    algorithm,
+                    input: InputKind::Message,
+                })
+                .then_some(InputKind::Message);
+        }
         [InputKind::Message, algorithm.digest_input_kind()]
             .into_iter()
             .find(|&input| capabilities.contains(&Self { algorithm, input }))

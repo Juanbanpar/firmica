@@ -19,6 +19,10 @@ pub enum SignatureFormat {
     Cades,
     /// XML Advanced Electronic Signature (XAdES / FacturaE).
     Xades,
+    /// Associated Signature Container — Simple (ETSI EN 319 162-1 ASiC-S).
+    AsicS,
+    /// Associated Signature Container — Extended (ETSI EN 319 162-1 ASiC-E).
+    AsicE,
 }
 
 impl SignatureFormat {
@@ -28,6 +32,8 @@ impl SignatureFormat {
             Self::Pades => "PAdES",
             Self::Cades => "CAdES",
             Self::Xades => "XAdES",
+            Self::AsicS => "ASiC-S",
+            Self::AsicE => "ASiC-E",
         }
     }
 }
@@ -176,6 +182,39 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
             ),
             Err(firmica_xades::VerificationError::Invalid) => Verification::Invalid,
             Err(firmica_xades::VerificationError::Unsupported) => Verification::Unsupported,
+        };
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return match firmica_asic::verify(bytes) {
+            Ok(asic) => {
+                let format = match asic.kind {
+                    firmica_asic::AsicKind::Simple => SignatureFormat::AsicS,
+                    firmica_asic::AsicKind::Extended => SignatureFormat::AsicE,
+                };
+                Verification::Signatures(
+                    asic.signatures
+                        .into_iter()
+                        .map(|entry| {
+                            let certificate = entry
+                                .signature
+                                .certificate_der
+                                .as_deref()
+                                .and_then(|der| CertificateSummary::from_der(der, now));
+                            DocumentSignature {
+                                format,
+                                check: entry.signature,
+                                certificate,
+                                later_pdf_revision: None,
+                                pdf_reason: None,
+                                pdf_location: None,
+                                pdf_contact_info: None,
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            Err(firmica_asic::AsicError::UnsupportedContainer) => Verification::Unsupported,
+            Err(_) => Verification::Invalid,
         };
     }
     if bytes.starts_with(b"0") {

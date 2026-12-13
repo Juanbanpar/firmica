@@ -2381,6 +2381,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
+name = "firmica-asic"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bergshamra-c14n",
+ "bergshamra-xml",
+ "der 0.7.10",
+ "firmica-cades",
+ "firmica-certificates",
+ "firmica-signing",
+ "firmica-xades",
+ "openssl",
+ "percent-encoding",
+ "roxmltree",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
+ "zip",
+]
+
+[[package]]
 name = "firmica-cades"
 version = "0.1.0"
 dependencies = [
@@ -2413,6 +2433,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "der 0.7.10",
+ "firmica-asic",
  "firmica-cades",
  "firmica-pades",
  "firmica-protocol",

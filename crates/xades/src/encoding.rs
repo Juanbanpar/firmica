@@ -6,8 +6,8 @@ use crate::{
     },
     preflight::{self, plan_countersign},
     XadesError, XadesOptions, XmlMode, BASE64, C14N_10, DS, DSIG11, ECDSA_SHA256, ECDSA_SHA384,
-    ECDSA_SHA512, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256, RSA_PSS_SHA384,
-    RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
+    ECDSA_SHA512, EDDSA_ED25519, ENVELOPED, EXC, MAX_SIGNATURE_BYTES, RSA_PSS_SHA256,
+    RSA_PSS_SHA384, RSA_PSS_SHA512, RSA_SHA256, RSA_SHA384, RSA_SHA512, XADES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::C14nMode;
@@ -669,6 +669,7 @@ fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
         SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
         SignatureAlgorithm::EcdsaP521Sha512 => ECDSA_SHA512,
+        SignatureAlgorithm::Ed25519 => EDDSA_ED25519,
     }
 }
 

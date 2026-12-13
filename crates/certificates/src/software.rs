@@ -1,4 +1,7 @@
-use crate::{openssl_md, signature_algorithm, verify_digest_signature, CertificateError};
+use crate::{
+    openssl_md, signature_algorithm, verify_digest_signature, verify_ed25519_signature,
+    CertificateError,
+};
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -7,7 +10,7 @@ use openssl::{
     pkey::{PKey, Private},
     pkey_ctx::PkeyCtx,
     rsa::Padding,
-    sign::RsaPssSaltlen,
+    sign::{RsaPssSaltlen, Signer},
     x509::X509,
 };
 
@@ -87,6 +90,18 @@ impl SigningKey for SoftwareKey {
             input: input.kind(),
         }) {
             return Err(SigningError::UnsupportedOperation);
+        }
+        if algorithm.is_ed25519() {
+            let SigningInput::Message(message) = input else {
+                return Err(SigningError::UnsupportedOperation);
+            };
+            let produce = || {
+                let mut signer = Signer::new_without_digest(&self.key)?;
+                signer.sign_oneshot_to_vec(message)
+            };
+            let value = produce().map_err(|_| SigningError::BackendFailure)?;
+            verify_ed25519_signature(&self.certificate, algorithm, message, &value)?;
+            return Ok(Signature { algorithm, value });
         }
         let digest = input.digest_for(algorithm)?;
         let produce = || {

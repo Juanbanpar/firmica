@@ -1,7 +1,8 @@
 use crate::{
     attributes::{countersignature_attribute, signed_attributes},
     CadesError, ContentMode, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
-    MAX_CONTENT_BYTES, MGF1, RSASSA_PSS, RSA_ENCRYPTION, SHA256, SHA384, SHA512, SIGNED_DATA,
+    ED25519, MAX_CONTENT_BYTES, MGF1, RSASSA_PSS, RSA_ENCRYPTION, SHA256, SHA384, SHA512,
+    SIGNED_DATA,
 };
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
@@ -503,6 +504,10 @@ fn build_signer_info(
         },
         SignatureAlgorithm::EcdsaP521Sha512 => AlgorithmIdentifierOwned {
             oid: ECDSA_SHA512,
+            parameters: None,
+        },
+        SignatureAlgorithm::Ed25519 => AlgorithmIdentifierOwned {
+            oid: ED25519,
             parameters: None,
         },
     };

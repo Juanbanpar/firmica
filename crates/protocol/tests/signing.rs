@@ -1736,4 +1736,13 @@ fn decodes_pseudonym_filters_java_backslash_escapes_mcv_1_10_and_deferred_auto_f
         panic!("expected FacturaE XAdES");
     };
     assert!(xopts.facturae);
+
+    // Ed25519 algorithm names decode cleanly.
+    for alg_name in ["Ed25519", "SHA512withEd25519", "PureEd25519"] {
+        let req = request_with(&[("algorithm", Some(alg_name))]);
+        assert_eq!(
+            SignRequest::decode(&req).unwrap().algorithm(),
+            SignatureAlgorithm::Ed25519
+        );
+    }
 }
