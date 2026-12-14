@@ -2,15 +2,13 @@
 
 use super::{profile::Profile, runtime};
 use crate::{NssCertificate, WorkerError, MAX_CERTIFICATE_BYTES};
-use firmica_certificates::ecdsa_fixed_to_der;
+use firmica_certificates::{ecdsa_fixed_to_der, verify_digest_signature};
 use firmica_signing::{
     certificate_fingerprint, CertificateIdentity, DigestAlgorithm as FirmicaDigest, Signature,
     SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
 };
-use pkcs11_client::{
-    Certificate, DigestAlgorithm, KeyKind, NamedCurve, PssParameters, SignInput, SignRequest,
-    SignatureAlgorithm as Mechanism,
-};
+use openssl::x509::X509;
+use pkcs11_client::{Certificate, KeyKind, NamedCurve, SignatureAlgorithm as Mechanism};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use std::{
     ffi::{c_char, c_int, c_uint, c_ulong, c_void},
@@ -291,6 +289,7 @@ impl Database<'_> {
             }
             let key = self.key(cert).ok_or(WorkerError::NssIdentity)?;
             let cert = Certificate::from_der(der.to_vec()).map_err(|_| WorkerError::NssIdentity)?;
+            let x509 = X509::from_der(der).map_err(|_| WorkerError::NssIdentity)?;
             let (algorithm, mechanism) = profile(&cert).ok_or(WorkerError::NssIdentity)?;
             let native_mechanism = if mechanism == Mechanism::Ecdsa {
                 CKM_ECDSA
@@ -315,9 +314,8 @@ impl Database<'_> {
                     certificate_der: der.to_vec(),
                     additional_certificates: Vec::new(),
                 },
-                cert,
+                x509,
                 key,
-                mechanism,
                 native_mechanism,
                 capabilities,
             }))
@@ -359,9 +357,8 @@ impl Drop for PrivateKey<'_> {
 pub(crate) struct NssKey<'a> {
     profile: &'a Profile,
     identity: CertificateIdentity,
-    cert: Certificate,
+    x509: X509,
     key: PrivateKey<'a>,
-    mechanism: Mechanism,
     native_mechanism: c_ulong,
     capabilities: Vec<SigningCapability>,
 }
@@ -454,39 +451,14 @@ impl SigningKey for NssKey<'_> {
         {
             return Err(SigningError::BackendFailure);
         }
-        let client_digest = match algorithm.digest() {
-            FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
-            FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
-            FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
-        };
-        let (verify_mechanism, verify_pss) = if algorithm.is_rsa_pss() {
-            (
-                Mechanism::RsaPss,
-                Some(PssParameters {
-                    mgf_digest: client_digest,
-                    salt_len: algorithm.digest().digest_len(),
-                }),
-            )
-        } else {
-            (self.mechanism, None)
-        };
-        self.cert
-            .verify_signature(
-                &SignRequest {
-                    algorithm: verify_mechanism,
-                    digest: client_digest,
-                    input: SignInput::Digest(&digest),
-                    pss: verify_pss,
-                },
-                &raw,
-            )
-            .map_err(|_| SigningError::InvalidSignature)?;
-
         let value = if let Some(coord_len) = algorithm.ecdsa_coord_len() {
             ecdsa_fixed_to_der(&raw, coord_len)?
         } else {
             raw
         };
+        // Verify with OpenSSL directly (pkcs11-client 0.1.1 left-pads P-521 digests to 66
+        // bytes, which ecdsa >= 0.17.1 right-shifts by 7 bits per FIPS 186-5).
+        verify_digest_signature(&self.x509, algorithm, &digest, &value)?;
         Ok(Signature { algorithm, value })
     }
 }

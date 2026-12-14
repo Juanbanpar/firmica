@@ -1,9 +1,10 @@
 use crate::WorkerError;
-use firmica_certificates::ecdsa_fixed_to_der;
+use firmica_certificates::{ecdsa_fixed_to_der, verify_digest_signature};
 use firmica_signing::{
     CertificateIdentity, DigestAlgorithm as FirmicaDigest, InputKind, Signature,
     SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
 };
+use openssl::x509::X509;
 use pkcs11_client::{
     object_reference, token_uri, Authentication, Certificate, DigestAlgorithm, ErrorKind,
     HashingPolicy, KeyKind, ManagementSession, NamedCurve, ObjectRef, Pin, Pkcs11Uri,
@@ -94,7 +95,7 @@ pub(crate) struct TokenKey<'a, 'module> {
     session: &'a mut ManagementSession<'module>,
     reference: ObjectRef,
     key: PrivateKeyRef,
-    certificate: Certificate,
+    x509: X509,
     identity: CertificateIdentity,
     capabilities: Vec<SigningCapability>,
     context: Option<SecretText>,
@@ -114,6 +115,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
         if der.len() > crate::MAX_CERTIFICATE_BYTES {
             return Err(WorkerError::TokenUnsupported);
         }
+        let x509 = X509::from_der(&der).map_err(|_| WorkerError::TokenUnsupported)?;
         let certificate = Certificate::from_der(der).map_err(|_| WorkerError::TokenUnsupported)?;
         let (default_algorithm, mechanisms, curves) = match certificate.key_kind() {
             KeyKind::Rsa { bits } if (2048..=8192).contains(&bits) => (
@@ -234,7 +236,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             session,
             reference,
             key,
-            certificate,
+            x509,
             identity,
             capabilities,
             context,
@@ -301,14 +303,15 @@ impl SigningKey for TokenKey<'_, '_> {
         } else {
             self.context.as_ref().map(Pin::Value)
         };
+        let digest = input.digest_for(algorithm)?;
         let signature = self.session.sign(&self.key, &request, &self.policy, pin);
         let mut value = signature.map_err(|_| SigningError::BackendFailure)?;
-        self.certificate
-            .verify_signature(&request, &value)
-            .map_err(|_| SigningError::InvalidSignature)?;
         if let Some(coord_len) = algorithm.ecdsa_coord_len() {
             value = ecdsa_fixed_to_der(&value, coord_len)?;
         }
+        // Verify with OpenSSL directly (pkcs11-client 0.1.1 left-pads P-521 digests to 66
+        // bytes, which ecdsa >= 0.17.1 right-shifts by 7 bits per FIPS 186-5).
+        verify_digest_signature(&self.x509, algorithm, &digest, &value)?;
         Ok(Signature { algorithm, value })
     }
 }
