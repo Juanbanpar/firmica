@@ -353,6 +353,9 @@ mod tests {
                         SignatureAlgorithm::EcdsaP256Sha256 => szOID_ECDSA_SHA256,
                         SignatureAlgorithm::EcdsaP384Sha384 => szOID_ECDSA_SHA384,
                         SignatureAlgorithm::EcdsaP521Sha512 => szOID_ECDSA_SHA512,
+                        SignatureAlgorithm::Ed25519 => {
+                            unreachable!("Ed25519 is not supported by Windows CNG test fixtures")
+                        }
                     }
                     .cast_mut(),
                     ..Default::default()
@@ -440,6 +443,9 @@ mod tests {
                         SignatureAlgorithm::EcdsaP256Sha256 => BCRYPT_ECDSA_P256_ALGORITHM,
                         SignatureAlgorithm::EcdsaP384Sha384 => BCRYPT_ECDSA_P384_ALGORITHM,
                         SignatureAlgorithm::EcdsaP521Sha512 => BCRYPT_ECDSA_P521_ALGORITHM,
+                        SignatureAlgorithm::Ed25519 => {
+                            unreachable!("Ed25519 is not supported by Windows CNG test fixtures")
+                        }
                     };
                     assert_eq!(
                         NCryptCreatePersistedKey(

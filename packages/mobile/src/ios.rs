@@ -320,10 +320,18 @@ mod tests {
             let leaf = SecCertificate::from_der(&key.identity().certificate_der).unwrap();
             let public_key = certificate_key(&leaf).unwrap();
             assert!(public_key
-                .verify_signature(native_algorithm(algorithm), message, &signature.value)
+                .verify_signature(
+                    native_algorithm(algorithm).unwrap(),
+                    message,
+                    &signature.value
+                )
                 .unwrap());
             assert!(!public_key
-                .verify_signature(native_algorithm(algorithm), b"modified", &signature.value)
+                .verify_signature(
+                    native_algorithm(algorithm).unwrap(),
+                    b"modified",
+                    &signature.value
+                )
                 .unwrap_or(false));
         }
     }
