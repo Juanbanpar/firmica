@@ -113,3 +113,36 @@ fn keystore_corpus() {
         "../corpus/encrypted_pkcs8/aes128-der"
     )));
 }
+
+#[test]
+fn asic_container_corpus() {
+    assert!(!asic_container(include_bytes!(
+        "../corpus/asic_container/plain-text"
+    )));
+    assert!(!asic_container(include_bytes!(
+        "../corpus/asic_container/truncated-zip"
+    )));
+}
+
+#[test]
+fn jades_signature_corpus() {
+    assert!(jades_signature(include_bytes!(
+        "../corpus/jades_signature/flattened-malformed"
+    )));
+    assert!(jades_signature(include_bytes!(
+        "../corpus/jades_signature/alg-none"
+    )));
+    assert!(!jades_signature(include_bytes!(
+        "../corpus/jades_signature/plain-json"
+    )));
+}
+
+#[test]
+fn pades_verify_corpus() {
+    assert!(pades_verify(include_bytes!(
+        "../corpus/pades_verify/unsigned.pdf"
+    )));
+    assert!(!pades_verify(include_bytes!(
+        "../corpus/pades_verify/incomplete"
+    )));
+}

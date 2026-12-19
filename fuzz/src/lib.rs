@@ -75,3 +75,23 @@ pub fn xml_preflight(input: &[u8]) -> bool {
     input.len() <= MAX_INPUT
         && firmica_xades::preflight(input, firmica_xades::XmlMode::Enveloped).is_ok()
 }
+
+/// Parses and verifies ASiC-S / ASiC-E ZIP containers and their embedded manifests/signatures.
+pub fn asic_container(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_asic::verify(input).is_ok()
+}
+
+/// Parses and verifies JAdES compact and JSON JWS signatures.
+pub fn jades_signature(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_jades::verify(input).is_ok()
+}
+
+/// Exercises PAdES signature verification, `/DSS` LTV inspection, and Shadow-Attack classification.
+pub fn pades_verify(input: &[u8]) -> bool {
+    if input.len() > MAX_INPUT {
+        return false;
+    }
+    let verified = firmica_pades::verify(input).is_ok();
+    let dss = firmica_pades::inspect_dss(input).is_ok();
+    verified && dss
+}

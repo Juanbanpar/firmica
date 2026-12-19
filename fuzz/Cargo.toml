@@ -20,6 +20,8 @@ firmica-transport = { path = "../crates/transport", features = ["fuzzing"] }
 firmica-key-worker = { path = "../crates/key-worker", features = ["fuzzing"] }
 firmica-pades = { path = "../crates/pades" }
 firmica-xades = { path = "../crates/xades" }
+firmica-asic = { path = "../crates/asic" }
+firmica-jades = { path = "../crates/jades" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
 [[bin]]
@@ -89,6 +91,30 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "encrypted_pkcs8"
 path = "fuzz_targets/encrypted_pkcs8.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "asic_container"
+path = "fuzz_targets/asic_container.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "jades_signature"
+path = "fuzz_targets/jades_signature.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "pades_verify"
+path = "fuzz_targets/pades_verify.rs"
 test = false
 doc = false
 bench = false
