@@ -1,5 +1,6 @@
 use super::report::{
-    find_matching_original_id, format_json_report, format_markdown_report, format_production_place,
+    find_matching_original_id, format_chain_status, format_json_report, format_markdown_report,
+    format_production_place, format_qualified_trust, format_revocation_status,
     format_timestamp_details, format_verification_summary, js_string_literal,
     pdf_coverage_description, policy_display, report_filename, status_label,
     VerifiedDocumentReport,
@@ -10,7 +11,9 @@ use crate::{
     SelectedDocument,
 };
 use dioxus::{html::HasFileData, prelude::*};
-use firmica_core::verification::{self, DocumentSignature, Verification};
+use firmica_core::verification::{
+    self, ChainStatus, DocumentSignature, QualifiedTrustStatus, RevocationStatus, Verification,
+};
 use firmica_signing::verification::Integrity;
 use std::path::PathBuf;
 
@@ -873,6 +876,39 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                     if signature.pdf_has_dss {
                         Badge { variant: BadgeVariant::Secondary, "LTV (/DSS)" }
                     }
+                    if let Some(chain) = &signature.trust.chain {
+                        match chain {
+                            ChainStatus::Trusted { .. } => rsx! {
+                                Badge { variant: BadgeVariant::Success, {tr(es, "Cadena confiable", "Chain trusted")} }
+                            },
+                            ChainStatus::UntrustedRoot { .. } | ChainStatus::IncompleteChain => rsx! {
+                                Badge { variant: BadgeVariant::Warning, {tr(es, "Cadena no confiable", "Untrusted chain")} }
+                            },
+                            _ => rsx! {
+                                Badge { variant: BadgeVariant::Destructive, {tr(es, "Error de cadena", "Chain error")} }
+                            },
+                        }
+                    }
+                    if let Some(rev) = &signature.trust.revocation {
+                        match rev {
+                            RevocationStatus::Good { .. } => rsx! {
+                                Badge { variant: BadgeVariant::Success, {tr(es, "No revocado", "Not revoked")} }
+                            },
+                            RevocationStatus::Revoked { .. } => rsx! {
+                                Badge { variant: BadgeVariant::Destructive, {tr(es, "Revocado", "Revoked")} }
+                            },
+                            _ => rsx! {
+                                Badge { variant: BadgeVariant::Warning, {tr(es, "Revocación desconocida", "Revocation unknown")} }
+                            },
+                        }
+                    }
+                    if matches!(
+                        signature.trust.qualified_trust,
+                        QualifiedTrustStatus::GrantedCaQc { .. }
+                            | QualifiedTrustStatus::GrantedQtst { .. }
+                    ) {
+                        Badge { variant: BadgeVariant::Success, "TSL eIDAS" }
+                    }
                 }
             }
             dl { class: "details",
@@ -930,6 +966,19 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                         {pdf_coverage_description(later, signature.pdf_later_revision_kind, es)}
                     }
                 }
+                if let Some(chain_text) = format_chain_status(&signature.trust.chain, es) {
+                    dt { {tr(es, "Cadena de certificados", "Certificate chain")} }
+                    dd { class: "wrap-value", "{chain_text}" }
+                }
+                if let Some(rev_text) = format_revocation_status(&signature.trust.revocation, es) {
+                    dt { {tr(es, "Estado de revocación", "Revocation status")} }
+                    dd { class: "wrap-value", "{rev_text}" }
+                }
+                if let Some(tsl_text) = format_qualified_trust(&signature.trust.qualified_trust, es)
+                {
+                    dt { {tr(es, "Lista de confianza (TSL)", "Trusted list (TSL)")} }
+                    dd { class: "wrap-value", "{tsl_text}" }
+                }
                 if let Some(cert) = &signature.certificate {
                     dt { {tr(es, "Validez del certificado", "Certificate validity")} }
                     dd {
@@ -968,7 +1017,20 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                             dt { {tr(es, "Emisor (DN)", "Issuer (DN)")} }
                             dd { class: "wrap-value", "{issuer}" }
                         }
-                        if let Some(cert) = &signature.certificate {
+                        if let Some(chain_text) = format_chain_status(&signature.trust.chain, es) {
+                    dt { {tr(es, "Cadena de certificados", "Certificate chain")} }
+                    dd { class: "wrap-value", "{chain_text}" }
+                }
+                if let Some(rev_text) = format_revocation_status(&signature.trust.revocation, es) {
+                    dt { {tr(es, "Estado de revocación", "Revocation status")} }
+                    dd { class: "wrap-value", "{rev_text}" }
+                }
+                if let Some(tsl_text) = format_qualified_trust(&signature.trust.qualified_trust, es)
+                {
+                    dt { {tr(es, "Lista de confianza (TSL)", "Trusted list (TSL)")} }
+                    dd { class: "wrap-value", "{tsl_text}" }
+                }
+                if let Some(cert) = &signature.certificate {
                             dt { {tr(es, "Número de serie", "Serial number")} }
                             dd { class: "technical-value", "{cert.serial_hex}" }
                             dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }

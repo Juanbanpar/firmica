@@ -1,5 +1,8 @@
 use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
-use firmica_core::verification::{DocumentSignature, PdfLaterRevisionKind, Verification};
+use firmica_core::verification::{
+    ChainStatus, DocumentSignature, PdfLaterRevisionKind, QualifiedTrustStatus, RevocationSource,
+    RevocationStatus, Verification,
+};
 use firmica_signing::{
     format::SignatureProductionPlace,
     verification::{Integrity, TimestampCheck},
@@ -139,6 +142,138 @@ pub(super) fn pdf_coverage_description(
             es,
             "Hay contenido añadido tras esta firma.",
             "Content was added after this signature.",
+        ),
+    }
+}
+
+pub(super) fn format_chain_status(chain: &Option<ChainStatus>, es: bool) -> Option<String> {
+    let status = chain.as_ref()?;
+    Some(match status {
+        ChainStatus::Trusted {
+            anchor_subject,
+            chain_len,
+        } => {
+            if es {
+                format!("Confiable ({chain_len} certificados, ancla: {anchor_subject})")
+            } else {
+                format!("Trusted ({chain_len} certs, anchor: {anchor_subject})")
+            }
+        }
+        ChainStatus::UntrustedRoot { chain_len } => {
+            if es {
+                format!("Raíz no confiable ({chain_len} certificados)")
+            } else {
+                format!("Untrusted root ({chain_len} certs)")
+            }
+        }
+        ChainStatus::IncompleteChain => tr(
+            es,
+            "Cadena incompleta (falta emisor)",
+            "Incomplete chain (missing issuer)",
+        )
+        .to_owned(),
+        ChainStatus::ExpiredOrNotYetValid => tr(
+            es,
+            "Algún certificado de la cadena está caducado o aún no es válido",
+            "A certificate in the chain is expired or not yet valid",
+        )
+        .to_owned(),
+        ChainStatus::ConstraintViolation => tr(
+            es,
+            "Restricciones de CA incumplidas (BasicConstraints / KeyUsage)",
+            "CA constraint violation (BasicConstraints / KeyUsage)",
+        )
+        .to_owned(),
+        ChainStatus::InvalidSignature => {
+            tr(es, "Firma de emisor no válida", "Invalid issuer signature").to_owned()
+        }
+        ChainStatus::UnsupportedAlgorithm => tr(
+            es,
+            "Algoritmo de cadena no compatible",
+            "Unsupported chain algorithm",
+        )
+        .to_owned(),
+        ChainStatus::InvalidCertificate => {
+            tr(es, "Certificado malformado", "Malformed certificate").to_owned()
+        }
+    })
+}
+
+pub(super) fn format_revocation_status(
+    revocation: &Option<RevocationStatus>,
+    es: bool,
+) -> Option<String> {
+    let status = revocation.as_ref()?;
+    Some(match status {
+        RevocationStatus::Good {
+            source,
+            next_update,
+            ..
+        } => {
+            let src = match source {
+                RevocationSource::Ocsp => "OCSP",
+                RevocationSource::Crl => "CRL",
+            };
+            match next_update.as_deref() {
+                Some(nu) if es => format!("No revocado ({src}, válida hasta {nu})"),
+                Some(nu) => format!("Good ({src}, nextUpdate {nu})"),
+                None if es => format!("No revocado ({src})"),
+                None => format!("Good ({src})"),
+            }
+        }
+        RevocationStatus::Revoked {
+            source,
+            revocation_time,
+            reason,
+        } => {
+            let src = match source {
+                RevocationSource::Ocsp => "OCSP",
+                RevocationSource::Crl => "CRL",
+            };
+            match reason.as_deref() {
+                Some(r) if es => format!("REVOCADO ({src}, {revocation_time}, motivo: {r})"),
+                Some(r) => format!("REVOKED ({src}, {revocation_time}, reason: {r})"),
+                None if es => format!("REVOCADO ({src}, {revocation_time})"),
+                None => format!("REVOKED ({src}, {revocation_time})"),
+            }
+        }
+        RevocationStatus::Unknown => tr(
+            es,
+            "Estado desconocido por el respondedor",
+            "Responder returned unknown",
+        )
+        .to_owned(),
+        RevocationStatus::Invalid => tr(
+            es,
+            "Respuesta OCSP/CRL no válida o caducada",
+            "Invalid or stale OCSP/CRL response",
+        )
+        .to_owned(),
+    })
+}
+
+pub(super) fn format_qualified_trust(qualified: &QualifiedTrustStatus, es: bool) -> Option<String> {
+    match qualified {
+        QualifiedTrustStatus::NotChecked => None,
+        QualifiedTrustStatus::GrantedCaQc { provider_label } => Some(match provider_label {
+            Some(label) if es => format!("Prestador cualificado CA/QC concedido ({label})"),
+            Some(label) => format!("Granted qualified CA/QC ({label})"),
+            None if es => "Prestador cualificado CA/QC concedido".to_owned(),
+            None => "Granted qualified CA/QC".to_owned(),
+        }),
+        QualifiedTrustStatus::GrantedQtst { provider_label } => Some(match provider_label {
+            Some(label) if es => format!("Autoridad de sellado cualificada QTST ({label})"),
+            Some(label) => format!("Granted qualified QTST ({label})"),
+            None if es => "Autoridad de sellado cualificada QTST".to_owned(),
+            None => "Granted qualified QTST".to_owned(),
+        }),
+        QualifiedTrustStatus::NotInTrustedList => Some(
+            tr(
+                es,
+                "No figura como prestador cualificado concedido en la TSL suministrada",
+                "Not listed as a granted qualified provider in the supplied TSL",
+            )
+            .to_owned(),
         ),
     }
 }
@@ -296,6 +431,23 @@ pub(super) fn format_verification_summary(
         }
         if let Some(cert) = &sig.certificate {
             let _ = writeln!(out, "  SHA-256: {}", cert.fingerprint_hex);
+        }
+        if let Some(chain_text) = format_chain_status(&sig.trust.chain, es) {
+            let _ = writeln!(
+                out,
+                "  {}: {chain_text}",
+                tr(es, "Cadena de certificados", "Certificate chain")
+            );
+        }
+        if let Some(rev_text) = format_revocation_status(&sig.trust.revocation, es) {
+            let _ = writeln!(out, "  {}: {rev_text}", tr(es, "Revocación", "Revocation"));
+        }
+        if let Some(tsl_text) = format_qualified_trust(&sig.trust.qualified_trust, es) {
+            let _ = writeln!(
+                out,
+                "  {}: {tsl_text}",
+                tr(es, "Lista de confianza (TSL)", "Trusted list (TSL)")
+            );
         }
     }
     let _ = writeln!(
@@ -741,7 +893,49 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                     let _ = writeln!(out, "            \"claims_qscd\": {}", cert.claims_qscd);
                     out.push_str("          },\n");
                 }
-                let _ = writeln!(out, "          \"trust_chain_verified\": false");
+                let chain_verified = matches!(sig.trust.chain, Some(ChainStatus::Trusted { .. }));
+                if let Some(chain) = &sig.trust.chain {
+                    let chain_code = match chain {
+                        ChainStatus::Trusted { .. } => "trusted",
+                        ChainStatus::UntrustedRoot { .. } => "untrusted_root",
+                        ChainStatus::IncompleteChain => "incomplete_chain",
+                        ChainStatus::ExpiredOrNotYetValid => "expired_or_not_yet_valid",
+                        ChainStatus::ConstraintViolation => "constraint_violation",
+                        ChainStatus::InvalidSignature => "invalid_signature",
+                        ChainStatus::UnsupportedAlgorithm => "unsupported_algorithm",
+                        ChainStatus::InvalidCertificate => "invalid_certificate",
+                    };
+                    let _ = writeln!(out, "          \"chain_status\": {},", json_str(chain_code));
+                }
+                if let Some(rev) = &sig.trust.revocation {
+                    let rev_code = match rev {
+                        RevocationStatus::Good { .. } => "good",
+                        RevocationStatus::Revoked { .. } => "revoked",
+                        RevocationStatus::Unknown => "unknown",
+                        RevocationStatus::Invalid => "invalid",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "          \"revocation_status\": {},",
+                        json_str(rev_code)
+                    );
+                }
+                match &sig.trust.qualified_trust {
+                    QualifiedTrustStatus::NotChecked => {}
+                    QualifiedTrustStatus::GrantedCaQc { .. } => {
+                        let _ = writeln!(out, "          \"qualified_trust\": \"granted_ca_qc\",");
+                    }
+                    QualifiedTrustStatus::GrantedQtst { .. } => {
+                        let _ = writeln!(out, "          \"qualified_trust\": \"granted_qtst\",");
+                    }
+                    QualifiedTrustStatus::NotInTrustedList => {
+                        let _ = writeln!(
+                            out,
+                            "          \"qualified_trust\": \"not_in_trusted_list\","
+                        );
+                    }
+                }
+                let _ = writeln!(out, "          \"trust_chain_verified\": {chain_verified}");
                 let trailing = if sig_idx + 1 < checks.len() { "," } else { "" };
                 let _ = writeln!(out, "        }}{trailing}");
             }
@@ -916,6 +1110,7 @@ mod tests {
             pdf_reason: None,
             pdf_location: None,
             pdf_contact_info: None,
+            trust: Default::default(),
         }
     }
 
@@ -1026,5 +1221,40 @@ mod tests {
             find_matching_original_id("pliego.csig", &[(6, "pliego.p7s")]),
             None
         );
+    }
+
+    #[test]
+    fn formats_trust_chain_revocation_and_tsl_fields_in_summary_and_json() {
+        let mut sig = sample_signature();
+        sig.trust.chain = Some(ChainStatus::Trusted {
+            anchor_subject: "CN=AC FNMT".into(),
+            chain_len: 2,
+        });
+        sig.trust.revocation = Some(RevocationStatus::Good {
+            source: RevocationSource::Ocsp,
+            this_update: Some("2026-12-19T10:00:00Z".into()),
+            next_update: Some("2026-12-20T10:00:00Z".into()),
+        });
+        sig.trust.qualified_trust = QualifiedTrustStatus::GrantedCaQc {
+            provider_label: Some("FNMT-RCM".into()),
+        };
+
+        let summary =
+            format_verification_summary("factura.xsig", std::slice::from_ref(&sig), false);
+        assert!(summary.contains("Trusted (2 certs, anchor: CN=AC FNMT)"));
+        assert!(summary.contains("Good (OCSP, nextUpdate 2026-12-20T10:00:00Z)"));
+        assert!(summary.contains("Granted qualified CA/QC (FNMT-RCM)"));
+
+        let v = Verification::Signatures(vec![sig]);
+        let json = format_json_report(&[VerifiedDocumentReport {
+            filename: "factura.xsig",
+            size_bytes: 100,
+            original_name: None,
+            verification: &v,
+        }]);
+        assert!(json.contains("\"chain_status\": \"trusted\""));
+        assert!(json.contains("\"revocation_status\": \"good\""));
+        assert!(json.contains("\"qualified_trust\": \"granted_ca_qc\""));
+        assert!(json.contains("\"trust_chain_verified\": true"));
     }
 }

@@ -26,9 +26,21 @@
 #![deny(missing_docs)]
 
 mod assessment;
+mod chain;
 mod restrictions;
+mod revocation;
+mod tsl;
 
 pub use assessment::{
     assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
     Restriction, UncheckedCheck,
+};
+pub use chain::{verify_certificate_chain, ChainStatus, ChainVerification, TrustAnchor};
+pub use revocation::{
+    build_ocsp_request, build_ocsp_request_sha1, verify_crl, verify_ocsp_response, RevocationError,
+    RevocationSource, RevocationStatus,
+};
+pub use tsl::{
+    parse_trusted_list, TrustedListSummary, TslError, SERVICE_STATUS_GRANTED, SERVICE_TYPE_CA_QC,
+    SERVICE_TYPE_QTST,
 };

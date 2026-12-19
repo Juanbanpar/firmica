@@ -9,9 +9,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-der.workspace = true
+base64.workspace = true
+der = { workspace = true, features = ["derive"] }
 x509-cert.workspace = true
-firmica-signing.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
+roxmltree.workspace = true
 sha1 = "0.10"
 thiserror.workspace = true
 

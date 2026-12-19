@@ -2,8 +2,16 @@
 
 use firmica_pades::LaterRevisionKind;
 use firmica_signing::verification::{Integrity, SignatureCheck};
-use firmica_validation::{assess_document_signing, Restriction};
+use firmica_validation::{
+    assess_document_signing, verify_certificate_chain, verify_crl, verify_ocsp_response,
+    Restriction,
+};
 use std::time::SystemTime;
+
+pub use firmica_validation::{
+    parse_trusted_list, ChainStatus, RevocationSource, RevocationStatus, TrustAnchor,
+    TrustedListSummary, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+};
 
 /// Largest signed document accepted by the verifier.
 pub const MAX_SIGNED_DOCUMENT_BYTES: usize = firmica_xades::MAX_SIGNATURE_BYTES;
@@ -65,6 +73,12 @@ pub struct CertificateSummary {
     pub claims_qualified: bool,
     /// True when the certificate declares the unverified `id-etsi-qcs-QcSSCD` QCStatement.
     pub claims_qscd: bool,
+    /// HTTP(S) OCSP responder URLs extracted read-only from `AuthorityInfoAccess`.
+    pub ocsp_urls: Vec<String>,
+    /// HTTP(S) CA Issuers URLs extracted read-only from `AuthorityInfoAccess`.
+    pub ca_issuer_urls: Vec<String>,
+    /// HTTP(S) CRL distribution point URLs extracted read-only from `CRLDistributionPoints`.
+    pub crl_urls: Vec<String>,
 }
 
 impl CertificateSummary {
@@ -80,7 +94,69 @@ impl CertificateSummary {
             expired_now: assessment.restrictions().contains(&Restriction::Expired),
             claims_qualified: assessment.is_qualified(),
             claims_qscd: assessment.is_qscd(),
+            ocsp_urls: assessment.ocsp_urls().to_vec(),
+            ca_issuer_urls: assessment.ca_issuer_urls().to_vec(),
+            crl_urls: assessment.crl_urls().to_vec(),
         })
+    }
+}
+
+/// Qualified trust status against a caller-supplied ETSI TS 119 612 Trusted List (TSL).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum QualifiedTrustStatus {
+    /// No Trusted List evaluation was requested.
+    #[default]
+    NotChecked,
+    /// Chain terminates at a granted `CA/QC` trust anchor from a supplied Trusted List.
+    GrantedCaQc {
+        /// Provider or service name from the Trusted List, when available.
+        provider_label: Option<String>,
+    },
+    /// Chain terminates at a granted `TSA/QTST` trust anchor from a supplied Trusted List.
+    GrantedQtst {
+        /// Provider or service name from the Trusted List, when available.
+        provider_label: Option<String>,
+    },
+    /// A Trusted List was supplied, but the certificate did not chain to a granted qualified anchor.
+    NotInTrustedList,
+}
+
+/// Optional chain trust, revocation, and eIDAS Trusted List evaluation attached to a
+/// [`DocumentSignature`]. Always defaults to unchecked in pure offline [`verify`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustEvaluation {
+    /// RFC 5280 certificate path validation result, when trust evaluation was run.
+    pub chain: Option<ChainStatus>,
+    /// Cryptographically verified OCSP/CRL revocation status, when evidence was supplied.
+    pub revocation: Option<RevocationStatus>,
+    /// Qualified status against a supplied ETSI TS 119 612 Trusted List.
+    pub qualified_trust: QualifiedTrustStatus,
+}
+
+/// Caller-supplied offline trust anchors and revocation evidence for [`verify_with_trust`].
+#[derive(Clone, Debug)]
+pub struct TrustVerificationOptions {
+    /// Explicit trust anchors (from PEM/DER bundles or [`parse_trusted_list`]).
+    pub trust_anchors: Vec<TrustAnchor>,
+    /// Optional additional intermediate CA DER certificates.
+    pub extra_certificates_der: Vec<Vec<u8>>,
+    /// Optional DER-encoded RFC 6960 `OCSPResponse` blobs to verify against the chain.
+    pub ocsp_responses_der: Vec<Vec<u8>>,
+    /// Optional DER-encoded RFC 5280 `CertificateList` CRL blobs to verify against the chain.
+    pub crls_der: Vec<Vec<u8>>,
+    /// Reference timestamp for certificate validity and revocation freshness checks.
+    pub reference_time: SystemTime,
+}
+
+impl Default for TrustVerificationOptions {
+    fn default() -> Self {
+        Self {
+            trust_anchors: Vec::new(),
+            extra_certificates_der: Vec::new(),
+            ocsp_responses_der: Vec::new(),
+            crls_der: Vec::new(),
+            reference_time: SystemTime::now(),
+        }
     }
 }
 
@@ -108,6 +184,8 @@ pub struct DocumentSignature {
     pub pdf_location: Option<String>,
     /// Optional `/ContactInfo` claimed in a PDF `/Sig` dictionary.
     pub pdf_contact_info: Option<String>,
+    /// Optional chain trust, OCSP/CRL revocation, and Trusted List evaluation.
+    pub trust: TrustEvaluation,
 }
 
 /// Outcome of inspecting a signed document.
@@ -153,6 +231,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: pdf.reason,
                             pdf_location: pdf.location,
                             pdf_contact_info: pdf.contact_info,
+                            trust: TrustEvaluation::default(),
                         }
                     })
                     .collect(),
@@ -192,6 +271,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            trust: TrustEvaluation::default(),
                         }
                     })
                     .collect(),
@@ -226,6 +306,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                                 pdf_reason: None,
                                 pdf_location: None,
                                 pdf_contact_info: None,
+                                trust: TrustEvaluation::default(),
                             }
                         })
                         .collect(),
@@ -256,6 +337,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            trust: TrustEvaluation::default(),
                         }
                     })
                     .collect(),
@@ -284,6 +366,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            trust: TrustEvaluation::default(),
                         }
                     })
                     .collect(),
@@ -293,6 +376,124 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
         };
     }
     Verification::Unsupported
+}
+
+/// Inspect `bytes` offline and additionally evaluate certificate chains, optional
+/// OCSP/CRL evidence, and optional ETSI TS 119 612 Trusted List anchors from `options`.
+///
+/// Performs no network I/O or OS trust-store access; callers must supply any trust
+/// anchors or revocation responses explicitly in `options`.
+pub fn verify_with_trust(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    options: &TrustVerificationOptions,
+) -> Verification {
+    let mut outcome = verify(bytes, original);
+    if let Verification::Signatures(ref mut signatures) = outcome {
+        for sig in signatures.iter_mut() {
+            sig.trust = evaluate_signature_trust(sig, options);
+        }
+    }
+    outcome
+}
+
+/// Evaluate certificate-chain trust, optional OCSP/CRL revocation evidence, and
+/// Trusted List qualification for a single already-verified [`DocumentSignature`].
+pub fn evaluate_signature_trust(
+    signature: &DocumentSignature,
+    options: &TrustVerificationOptions,
+) -> TrustEvaluation {
+    if signature.check.status != Integrity::Valid {
+        return TrustEvaluation::default();
+    }
+    let Some(leaf_der) = signature.check.certificate_der.as_deref() else {
+        return TrustEvaluation::default();
+    };
+
+    let has_tsl_anchors = options
+        .trust_anchors
+        .iter()
+        .any(|a| a.qualified_service_type.is_some());
+
+    let chain_res = verify_certificate_chain(
+        leaf_der,
+        &options.extra_certificates_der,
+        &options.trust_anchors,
+        options.reference_time,
+    );
+
+    let qualified_trust = if let Some(anchor) = &chain_res.matched_anchor {
+        match anchor.qualified_service_type.as_deref() {
+            Some(SERVICE_TYPE_CA_QC) => QualifiedTrustStatus::GrantedCaQc {
+                provider_label: anchor.label.clone(),
+            },
+            Some(SERVICE_TYPE_QTST) => QualifiedTrustStatus::GrantedQtst {
+                provider_label: anchor.label.clone(),
+            },
+            _ if has_tsl_anchors => QualifiedTrustStatus::NotInTrustedList,
+            _ => QualifiedTrustStatus::NotChecked,
+        }
+    } else if has_tsl_anchors {
+        QualifiedTrustStatus::NotInTrustedList
+    } else {
+        QualifiedTrustStatus::NotChecked
+    };
+
+    let revocation = if let Some(issuer_der) = chain_res.issuer_der.as_deref() {
+        if options.ocsp_responses_der.is_empty() && options.crls_der.is_empty() {
+            None
+        } else {
+            let mut best: Option<RevocationStatus> = None;
+            for ocsp in &options.ocsp_responses_der {
+                let st = verify_ocsp_response(ocsp, leaf_der, issuer_der, options.reference_time);
+                match &st {
+                    RevocationStatus::Revoked { .. } => {
+                        best = Some(st);
+                        break;
+                    }
+                    RevocationStatus::Good { .. } => {
+                        best = Some(st);
+                    }
+                    RevocationStatus::Unknown | RevocationStatus::Invalid => {
+                        if best.is_none() {
+                            best = Some(st);
+                        }
+                    }
+                }
+            }
+            if !matches!(
+                best,
+                Some(RevocationStatus::Revoked { .. } | RevocationStatus::Good { .. })
+            ) {
+                for crl in &options.crls_der {
+                    let st = verify_crl(crl, leaf_der, issuer_der, options.reference_time);
+                    match &st {
+                        RevocationStatus::Revoked { .. } => {
+                            best = Some(st);
+                            break;
+                        }
+                        RevocationStatus::Good { .. } => {
+                            best = Some(st);
+                        }
+                        RevocationStatus::Unknown | RevocationStatus::Invalid => {
+                            if best.is_none() {
+                                best = Some(st);
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        }
+    } else {
+        None
+    };
+
+    TrustEvaluation {
+        chain: Some(chain_res.status),
+        revocation,
+        qualified_trust,
+    }
 }
 
 fn upper_hex(bytes: &[u8]) -> String {
