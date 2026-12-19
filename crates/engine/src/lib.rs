@@ -1,0 +1,51 @@
+//! Pure-Rust multi-format ETSI electronic signature engine.
+//!
+//! `firmica-engine` provides a unified, sans-IO API for signing, verifying, and
+//! upgrading electronic signatures across **CAdES**, **PAdES**, **XAdES** (including
+//! Spanish FacturaE 3.0–3.2.2), **ASiC-S/E**, and **JAdES**, together with RFC 5280
+//! certificate path validation, RFC 6960 OCSP / RFC 5280 CRL verification, ETSI TS 119 612
+//! EU eIDAS Trusted List (TSL) parsing, and offline LTV (B-LT / B-LTA) upgrades.
+//!
+//! ## Cargo features
+//!
+//! All five signature formats are enabled by default and can be toggled individually:
+//! - `cades`: CAdES-B/EPES/T/LT/LTA CMS signatures and RFC 3161 timestamps.
+//! - `pades`: PAdES-B/EPES/T/LT/LTA PDF signatures, visible marks, `/DSS`, and shadow-attack classification (implies `cades`).
+//! - `xades`: XAdES-B/EPES/T/LT/LTA XML signatures and FacturaE 3.0–3.2.2.
+//! - `asic`: ETSI EN 319 162-1 ASiC-S and ASiC-E containers (implies `cades` and `xades`).
+//! - `jades`: ETSI TS 119 182-1 JAdES-B and JAdES-T signatures (implies `cades`).
+//! - `software-key`: Opt-in pure-Rust PKCS#8 PEM/DER `SoftwareKey` implementation (off by default; zero OpenSSL).
+//!
+//! ## Security model
+//!
+//! - Offline by default: performs no network I/O, filesystem access, or OS trust-store reads.
+//! - Any key backend (HSM, PKCS#11, Cloud KMS, OS keychain, or `SoftwareKey`) plugs in via [`SigningKey`].
+//! - Offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps,
+//!   and leaf-certificate constraints; chain trust, revocation, and TSL qualification run only when
+//!   callers supply trust anchors and/or revocation evidence via [`verification::verify_with_trust`].
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod detect;
+pub mod ltv;
+pub mod signing;
+pub mod verification;
+
+pub use detect::detect_format;
+#[cfg(feature = "software-key")]
+pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
+pub use firmica_signing::{
+    agility::{CryptoAgilityPolicy, RsaPaddingPreference},
+    format, limits,
+    verification::{Integrity, SignatureCheck, TimestampCheck},
+    CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
+    SignatureEncoding, SigningCapability, SigningError, SigningInput, SigningKey,
+};
+pub use firmica_validation::{
+    assess_document_signing, parse_trusted_list, verify_certificate_chain, verify_crl,
+    verify_ocsp_response, AssessmentError, CertificateAssessment, ChainStatus, ChainVerification,
+    KeyUsageFlags, QcType, Restriction, RevocationError, RevocationSource, RevocationStatus,
+    TrustAnchor, TrustedListSummary, TslError, UncheckedCheck, SERVICE_STATUS_GRANTED,
+    SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+};

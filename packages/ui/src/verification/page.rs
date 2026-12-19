@@ -181,6 +181,10 @@ fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeV
                 )
             }
         }
+        Some(_) => (
+            tr(es, "No compatible", "Unsupported"),
+            BadgeVariant::Secondary,
+        ),
     }
 }
 
@@ -1071,7 +1075,7 @@ pub fn VerificationPage(
                             }
                         }
                     }
-                    Some(Verification::NeedsOriginal) | None => VNode::empty(),
+                    Some(Verification::NeedsOriginal) | None | Some(_) => VNode::empty(),
                 }
             }
         }

@@ -1,0 +1,34 @@
+[package]
+name = "firmica-engine"
+description = "Pure-Rust multi-format ETSI electronic signature engine (CAdES, PAdES, XAdES/FacturaE, ASiC, JAdES, RFC 5280/OCSP/CRL/TSL, offline LTV)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cades", "pades", "xades", "asic", "jades"]
+cades = ["dep:firmica-cades"]
+pades = ["dep:firmica-pades", "cades"]
+xades = ["dep:firmica-xades"]
+asic = ["dep:firmica-asic", "cades", "xades"]
+jades = ["dep:firmica-jades", "cades"]
+software-key = ["firmica-signing/software-key"]
+
+[dependencies]
+firmica-signing = { workspace = true, features = ["verification"] }
+firmica-validation.workspace = true
+firmica-cades = { workspace = true, optional = true }
+firmica-pades = { workspace = true, optional = true }
+firmica-xades = { workspace = true, optional = true }
+firmica-asic = { workspace = true, optional = true }
+firmica-jades = { workspace = true, optional = true }
+der.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
+openssl.workspace = true

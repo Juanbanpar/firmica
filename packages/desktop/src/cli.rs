@@ -487,6 +487,7 @@ fn classify_status(result: &Verification, require_trust: bool) -> CliVerifyStatu
             }
             CliVerifyStatus::Valid
         }
+        _ => CliVerifyStatus::Unsupported,
     }
 }
 
@@ -522,6 +523,7 @@ fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
         PdfLaterRevisionKind::PermittedLtvOrTimestamp => "ltv_or_timestamp_only",
         PdfLaterRevisionKind::Cosignature => "additional_signature",
         PdfLaterRevisionKind::SuspiciousContentChange => "suspicious_modification",
+        _ => "unknown",
     });
     let chain_status = sig.trust.chain.as_ref().map(|c| match c {
         ChainStatus::Trusted {
@@ -554,6 +556,7 @@ fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
         QualifiedTrustStatus::GrantedCaQc { .. } => "granted_ca_qc",
         QualifiedTrustStatus::GrantedQtst { .. } => "granted_qtst",
         QualifiedTrustStatus::NotInTrustedList => "not_in_trusted_list",
+        _ => "unknown",
     };
     JsonSignature {
         format: sig.format.label(),

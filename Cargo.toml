@@ -8,6 +8,7 @@ members = [
     "packages/mobile",
     "crates/protocol",
     "crates/core",
+    "crates/engine",
     "crates/transport",
     "crates/signing",
     "crates/certificates",
@@ -36,6 +37,7 @@ dioxus = { version = "=0.7.10" }
 ui = { path = "packages/ui" }
 firmica-protocol = { path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
+firmica-engine = { path = "crates/engine" }
 firmica-transport = { path = "crates/transport" }
 firmica-signing = { path = "crates/signing" }
 firmica-certificates = { path = "crates/certificates" }
@@ -78,4 +80,4 @@ url = "2"
 windows-sys = "0.61"
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 zeroize = "1"
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

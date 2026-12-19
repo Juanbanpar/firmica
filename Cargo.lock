@@ -1397,15 +1397,13 @@ dependencies = [
  "der 0.7.10",
  "dioxus",
  "dirs",
- "firmica-cades",
  "firmica-core",
- "firmica-pades",
+ "firmica-engine",
  "firmica-protocol",
  "firmica-providers",
  "firmica-signing",
  "firmica-transport",
  "firmica-validation",
- "firmica-xades",
  "gtk",
  "openssl",
  "pkcs11-client",
@@ -2435,15 +2433,27 @@ name = "firmica-core"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "firmica-cades",
+ "firmica-engine",
+ "firmica-protocol",
+ "firmica-signing",
+ "firmica-validation",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "firmica-engine"
+version = "0.1.0"
+dependencies = [
  "der 0.7.10",
  "firmica-asic",
  "firmica-cades",
  "firmica-jades",
  "firmica-pades",
- "firmica-protocol",
  "firmica-signing",
  "firmica-validation",
  "firmica-xades",
+ "openssl",
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]

@@ -31,8 +31,8 @@ impl SigningReview {
     ///
     /// # Errors
     /// Rejects input limits, malformed leaf certificates, local certificate
-    /// restrictions and unsupported algorithms. Additional certificates are bounded
-    /// here and parsed by the encoder before any private-key operation.
+    /// restrictions, disabled format features and unsupported algorithms. Additional
+    /// certificates are bounded here and parsed by the encoder before any private-key operation.
     pub fn prepare(
         name: String,
         document: Vec<u8>,
@@ -52,7 +52,7 @@ impl SigningReview {
         )
     }
 
-    fn prepare_at(
+    pub(crate) fn prepare_at(
         name: String,
         document: Vec<u8>,
         identity: &CertificateIdentity,
@@ -70,7 +70,8 @@ impl SigningReview {
         require_capability(capabilities, algorithm)?;
         let assessment = permitted_assessment(&identity.certificate_der, now)?;
         let mut format = format.into();
-        let pdf_preview = match &mut format {
+        let pdf_preview: Option<Arc<[u8]>> = match &mut format {
+            #[cfg(feature = "pades")]
             Format::Pades(options) => {
                 let reason = options.reason.clone();
                 let location = options.location.clone();
@@ -90,6 +91,7 @@ impl SigningReview {
                 firmica_pades::resolve_pages(&document, options)?;
                 firmica_pades::preview(&document, options)?.map(Arc::from)
             }
+            #[cfg(feature = "xades")]
             Format::Xades(options) => {
                 match options.operation {
                     firmica_signing::format::SignOperation::Sign => {
@@ -117,6 +119,7 @@ impl SigningReview {
                 }
                 None
             }
+            #[cfg(feature = "cades")]
             Format::Cades(options) => {
                 match options.operation {
                     firmica_signing::format::SignOperation::Sign => {}
@@ -129,8 +132,11 @@ impl SigningReview {
                 }
                 None
             }
-            Format::Asic(_) | Format::Jades(_) => None,
-            _ => return Err(ApprovalError::UnsupportedAlgorithm),
+            #[cfg(feature = "asic")]
+            Format::Asic(_) => None,
+            #[cfg(feature = "jades")]
+            Format::Jades(_) => None,
+            _ => return Err(ApprovalError::UnsupportedFormat),
         };
         Ok(Self {
             name,
@@ -222,6 +228,7 @@ pub fn template_fields_from_der(
     Some(template_fields_from_assessment(&assessment))
 }
 
+#[cfg(feature = "pades")]
 fn render_template(
     certificate: &CertificateAssessment,
     now: SystemTime,
@@ -272,22 +279,63 @@ pub(super) fn permitted_assessment(
     Ok(assessment)
 }
 
-#[cfg(test)]
-#[path = "../../tests/support/review.rs"]
-mod test_support;
-
-#[cfg(test)]
+#[cfg(all(test, feature = "cades"))]
 mod tests {
-    use super::test_support::{CountingKey, CERTIFICATE, EC};
     use super::*;
-    use firmica_signing::{format::ContentMode, SigningKey};
+    use firmica_signing::{
+        format::ContentMode, InputKind, Signature, SigningError, SigningInput, SigningKey,
+    };
     use firmica_validation::Restriction;
     use std::time::{Duration, UNIX_EPOCH};
+
+    const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
+    const CERTIFICATE: &[u8] =
+        include_bytes!("../../../../tests/fixtures/certificates/document-signer.der");
+
+    struct CountingKey {
+        identity: CertificateIdentity,
+        capabilities: Vec<SigningCapability>,
+        calls: usize,
+    }
+
+    impl CountingKey {
+        fn new() -> Self {
+            Self {
+                identity: CertificateIdentity {
+                    certificate_der: CERTIFICATE.to_vec(),
+                    additional_certificates: Vec::new(),
+                },
+                capabilities: vec![SigningCapability {
+                    algorithm: EC,
+                    input: InputKind::Message,
+                }],
+                calls: 0,
+            }
+        }
+    }
+
+    impl SigningKey for CountingKey {
+        fn identity(&self) -> &CertificateIdentity {
+            &self.identity
+        }
+        fn capabilities(&self) -> &[SigningCapability] {
+            &self.capabilities
+        }
+        fn sign(
+            &mut self,
+            _: SignatureAlgorithm,
+            _: SigningInput<'_>,
+        ) -> Result<Signature, SigningError> {
+            self.calls += 1;
+            Err(SigningError::BackendFailure)
+        }
+    }
 
     fn period() -> (SystemTime, SystemTime) {
         let report = assess_document_signing(CERTIFICATE, UNIX_EPOCH).unwrap();
         (report.not_before(), report.not_after())
     }
+
     fn prepare_at_start(key: &CountingKey) -> SigningReview {
         SigningReview::prepare_at(
             "synthetic.bin".into(),
@@ -304,7 +352,6 @@ mod tests {
     #[test]
     fn expiry_and_clock_rollback_are_rechecked_after_approval() {
         let (start, end) = period();
-        // Windows SystemTime uses 100 ns intervals; 1 ns arithmetic rounds to zero.
         for (time, expected) in [
             (start - Duration::from_millis(1), Restriction::NotYetValid),
             (end + Duration::from_millis(1), Restriction::Expired),

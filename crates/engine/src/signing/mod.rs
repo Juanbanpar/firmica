@@ -1,0 +1,16 @@
+//! Multi-format document signing: consent-bound one-shot review and programmatic helpers.
+//!
+//! Interactive applications should use [`SigningReview::prepare`] and display the
+//! frozen review details before calling [`SigningReview::approve`]. Non-interactive
+//! server and CLI pipelines may call [`sign`] or [`sign_with_timestamp_digest`]
+//! directly, which enforce the exact same local certificate restrictions and limits.
+
+mod approval;
+mod error;
+mod review;
+
+pub use approval::{sign, sign_with_timestamp, sign_with_timestamp_digest, ApprovedSignature};
+#[cfg(feature = "pades")]
+pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
+pub use error::ApprovalError;
+pub use review::{template_fields_from_assessment, template_fields_from_der, SigningReview};

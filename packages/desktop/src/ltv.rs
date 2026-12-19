@@ -4,12 +4,11 @@
 //! Never performs unsolicited network requests: online OCSP, CRL, or TSA
 //! exchanges run only when explicitly authorized by the caller.
 
-use firmica_cades::CadesValidationData;
 use firmica_core::verification::{
-    parse_trusted_list, verify, verify_with_trust, DocumentSignature, SignatureFormat, TrustAnchor,
+    verify, verify_with_trust, DocumentSignature, SignatureFormat, TrustAnchor,
     TrustVerificationOptions, Verification,
 };
-use firmica_pades::ValidationData as PadesValidationData;
+use firmica_engine::ltv::{self as engine_ltv, ValidationMaterial};
 use firmica_signing::{verification::Integrity, DigestAlgorithm};
 use firmica_transport::{
     revocation::{fetch_crl_with_proxy, fetch_ocsp_with_proxy, validate_revocation_url},
@@ -20,8 +19,9 @@ use firmica_validation::{
     build_ocsp_request, build_ocsp_request_sha1, verify_certificate_chain, verify_crl,
     verify_ocsp_response, RevocationStatus,
 };
-use firmica_xades::XadesValidationData;
 use std::time::SystemTime;
+
+pub use firmica_engine::ltv::{collect_revocation_urls, load_trust_anchors};
 
 /// Failure during opt-in trust checking or LTV upgrade.
 #[derive(Debug, thiserror::Error)]
@@ -41,54 +41,6 @@ pub enum LtvError {
     /// Embedding LTV validation data or archive timestamp failed.
     #[error("failed to embed LTV validation data")]
     EncodingFailed,
-}
-
-/// Load [`TrustAnchor`]s from a local ETSI TS 119 612 TSL XML file, a PEM
-/// certificate bundle, or a single DER X.509 certificate.
-pub fn load_trust_anchors(bytes: &[u8]) -> Result<Vec<TrustAnchor>, LtvError> {
-    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let start = trimmed.trim_ascii_start();
-    if start.starts_with(b"<") {
-        let summary = parse_trusted_list(bytes).map_err(|_| LtvError::InvalidAnchors)?;
-        if summary.anchors.is_empty() {
-            return Err(LtvError::InvalidAnchors);
-        }
-        return Ok(summary.anchors);
-    }
-    if start.starts_with(b"-----BEGIN") {
-        let anchors = TrustAnchor::from_pem_bundle(bytes);
-        if anchors.is_empty() {
-            return Err(LtvError::InvalidAnchors);
-        }
-        return Ok(anchors);
-    }
-    let anchor = TrustAnchor::from_der(bytes.to_vec()).ok_or(LtvError::InvalidAnchors)?;
-    Ok(vec![anchor])
-}
-
-/// Collect unique outbound HTTP(S) OCSP and CRL URLs advertised by valid
-/// signatures in `signatures`. Used to show exact destinations before consent.
-pub fn collect_revocation_urls(signatures: &[DocumentSignature]) -> (Vec<String>, Vec<String>) {
-    let mut ocsp_urls = Vec::new();
-    let mut crl_urls = Vec::new();
-    for sig in signatures {
-        if sig.check.status != Integrity::Valid {
-            continue;
-        }
-        if let Some(cert) = &sig.certificate {
-            for url in &cert.ocsp_urls {
-                if !ocsp_urls.contains(url) {
-                    ocsp_urls.push(url.clone());
-                }
-            }
-            for url in &cert.crl_urls {
-                if !crl_urls.contains(url) {
-                    crl_urls.push(url.clone());
-                }
-            }
-        }
-    }
-    (ocsp_urls, crl_urls)
 }
 
 /// Run trust-chain, eIDAS TSL, and optional consent-gated online OCSP/CRL
@@ -277,36 +229,14 @@ pub async fn upgrade_document_ltv(
         }
     }
 
-    let mut upgraded = match format {
-        SignatureFormat::Pades => firmica_pades::add_dss(
-            &document_bytes,
-            &PadesValidationData {
-                certificates,
-                crls,
-                ocsps,
-            },
-        )
-        .map_err(|_| LtvError::EncodingFailed)?,
-        SignatureFormat::Cades => firmica_cades::add_validation_data(
-            &document_bytes,
-            &CadesValidationData {
-                certificates,
-                crls,
-                ocsps,
-            },
-        )
-        .map_err(|_| LtvError::EncodingFailed)?,
-        SignatureFormat::Xades => firmica_xades::add_validation_data(
-            &document_bytes,
-            &XadesValidationData {
-                certificates,
-                crls,
-                ocsps,
-            },
-        )
-        .map_err(|_| LtvError::EncodingFailed)?,
-        _ => return Err(LtvError::UnsupportedFormat),
+    let material = ValidationMaterial {
+        certificates,
+        crls,
+        ocsps,
     };
+    let mut upgraded =
+        engine_ltv::embed_validation_data(&document_bytes, original_bytes.as_deref(), &material)
+            .map_err(map_engine_ltv_error)?;
 
     // Optional B-LTA upgrade when an HTTPS TSA URL was explicitly authorized.
     if let Some(url) = tsa_url.as_deref() {
@@ -314,65 +244,42 @@ pub async fn upgrade_document_ltv(
         let mut nonce_bytes = [0u8; 8];
         openssl::rand::rand_bytes(&mut nonce_bytes).map_err(|_| LtvError::EncodingFailed)?;
         let nonce = u64::from_be_bytes(nonce_bytes).max(1);
-        match format {
-            SignatureFormat::Pades => {
-                let proxy_ref = proxy.clone();
-                let handle = tokio::runtime::Handle::current();
-                upgraded = tokio::task::spawn_blocking(move || {
-                    firmica_pades::timestamp_pdf_with_digest(
-                        &upgraded,
-                        tsa_digest,
-                        nonce,
-                        |req_der| {
-                            handle
-                                .block_on(request_timestamp_with_proxy(
-                                    &validated_tsa,
-                                    req_der,
-                                    proxy_ref.as_ref(),
-                                ))
-                                .map_err(|_| firmica_pades::PadesError::Encoding)
-                        },
-                    )
-                })
-                .await
-                .map_err(|_| LtvError::NetworkFailed)?
-                .map_err(|_| LtvError::NetworkFailed)?;
-            }
-            SignatureFormat::Cades => {
-                let imprint = firmica_cades::build_archive_timestamp_v3_input(
-                    &upgraded,
-                    original_bytes.as_deref(),
-                    tsa_digest,
-                )
-                .map_err(|_| LtvError::EncodingFailed)?;
-                let req = firmica_cades::build_timestamp_request(tsa_digest, &imprint, nonce)
-                    .map_err(|_| LtvError::EncodingFailed)?;
-                let resp = request_timestamp_with_proxy(&validated_tsa, &req, proxy.as_ref())
-                    .await
-                    .map_err(|_| LtvError::NetworkFailed)?;
-                let token = firmica_cades::extract_verified_timestamp_token(&resp, &imprint, nonce)
-                    .map_err(|_| LtvError::NetworkFailed)?;
-                upgraded = firmica_cades::add_archive_timestamp_v3(&upgraded, &token)
-                    .map_err(|_| LtvError::EncodingFailed)?;
-            }
-            SignatureFormat::Xades => {
-                let imprint = firmica_xades::archive_timestamp_input(&upgraded)
-                    .map_err(|_| LtvError::EncodingFailed)?;
-                let req = firmica_cades::build_timestamp_request(tsa_digest, &imprint, nonce)
-                    .map_err(|_| LtvError::EncodingFailed)?;
-                let resp = request_timestamp_with_proxy(&validated_tsa, &req, proxy.as_ref())
-                    .await
-                    .map_err(|_| LtvError::NetworkFailed)?;
-                let token = firmica_cades::extract_verified_timestamp_token(&resp, &imprint, nonce)
-                    .map_err(|_| LtvError::NetworkFailed)?;
-                upgraded = firmica_xades::add_archive_timestamp(&upgraded, &token)
-                    .map_err(|_| LtvError::EncodingFailed)?;
-            }
-            _ => {}
-        }
+        let proxy_ref = proxy.clone();
+        let orig_owned = original_bytes;
+        let handle = tokio::runtime::Handle::current();
+        upgraded = tokio::task::spawn_blocking(move || {
+            engine_ltv::upgrade_archive_timestamp(
+                &upgraded,
+                orig_owned.as_deref(),
+                tsa_digest,
+                nonce,
+                |req_der| {
+                    handle
+                        .block_on(request_timestamp_with_proxy(
+                            &validated_tsa,
+                            req_der,
+                            proxy_ref.as_ref(),
+                        ))
+                        .map_err(|_| engine_ltv::LtvError::TimestampFailed)
+                },
+            )
+        })
+        .await
+        .map_err(|_| LtvError::NetworkFailed)?
+        .map_err(map_engine_ltv_error)?;
     }
 
     Ok(upgraded)
+}
+
+fn map_engine_ltv_error(error: engine_ltv::LtvError) -> LtvError {
+    match error {
+        engine_ltv::LtvError::InvalidAnchors => LtvError::InvalidAnchors,
+        engine_ltv::LtvError::NoEligibleSignature => LtvError::NoEligibleSignature,
+        engine_ltv::LtvError::UnsupportedFormat => LtvError::UnsupportedFormat,
+        engine_ltv::LtvError::TimestampFailed => LtvError::NetworkFailed,
+        engine_ltv::LtvError::EncodingFailed | _ => LtvError::EncodingFailed,
+    }
 }
 
 #[cfg(test)]

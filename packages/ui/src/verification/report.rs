@@ -282,6 +282,7 @@ pub(super) fn format_qualified_trust(qualified: &QualifiedTrustStatus, es: bool)
             )
             .to_owned(),
         ),
+        _ => None,
     }
 }
 
@@ -691,6 +692,7 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
                     out.push('\n');
                 }
             }
+            _ => {}
         }
     }
     out
@@ -717,6 +719,7 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
             Verification::Invalid => "invalid",
             Verification::Unsupported => "unsupported",
             Verification::Signatures(_) => "signatures",
+            _ => "unsupported",
         };
         let _ = writeln!(out, "      \"outcome\": {},", json_str(outcome));
         out.push_str("      \"signatures\": [");
@@ -821,6 +824,7 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                         PdfLaterRevisionKind::SuspiciousContentChange => {
                             "suspicious_content_change"
                         }
+                        _ => "unknown",
                     };
                     let _ = writeln!(
                         out,
@@ -943,6 +947,7 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                             "          \"qualified_trust\": \"not_in_trusted_list\","
                         );
                     }
+                    _ => {}
                 }
                 let _ = writeln!(out, "          \"trust_chain_verified\": {chain_verified}");
                 let trailing = if sig_idx + 1 < checks.len() { "," } else { "" };

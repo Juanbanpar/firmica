@@ -2,15 +2,102 @@ use super::{
     review::{permitted_assessment, require_capability},
     ApprovalError, SigningReview,
 };
+#[cfg(feature = "asic")]
 use firmica_asic::{AsicPayload, AsicSignatureKind, AsicSigningOptions};
+#[cfg(feature = "cades")]
 use firmica_cades::SigningOptions;
+#[cfg(feature = "jades")]
 use firmica_jades::JadesOptions;
+#[cfg(feature = "pades")]
 use firmica_pades::PadesError;
-use firmica_signing::{
-    format::{AsicContainerKind, AsicSignatureFormat, Format, JadesSerialization, SignOperation},
-    DigestAlgorithm, SigningKey,
-};
+#[cfg(feature = "jades")]
+use firmica_signing::format::JadesSerialization;
+#[cfg(any(feature = "cades", feature = "xades"))]
+use firmica_signing::format::SignOperation;
+#[cfg(feature = "asic")]
+use firmica_signing::format::{AsicContainerKind, AsicSignatureFormat};
+use firmica_signing::{format::Format, DigestAlgorithm, SignatureAlgorithm, SigningKey};
 use std::time::SystemTime;
+
+/// Programmatically sign `document` in one call for non-interactive server and
+/// CLI workflows.
+///
+/// Enforces the exact same leaf certificate constraints, size limits, and format
+/// preflight checks as [`SigningReview::prepare`] followed by [`ApprovedSignature::sign`].
+/// Interactive applications should use [`SigningReview::prepare`] directly so the
+/// user reviews the frozen document hash and options before approval.
+pub fn sign(
+    document_name: impl Into<String>,
+    document: Vec<u8>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+) -> Result<Vec<u8>, ApprovalError> {
+    let review = SigningReview::prepare(
+        document_name.into(),
+        document,
+        key.identity(),
+        key.capabilities(),
+        algorithm,
+        format,
+    )?;
+    review.approve().sign(key)
+}
+
+/// Programmatically sign `document` and attach a verified SHA-256 RFC 3161 (`-T`)
+/// timestamp via `exchange_tsa`.
+pub fn sign_with_timestamp<F>(
+    document_name: impl Into<String>,
+    document: Vec<u8>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    sign_with_timestamp_digest(
+        document_name,
+        document,
+        key,
+        algorithm,
+        format,
+        DigestAlgorithm::Sha256,
+        nonce,
+        exchange_tsa,
+    )
+}
+
+/// Crypto-agile variant of [`sign_with_timestamp`] accepting SHA-256, SHA-384, or
+/// SHA-512 for the RFC 3161 message imprint digest.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_with_timestamp_digest<F>(
+    document_name: impl Into<String>,
+    document: Vec<u8>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    let review = SigningReview::prepare(
+        document_name.into(),
+        document,
+        key.identity(),
+        key.capabilities(),
+        algorithm,
+        format,
+    )?;
+    review
+        .approve()
+        .sign_with_timestamp_digest(key, tsa_digest, nonce, exchange_tsa)
+}
 
 /// Approval for one execution attempt. Has no `Clone` or `Debug` implementation.
 pub struct ApprovedSignature(pub(super) SigningReview);
@@ -35,8 +122,8 @@ impl ApprovedSignature {
     }
 
     /// Recheck identity, capability, and certificate constraints, sign, and upgrade
-    /// the signature to **-T** (CAdES-T, PAdES-T, or XAdES-T) using an explicit
-    /// RFC 3161 exchange callback.
+    /// the signature to **-T** (CAdES-T, PAdES-T, XAdES-T, or JAdES-B-T) using an
+    /// explicit RFC 3161 exchange callback.
     ///
     /// `exchange_tsa` receives only a DER-encoded RFC 3161 `TimeStampReq` containing
     /// the SHA-256 digest of the signature value (never raw document bytes) and must
@@ -47,7 +134,7 @@ impl ApprovedSignature {
     /// cleanup and check its result.
     ///
     /// # Errors
-    /// Fails closed without invoking the key if `nonce == 0`, if CAdES countersignature
+    /// Fails closed without invoking the key if `nonce == 0`, if countersignature
     /// timestamping is requested, or if preflight checks fail. Returns
     /// [`ApprovalError::TimestampFailed`] if the TSA exchange or token verification fails.
     pub fn sign_with_timestamp<F>(
@@ -88,8 +175,18 @@ impl ApprovedSignature {
         }
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
+        #[cfg(feature = "asic")]
         let doc_name = review.document_name().to_owned();
+        #[cfg(not(any(
+            feature = "cades",
+            feature = "pades",
+            feature = "xades",
+            feature = "asic",
+            feature = "jades"
+        )))]
+        let _ = assessment;
         Ok(match review.format {
+            #[cfg(feature = "cades")]
             Format::Cades(options) => {
                 let signing_options = SigningOptions {
                     algorithm: review.algorithm,
@@ -113,6 +210,7 @@ impl ApprovedSignature {
                     )?,
                 }
             }
+            #[cfg(feature = "pades")]
             Format::Pades(options) => firmica_pades::sign(
                 key,
                 &review.document,
@@ -120,6 +218,7 @@ impl ApprovedSignature {
                 &options,
                 assessment.assessed_at(),
             )?,
+            #[cfg(feature = "xades")]
             Format::Xades(options) => match options.operation {
                 SignOperation::Sign => firmica_xades::sign(
                     key,
@@ -143,6 +242,7 @@ impl ApprovedSignature {
                     assessment.assessed_at(),
                 )?,
             },
+            #[cfg(feature = "asic")]
             Format::Asic(options) => {
                 let entry_name = sanitize_asic_entry_name(&doc_name);
                 let payload = AsicPayload {
@@ -169,6 +269,7 @@ impl ApprovedSignature {
                     }
                 }
             }
+            #[cfg(feature = "jades")]
             Format::Jades(options) => {
                 let jades_opts = JadesOptions {
                     content_type: options.content_type,
@@ -193,7 +294,7 @@ impl ApprovedSignature {
                 };
                 encoded.into_bytes()
             }
-            _ => return Err(ApprovalError::UnsupportedAlgorithm),
+            _ => return Err(ApprovalError::UnsupportedFormat),
         })
     }
 
@@ -212,10 +313,15 @@ impl ApprovedSignature {
         if nonce == 0 {
             return Err(ApprovalError::TimestampFailed);
         }
+        #[cfg(feature = "cades")]
         if matches!(
             &review.format,
             Format::Cades(options) if options.operation == SignOperation::Countersign
-        ) || matches!(
+        ) {
+            return Err(ApprovalError::TimestampFailed);
+        }
+        #[cfg(feature = "xades")]
+        if matches!(
             &review.format,
             Format::Xades(options) if options.operation == SignOperation::Countersign
         ) {
@@ -226,7 +332,10 @@ impl ApprovedSignature {
         }
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
+        #[cfg(not(feature = "cades"))]
+        let _ = (assessment, tsa_digest, exchange_tsa);
         match review.format {
+            #[cfg(feature = "cades")]
             Format::Cades(options) => {
                 let signing_options = SigningOptions {
                     algorithm: review.algorithm,
@@ -253,6 +362,7 @@ impl ApprovedSignature {
                 firmica_cades::add_timestamp_token_for_signature(&cms, &sig_bytes, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
+            #[cfg(feature = "pades")]
             Format::Pades(options) => {
                 let mut tsa_error: Option<ApprovalError> = None;
                 let result = firmica_pades::sign_with_timestamp(
@@ -279,6 +389,7 @@ impl ApprovedSignature {
                 }
                 Ok(result?)
             }
+            #[cfg(all(feature = "xades", feature = "cades"))]
             Format::Xades(options) => {
                 let xml = match options.operation {
                     SignOperation::Sign => firmica_xades::sign(
@@ -305,7 +416,9 @@ impl ApprovedSignature {
                 firmica_xades::add_timestamp_token(&xml, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
+            #[cfg(feature = "asic")]
             Format::Asic(_) => Err(ApprovalError::TimestampFailed),
+            #[cfg(all(feature = "jades", feature = "cades"))]
             Format::Jades(options) => {
                 if options.serialization != JadesSerialization::FlattenedJson {
                     return Err(ApprovalError::TimestampFailed);
@@ -340,6 +453,7 @@ impl ApprovedSignature {
     }
 }
 
+#[cfg(feature = "asic")]
 fn sanitize_asic_entry_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("document.bin");
     let clean: String = base
@@ -355,6 +469,7 @@ fn sanitize_asic_entry_name(name: &str) -> String {
     }
 }
 
+#[cfg(feature = "cades")]
 fn fetch_verified_token<F>(
     tsa_digest: DigestAlgorithm,
     signature_bytes: &[u8],
@@ -373,6 +488,7 @@ where
 
 /// Append an incremental RFC 3161 Document Timestamp (`/Type /DocTimeStamp`,
 /// `/SubFilter /ETSI.RFC3161`) to a PDF (signed or unsigned) using SHA-256.
+#[cfg(feature = "pades")]
 pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u8>, ApprovalError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
@@ -382,6 +498,7 @@ where
 
 /// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
 /// for the RFC 3161 `TimeStampReq` message imprint digest.
+#[cfg(feature = "pades")]
 pub fn timestamp_pdf_with_digest<F>(
     pdf: &[u8],
     tsa_digest: DigestAlgorithm,

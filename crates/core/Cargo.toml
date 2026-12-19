@@ -10,28 +10,18 @@ repository.workspace = true
 
 [features]
 signing = [
+    "dep:firmica-engine",
     "dep:firmica-signing",
-    "dep:firmica-cades",
-    "dep:firmica-pades",
-    "dep:firmica-xades",
-    "dep:firmica-asic",
-    "dep:firmica-jades",
     "dep:firmica-validation",
-    "dep:sha2",
-    "dep:der",
-    "dep:thiserror",
 ]
 
 [dependencies]
 firmica-protocol.workspace = true
 async-channel.workspace = true
+firmica-engine = { workspace = true, optional = true }
 firmica-signing = { workspace = true, optional = true }
-firmica-cades = { workspace = true, optional = true }
-firmica-pades = { workspace = true, optional = true }
-firmica-xades = { workspace = true, optional = true }
-firmica-asic = { workspace = true, optional = true }
-firmica-jades = { workspace = true, optional = true }
 firmica-validation = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-der = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+firmica-cades.workspace = true
+sha2.workspace = true
