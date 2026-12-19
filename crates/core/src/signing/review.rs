@@ -129,6 +129,7 @@ impl SigningReview {
                 }
                 None
             }
+            Format::Asic(_) | Format::Jades(_) => None,
         };
         Ok(Self {
             name,

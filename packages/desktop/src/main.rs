@@ -13,7 +13,7 @@ mod invocation;
 mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use desktop::{
-    browser_trust, cert_import, handler_status, local_tls, module_config, nss_config, signing,
+    browser_trust, cert_import, handler_status, local_tls, ltv, module_config, nss_config, signing,
     signing_config, tsa_config,
 };
 mod views;
@@ -219,6 +219,8 @@ fn Verify() -> Element {
             on_drop_file: verification_read_path,
             native_drop,
             on_save_report: verification_save_report,
+            on_check_trust: verification_check_trust,
+            on_upgrade_ltv: verification_upgrade_ltv,
         }
     }
 }
@@ -327,6 +329,157 @@ fn verification_save_report(report: ui::VerificationReportFile) -> ui::ReportSav
         {
             let _ = report;
             ui::ReportSaveOutcome::Failed
+        }
+    })
+}
+
+fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use secrecy::ExposeSecretMut;
+            let Some(file) = views::file_dialog()
+                .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
+                .pick_file()
+                .await
+            else {
+                return ui::TrustCheckOutcome::Cancelled;
+            };
+            let path = file.path().to_owned();
+            let raw = match tokio::task::spawn_blocking(move || {
+                let mut secret = signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                _ => return ui::TrustCheckOutcome::Failed,
+            };
+            let Ok(anchors) = ltv::load_trust_anchors(&raw) else {
+                return ui::TrustCheckOutcome::Failed;
+            };
+            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let updated = ltv::check_document_trust(
+                req.document_bytes,
+                req.original_bytes,
+                anchors,
+                req.fetch_online_revocation,
+                proxy,
+            )
+            .await;
+            ui::TrustCheckOutcome::Updated(updated)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = req;
+            ui::TrustCheckOutcome::Failed
+        }
+    })
+}
+
+fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use secrecy::ExposeSecretMut;
+            // Optional CA / TSL anchor file (needed for online OCSP/CRL issuer resolution).
+            let anchors = if req.fetch_online_revocation {
+                let Some(file) = views::file_dialog()
+                    .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
+                    .pick_file()
+                    .await
+                else {
+                    return ui::LtvUpgradeOutcome::Cancelled;
+                };
+                let path = file.path().to_owned();
+                let raw = match tokio::task::spawn_blocking(move || {
+                    let mut secret =
+                        signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                    Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => return ui::LtvUpgradeOutcome::Failed,
+                };
+                match ltv::load_trust_anchors(&raw) {
+                    Ok(a) => a,
+                    Err(_) => return ui::LtvUpgradeOutcome::Failed,
+                }
+            } else {
+                Vec::new()
+            };
+
+            let cfg = signing_config::load().ok();
+            let proxy = cfg.as_ref().and_then(|c| c.active_proxy());
+            let tsa_digest = cfg
+                .as_ref()
+                .map(|c| c.crypto_agility_policy().tsa_digest)
+                .unwrap_or(firmica_signing::DigestAlgorithm::Sha256);
+            let tsa_url = if req.include_timestamp {
+                let Some(url) = tsa_config::load()
+                    .ok()
+                    .and_then(|t| t.active_url().map(str::to_owned))
+                else {
+                    return ui::LtvUpgradeOutcome::Failed;
+                };
+                Some(url)
+            } else {
+                None
+            };
+
+            let Ok(upgraded) = ltv::upgrade_document_ltv(
+                req.document_bytes,
+                req.original_bytes,
+                anchors,
+                req.fetch_online_revocation,
+                tsa_url,
+                tsa_digest,
+                proxy,
+            )
+            .await
+            else {
+                return ui::LtvUpgradeOutcome::Failed;
+            };
+
+            let ext = req
+                .filename
+                .rsplit_once('.')
+                .map(|(_, e)| e)
+                .unwrap_or("bin");
+            let stem = req
+                .filename
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(&req.filename);
+            let default_name = format!("{stem}-ltv.{ext}");
+
+            let Some(dest) = views::file_dialog()
+                .set_file_name(&default_name)
+                .save_file()
+                .await
+            else {
+                return ui::LtvUpgradeOutcome::Cancelled;
+            };
+            let dest_path = dest.path().to_owned();
+            let display = dest_path.display().to_string();
+            tokio::task::spawn_blocking(move || {
+                let cancelled = std::sync::atomic::AtomicBool::new(false);
+                match signing::save_private_file(&dest_path, &upgraded, &cancelled) {
+                    Ok(()) => ui::LtvUpgradeOutcome::Saved(display),
+                    Err(signing::Error::DestinationExists) => {
+                        ui::LtvUpgradeOutcome::DestinationExists
+                    }
+                    Err(_) => ui::LtvUpgradeOutcome::Failed,
+                }
+            })
+            .await
+            .unwrap_or(ui::LtvUpgradeOutcome::Failed)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = req;
+            ui::LtvUpgradeOutcome::Failed
         }
     })
 }

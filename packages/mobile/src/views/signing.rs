@@ -199,7 +199,10 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     let mime = match format {
                         Format::Pades(_) => "application/pdf",
                         // Android can append its preferred extension for a known MIME type.
-                        Format::Cades(_) | Format::Xades(_) => "application/octet-stream",
+                        Format::Cades(_)
+                        | Format::Xades(_)
+                        | Format::Asic(_)
+                        | Format::Jades(_) => "application/octet-stream",
                     };
                     match activity
                         .request(Action::Export {

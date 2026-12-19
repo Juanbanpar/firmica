@@ -3,7 +3,7 @@
 use firmica_signing::SigningError;
 
 /// Failure to encode or upgrade a JAdES signature.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum JadesError {
     /// Input payload, certificate chain, or produced output exceeds safety limits.
     #[error("JAdES input or output exceeds size limit")]

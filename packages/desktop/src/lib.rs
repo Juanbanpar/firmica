@@ -9,6 +9,8 @@ pub mod handler_status;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local_tls;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod ltv;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod module_config;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod nss_config;

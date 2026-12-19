@@ -46,8 +46,9 @@ pub use signing_flow::{
 };
 #[cfg(feature = "local-signing")]
 pub use verification::{
-    use_verification_input, DocumentPicker, MultiDocumentPicker, ReportSaveOutcome,
-    ReportSaveResult, VerificationInput, VerificationPage, VerificationReportFile,
+    use_verification_input, DocumentPicker, LtvUpgradeOutcome, LtvUpgradeRequest, LtvUpgradeResult,
+    MultiDocumentPicker, ReportSaveOutcome, ReportSaveResult, TrustCheckOutcome, TrustCheckRequest,
+    TrustCheckResult, VerificationInput, VerificationPage, VerificationReportFile,
 };
 
 /// Shared screen, with no cryptographic or transport logic.

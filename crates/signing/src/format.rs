@@ -895,6 +895,83 @@ impl From<XmlMode> for XadesOptions {
     }
 }
 
+/// ETSI EN 319 162-1 ASiC container profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsicContainerKind {
+    /// Simple ASiC-S (`.asics`) for one root-level file.
+    Simple,
+    /// Extended ASiC-E (`.asice`) with `ASiCManifest` / multi-file support.
+    Extended,
+}
+
+/// Signature syntax embedded inside an ASiC container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsicSignatureFormat {
+    /// Detached CAdES CMS signature (`META-INF/signature*.p7s`).
+    Cades,
+    /// Detached XAdES XML signature (`META-INF/signatures*.xml`).
+    Xades,
+}
+
+/// Complete ASiC-S / ASiC-E signing options bound to a document review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AsicFormatOptions {
+    /// Simple (`.asics`) or Extended (`.asice`) container.
+    pub kind: AsicContainerKind,
+    /// Embedded CAdES or XAdES signature syntax.
+    pub signature_format: AsicSignatureFormat,
+    /// Optional explicit signature policy (EPES).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signer roles.
+    pub claimed_roles: Vec<String>,
+}
+
+impl AsicFormatOptions {
+    /// Construct ASiC options with no policy or claimed roles.
+    pub const fn new(kind: AsicContainerKind, signature_format: AsicSignatureFormat) -> Self {
+        Self {
+            kind,
+            signature_format,
+            policy: None,
+            claimed_roles: Vec::new(),
+        }
+    }
+}
+
+/// RFC 7515 / ETSI TS 119 182-1 JAdES serialization layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JadesSerialization {
+    /// JWS Compact Serialization (`<protected>.<payload>.<signature>`).
+    Compact,
+    /// JWS Flattened JSON Serialization (required for JAdES-B-T `etsiU` timestamps).
+    FlattenedJson,
+}
+
+/// Complete JAdES signing options bound to a document review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JadesFormatOptions {
+    /// Compact JWS or Flattened JSON JWS serialization.
+    pub serialization: JadesSerialization,
+    /// Optional JWS `cty` content type (e.g. `"application/json"`).
+    pub content_type: Option<String>,
+    /// Optional explicit signature policy (`sigPId`).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signing production place (`sigPl`).
+    pub production_place: Option<SignatureProductionPlace>,
+}
+
+impl JadesFormatOptions {
+    /// Construct JAdES options with the chosen serialization and no optional claims.
+    pub const fn new(serialization: JadesSerialization) -> Self {
+        Self {
+            serialization,
+            content_type: None,
+            policy: None,
+            production_place: None,
+        }
+    }
+}
+
 /// Complete format choices bound to an immutable document review.
 // Held once per document; keeping PdfOptions unboxed avoids indirection at call sites.
 #[allow(clippy::large_enum_variant)]
@@ -906,6 +983,10 @@ pub enum Format {
     Pades(PdfOptions),
     /// XML signature with fixed local references, transforms, and optional policy/roles/FacturaE metadata.
     Xades(XadesOptions),
+    /// ETSI EN 319 162-1 ASiC-S or ASiC-E signature container.
+    Asic(AsicFormatOptions),
+    /// ETSI TS 119 182-1 JAdES-B-B / JAdES-B-T signature.
+    Jades(JadesFormatOptions),
 }
 
 impl From<ContentMode> for Format {
@@ -931,12 +1012,24 @@ impl Format {
         Self::Xades(XadesOptions::new(mode))
     }
 
+    /// Construct an ASiC-S or ASiC-E container format.
+    pub const fn asic(kind: AsicContainerKind, signature_format: AsicSignatureFormat) -> Self {
+        Self::Asic(AsicFormatOptions::new(kind, signature_format))
+    }
+
+    /// Construct a JAdES signature format.
+    pub const fn jades(serialization: JadesSerialization) -> Self {
+        Self::Jades(JadesFormatOptions::new(serialization))
+    }
+
     /// Active signature policy, if any.
     pub fn policy(&self) -> Option<&SignaturePolicy> {
         match self {
             Self::Cades(options) => options.policy.as_ref(),
             Self::Pades(options) => options.policy.as_ref(),
             Self::Xades(options) => options.policy.as_ref(),
+            Self::Asic(options) => options.policy.as_ref(),
+            Self::Jades(options) => options.policy.as_ref(),
         }
     }
 
@@ -946,14 +1039,17 @@ impl Format {
             Self::Cades(options) => &options.claimed_roles,
             Self::Pades(options) => &options.claimed_roles,
             Self::Xades(options) => &options.claimed_roles,
+            Self::Asic(options) => &options.claimed_roles,
+            Self::Jades(_) => &[],
         }
     }
 
-    /// Claimed XAdES/FacturaE signing production place, if any.
+    /// Claimed XAdES/FacturaE/JAdES signing production place, if any.
     pub fn production_place(&self) -> Option<&SignatureProductionPlace> {
         match self {
             Self::Xades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
-            Self::Cades(_) | Self::Pades(_) => None,
+            Self::Jades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
+            Self::Cades(_) | Self::Pades(_) | Self::Asic(_) => None,
         }
     }
 
@@ -985,6 +1081,16 @@ impl Format {
                 XmlMode::Enveloping => "XAdES (enveloping)",
                 XmlMode::Detached => "XAdES (internally detached)",
             },
+            Self::Asic(options) => match (options.kind, options.signature_format) {
+                (AsicContainerKind::Simple, AsicSignatureFormat::Cades) => "ASiC-S (CAdES)",
+                (AsicContainerKind::Simple, AsicSignatureFormat::Xades) => "ASiC-S (XAdES)",
+                (AsicContainerKind::Extended, AsicSignatureFormat::Cades) => "ASiC-E (CAdES)",
+                (AsicContainerKind::Extended, AsicSignatureFormat::Xades) => "ASiC-E (XAdES)",
+            },
+            Self::Jades(options) => match options.serialization {
+                JadesSerialization::FlattenedJson => "JAdES (JSON)",
+                JadesSerialization::Compact => "JAdES (Compact)",
+            },
         }
     }
     /// Suggested output extension, without a leading dot.
@@ -993,6 +1099,14 @@ impl Format {
             Self::Cades(_) => "csig",
             Self::Pades(_) => "pdf",
             Self::Xades(_) => "xsig",
+            Self::Asic(options) => match options.kind {
+                AsicContainerKind::Simple => "asics",
+                AsicContainerKind::Extended => "asice",
+            },
+            Self::Jades(options) => match options.serialization {
+                JadesSerialization::FlattenedJson => "json",
+                JadesSerialization::Compact => "jws",
+            },
         }
     }
 }

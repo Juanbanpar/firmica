@@ -18,13 +18,33 @@ const DOCUMENT: &[u8] = b"document\x00\xff\r\n";
 
 #[test]
 fn formats_remain_bound_to_review_and_share_one_use_certificate_checks() {
-    use firmica_signing::format::{PdfOptions, XmlMode};
+    use firmica_signing::format::{
+        AsicContainerKind, AsicSignatureFormat, JadesSerialization, PdfOptions, XmlMode,
+    };
     let pdf = include_bytes!("../../../tests/fixtures/documents/document.pdf");
     for (format, document) in [
         (Format::Pades(PdfOptions::default()), pdf.as_slice()),
         (Format::xades(XmlMode::Enveloped), b"<document/>".as_slice()),
         (Format::xades(XmlMode::Enveloping), DOCUMENT),
         (Format::xades(XmlMode::Detached), DOCUMENT),
+        (
+            Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Cades),
+            DOCUMENT,
+        ),
+        (
+            Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Xades),
+            DOCUMENT,
+        ),
+        (
+            Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+            DOCUMENT,
+        ),
+        (
+            Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Xades),
+            DOCUMENT,
+        ),
+        (Format::jades(JadesSerialization::FlattenedJson), DOCUMENT),
+        (Format::jades(JadesSerialization::Compact), DOCUMENT),
     ] {
         let mut key = CountingKey::new();
         let pending = SigningReview::prepare(

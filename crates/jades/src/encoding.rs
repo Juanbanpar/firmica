@@ -20,8 +20,8 @@ const MAX_CHAIN_CERTS: usize = 16;
 const MAX_TIMESTAMP_TOKEN_BYTES: usize = 256 * 1024;
 
 /// Sign `payload` as a **JAdES-B-B** JWS Compact Serialization (`<protected>.<payload>.<signature>`).
-pub fn sign_compact<K: SigningKey>(
-    key: &mut K,
+pub fn sign_compact(
+    key: &mut dyn SigningKey,
     payload: &[u8],
     algorithm: SignatureAlgorithm,
     options: &JadesOptions,
@@ -37,8 +37,8 @@ pub fn sign_compact<K: SigningKey>(
 }
 
 /// Sign `payload` as a **JAdES-B-B** JWS Flattened JSON Serialization document.
-pub fn sign_json<K: SigningKey>(
-    key: &mut K,
+pub fn sign_json(
+    key: &mut dyn SigningKey,
     payload: &[u8],
     algorithm: SignatureAlgorithm,
     options: &JadesOptions,
@@ -62,8 +62,8 @@ pub fn sign_json<K: SigningKey>(
 /// Sign `payload` as a **JAdES-B-T** JWS Flattened JSON Serialization document by requesting
 /// an RFC 3161 `TimeStampToken` over the ASCII bytes of the Base64URL JWS `signature`
 /// (ETSI TS 119 182-1 §5.3.1), verifying it offline before embedding in `header.etsiU`.
-pub fn sign_json_with_timestamp<K, F, E>(
-    key: &mut K,
+pub fn sign_json_with_timestamp<F, E>(
+    key: &mut dyn SigningKey,
     payload: &[u8],
     algorithm: SignatureAlgorithm,
     options: &JadesOptions,
@@ -71,7 +71,6 @@ pub fn sign_json_with_timestamp<K, F, E>(
     timestamp_fn: F,
 ) -> Result<String, JadesError>
 where
-    K: SigningKey,
     F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
 {
     let (protected_b64, payload_b64, signature_b64) =
@@ -137,8 +136,8 @@ fn verify_sig_timestamp(token_der: &[u8], signature_b64_bytes: &[u8]) -> Result<
     Ok(())
 }
 
-fn sign_parts<K: SigningKey>(
-    key: &mut K,
+fn sign_parts(
+    key: &mut dyn SigningKey,
     payload: &[u8],
     algorithm: SignatureAlgorithm,
     options: &JadesOptions,

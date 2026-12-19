@@ -2,10 +2,12 @@ use super::{
     review::{permitted_assessment, require_capability},
     ApprovalError, SigningReview,
 };
+use firmica_asic::{AsicPayload, AsicSignatureKind, AsicSigningOptions};
 use firmica_cades::SigningOptions;
+use firmica_jades::JadesOptions;
 use firmica_pades::PadesError;
 use firmica_signing::{
-    format::{Format, SignOperation},
+    format::{AsicContainerKind, AsicSignatureFormat, Format, JadesSerialization, SignOperation},
     DigestAlgorithm, SigningKey,
 };
 use std::time::SystemTime;
@@ -86,6 +88,7 @@ impl ApprovedSignature {
         }
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
+        let doc_name = review.document_name().to_owned();
         Ok(match review.format {
             Format::Cades(options) => {
                 let signing_options = SigningOptions {
@@ -140,6 +143,56 @@ impl ApprovedSignature {
                     assessment.assessed_at(),
                 )?,
             },
+            Format::Asic(options) => {
+                let entry_name = sanitize_asic_entry_name(&doc_name);
+                let payload = AsicPayload {
+                    name: &entry_name,
+                    mime_type: None,
+                    bytes: &review.document,
+                };
+                let asic_opts = AsicSigningOptions {
+                    signature_kind: match options.signature_format {
+                        AsicSignatureFormat::Cades => AsicSignatureKind::Cades,
+                        AsicSignatureFormat::Xades => AsicSignatureKind::Xades,
+                    },
+                    algorithm: review.algorithm,
+                    signing_time: assessment.assessed_at(),
+                    policy: options.policy,
+                    claimed_roles: options.claimed_roles,
+                };
+                match options.kind {
+                    AsicContainerKind::Simple => {
+                        firmica_asic::sign_asic_s(key, payload, asic_opts)?
+                    }
+                    AsicContainerKind::Extended => {
+                        firmica_asic::sign_asic_e(key, &[payload], asic_opts)?
+                    }
+                }
+            }
+            Format::Jades(options) => {
+                let jades_opts = JadesOptions {
+                    content_type: options.content_type,
+                    policy: options.policy,
+                    production_place: options.production_place,
+                };
+                let encoded = match options.serialization {
+                    JadesSerialization::Compact => firmica_jades::sign_compact(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
+                    JadesSerialization::FlattenedJson => firmica_jades::sign_json(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
+                };
+                encoded.into_bytes()
+            }
         })
     }
 
@@ -251,7 +304,52 @@ impl ApprovedSignature {
                 firmica_xades::add_timestamp_token(&xml, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
+            Format::Asic(_) => Err(ApprovalError::TimestampFailed),
+            Format::Jades(options) => {
+                if options.serialization != JadesSerialization::FlattenedJson {
+                    return Err(ApprovalError::TimestampFailed);
+                }
+                let jades_opts = JadesOptions {
+                    content_type: options.content_type,
+                    policy: options.policy,
+                    production_place: options.production_place,
+                };
+                let mut tsa_error: Option<ApprovalError> = None;
+                let result = firmica_jades::sign_json_with_timestamp(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    &jades_opts,
+                    assessment.assessed_at(),
+                    |sig_b64| match fetch_verified_token(tsa_digest, sig_b64, nonce, exchange_tsa) {
+                        Ok(token) => Ok(token),
+                        Err(error) => {
+                            tsa_error = Some(error);
+                            Err(())
+                        }
+                    },
+                );
+                if let Some(error) = tsa_error {
+                    return Err(error);
+                }
+                Ok(result?.into_bytes())
+            }
         }
+    }
+}
+
+fn sanitize_asic_entry_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("document.bin");
+    let clean: String = base
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | '\0' | ':'))
+        .take(128)
+        .collect();
+    let trimmed = clean.trim_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("mimetype") {
+        "document.bin".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

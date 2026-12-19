@@ -30,6 +30,12 @@ pub enum ApprovalError {
     /// XML structure, canonicalization, encoding or provider failure.
     #[error(transparent)]
     Xades(#[from] firmica_xades::XadesError),
+    /// ASiC container encoding or provider failure.
+    #[error(transparent)]
+    Asic(#[from] firmica_asic::AsicError),
+    /// JAdES encoding, timestamp, or provider failure.
+    #[error(transparent)]
+    Jades(#[from] firmica_jades::JadesError),
     /// RFC 3161 timestamp request, verification, or embedding failed.
     #[error("RFC 3161 timestamp request or verification failed")]
     TimestampFailed,

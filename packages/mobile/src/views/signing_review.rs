@@ -35,15 +35,12 @@ fn format_policy_label(policy: &SignaturePolicy, es: bool) -> String {
 fn format_policy_and_roles(
     format: &Format,
 ) -> (Option<&SignaturePolicy>, &[String], SignOperation) {
-    match format {
-        Format::Pades(opts) => (
-            opts.policy.as_ref(),
-            &opts.claimed_roles,
-            SignOperation::Sign,
-        ),
-        Format::Cades(opts) => (opts.policy.as_ref(), &opts.claimed_roles, opts.operation),
-        Format::Xades(opts) => (opts.policy.as_ref(), &opts.claimed_roles, opts.operation),
-    }
+    let operation = match format {
+        Format::Cades(opts) => opts.operation,
+        Format::Xades(opts) => opts.operation,
+        Format::Pades(_) | Format::Asic(_) | Format::Jades(_) => SignOperation::Sign,
+    };
+    (format.policy(), format.claimed_roles(), operation)
 }
 
 #[derive(Clone, PartialEq)]

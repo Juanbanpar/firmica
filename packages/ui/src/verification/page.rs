@@ -64,11 +64,68 @@ pub struct VerificationReportFile {
 /// Async result returned by the host's private report-save callback.
 pub type ReportSaveResult = std::pin::Pin<Box<dyn std::future::Future<Output = ReportSaveOutcome>>>;
 
+/// Parameters passed to the host's opt-in trust/revocation check callback.
+#[derive(Clone, Debug)]
+pub struct TrustCheckRequest {
+    /// Signed document bytes being inspected.
+    pub document_bytes: Vec<u8>,
+    /// Detached original bytes when present.
+    pub original_bytes: Option<Vec<u8>>,
+    /// True only when the user explicitly opted in to online OCSP/CRL lookup.
+    pub fetch_online_revocation: bool,
+}
+
+/// Outcome of an opt-in trust / revocation check.
+#[derive(Clone, Debug)]
+pub enum TrustCheckOutcome {
+    /// Updated verification result containing chain/revocation/TSL findings.
+    Updated(Verification),
+    /// User cancelled the trust-anchor / TSL picker.
+    Cancelled,
+    /// Trust file was unreadable or check failed.
+    Failed,
+}
+
+/// Async result returned by the host's opt-in trust check callback.
+pub type TrustCheckResult = std::pin::Pin<Box<dyn std::future::Future<Output = TrustCheckOutcome>>>;
+
+/// Parameters passed to the host's opt-in LTV (B-LT / B-LTA) upgrade callback.
+#[derive(Clone, Debug)]
+pub struct LtvUpgradeRequest {
+    /// Source signed document filename.
+    pub filename: String,
+    /// Source signed document bytes.
+    pub document_bytes: Vec<u8>,
+    /// Detached original bytes when present.
+    pub original_bytes: Option<Vec<u8>>,
+    /// True only when the user explicitly authorized online OCSP/CRL fetching.
+    pub fetch_online_revocation: bool,
+    /// True only when the user explicitly authorized attaching an archive/document timestamp.
+    pub include_timestamp: bool,
+}
+
+/// Outcome of an opt-in LTV (B-LT / B-LTA) upgrade save.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LtvUpgradeOutcome {
+    /// Upgraded LTV file saved privately at the returned display path.
+    Saved(String),
+    /// User cancelled the picker or save dialog.
+    Cancelled,
+    /// Destination path already existed (never overwritten).
+    DestinationExists,
+    /// Upgrade failed (unsupported format, missing TSA, or network/encoding error).
+    Failed,
+}
+
+/// Async result returned by the host's opt-in LTV upgrade callback.
+pub type LtvUpgradeResult = std::pin::Pin<Box<dyn std::future::Future<Output = LtvUpgradeOutcome>>>;
+
 #[derive(Clone)]
 struct VerifiedEntry {
     id: u64,
     document: SelectedDocument,
     original_name: Option<String>,
+    original_bytes: Option<Vec<u8>>,
     result: Option<Verification>,
 }
 
@@ -146,6 +203,8 @@ pub fn VerificationPage(
     #[props(default)] on_drop_file: Option<Callback<(PathBuf, usize), DocumentPicker>>,
     #[props(default)] native_drop: Option<Signal<Option<Vec<PathBuf>>>>,
     #[props(default)] on_save_report: Option<Callback<VerificationReportFile, ReportSaveResult>>,
+    #[props(default)] on_check_trust: Option<Callback<TrustCheckRequest, TrustCheckResult>>,
+    #[props(default)] on_upgrade_ltv: Option<Callback<LtvUpgradeRequest, LtvUpgradeResult>>,
 ) -> Element {
     let es = use_spanish();
     let mut incoming = use_verification_input();
@@ -158,6 +217,10 @@ pub fn VerificationPage(
     let mut drop_active = use_signal(|| false);
     let mut copied = use_signal(|| false);
     let mut save_notice = use_signal(|| None::<ReportSaveOutcome>);
+    let mut allow_online_revocation = use_signal(|| false);
+    let mut include_ltv_timestamp = use_signal(|| false);
+    let mut trust_notice = use_signal(|| None::<&'static str>);
+    let mut ltv_notice = use_signal(|| None::<LtvUpgradeOutcome>);
 
     let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
         if inputs.is_empty() {
@@ -198,6 +261,7 @@ pub fn VerificationPage(
                     id,
                     document: doc,
                     original_name: None,
+                    original_bytes: None,
                     result: None,
                 });
             }
@@ -208,21 +272,31 @@ pub fn VerificationPage(
             active_index.set(first_new_idx);
         }
 
+        struct BatchOutcome {
+            id: u64,
+            verification: Verification,
+            paired_original: Option<(String, Vec<u8>)>,
+        }
+
         let (send, receive) = async_channel::bounded(1);
         let started = std::thread::Builder::new()
             .name("signature-verification".into())
             .spawn(move || {
-                let mut results: Vec<(u64, Verification, Option<String>)> = work
+                let mut results: Vec<BatchOutcome> = work
                     .into_iter()
-                    .map(|(id, doc)| (id, verification::verify(doc.bytes(), None), None))
+                    .map(|(id, doc)| BatchOutcome {
+                        id,
+                        verification: verification::verify(doc.bytes(), None),
+                        paired_original: None,
+                    })
                     .collect();
 
                 // Collect every entry that needs an original (newly verified or previously waiting)
                 // and try pairing ONLY against other documents already loaded in this batch.
                 let mut waiting_ids: Vec<u64> = results
                     .iter()
-                    .filter(|(_, res, _)| *res == Verification::NeedsOriginal)
-                    .map(|(id, _, _)| *id)
+                    .filter(|item| item.verification == Verification::NeedsOriginal)
+                    .map(|item| item.id)
                     .collect();
                 for (id, _, existing_res) in &pool {
                     if *existing_res == Some(Verification::NeedsOriginal)
@@ -248,13 +322,17 @@ pub fn VerificationPage(
                         {
                             let rechecked =
                                 verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
-                            let orig_name = Some(orig_doc.name().to_owned());
-                            if let Some(slot) = results.iter_mut().find(|(id, _, _)| *id == sig_id)
-                            {
-                                slot.1 = rechecked;
-                                slot.2 = orig_name;
+                            let orig_pair =
+                                Some((orig_doc.name().to_owned(), orig_doc.bytes().to_vec()));
+                            if let Some(slot) = results.iter_mut().find(|item| item.id == sig_id) {
+                                slot.verification = rechecked;
+                                slot.paired_original = orig_pair;
                             } else {
-                                results.push((sig_id, rechecked, orig_name));
+                                results.push(BatchOutcome {
+                                    id: sig_id,
+                                    verification: rechecked,
+                                    paired_original: orig_pair,
+                                });
                             }
                         }
                     }
@@ -270,12 +348,13 @@ pub fn VerificationPage(
             match receive.recv().await {
                 Ok(outcomes) => {
                     let mut list = entries.write();
-                    for (id, checked, paired_original) in outcomes {
-                        if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
-                            if paired_original.is_some() {
-                                entry.original_name = paired_original;
+                    for outcome in outcomes {
+                        if let Some(entry) = list.iter_mut().find(|e| e.id == outcome.id) {
+                            if let Some((orig_name, orig_bytes)) = outcome.paired_original {
+                                entry.original_name = Some(orig_name);
+                                entry.original_bytes = Some(orig_bytes);
                             }
-                            entry.result = Some(checked);
+                            entry.result = Some(outcome.verification);
                         }
                     }
                 }
@@ -300,6 +379,7 @@ pub fn VerificationPage(
         copied.set(false);
         save_notice.set(None);
         let original_name = original.name().to_owned();
+        let original_bytes = original.bytes().to_vec();
         let (send, receive) = async_channel::bounded(1);
         let started = std::thread::Builder::new()
             .name("signature-verification".into())
@@ -318,6 +398,7 @@ pub fn VerificationPage(
                     let mut list = entries.write();
                     if let Some(entry) = list.iter_mut().find(|e| e.id == entry_id) {
                         entry.original_name = Some(original_name);
+                        entry.original_bytes = Some(original_bytes);
                         entry.result = Some(checked);
                     }
                 }
@@ -816,6 +897,173 @@ pub fn VerificationPage(
                                 }
                                 for (index, signature) in checks.iter().enumerate() {
                                     SignatureResult { key: "{entry.id}-{index}", es, signature: signature.clone() }
+                                }
+                                if on_check_trust.is_some() || on_upgrade_ltv.is_some() {
+                                    {
+                                        let entry_id_for_actions = entry.id;
+                                        let doc_name_for_actions = entry.document.name().to_owned();
+                                        let doc_bytes_for_actions = entry.document.bytes().to_vec();
+                                        let orig_bytes_for_actions = entry.original_bytes.clone();
+                                        let can_ltv = checks.iter().any(|s| {
+                                            s.check.status == Integrity::Valid
+                                                && matches!(
+                                                    s.format,
+                                                    firmica_core::verification::SignatureFormat::Pades
+                                                        | firmica_core::verification::SignatureFormat::Cades
+                                                        | firmica_core::verification::SignatureFormat::Xades
+                                                )
+                                        });
+                                        let mut ocsp_urls = Vec::new();
+                                        let mut crl_urls = Vec::new();
+                                        for s in checks {
+                                            if let Some(c) = &s.certificate {
+                                                for u in &c.ocsp_urls {
+                                                    if !ocsp_urls.contains(u) {
+                                                        ocsp_urls.push(u.clone());
+                                                    }
+                                                }
+                                                for u in &c.crl_urls {
+                                                    if !crl_urls.contains(u) {
+                                                        crl_urls.push(u.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let has_rev_urls = !ocsp_urls.is_empty() || !crl_urls.is_empty();
+                                        rsx! {
+                                            Collapsible {
+                                                title: tr(es, "Confianza (CA / TSL) y actualización LTV (opcional)", "Trust (CA / TSL) & LTV upgrade (opt-in)").to_owned(),
+                                                if has_rev_urls {
+                                                    p { class: "supporting-text",
+                                                        {tr(es, "URLs de revocación declaradas en el certificado (solo se consultan si marcas la casilla):", "Revocation URLs declared in the certificate (only contacted if you opt in):")}
+                                                    }
+                                                    ul { class: "supporting-text",
+                                                        for u in &ocsp_urls {
+                                                            li { class: "wrap-value", "OCSP: {u}" }
+                                                        }
+                                                        for u in &crl_urls {
+                                                            li { class: "wrap-value", "CRL: {u}" }
+                                                        }
+                                                    }
+                                                    crate::CheckField {
+                                                        id: "verify-optin-revocation".to_owned(),
+                                                        checked: allow_online_revocation(),
+                                                        disabled: busy(),
+                                                        on_change: move |v| allow_online_revocation.set(v),
+                                                        {tr(es, "Permitir consulta OCSP/CRL en línea a las URLs mostradas", "Allow online OCSP/CRL lookup to the URLs listed above")}
+                                                    }
+                                                }
+                                                if can_ltv && on_upgrade_ltv.is_some() {
+                                                    crate::CheckField {
+                                                        id: "verify-optin-ltv-tsa".to_owned(),
+                                                        checked: include_ltv_timestamp(),
+                                                        disabled: busy(),
+                                                        on_change: move |v| include_ltv_timestamp.set(v),
+                                                        {tr(es, "Incluir sello de archivo/documento (B-LTA) con la TSA configurada", "Include archive/document timestamp (B-LTA) with configured TSA")}
+                                                    }
+                                                }
+                                                div { class: "actions",
+                                                    if let Some(check_trust) = on_check_trust {
+                                                        {
+                                                            let doc_b = doc_bytes_for_actions.clone();
+                                                            let orig_b = orig_bytes_for_actions.clone();
+                                                            rsx! {
+                                                                Button {
+                                                                    variant: ButtonVariant::Secondary,
+                                                                    size: ButtonSize::Small,
+                                                                    disabled: busy(),
+                                                                    onclick: move |_| {
+                                                                        busy.set(true);
+                                                                        trust_notice.set(None);
+                                                                        let fut = check_trust.call(TrustCheckRequest {
+                                                                            document_bytes: doc_b.clone(),
+                                                                            original_bytes: orig_b.clone(),
+                                                                            fetch_online_revocation: allow_online_revocation(),
+                                                                        });
+                                                                        spawn(async move {
+                                                                            match fut.await {
+                                                                                TrustCheckOutcome::Updated(updated) => {
+                                                                                    let mut list = entries.write();
+                                                                                    if let Some(e) = list.iter_mut().find(|e| e.id == entry_id_for_actions) {
+                                                                                        e.result = Some(updated);
+                                                                                    }
+                                                                                }
+                                                                                TrustCheckOutcome::Cancelled => {}
+                                                                                TrustCheckOutcome::Failed => {
+                                                                                    trust_notice.set(Some(tr(
+                                                                                        es,
+                                                                                        "No se pudo leer el archivo de confianza (CA PEM/DER o TSL XML).",
+                                                                                        "Could not read trust anchor file (CA PEM/DER or TSL XML).",
+                                                                                    )));
+                                                                                }
+                                                                            }
+                                                                            busy.set(false);
+                                                                        });
+                                                                    },
+                                                                    {tr(es, "Comprobar confianza (CA / TSL)…", "Verify trust (CA / TSL)…")}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if can_ltv {
+                                                        if let Some(upgrade_ltv) = on_upgrade_ltv {
+                                                            {
+                                                                let name_l = doc_name_for_actions.clone();
+                                                                let doc_b = doc_bytes_for_actions.clone();
+                                                                let orig_b = orig_bytes_for_actions.clone();
+                                                                rsx! {
+                                                                    Button {
+                                                                        variant: ButtonVariant::Outline,
+                                                                        size: ButtonSize::Small,
+                                                                        disabled: busy(),
+                                                                        onclick: move |_| {
+                                                                            busy.set(true);
+                                                                            ltv_notice.set(None);
+                                                                            let fut = upgrade_ltv.call(LtvUpgradeRequest {
+                                                                                filename: name_l.clone(),
+                                                                                document_bytes: doc_b.clone(),
+                                                                                original_bytes: orig_b.clone(),
+                                                                                fetch_online_revocation: allow_online_revocation(),
+                                                                                include_timestamp: include_ltv_timestamp(),
+                                                                            });
+                                                                            spawn(async move {
+                                                                                ltv_notice.set(Some(fut.await));
+                                                                                busy.set(false);
+                                                                            });
+                                                                        },
+                                                                        {tr(es, "Actualizar a LTV (B-LT / B-LTA)…", "Upgrade to LTV (B-LT / B-LTA)…")}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(msg) = trust_notice() {
+                                                    Alert { variant: AlertVariant::Destructive, "{msg}" }
+                                                }
+                                                if let Some(outcome) = ltv_notice() {
+                                                    match outcome {
+                                                        LtvUpgradeOutcome::Saved(path) => rsx! {
+                                                            Alert { variant: AlertVariant::Success,
+                                                                {tr(es, "Copia LTV guardada en:", "LTV copy saved to:")} " {path}"
+                                                            }
+                                                        },
+                                                        LtvUpgradeOutcome::DestinationExists => rsx! {
+                                                            Alert { variant: AlertVariant::Warning,
+                                                                {tr(es, "El archivo de destino ya existe; elige otro nombre.", "Destination already exists; choose a new filename.")}
+                                                            }
+                                                        },
+                                                        LtvUpgradeOutcome::Failed => rsx! {
+                                                            Alert { variant: AlertVariant::Destructive,
+                                                                {tr(es, "No se pudo generar o guardar la copia LTV.", "Could not create or save the LTV copy.")}
+                                                            }
+                                                        },
+                                                        LtvUpgradeOutcome::Cancelled => VNode::empty(),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 Alert { variant: AlertVariant::Info,
                                     {tr(es, "Comprobación local de integridad: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.", "Local integrity check only: certificate/TSA trust chain, revocation and legal qualification are not checked.")}

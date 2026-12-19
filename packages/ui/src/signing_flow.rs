@@ -4,7 +4,8 @@ use crate::{
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
-    CadesOptions, ContentMode, CountersignTarget, Format, PdfOptions, SignOperation,
+    AsicContainerKind, AsicFormatOptions, AsicSignatureFormat, CadesOptions, ContentMode,
+    CountersignTarget, Format, JadesFormatOptions, JadesSerialization, PdfOptions, SignOperation,
     SignaturePolicy, TemplateFields, XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
 };
 use std::sync::Arc;
@@ -460,6 +461,30 @@ pub fn SignatureStep(
                     ..XadesOptions::new(XmlMode::Detached)
                 }),
             },
+            "asics-cades" if desktop => Format::Asic(AsicFormatOptions {
+                policy: prev.policy().cloned(),
+                ..AsicFormatOptions::new(AsicContainerKind::Simple, AsicSignatureFormat::Cades)
+            }),
+            "asics-xades" if desktop => Format::Asic(AsicFormatOptions {
+                policy: prev.policy().cloned(),
+                ..AsicFormatOptions::new(AsicContainerKind::Simple, AsicSignatureFormat::Xades)
+            }),
+            "asice-cades" if desktop => Format::Asic(AsicFormatOptions {
+                policy: prev.policy().cloned(),
+                ..AsicFormatOptions::new(AsicContainerKind::Extended, AsicSignatureFormat::Cades)
+            }),
+            "asice-xades" if desktop => Format::Asic(AsicFormatOptions {
+                policy: prev.policy().cloned(),
+                ..AsicFormatOptions::new(AsicContainerKind::Extended, AsicSignatureFormat::Xades)
+            }),
+            "jades-json" if desktop => Format::Jades(JadesFormatOptions {
+                policy: prev.policy().cloned(),
+                ..JadesFormatOptions::new(JadesSerialization::FlattenedJson)
+            }),
+            "jades-compact" if desktop => Format::Jades(JadesFormatOptions {
+                policy: prev.policy().cloned(),
+                ..JadesFormatOptions::new(JadesSerialization::Compact)
+            }),
             _ => Format::cades(ContentMode::Attached),
         };
         visible.set(false);
@@ -478,6 +503,16 @@ pub fn SignatureStep(
         Format::Xades(opts) if opts.mode == XmlMode::Enveloped => "xml",
         Format::Xades(opts) if opts.mode == XmlMode::Enveloping => "enveloping",
         Format::Xades(_) => "internal",
+        Format::Asic(opts) => match (opts.kind, opts.signature_format) {
+            (AsicContainerKind::Simple, AsicSignatureFormat::Cades) => "asics-cades",
+            (AsicContainerKind::Simple, AsicSignatureFormat::Xades) => "asics-xades",
+            (AsicContainerKind::Extended, AsicSignatureFormat::Cades) => "asice-cades",
+            (AsicContainerKind::Extended, AsicSignatureFormat::Xades) => "asice-xades",
+        },
+        Format::Jades(opts) => match opts.serialization {
+            JadesSerialization::FlattenedJson => "jades-json",
+            JadesSerialization::Compact => "jades-compact",
+        },
     };
     let countersign_target = match &current {
         Format::Cades(opts) if opts.operation == SignOperation::Countersign => {
@@ -647,6 +682,12 @@ pub fn SignatureStep(
                         if desktop {
                             option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
                             option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
+                            option { value: "asics-cades", selected: format_value == "asics-cades", {tr(es, "Contenedor ASiC-S (CAdES, .asics)", "ASiC-S container (CAdES, .asics)")} }
+                            option { value: "asics-xades", selected: format_value == "asics-xades", {tr(es, "Contenedor ASiC-S (XAdES, .asics)", "ASiC-S container (XAdES, .asics)")} }
+                            option { value: "asice-cades", selected: format_value == "asice-cades", {tr(es, "Contenedor ASiC-E (CAdES, .asice)", "ASiC-E container (CAdES, .asice)")} }
+                            option { value: "asice-xades", selected: format_value == "asice-xades", {tr(es, "Contenedor ASiC-E (XAdES, .asice)", "ASiC-E container (XAdES, .asice)")} }
+                            option { value: "jades-json", selected: format_value == "jades-json", {tr(es, "JAdES JSON (.json)", "JAdES JSON (.json)")} }
+                            option { value: "jades-compact", selected: format_value == "jades-compact", {tr(es, "JAdES compacto (.jws)", "JAdES Compact (.jws)")} }
                         }
                     }
                 }
@@ -665,7 +706,7 @@ pub fn SignatureStep(
                                 match &mut next {
                                     Format::Cades(opts) => opts.countersign_target = next_target,
                                     Format::Xades(opts) => opts.countersign_target = next_target,
-                                    Format::Pades(_) => {}
+                                    Format::Pades(_) | Format::Asic(_) | Format::Jades(_) => {}
                                 }
                                 emit_format(format, on_format_change, next, visible());
                             },
@@ -723,6 +764,8 @@ pub fn SignatureStep(
                                 Format::Pades(opts) => opts.policy = policy,
                                 Format::Cades(opts) => opts.policy = policy,
                                 Format::Xades(opts) => opts.policy = policy,
+                                Format::Asic(opts) => opts.policy = policy,
+                                Format::Jades(opts) => opts.policy = policy,
                             }
                             emit_format(format, on_format_change, next, visible());
                         },
@@ -900,5 +943,24 @@ mod tests {
             Some(SigningStep::Certificate)
         );
         assert_eq!(SigningStep::Review.previous(), Some(SigningStep::Signature));
+    }
+
+    #[test]
+    fn asic_and_jades_formats_report_expected_extensions_and_labels() {
+        let asics_cades = Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Cades);
+        assert_eq!(asics_cades.extension(), "asics");
+        assert!(asics_cades.label().contains("ASiC-S"));
+
+        let asice_xades = Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Xades);
+        assert_eq!(asice_xades.extension(), "asice");
+        assert!(asice_xades.label().contains("ASiC-E"));
+
+        let jades_json = Format::jades(JadesSerialization::FlattenedJson);
+        assert_eq!(jades_json.extension(), "json");
+        assert!(jades_json.label().contains("JAdES"));
+
+        let jades_compact = Format::jades(JadesSerialization::Compact);
+        assert_eq!(jades_compact.extension(), "jws");
+        assert!(jades_compact.label().contains("Compact"));
     }
 }
