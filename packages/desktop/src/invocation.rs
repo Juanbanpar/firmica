@@ -98,6 +98,10 @@ enum LocalCommand {
         #[command(subcommand)]
         command: crate::local_tls::Command,
     },
+    /// Sign a document headlessly using a PKCS#12 keystore in the isolated key worker.
+    Sign(crate::cli::SignArgs),
+    /// Verify a signed document offline (or with explicit trust anchors / TSL / revocation).
+    Verify(crate::cli::VerifyArgs),
 }
 
 enum BrowserTls {
@@ -139,8 +143,18 @@ impl BrowserTls {
 pub fn launch(app: fn() -> Element) -> Result<(), String> {
     let args = Arguments::parse();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if let Some(LocalCommand::Tls { command }) = args.command {
-        return crate::local_tls::execute(command).map_err(|e| e.to_string());
+    if let Some(command) = args.command {
+        return match command {
+            LocalCommand::Tls { command } => {
+                crate::local_tls::execute(command).map_err(|e| e.to_string())
+            }
+            LocalCommand::Sign(sign_args) => {
+                crate::cli::execute_sign(sign_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::Verify(verify_args) => {
+                crate::cli::execute_verify(verify_args).map_err(|e| e.to_string())
+            }
+        };
     }
     if let Some(uri) = &args.uri {
         ProtocolRequest::parse(uri).map_err(|e| e.to_string())?;
