@@ -84,7 +84,7 @@ pub(super) fn exercise(
             Format::Xades(_) => assert!(String::from_utf8(bytes)
                 .unwrap()
                 .contains("<ds:SignatureValue")),
-            Format::Asic(_) | Format::Jades(_) => assert!(!bytes.is_empty()),
+            Format::Asic(_) | Format::Jades(_) | _ => assert!(!bytes.is_empty()),
         }
     }
 

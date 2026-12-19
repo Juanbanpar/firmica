@@ -38,7 +38,7 @@ fn format_policy_and_roles(
     let operation = match format {
         Format::Cades(opts) => opts.operation,
         Format::Xades(opts) => opts.operation,
-        Format::Pades(_) | Format::Asic(_) | Format::Jades(_) => SignOperation::Sign,
+        Format::Pades(_) | Format::Asic(_) | Format::Jades(_) | _ => SignOperation::Sign,
     };
     (format.policy(), format.claimed_roles(), operation)
 }

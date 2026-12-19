@@ -513,6 +513,7 @@ pub fn SignatureStep(
             JadesSerialization::FlattenedJson => "jades-json",
             JadesSerialization::Compact => "jades-compact",
         },
+        _ => "attached",
     };
     let countersign_target = match &current {
         Format::Cades(opts) if opts.operation == SignOperation::Countersign => {
@@ -706,7 +707,7 @@ pub fn SignatureStep(
                                 match &mut next {
                                     Format::Cades(opts) => opts.countersign_target = next_target,
                                     Format::Xades(opts) => opts.countersign_target = next_target,
-                                    Format::Pades(_) | Format::Asic(_) | Format::Jades(_) => {}
+                                    Format::Pades(_) | Format::Asic(_) | Format::Jades(_) | _ => {}
                                 }
                                 emit_format(format, on_format_change, next, visible());
                             },
@@ -766,6 +767,7 @@ pub fn SignatureStep(
                                 Format::Xades(opts) => opts.policy = policy,
                                 Format::Asic(opts) => opts.policy = policy,
                                 Format::Jades(opts) => opts.policy = policy,
+                                _ => {}
                             }
                             emit_format(format, on_format_change, next, visible());
                         },

@@ -13,6 +13,9 @@
 pub mod agility;
 pub mod format;
 pub mod limits;
+/// Pure-Rust in-memory PKCS#8 software signing key (no OpenSSL required).
+#[cfg(feature = "software-key")]
+pub mod software_key;
 /// Offline cryptographic signature checks shared by document formats.
 #[cfg(feature = "verification")]
 pub mod verification;
@@ -520,6 +523,7 @@ pub struct Signature {
 }
 
 /// Static errors that do not disclose message bytes, passwords, PINs or native stacks.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SigningError {
     /// The key does not advertise this exact algorithm/input combination.

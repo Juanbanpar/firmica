@@ -98,6 +98,7 @@ impl TrustAnchor {
 }
 
 /// Outcome of RFC 5280 certificate path building and signature verification.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChainStatus {
     /// Verified cryptographic path to a provided [`TrustAnchor`] with valid CA constraints

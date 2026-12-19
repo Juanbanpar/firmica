@@ -537,6 +537,7 @@ fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
         ChainStatus::ConstraintViolation => "constraint_violation".to_owned(),
         ChainStatus::UnsupportedAlgorithm => "unsupported_algorithm".to_owned(),
         ChainStatus::InvalidCertificate => "invalid_certificate".to_owned(),
+        _ => "unknown".to_owned(),
     });
     let revocation_status = sig.trust.revocation.as_ref().map(|r| match r {
         RevocationStatus::Good { .. } => "good".to_owned(),
@@ -546,6 +547,7 @@ fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
         },
         RevocationStatus::Unknown => "unknown".to_owned(),
         RevocationStatus::Invalid => "invalid".to_owned(),
+        _ => "unknown".to_owned(),
     });
     let qualified_trust = match &sig.trust.qualified_trust {
         QualifiedTrustStatus::NotChecked => "not_checked",

@@ -12,7 +12,7 @@ use firmica_cades::{
     sign, CadesError, ContentMode, SigningOptions, MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES,
     MAX_CONTENT_BYTES,
 };
-use firmica_certificates::SoftwareKey;
+use firmica_signing::software_key::SoftwareKey;
 use firmica_signing::{
     CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
     SigningCapability, SigningError, SigningInput, SigningKey,
@@ -128,8 +128,8 @@ fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -
         .to_der()
         .unwrap();
     let private_pem = private.private_key_to_pem_pkcs8().unwrap();
-    let provider = SoftwareKey::with_certificate(
-        private,
+    let provider = SoftwareKey::from_pkcs8_der(
+        &private.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: certificate.to_der().unwrap(),
             additional_certificates: Vec::new(),
@@ -1015,8 +1015,8 @@ fn verifies_rfc3161_timestamp_tokens_and_cades_t_unsigned_attribute() {
             .to_der()
             .unwrap();
         let der = certificate.to_der().unwrap();
-        let provider = SoftwareKey::with_certificate(
-            private.clone(),
+        let provider = SoftwareKey::from_pkcs8_der(
+            &private.private_key_to_pkcs8().unwrap(),
             firmica_signing::CertificateIdentity {
                 certificate_der: der,
                 additional_certificates: Vec::new(),
@@ -1433,7 +1433,7 @@ fn cades_recursive_countersign_distinguishes_leafs_and_tree() {
 
 #[test]
 fn cades_ed25519_rfc8419_round_trips_and_verifies_with_openssl() {
-    use firmica_certificates::SoftwareKey;
+    use firmica_signing::software_key::SoftwareKey;
     use firmica_signing::verification::Integrity;
     use openssl::{
         asn1::Asn1Time,
@@ -1465,8 +1465,8 @@ fn cades_ed25519_rfc8419_round_trips_and_verifies_with_openssl() {
     builder.sign(&pkey, MessageDigest::null()).unwrap();
     let cert = builder.build();
     let cert_der = cert.to_der().unwrap();
-    let mut key = SoftwareKey::with_certificate(
-        pkey,
+    let mut key = SoftwareKey::from_pkcs8_der(
+        &pkey.private_key_to_pkcs8().unwrap(),
         firmica_signing::CertificateIdentity {
             certificate_der: cert_der,
             additional_certificates: Vec::new(),

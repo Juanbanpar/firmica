@@ -20,5 +20,5 @@ x509-cert.workspace = true
 
 [dev-dependencies]
 cms = { version = "0.2.3", features = ["std"] }
-firmica-certificates.workspace = true
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
 openssl.workspace = true

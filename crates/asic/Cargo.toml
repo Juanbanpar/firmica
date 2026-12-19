@@ -23,5 +23,5 @@ x509-cert.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-firmica-certificates.workspace = true
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
 openssl.workspace = true

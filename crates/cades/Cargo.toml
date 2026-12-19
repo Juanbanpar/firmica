@@ -17,7 +17,7 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-firmica-certificates.workspace = true
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
 openssl.workspace = true
 tempfile.workspace = true
 reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }

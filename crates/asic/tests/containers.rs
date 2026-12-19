@@ -2,7 +2,7 @@ use firmica_asic::{
     sign_asic_e, sign_asic_s, verify, AsicError, AsicKind, AsicPayload, AsicSignatureKind,
     AsicSigningOptions, ASIC_E_MIMETYPE, ASIC_S_MIMETYPE,
 };
-use firmica_certificates::SoftwareKey;
+use firmica_signing::software_key::SoftwareKey;
 use firmica_signing::{
     format::SignaturePolicy, verification::Integrity, CertificateIdentity, SignatureAlgorithm,
 };
@@ -47,8 +47,8 @@ fn software_key(alg: SignatureAlgorithm, cn: &str) -> SoftwareKey {
         builder.sign(&pkey, MessageDigest::sha256()).unwrap();
     }
     let cert_der = builder.build().to_der().unwrap();
-    SoftwareKey::with_certificate(
-        pkey,
+    SoftwareKey::from_pkcs8_der(
+        &pkey.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: cert_der,
             additional_certificates: Vec::new(),

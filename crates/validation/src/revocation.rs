@@ -44,6 +44,7 @@ pub enum RevocationSource {
 }
 
 /// Cryptographically verified revocation check result.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RevocationStatus {
     /// Certificate is not revoked according to a cryptographically verified response/CRL.
@@ -71,6 +72,7 @@ pub enum RevocationStatus {
 }
 
 /// Failure to build an RFC 6960 OCSP request.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RevocationError {
     /// Leaf or issuer DER certificate is malformed or exceeds size bounds.

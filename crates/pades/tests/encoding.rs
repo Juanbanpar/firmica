@@ -1,8 +1,8 @@
-use firmica_certificates::SoftwareKey;
 use firmica_pades::{
     page_transforms, preflight, sign, Appearance, AppearanceStyle, DrawingPosition, PadesError,
     PdfOptions, SignaturePlacement,
 };
+use firmica_signing::software_key::SoftwareKey;
 use firmica_signing::{
     verification::Integrity, CertificateIdentity, SignatureAlgorithm, SigningKey,
 };
@@ -62,8 +62,8 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         MessageDigest::sha256()
     };
     cert.sign(&private, md).unwrap();
-    SoftwareKey::with_certificate(
-        private,
+    SoftwareKey::from_pkcs8_der(
+        &private.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: cert.build().to_der().unwrap(),
             additional_certificates: Vec::new(),

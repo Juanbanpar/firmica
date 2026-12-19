@@ -50,6 +50,7 @@ pub enum Restriction {
 }
 
 /// Failures to obtain a reliable local assessment; contains no certificate data.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum AssessmentError {
     /// Encoded certificate exceeds the bound checked before parsing.

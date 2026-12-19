@@ -193,6 +193,7 @@ impl ApprovedSignature {
                 };
                 encoded.into_bytes()
             }
+            _ => return Err(ApprovalError::UnsupportedAlgorithm),
         })
     }
 
@@ -334,6 +335,7 @@ impl ApprovedSignature {
                 }
                 Ok(result?.into_bytes())
             }
+            _ => Err(ApprovalError::TimestampFailed),
         }
     }
 }

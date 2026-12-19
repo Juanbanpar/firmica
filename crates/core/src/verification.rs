@@ -454,7 +454,7 @@ pub fn evaluate_signature_trust(
                     RevocationStatus::Good { .. } => {
                         best = Some(st);
                     }
-                    RevocationStatus::Unknown | RevocationStatus::Invalid => {
+                    RevocationStatus::Unknown | RevocationStatus::Invalid | _ => {
                         if best.is_none() {
                             best = Some(st);
                         }
@@ -475,7 +475,7 @@ pub fn evaluate_signature_trust(
                         RevocationStatus::Good { .. } => {
                             best = Some(st);
                         }
-                        RevocationStatus::Unknown | RevocationStatus::Invalid => {
+                        RevocationStatus::Unknown | RevocationStatus::Invalid | _ => {
                             if best.is_none() {
                                 best = Some(st);
                             }

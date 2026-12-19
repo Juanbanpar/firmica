@@ -44,6 +44,7 @@ pub struct TrustedListSummary {
 }
 
 /// Failure to parse an ETSI TS 119 612 Trusted List XML document.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TslError {
     /// Input exceeds size bounds or contains disallowed XML constructs (e.g. DTD).

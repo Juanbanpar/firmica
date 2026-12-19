@@ -202,7 +202,8 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                         Format::Cades(_)
                         | Format::Xades(_)
                         | Format::Asic(_)
-                        | Format::Jades(_) => "application/octet-stream",
+                        | Format::Jades(_)
+                        | _ => "application/octet-stream",
                     };
                     match activity
                         .request(Action::Export {

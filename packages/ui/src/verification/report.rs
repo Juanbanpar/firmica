@@ -196,6 +196,7 @@ pub(super) fn format_chain_status(chain: &Option<ChainStatus>, es: bool) -> Opti
         ChainStatus::InvalidCertificate => {
             tr(es, "Certificado malformado", "Malformed certificate").to_owned()
         }
+        _ => tr(es, "Estado de cadena desconocido", "Unknown chain status").to_owned(),
     })
 }
 
@@ -247,6 +248,12 @@ pub(super) fn format_revocation_status(
             es,
             "Respuesta OCSP/CRL no válida o caducada",
             "Invalid or stale OCSP/CRL response",
+        )
+        .to_owned(),
+        _ => tr(
+            es,
+            "Estado de revocación desconocido",
+            "Unknown revocation status",
         )
         .to_owned(),
     })
@@ -904,6 +911,7 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                         ChainStatus::InvalidSignature => "invalid_signature",
                         ChainStatus::UnsupportedAlgorithm => "unsupported_algorithm",
                         ChainStatus::InvalidCertificate => "invalid_certificate",
+                        _ => "unknown",
                     };
                     let _ = writeln!(out, "          \"chain_status\": {},", json_str(chain_code));
                 }
@@ -913,6 +921,7 @@ pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String
                         RevocationStatus::Revoked { .. } => "revoked",
                         RevocationStatus::Unknown => "unknown",
                         RevocationStatus::Invalid => "invalid",
+                        _ => "unknown",
                     };
                     let _ = writeln!(
                         out,

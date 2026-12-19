@@ -975,6 +975,7 @@ impl JadesFormatOptions {
 /// Complete format choices bound to an immutable document review.
 // Held once per document; keeping PdfOptions unboxed avoids indirection at call sites.
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
     /// CMS/CAdES content placement and optional policy/roles.

@@ -1,9 +1,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine};
-use firmica_certificates::SoftwareKey;
 use firmica_jades::{
     add_signature_timestamp, sign_compact, sign_json, sign_json_with_timestamp, verify, JadesError,
     JadesOptions, VerificationError,
 };
+use firmica_signing::software_key::SoftwareKey;
 use firmica_signing::{
     format::{PolicyDigestAlgorithm, SignaturePolicy, SignatureProductionPlace},
     verification::Integrity,
@@ -64,8 +64,8 @@ fn make_key(algorithm: SignatureAlgorithm, cn: &str) -> SoftwareKey {
     };
     cert.sign(&private, cert_md).unwrap();
     let der = cert.build().to_der().unwrap();
-    SoftwareKey::with_certificate(
-        private,
+    SoftwareKey::from_pkcs8_der(
+        &private.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: der,
             additional_certificates: Vec::new(),

@@ -130,6 +130,7 @@ impl SigningReview {
                 None
             }
             Format::Asic(_) | Format::Jades(_) => None,
+            _ => return Err(ApprovalError::UnsupportedAlgorithm),
         };
         Ok(Self {
             name,

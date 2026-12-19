@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use firmica_certificates::SoftwareKey;
+use firmica_signing::software_key::SoftwareKey;
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -324,8 +324,8 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         MessageDigest::sha256()
     };
     cert.sign(&private, md).unwrap();
-    SoftwareKey::with_certificate(
-        private,
+    SoftwareKey::from_pkcs8_der(
+        &private.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: cert.build().to_der().unwrap(),
             additional_certificates: Vec::new(),
@@ -718,7 +718,7 @@ fn xades_recursive_countersign_distinguishes_leafs_and_tree_and_detects_tamperin
 
 #[test]
 fn xades_ed25519_rfc9231_round_trips_and_rejects_tampering() {
-    use firmica_certificates::SoftwareKey;
+    use firmica_signing::software_key::SoftwareKey;
     use firmica_signing::{verification::Integrity, CertificateIdentity};
     use firmica_xades::verify;
     use openssl::{
@@ -749,8 +749,8 @@ fn xades_ed25519_rfc9231_round_trips_and_rejects_tampering() {
         .set_not_after(&Asn1Time::days_from_now(30).unwrap())
         .unwrap();
     builder.sign(&pkey, MessageDigest::null()).unwrap();
-    let mut key = SoftwareKey::with_certificate(
-        pkey,
+    let mut key = SoftwareKey::from_pkcs8_der(
+        &pkey.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: builder.build().to_der().unwrap(),
             additional_certificates: Vec::new(),
@@ -861,8 +861,8 @@ fn verifies_rfc9231_parameterized_rsa_pss_signature_method() {
         .sign(&private, MessageDigest::sha256())
         .unwrap();
     let cert_der = cert_builder.build().to_der().unwrap();
-    let mut signer = SoftwareKey::with_certificate(
-        private.clone(),
+    let mut signer = SoftwareKey::from_pkcs8_der(
+        &private.private_key_to_pkcs8().unwrap(),
         CertificateIdentity {
             certificate_der: cert_der,
             additional_certificates: Vec::new(),
