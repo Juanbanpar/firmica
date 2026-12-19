@@ -1,0 +1,59 @@
+//! SSRF-hardened, explicit-consent HTTP/HTTPS transport for RFC 3161 timestamp
+//! authorities (TSA), RFC 6960 OCSP responders, RFC 5280 CRL distribution points,
+//! and explicit user-configured HTTP/HTTPS proxies.
+//!
+//! This crate is an optional pure-Rust (`rustls` + `webpki-roots`) networking
+//! companion to the sans-IO `firmica-engine` and `firmica-validation` crates:
+//!
+//! - [`tsa`]: bounded `https://` RFC 3161 `TimeStampReq` / `TimeStampResp` exchange.
+//! - [`revocation`]: bounded `http://` / `https://` RFC 6960 OCSP and RFC 5280 CRL fetching.
+//! - [`proxy`]: validated explicit HTTP/HTTPS proxy configuration with `no_proxy` bypass
+//!   matching and redacted `Debug` output; ambient environment proxies are never consulted.
+//! - [`is_public_ip`]: globally-routable unicast IP predicate used to block SSRF against
+//!   loopback, private, link-local, CGNAT, ULA, documentation, and multicast addresses.
+//!
+//! # Examples
+//!
+//! ```
+//! use firmica_net::{is_public_ip, validate_revocation_url, validate_tsa_url, ProxyConfig};
+//!
+//! let tsa_url = validate_tsa_url("https://tsa.example.org/tsr")?;
+//! let ocsp_url = validate_revocation_url("http://ocsp.example.org/ocsp")?;
+//! let proxy = ProxyConfig::new(
+//!     "https://alice:secret@proxy.corp.example:8443",
+//!     vec![".corp.example".into(), "10.0.0.0/8".into()],
+//! )?;
+//!
+//! assert_eq!(tsa_url.host_str(), Some("tsa.example.org"));
+//! assert_eq!(ocsp_url.scheme(), "http");
+//! assert!(!proxy.redacted_url().contains("secret"));
+//! assert!(proxy.bypasses_host("ca.corp.example"));
+//! assert!(proxy.bypasses_host("localhost"));
+//! assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+//! assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod proxy;
+mod public_ip;
+pub mod revocation;
+pub mod tsa;
+
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
+
+pub use proxy::{ProxyConfig, ProxyError};
+pub use public_ip::is_public as is_public_ip;
+pub use revocation::{
+    fetch_crl, fetch_crl_blocking, fetch_crl_blocking_with_proxy, fetch_crl_with_proxy, fetch_ocsp,
+    fetch_ocsp_blocking, fetch_ocsp_blocking_with_proxy, fetch_ocsp_with_proxy,
+    validate_revocation_url, RevocationError,
+};
+pub use tsa::{
+    request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,
+    request_timestamp_with_proxy, validate_tsa_url, TsaError,
+};

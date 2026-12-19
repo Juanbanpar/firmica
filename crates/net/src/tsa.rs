@@ -35,6 +35,7 @@ const MIME_TIMESTAMP_REPLY: &str = "application/timestamp-reply";
 /// Static failures from TSA URL validation or HTTPS exchange; never includes
 /// document bytes, secrets, or server-controlled error text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum TsaError {
     /// The URL is not a valid public `https://` endpoint.
     #[error("TSA URL must be a valid public https:// endpoint")]

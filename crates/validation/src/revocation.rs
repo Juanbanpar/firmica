@@ -1,6 +1,6 @@
 //! Offline RFC 6960 OCSP and RFC 5280 CRL cryptographic verification and OCSP request encoding.
 //!
-//! Performs zero network I/O; combine with `firmica_transport::revocation` for
+//! Performs zero network I/O; combine with `firmica_net::revocation` for
 //! explicit-consent online revocation fetching.
 
 use crate::chain::{is_valid_at, verify_cert_link, verify_x509_signature};

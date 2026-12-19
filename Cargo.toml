@@ -9,6 +9,7 @@ members = [
     "crates/protocol",
     "crates/core",
     "crates/engine",
+    "crates/net",
     "crates/transport",
     "crates/signing",
     "crates/certificates",
@@ -38,6 +39,7 @@ ui = { path = "packages/ui" }
 firmica-protocol = { path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
 firmica-engine = { version = "0.1.0", path = "crates/engine" }
+firmica-net = { version = "0.1.0", path = "crates/net" }
 firmica-transport = { path = "crates/transport" }
 firmica-signing = { version = "0.1.0", path = "crates/signing" }
 firmica-certificates = { path = "crates/certificates" }

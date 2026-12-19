@@ -136,6 +136,7 @@ Bare `afirma://sign` desktop invocations without a live browser reply support re
 | `packages/web` | Web review and diagnostics shell |
 | `packages/ui` | Shared Dioxus components, sidebar, signing flow, PDF placement studio, templates/drawings, verification UI |
 | `crates/engine` | Reusable pure-Rust, sans-IO multi-format signing, verification, trust, and offline LTV facade (`firmica-engine`, per-format Cargo features) |
+| `crates/net` | Reusable SSRF-hardened RFC 3161 TSA, OCSP/CRL revocation, and explicit HTTP/HTTPS proxy client (`firmica-net`) |
 | `crates/core` | AutoFirma invocation inbox/review and certificate-filter matching, re-exporting `firmica-engine` |
 | `crates/protocol` & `crates/transport` | AutoFirma URI/WSS/mobile protocol parsing and independent `desktop`/`mobile`/`tsa` transports |
 | `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades` | Shared `SigningKey` trait (+ opt-in pure-Rust `software-key`), formats/templates, and `-B`/`-EPES`/`-T`/`-LT`/`-LTA` encoders + offline verifiers |

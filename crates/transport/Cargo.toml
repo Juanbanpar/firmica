@@ -20,18 +20,14 @@ desktop = [
 ]
 mobile = [
     "firmica-protocol/mobile",
+    "dep:firmica-net",
     "dep:thiserror",
     "dep:tokio",
     "dep:url",
     "dep:reqwest",
     "dep:tokio-util",
 ]
-tsa = [
-    "dep:thiserror",
-    "dep:tokio",
-    "dep:url",
-    "dep:reqwest",
-]
+tsa = ["dep:firmica-net"]
 fuzzing = ["desktop"]
 
 [[example]]
@@ -39,6 +35,7 @@ name = "probe"
 required-features = ["desktop"]
 
 [dependencies]
+firmica-net = { workspace = true, optional = true }
 firmica-protocol = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

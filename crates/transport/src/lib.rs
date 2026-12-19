@@ -1,26 +1,18 @@
-//! Browser transports and explicit-consent RFC 3161 TSA client.
+//! Browser transports and re-exports of the SSRF-hardened RFC 3161 / OCSP / CRL client.
 //!
 //! - `desktop` feature: loopback TLS WebSocket server (`127.0.0.1`) with
 //!   explicit origin allowlisting, session verification, and request deadlines.
 //! - `mobile` feature: HTTPS retrieval and delivery against user-approved
 //!   intermediate storage/retrieval servlets.
-//! - `tsa` feature: explicit-consent HTTPS RFC 3161 timestamp transport with
-//!   DNS-pinned public-IP validation and bounded responses.
+//! - `tsa` feature: re-exports [`firmica_net::tsa`], [`firmica_net::revocation`], and
+//!   [`firmica_net::proxy`] for explicit-consent RFC 3161 timestamping and OCSP/CRL fetches.
 
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "mobile")]
 pub mod mobile;
-#[cfg(any(feature = "mobile", feature = "tsa"))]
-pub mod proxy;
-#[cfg(any(feature = "mobile", feature = "tsa"))]
-mod public_ip;
-#[cfg(feature = "tsa")]
-pub mod revocation;
-#[cfg(feature = "tsa")]
-pub mod tsa;
 
-#[cfg(all(test, any(feature = "mobile", feature = "tsa")))]
+#[cfg(all(test, feature = "mobile"))]
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 
@@ -33,4 +25,6 @@ pub use desktop::{
     ServerControl, TransportError,
 };
 #[cfg(any(feature = "mobile", feature = "tsa"))]
-pub use proxy::{ProxyConfig, ProxyError};
+pub use firmica_net::{proxy, ProxyConfig, ProxyError};
+#[cfg(feature = "tsa")]
+pub use firmica_net::{revocation, tsa};

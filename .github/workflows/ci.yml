@@ -37,12 +37,16 @@ jobs:
           cargo +stable test --locked -p firmica-engine --no-default-features --features xades
           cargo +stable test --locked -p firmica-engine --no-default-features --features asic
           cargo +stable test --locked -p firmica-engine --no-default-features --features jades
+      - name: Verify firmica-net unit tests and doctests
+        run: |
+          cargo +stable test --locked -p firmica-net --doc
+          cargo +stable test --locked -p firmica-net
       - name: Verify publishable crate tarballs (dry-run, no publish)
-        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine
+        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine -p firmica-net
       - name: Check the parser regression corpus
         run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
-      - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile --all-targets -- -D warnings
-      - run: cargo +stable doc --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile --no-deps
+      - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
+      - run: cargo +stable doc --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --no-deps
 
   cryptography:
     runs-on: ubuntu-latest
@@ -79,6 +83,7 @@ jobs:
         run: |
           cargo +stable test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/desktop
           cargo +stable test --locked -p firmica-protocol -p firmica-transport --features firmica-transport/mobile
+          cargo +stable test --locked -p firmica-transport --features firmica-transport/tsa
       - run: npm ci
       - name: Install headless browsers and NSS tools
         run: |

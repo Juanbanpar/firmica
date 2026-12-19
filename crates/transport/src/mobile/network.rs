@@ -1,5 +1,5 @@
 use super::Error;
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use firmica_net::{is_public_ip, ProxyConfig};
 use reqwest::{redirect::Policy, Client};
 use std::{net::SocketAddr, time::Duration};
 use url::Url;
@@ -16,7 +16,7 @@ pub(super) async fn exchange(
 ) -> Result<Vec<u8>, Error> {
     let host = endpoint.host_str().ok_or(Error::Endpoint)?;
     let client = if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
-        let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| Error::Connection)?;
+        let reqwest_proxy = reqwest_proxy_from_config(proxy)?;
         Client::builder()
             .no_proxy()
             .proxy(reqwest_proxy)
@@ -34,7 +34,7 @@ pub(super) async fn exchange(
             .map_err(|_| Error::Connection)?;
         let mut addresses = Vec::new();
         for address in resolved {
-            if !is_public(address.ip()) {
+            if !is_public_ip(address.ip()) {
                 return Err(Error::Address);
             }
             if addresses.contains(&address) {
@@ -96,6 +96,42 @@ async fn post(
     Ok(body)
 }
 
+fn reqwest_proxy_from_config(proxy: &ProxyConfig) -> Result<reqwest::Proxy, Error> {
+    let mut base = proxy.url().clone();
+    let username = (!base.username().is_empty())
+        .then(|| percent_decode_utf8(base.username()))
+        .transpose()?;
+    let password = base.password().map(percent_decode_utf8).transpose()?;
+    let _ = base.set_username("");
+    let _ = base.set_password(None);
+    let mut reqwest_proxy = reqwest::Proxy::https(base.as_str()).map_err(|_| Error::Connection)?;
+    if let Some(user) = username {
+        reqwest_proxy = reqwest_proxy.basic_auth(&user, password.as_deref().unwrap_or(""));
+    }
+    Ok(reqwest_proxy)
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, Error> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::Connection);
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| Error::Connection)?;
+            let value = u8::from_str_radix(hex, 16).map_err(|_| Error::Connection)?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::Connection)
+}
+
 fn request_error(error: reqwest::Error) -> Error {
     if error.is_timeout() {
         Error::Timeout
@@ -140,10 +176,10 @@ mod tests {
             "2001:db8::1",
             "2002::1",
         ] {
-            assert!(!is_public(local.parse().unwrap()), "{local}");
+            assert!(!is_public_ip(local.parse().unwrap()), "{local}");
         }
         for public in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
-            assert!(is_public(public.parse().unwrap()), "{public}");
+            assert!(is_public_ip(public.parse().unwrap()), "{public}");
         }
     }
 

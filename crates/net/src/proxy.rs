@@ -1,9 +1,8 @@
-//! Explicit user-configured HTTP/HTTPS proxy settings for outbound HTTPS requests.
+//! Explicit user-configured HTTP/HTTPS proxy settings for outbound requests.
 //!
-//! Firmica never reads ambient `HTTP_PROXY` / `HTTPS_PROXY` environment variables
-//! and never proxies loopback desktop WebSocket connections (`127.0.0.1`). A proxy
-//! is used only when explicitly configured by the user and only for outbound HTTPS
-//! connections (RFC 3161 TSA and mobile storage/retrieval servlets).
+//! `firmica-net` never reads ambient `HTTP_PROXY` / `HTTPS_PROXY` environment
+//! variables and never proxies loopback destinations (`localhost`, `127.0.0.0/8`,
+//! `::1`). A proxy is used only when explicitly configured by the caller.
 
 use std::fmt;
 use url::{Host, Url};
@@ -17,6 +16,7 @@ pub const MAX_NO_PROXY_HOST_LEN: usize = 255;
 
 /// Validation failures for an explicit HTTP/HTTPS proxy configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProxyError {
     /// The proxy URL is empty, oversized, malformed, or uses a scheme other than `http`/`https`.
     #[error("proxy URL must be a valid http:// or https:// endpoint")]
@@ -48,12 +48,13 @@ impl ProxyConfig {
     /// Validate and construct an explicit proxy configuration.
     ///
     /// Accepts `http://` and `https://` proxy endpoints (with optional host/port and
-    /// optional credentials) and an optional list of hostnames or `.domain` suffixes
-    /// that bypass the proxy.
+    /// optional credentials) and an optional list of hostnames, `.domain` / `*.domain`
+    /// suffixes, IP literals, CIDR ranges, or `*` that bypass the proxy.
     ///
     /// # Errors
     /// Rejects non-HTTP(S) schemes, missing hosts, fragments, query strings,
-    /// control characters, whitespace, oversized URLs, or malformed bypass entries.
+    /// non-root paths, invalid percent-encoded userinfo, control characters,
+    /// whitespace, oversized URLs, or malformed bypass entries.
     pub fn new(raw_url: &str, no_proxy: Vec<String>) -> Result<Self, ProxyError> {
         if raw_url.is_empty()
             || raw_url.len() > MAX_PROXY_URL_LEN
@@ -71,6 +72,12 @@ impl ProxyConfig {
             || !matches!(url.path(), "" | "/")
         {
             return Err(ProxyError::InvalidUrl);
+        }
+        if !url.username().is_empty() {
+            percent_decode_utf8(url.username())?;
+        }
+        if let Some(password) = url.password() {
+            percent_decode_utf8(password)?;
         }
         if no_proxy.len() > MAX_NO_PROXY_HOSTS {
             return Err(ProxyError::InvalidBypassList);
@@ -104,7 +111,7 @@ impl ProxyConfig {
         &self.url
     }
 
-    /// Normalized lowercase `no_proxy` hostnames and `.domain` suffixes.
+    /// Normalized lowercase `no_proxy` hostnames, `.domain` suffixes, and CIDR rules.
     pub fn no_proxy(&self) -> &[String] {
         &self.no_proxy
     }
@@ -178,7 +185,10 @@ impl ProxyConfig {
         let password = self.url.password().map(percent_decode_utf8).transpose()?;
         let _ = base.set_username("");
         let _ = base.set_password(None);
-        let mut proxy = reqwest::Proxy::https(base.as_str()).map_err(|_| ProxyError::InvalidUrl)?;
+        // Proxy both `http://` (e.g. RFC 6960 OCSP / RFC 5280 CRL) and `https://`
+        // requests; HTTPS-only callers additionally enforce `.https_only(true)` on
+        // their `ClientBuilder`.
+        let mut proxy = reqwest::Proxy::all(base.as_str()).map_err(|_| ProxyError::InvalidUrl)?;
         if let Some(user) = username {
             proxy = proxy.basic_auth(&user, password.as_deref().unwrap_or(""));
         }
@@ -311,6 +321,8 @@ mod tests {
             "http://proxy.example:8080?x=1",
             "http://proxy.example:8080#frag",
             "http://proxy.example:8080\n",
+            "http://user%ZZ:pass@proxy.example:8080",
+            "http://user:bad%2@proxy.example:8080",
             "not-a-url",
         ] {
             assert_eq!(

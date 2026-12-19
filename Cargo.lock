@@ -2500,6 +2500,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-net"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "firmica-pades"
 version = "0.1.0"
 dependencies = [
@@ -2591,6 +2603,7 @@ name = "firmica-transport"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "firmica-net",
  "firmica-protocol",
  "futures-util",
  "reqwest",
