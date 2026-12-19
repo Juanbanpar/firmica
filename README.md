@@ -191,4 +191,4 @@ CI runs `cargo audit --deny unsound` against both lockfiles (`fuzz/Cargo.lock` h
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for development and pull-request guidelines.
 - See [SECURITY.md](SECURITY.md) for the security model and vulnerability reporting.
-- Licensed under [GPL-3.0-or-later](LICENSE). Third-party dependencies and reference assets retain their own licenses.
+- Licensed under [EUPL-1.2](LICENSE). Third-party dependencies and reference assets retain their own licenses.

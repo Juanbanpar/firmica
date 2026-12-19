@@ -2,7 +2,7 @@
 name = "firmica-fuzz"
 version = "0.0.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "EUPL-1.2"
 publish = false
 
 [package.metadata]
