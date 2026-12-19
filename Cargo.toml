@@ -37,18 +37,18 @@ dioxus = { version = "=0.7.10" }
 ui = { path = "packages/ui" }
 firmica-protocol = { path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
-firmica-engine = { path = "crates/engine" }
+firmica-engine = { version = "0.1.0", path = "crates/engine" }
 firmica-transport = { path = "crates/transport" }
-firmica-signing = { path = "crates/signing" }
+firmica-signing = { version = "0.1.0", path = "crates/signing" }
 firmica-certificates = { path = "crates/certificates" }
 firmica-providers = { path = "crates/providers" }
-firmica-cades = { path = "crates/cades" }
-firmica-pades = { path = "crates/pades" }
-firmica-xades = { path = "crates/xades" }
-firmica-asic = { path = "crates/asic" }
-firmica-jades = { path = "crates/jades" }
+firmica-cades = { version = "0.1.0", path = "crates/cades" }
+firmica-pades = { version = "0.1.0", path = "crates/pades" }
+firmica-xades = { version = "0.1.0", path = "crates/xades" }
+firmica-asic = { version = "0.1.0", path = "crates/asic" }
+firmica-jades = { version = "0.1.0", path = "crates/jades" }
 firmica-key-worker = { path = "crates/key-worker" }
-firmica-validation = { path = "crates/validation" }
+firmica-validation = { version = "0.1.0", path = "crates/validation" }
 
 # Shared dependencies
 async-channel = "2"

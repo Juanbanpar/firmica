@@ -23,6 +23,19 @@
 //! - Offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps,
 //!   and leaf-certificate constraints; chain trust, revocation, and TSL qualification run only when
 //!   callers supply trust anchors and/or revocation evidence via [`verification::verify_with_trust`].
+//!
+//! ## Example
+//!
+//! ```
+//! # #[cfg(feature = "xades")]
+//! # {
+//! use firmica_engine::{detect_format, verification::{verify, Verification}};
+//!
+//! let xml = b"<document><title>Hello</title></document>";
+//! assert!(detect_format(xml).is_some());
+//! assert_eq!(verify(xml, None), Verification::Unsigned);
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

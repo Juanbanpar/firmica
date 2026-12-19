@@ -1,12 +1,14 @@
 [package]
 name = "firmica-jades"
-description = "ETSI TS 119 182-1 JAdES-B-B and JAdES-B-T signing and offline verification"
-publish = false
+description = "Pure-Rust ETSI TS 119 182-1 JAdES-B and JAdES-T JSON signature encoding and offline verification"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["jades", "jws", "etsi", "eidas", "signature"]
+categories = ["cryptography", "encoding"]
 
 [dependencies]
 base64.workspace = true

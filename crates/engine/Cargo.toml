@@ -1,12 +1,14 @@
 [package]
 name = "firmica-engine"
 description = "Pure-Rust multi-format ETSI electronic signature engine (CAdES, PAdES, XAdES/FacturaE, ASiC, JAdES, RFC 5280/OCSP/CRL/TSL, offline LTV)"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["eidas", "pades", "xades", "cades", "signature"]
+categories = ["cryptography", "authentication", "encoding"]
 
 [features]
 default = ["cades", "pades", "xades", "asic", "jades"]

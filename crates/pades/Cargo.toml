@@ -1,12 +1,14 @@
 [package]
 name = "firmica-pades"
-description = "Incremental PAdES-B-B PDF signing, visible marks, and offline verification"
-publish = false
+description = "Pure-Rust incremental PAdES-B/EPES/T/LT/LTA PDF signing, visible marks, /DSS LTV, and shadow-attack verification"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["pades", "pdf", "eidas", "signature", "ltv"]
+categories = ["cryptography", "encoding"]
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }

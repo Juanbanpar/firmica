@@ -28,6 +28,17 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml --all --check
       - run: cargo +stable test --locked -p firmica-core -p firmica-providers -p xtask --features firmica-core/signing
+      - name: Verify firmica-engine per-format features and doctests
+        run: |
+          cargo +stable test --locked -p firmica-engine --doc
+          cargo +stable test --locked -p firmica-engine --all-features
+          cargo +stable test --locked -p firmica-engine --no-default-features --features cades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features pades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features xades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features asic
+          cargo +stable test --locked -p firmica-engine --no-default-features --features jades
+      - name: Verify publishable crate tarballs (dry-run, no publish)
+        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine
       - name: Check the parser regression corpus
         run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
       - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile --all-targets -- -D warnings
@@ -43,7 +54,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev poppler-utils xmlsec1 libnss3-tools
       - name: Test signing, certificate policy, and Linux worker isolation
-        run: cargo +stable test --locked -p firmica-signing -p firmica-certificates -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-key-worker -p firmica-validation
+        run: cargo +stable test --locked -p firmica-signing --all-features && cargo +stable test --locked -p firmica-certificates -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine -p firmica-key-worker -p firmica-validation
       - name: Verify NSS software databases in controlled workers
         run: cargo +stable test --locked -p firmica-key-worker --test nss -- --ignored
       - name: Verify Java keystores produced by the JDK

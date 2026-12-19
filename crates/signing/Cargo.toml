@@ -1,12 +1,14 @@
 [package]
 name = "firmica-signing"
 description = "Shared signing key trait, signature formats, appearance templates, and verification primitives"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["eidas", "etsi", "signature", "cryptography", "x509"]
+categories = ["cryptography", "authentication"]
 
 [features]
 verification = ["dep:der", "dep:p521", "dep:ring", "dep:x509-cert"]

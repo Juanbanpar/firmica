@@ -289,8 +289,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     const EC: SignatureAlgorithm = SignatureAlgorithm::EcdsaP256Sha256;
-    const CERTIFICATE: &[u8] =
-        include_bytes!("../../../../tests/fixtures/certificates/document-signer.der");
+    const CERTIFICATE: &[u8] = include_bytes!("../../tests/fixtures/document-signer.der");
 
     struct CountingKey {
         identity: CertificateIdentity,

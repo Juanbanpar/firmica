@@ -135,10 +135,11 @@ Bare `afirma://sign` desktop invocations without a live browser reply support re
 | `packages/mobile` | Android (JNI/KeyChain) and iOS (Keychain/`SecKey`) application |
 | `packages/web` | Web review and diagnostics shell |
 | `packages/ui` | Shared Dioxus components, sidebar, signing flow, PDF placement studio, templates/drawings, verification UI |
-| `crates/core` | Invocation inbox/review, signing consent binding (`signing` feature), and offline verification |
+| `crates/engine` | Reusable pure-Rust, sans-IO multi-format signing, verification, trust, and offline LTV facade (`firmica-engine`, per-format Cargo features) |
+| `crates/core` | AutoFirma invocation inbox/review and certificate-filter matching, re-exporting `firmica-engine` |
 | `crates/protocol` & `crates/transport` | AutoFirma URI/WSS/mobile protocol parsing and independent `desktop`/`mobile`/`tsa` transports |
-| `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades` | Shared `SigningKey` trait, formats/templates, and `-B`/`-EPES`/`-T`/`-LT`/`-LTA` encoders + offline verifiers |
-| `crates/certificates`, `crates/validation` | Software key wrappers, public X.509/PKCS#7 inspection, and local leaf-certificate policy |
+| `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades` | Shared `SigningKey` trait (+ opt-in pure-Rust `software-key`), formats/templates, and `-B`/`-EPES`/`-T`/`-LT`/`-LTA` encoders + offline verifiers |
+| `crates/certificates`, `crates/validation` | OpenSSL software key wrappers / public inspection, and RFC 5280 chain, OCSP/CRL, and ETSI TS 119 612 TSL validation |
 | `crates/key-worker`, `crates/providers` | Resource-controlled companion key worker and desktop certificate store adapters |
 | `crates/pdf-preview` | Offline WASM PDF page renderer (`hayro`) |
 | `tools/xtask` | Companion-worker staging, PDF preview build, and OS packaging tasks |

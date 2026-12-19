@@ -23,7 +23,7 @@ use openssl::{
 };
 
 #[cfg(feature = "pades")]
-const PDF: &[u8] = include_bytes!("../../../tests/fixtures/documents/document.pdf");
+const PDF: &[u8] = include_bytes!("fixtures/document.pdf");
 
 fn synthetic_p256_key() -> (SoftwareKey, Vec<u8>) {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();

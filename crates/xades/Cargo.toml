@@ -1,12 +1,14 @@
 [package]
 name = "firmica-xades"
-description = "XAdES-B-B XML signature encoding and offline verification"
-publish = false
+description = "Pure-Rust XAdES-B/EPES/T/LT/LTA XML signature encoding, Spanish FacturaE 3.0–3.2.2, and offline verification"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["xades", "xmldsig", "facturae", "eidas", "signature"]
+categories = ["cryptography", "encoding"]
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }
