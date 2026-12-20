@@ -13,6 +13,7 @@ mod chain;
 mod crypto_policy;
 mod etsi_engine;
 mod qualification;
+mod report;
 mod restrictions;
 mod revocation;
 mod time;
@@ -33,6 +34,10 @@ pub use etsi_engine::{
 pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification, CertificateQualification,
     SignatureQualification,
+};
+pub use report::{
+    export_etsi_validation_report_json, export_etsi_validation_report_xml, ReportError,
+    ReportExportOptions, ETSI_VALIDATION_REPORT_NS,
 };
 pub use revocation::{
     build_ocsp_request, build_ocsp_request_sha1, verify_crl, verify_ocsp_response, RevocationError,

@@ -20,8 +20,9 @@ use firmica_engine::{
     parse_trusted_list,
     signing::{sign, sign_with_timestamp, ApprovalError},
     validate_document, CertificateIdentity, CertificateQualification, CryptoValidationPolicy,
-    DigestAlgorithm, EtsiValidationPolicy, SignatureAlgorithm, SignatureQualification, TrustAnchor,
-    ValidationIndication, ValidationSubIndication, ASI_FOR_ESIGNATURES, QUALIFIER_NOT_QUALIFIED,
+    DigestAlgorithm, EtsiValidationPolicy, ReportError, ReportExportOptions, SignatureAlgorithm,
+    SignatureQualification, TrustAnchor, ValidationIndication, ValidationSubIndication,
+    ASI_FOR_ESIGNATURES, ETSI_VALIDATION_REPORT_NS, QUALIFIER_NOT_QUALIFIED,
     QUALIFIER_QC_WITH_QSCD, SERVICE_STATUS_GRANTED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC,
     SERVICE_TYPE_QTST,
 };
@@ -862,6 +863,44 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         SignatureQualification::Qes
     );
     assert!(qes_rep.signatures[0].timestamps[0].tsa_qualified);
+
+    // 7. ETSI TS 119 102-2 XML & JSON report serialization (full + compact digest-only + empty).
+    let xml_full = qes_rep
+        .to_etsi_xml(&ReportExportOptions::default())
+        .unwrap();
+    assert!(xml_full.contains(ETSI_VALIDATION_REPORT_NS));
+    assert!(xml_full.contains("urn:etsi:019102:mainindication:total-passed"));
+    assert!(xml_full.contains("urn:etsi:019172:qes"));
+    assert!(xml_full.contains("<vr:base64>"));
+    assert!(xml_full.contains("<vr:ValidationConstraintsEvaluationReport>"));
+
+    let compact_opts = ReportExportOptions {
+        include_raw_objects: false,
+        include_building_blocks: false,
+        pretty: false,
+    };
+    let xml_compact = qes_rep.to_etsi_xml(&compact_opts).unwrap();
+    assert!(xml_compact.contains("<vr:DigestAlgAndValue>"));
+    assert!(!xml_compact.contains("<vr:base64>"));
+    assert!(!xml_compact.contains("<vr:ValidationConstraintsEvaluationReport>"));
+
+    let json_full = qes_rep
+        .to_etsi_json(&ReportExportOptions::default())
+        .unwrap();
+    assert!(json_full.contains("\"mainIndication\": \"TOTAL_PASSED\""));
+    assert!(json_full.contains("\"signatureQualification\": \"QESig\""));
+    assert!(json_full.contains("\"tsaQualified\": true"));
+
+    let empty_rep = validate_document(b"<unsigned/>", None, &EtsiValidationPolicy::default());
+    assert!(empty_rep.unsigned);
+    assert_eq!(
+        empty_rep.to_etsi_xml(&ReportExportOptions::default()),
+        Err(ReportError::EmptyReport)
+    );
+    assert_eq!(
+        empty_rep.to_etsi_json(&ReportExportOptions::default()),
+        Err(ReportError::EmptyReport)
+    );
 
     let nq_xml = tsl_xml.replace(QUALIFIER_QC_WITH_QSCD, QUALIFIER_NOT_QUALIFIED);
     let nq_tsl = parse_trusted_list(nq_xml.as_bytes()).unwrap();

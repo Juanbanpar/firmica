@@ -57,12 +57,14 @@ match verify(&signed, None) {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### ETSI EN 319 102-1, TSL & offline LTV validation
+### ETSI EN 319 102-1, TSL & TS 119 102-2 report validation
 
-`verify(&bytes, original)` performs offline cryptographic integrity and leaf-constraint checks only. For full ETSI EN 319 102-1 validation (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE` with ETSI sub-indications, POE / Best Signature Time, ETSI TS 119 312 cryptographic policy, ETSI TS 119 172-4 qualification, and automatic extraction of embedded certificates, CRLs, OCSP responses, and timestamps across all five formats), call `validate_document`:
+`verify(&bytes, original)` performs offline cryptographic integrity and leaf-constraint checks only. For full ETSI EN 319 102-1 validation (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE` with ETSI sub-indications, POE / Best Signature Time, ETSI TS 119 312 cryptographic policy, ETSI TS 119 172-4 qualification, automatic extraction of embedded validation material across all five formats, and ETSI TS 119 102-2 XML/JSON report export), call `validate_document`:
 
 ```rust,no_run
-use firmica_engine::{parse_trusted_list, validate_document, EtsiValidationPolicy};
+use firmica_engine::{
+    parse_trusted_list, validate_document, EtsiValidationPolicy, ReportExportOptions,
+};
 
 let tsl = parse_trusted_list(&std::fs::read("es-tsl.xml")?)?;
 let policy = EtsiValidationPolicy {
@@ -70,14 +72,9 @@ let policy = EtsiValidationPolicy {
     ..EtsiValidationPolicy::default()
 };
 let report = validate_document(&std::fs::read("signed-lta.pdf")?, None, &policy);
-for sig in &report.signatures {
-    println!(
-        "{:?} / {:?} ({})",
-        sig.indication,
-        sig.sub_indication,
-        sig.signature_qualification.short_code()
-    );
-}
+let xml = report.to_etsi_xml(&ReportExportOptions::default())?;
+let json = report.to_etsi_json(&ReportExportOptions::default())?;
+# let _ = (xml, json);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 

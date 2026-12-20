@@ -15,6 +15,9 @@ import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
 import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
 import eu.europa.esig.dss.validation.SignedDocumentValidator;
 import eu.europa.esig.dss.validation.reports.Reports;
+import eu.europa.esig.validationreport.ValidationReportFacade;
+import eu.europa.esig.validationreport.jaxb.SignatureValidationReportType;
+import eu.europa.esig.validationreport.jaxb.ValidationReportType;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -56,7 +59,7 @@ public final class DssInteropValidator {
                 continue;
             }
             String[] parts = line.split("\t", -1);
-            if (parts.length != 6 && parts.length != 7) {
+            if (parts.length < 6 || parts.length > 8) {
                 throw new IllegalArgumentException("Malformed manifest line: " + line);
             }
             String label = parts[0];
@@ -65,7 +68,8 @@ public final class DssInteropValidator {
             boolean requireAtsHashIndex = Boolean.parseBoolean(parts[3]);
             Path signedPath = Path.of(parts[4]);
             String detachedPath = parts[5];
-            String expectedIndication = parts.length == 7 ? parts[6] : "";
+            String expectedIndication = parts.length >= 7 ? parts[6] : "";
+            String etsiReportXmlPath = parts.length == 8 ? parts[7] : "";
 
             try {
                 validateOne(
@@ -76,7 +80,8 @@ public final class DssInteropValidator {
                         requireAtsHashIndex,
                         signedPath,
                         detachedPath,
-                        expectedIndication);
+                        expectedIndication,
+                        etsiReportXmlPath);
                 passed++;
             } catch (Throwable t) {
                 failures++;
@@ -99,7 +104,8 @@ public final class DssInteropValidator {
             boolean requireAtsHashIndex,
             Path signedPath,
             String detachedPath,
-            String expectedIndication) {
+            String expectedIndication,
+            String etsiReportXmlPath) throws Exception {
         DSSDocument signedDoc = new FileDocument(signedPath.toFile());
         SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(signedDoc);
         validator.setCertificateVerifier(verifier);
@@ -182,11 +188,27 @@ public final class DssInteropValidator {
                             + " (errors=" + errTexts + ")");
         }
 
+        if (!etsiReportXmlPath.isEmpty()) {
+            String xmlContent = Files.readString(Path.of(etsiReportXmlPath), StandardCharsets.UTF_8);
+            ValidationReportType vr = ValidationReportFacade.newFacade().unmarshall(xmlContent, true);
+            List<SignatureValidationReportType> vrSigs = vr.getSignatureValidationReport();
+            if (vrSigs == null || vrSigs.isEmpty()) {
+                throw new AssertionError("Firmica ETSI TS 119 102-2 XML report contained no SignatureValidationReport");
+            }
+            Indication vrInd = vrSigs.get(0).getSignatureValidationStatus().getMainIndication();
+            if (vrInd != ind) {
+                throw new AssertionError(
+                        "Firmica ETSI TS 119 102-2 XML MainIndication " + vrInd
+                                + " disagrees with EU DSS SimpleReport " + ind);
+            }
+        }
+
         System.out.println(
                 "PASS [" + label + "] format=" + sigs.get(0).getSignatureFormat().name()
                         + " sigs=" + sigs.size()
                         + " timestamps=" + timestamps.size()
                         + " dss=" + actualCombined
+                        + (!etsiReportXmlPath.isEmpty() ? " etsiReportXsd=VALID" : "")
                         + (requireAtsHashIndex ? " atsHashIndexV3=VALID" : ""));
     }
 }

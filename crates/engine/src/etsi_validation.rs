@@ -8,7 +8,8 @@
 use crate::verification::{verify, PdfLaterRevisionKind, SignatureFormat, Verification};
 use firmica_signing::verification::TimestampCheck;
 use firmica_validation::{
-    validate_signature_etsi, EtsiSignatureValidation, EtsiValidationPolicy, PoeKind,
+    export_etsi_validation_report_json, export_etsi_validation_report_xml, validate_signature_etsi,
+    EtsiSignatureValidation, EtsiValidationPolicy, PoeKind, ReportError, ReportExportOptions,
     SignatureValidationInput, TimestampValidationInput,
 };
 use std::time::SystemTime;
@@ -28,6 +29,18 @@ pub struct DocumentValidationReport {
     pub needs_original: bool,
     /// True when the input container was malformed or unsupported.
     pub invalid_or_unsupported: bool,
+}
+
+impl DocumentValidationReport {
+    /// Export this report as an **ETSI TS 119 102-2 V1.4.1** schema-conformant XML document.
+    pub fn to_etsi_xml(&self, options: &ReportExportOptions) -> Result<String, ReportError> {
+        export_etsi_validation_report_xml(&self.signatures, options)
+    }
+
+    /// Export this report as structured ETSI TS 119 102-2 aligned JSON.
+    pub fn to_etsi_json(&self, options: &ReportExportOptions) -> Result<String, ReportError> {
+        export_etsi_validation_report_json(&self.signatures, options)
+    }
 }
 
 #[derive(Default)]

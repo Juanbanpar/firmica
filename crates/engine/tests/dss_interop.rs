@@ -23,8 +23,8 @@ use firmica_engine::{
     signing::{sign, sign_with_timestamp, ApprovalError},
     validate_document,
     verification::{verify, Verification},
-    CertificateIdentity, DigestAlgorithm, EtsiValidationPolicy, Integrity, SignatureAlgorithm,
-    SoftwareKey, TrustAnchor,
+    CertificateIdentity, DigestAlgorithm, EtsiValidationPolicy, Integrity, ReportExportOptions,
+    SignatureAlgorithm, SoftwareKey, TrustAnchor,
 };
 use std::{
     fs,
@@ -454,10 +454,33 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         }
         let out_path = run_dir.join(filename);
         fs::write(&out_path, bytes).unwrap();
+        let report_opts = if label == "jades-lta-json" {
+            // Also XSD-validate the compact `<vr:DigestAlgAndValue>` branch against EU DSS 6.5.2.
+            ReportExportOptions {
+                include_raw_objects: false,
+                include_building_blocks: true,
+                pretty: true,
+            }
+        } else {
+            ReportExportOptions::default()
+        };
+        let report_xml = etsi_rep
+            .to_etsi_xml(&report_opts)
+            .expect("ETSI TS 119 102-2 XML export failed");
+        let report_json = etsi_rep
+            .to_etsi_json(&report_opts)
+            .expect("ETSI TS 119 102-2 JSON export failed");
+        assert!(
+            report_json.contains(firmica_sig.indication.urn()),
+            "JSON report missing indication URN for {label}"
+        );
+        let report_xml_path = run_dir.join(format!("{label}.vr.xml"));
+        fs::write(&report_xml_path, report_xml).unwrap();
         manifest_lines.push(format!(
-            "{label}\t{expected_dss_format}\t{min_ts}\t{require_ats_idx}\t{}\t{}\t{firmica_ind}",
+            "{label}\t{expected_dss_format}\t{min_ts}\t{require_ats_idx}\t{}\t{}\t{firmica_ind}\t{}",
             out_path.display(),
             detached.map_or(String::new(), |p| p.display().to_string()),
+            report_xml_path.display(),
         ));
     };
 
