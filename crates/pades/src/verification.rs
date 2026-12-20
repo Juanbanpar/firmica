@@ -1,4 +1,4 @@
-use crate::{dss::inspect_dss_document, MAX_SIGNATURE_BYTES};
+use crate::{dss::inspect_dss_document, DocMdpPermission, MAX_SIGNATURE_BYTES};
 use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{Integrity, SignatureCheck},
@@ -43,6 +43,8 @@ pub struct PdfSignatureCheck {
     pub location: Option<String>,
     /// Optional `/ContactInfo` claimed in the PDF `/Sig` dictionary.
     pub contact_info: Option<String>,
+    /// Optional ISO 32000 `/DocMDP` certification permission level (`/P 1`/`2`/`3`), when certified.
+    pub doc_mdp_permission: Option<DocMdpPermission>,
 }
 
 /// Failure to inspect the PDF for signatures.
@@ -147,6 +149,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                         None,
                     ),
                 };
+            let doc_mdp_permission = extract_doc_mdp_permission(document, signature);
             result.push(PdfSignatureCheck {
                 signature: check_result,
                 later_revision,
@@ -155,6 +158,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 reason,
                 location,
                 contact_info,
+                doc_mdp_permission,
             });
         }
     }
@@ -162,6 +166,34 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
         return Err(VerificationError::Invalid);
     }
     Ok(result)
+}
+
+fn extract_doc_mdp_permission(doc: &Document, signature: &Dictionary) -> Option<DocMdpPermission> {
+    let refs = doc
+        .dereference(signature.get(b"Reference").ok()?)
+        .ok()?
+        .1
+        .as_array()
+        .ok()?;
+    for entry in refs {
+        let dict = doc.dereference(entry).ok()?.1.as_dict().ok()?;
+        if dict.get(b"TransformMethod").and_then(Object::as_name).ok() == Some(b"DocMDP") {
+            let p = match dict.get(b"TransformParams") {
+                Ok(params) => doc
+                    .dereference(params)
+                    .ok()?
+                    .1
+                    .as_dict()
+                    .ok()?
+                    .get(b"P")
+                    .and_then(Object::as_i64)
+                    .unwrap_or(2),
+                Err(_) => 2,
+            };
+            return DocMdpPermission::from_pdf_p_value(p);
+        }
+    }
+    None
 }
 
 fn load(pdf: &[u8]) -> Result<Document, VerificationError> {

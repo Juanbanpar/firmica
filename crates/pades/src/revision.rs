@@ -344,6 +344,21 @@ where
         if let Some(contact_info) = &options.contact_info {
             sig_dict.set("ContactInfo", pdf_text_string(contact_info));
         }
+        if let Some(perm) = options.certification_level {
+            sig_dict.set(
+                "Reference",
+                vec![Object::Dictionary(dictionary! {
+                    "Type" => "SigRef",
+                    "TransformMethod" => "DocMDP",
+                    "TransformParams" => dictionary! {
+                        "Type" => "TransformParams",
+                        "P" => perm.pdf_p_value(),
+                        "V" => "1.2",
+                    },
+                    "Data" => root,
+                })],
+            );
+        }
         new.add_object(sig_dict)
     };
 
@@ -526,6 +541,11 @@ where
             );
         }
         catalog.set("Extensions", extensions);
+    }
+    if options.certification_level.is_some() {
+        let mut perms = dictionary_value(update.get_prev_documents(), &catalog, b"Perms")?;
+        perms.set("DocMDP", sig);
+        catalog.set("Perms", perms);
     }
     update.new_document.set_object(root, catalog);
     for (page_id, (mut page, annotations)) in touched_pages {

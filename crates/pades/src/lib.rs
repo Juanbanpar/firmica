@@ -30,8 +30,8 @@ pub use appearance::{
 pub use dss::{add_dss, extract_dss, inspect_dss, DssSummary, ValidationData};
 pub use error::PadesError;
 pub use firmica_signing::format::{
-    Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition, PageTarget,
-    PdfOptions, SignaturePlacement,
+    Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DocMdpPermission,
+    DrawingPosition, PageTarget, PdfOptions, SignaturePlacement,
 };
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use preflight::{preflight, resolve_pages};

@@ -1,6 +1,9 @@
 //! Format dispatch for offline, read-only document signature verification.
 
-use firmica_signing::verification::{Integrity, SignatureCheck};
+use firmica_signing::{
+    format::DocMdpPermission,
+    verification::{Integrity, SignatureCheck},
+};
 use firmica_validation::{
     assess_document_signing, verify_certificate_chain, verify_crl, verify_ocsp_response,
     Restriction,
@@ -216,6 +219,8 @@ pub struct DocumentSignature {
     pub pdf_location: Option<String>,
     /// Optional `/ContactInfo` claimed in a PDF `/Sig` dictionary.
     pub pdf_contact_info: Option<String>,
+    /// Optional ISO 32000 `/DocMDP` certification permission level (`/P 1`/`2`/`3`), when certified.
+    pub pdf_certification_level: Option<DocMdpPermission>,
     /// Optional chain trust, OCSP/CRL revocation, and Trusted List evaluation.
     pub trust: TrustEvaluation,
 }
@@ -267,6 +272,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: pdf.reason,
                             pdf_location: pdf.location,
                             pdf_contact_info: pdf.contact_info,
+                            pdf_certification_level: pdf.doc_mdp_permission,
                             trust: TrustEvaluation::default(),
                         }
                     })
@@ -316,6 +322,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            pdf_certification_level: None,
                             trust: TrustEvaluation::default(),
                         }
                     })
@@ -353,6 +360,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                                 pdf_reason: None,
                                 pdf_location: None,
                                 pdf_contact_info: None,
+                                pdf_certification_level: None,
                                 trust: TrustEvaluation::default(),
                             }
                         })
@@ -386,6 +394,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            pdf_certification_level: None,
                             trust: TrustEvaluation::default(),
                         }
                     })
@@ -417,6 +426,7 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                             pdf_reason: None,
                             pdf_location: None,
                             pdf_contact_info: None,
+                            pdf_certification_level: None,
                             trust: TrustEvaluation::default(),
                         }
                     })

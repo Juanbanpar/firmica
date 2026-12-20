@@ -16,8 +16,8 @@
 
 use firmica_engine::{
     format::{
-        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesFormatOptions,
-        JadesSerialization, PdfOptions, XadesOptions, XmlMode,
+        AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
+        JadesFormatOptions, JadesSerialization, PdfOptions, XadesOptions, XmlMode,
     },
     ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
     signing::{sign, sign_with_timestamp, ApprovalError},
@@ -675,6 +675,27 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         None,
     );
 
+    let pades_certified = sign(
+        "document.pdf",
+        PDF.to_vec(),
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions {
+            certification_level: Some(DocMdpPermission::FormFillAndSign),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    record(
+        "pades-b-certified-docmdp",
+        "pades-b-certified.pdf",
+        &pades_certified,
+        "PAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
     // ── 3. XAdES (Enveloped B/T/LT/LTA, Enveloping LTA, FacturaE 3.1) ──
     let xades_bb_env = sign(
         "doc.xml",
@@ -1012,6 +1033,43 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         false,
         None,
     );
+
+    // ── 6. JAdES sigD detached (ObjectIdByURIHash) + Signed ETSI TS 119 102-2 XML Report ──
+    let jades_detached_doc = firmica_jades::JadesDetachedDocument {
+        uri: "original.bin",
+        bytes: BINARY_DOC,
+        content_type: Some("application/octet-stream"),
+    };
+    let jades_sigd = firmica_jades::sign_detached_uri_hash_json(
+        &mut signer,
+        &[jades_detached_doc],
+        alg,
+        &firmica_jades::JadesOptions::default(),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let jades_sigd_path = run_dir.join("jades-b-sigd.json");
+    fs::write(&jades_sigd_path, jades_sigd.as_bytes()).unwrap();
+    manifest_lines.push(format!(
+        "jades-b-detached-sigd\tJAdES_BASELINE_B\t0\tfalse\t{}\t{}\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
+        jades_sigd_path.display(),
+        detached_bin_path.display(),
+    ));
+
+    let signed_vr_xml = validate_document(&pades_blta, None, &etsi_policy)
+        .to_signed_etsi_xml(
+            &mut signer,
+            alg,
+            &ReportExportOptions::default(),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+    let signed_vr_path = run_dir.join("signed-etsi-report.xml");
+    fs::write(&signed_vr_path, &signed_vr_xml).unwrap();
+    manifest_lines.push(format!(
+        "signed-etsi-validation-report\tXAdES_BASELINE_B\t0\tfalse\t{}\t\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
+        signed_vr_path.display(),
+    ));
 
     let manifest_path = run_dir.join("manifest.tsv");
     fs::write(&manifest_path, manifest_lines.join("\n") + "\n").unwrap();

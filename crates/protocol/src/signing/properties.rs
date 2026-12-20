@@ -800,6 +800,7 @@ pub(super) fn decode_format(
                 signature_field,
                 append_page: false,
                 allow_certified,
+                certification_level: None,
             })
         }
         "facturae" | "facturae30" | "facturae 3.0" | "facturae31" | "facturae 3.1"

@@ -37,6 +37,7 @@ fn sample_jades_signature() -> DocumentSignature {
         pdf_reason: None,
         pdf_location: None,
         pdf_contact_info: None,
+        pdf_certification_level: None,
         trust: TrustEvaluation::default(),
     }
 }

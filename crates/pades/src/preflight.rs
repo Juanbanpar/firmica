@@ -211,6 +211,12 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
         return Err(PadesError::UnsupportedPdf);
     }
     let doc_mdp_level = inspect_perms(&doc, catalog)?;
+    if options.certification_level.is_some()
+        && (doc_mdp_level.is_some() || has_existing_signature_value(&doc, catalog)?)
+    {
+        // ISO 32000-2 §12.8.2.2.1: a certification signature must be the first signature.
+        return Err(PadesError::UnsupportedPdf);
+    }
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Err(PadesError::InvalidPdf);
@@ -423,6 +429,55 @@ fn inspect_perms(doc: &Document, catalog: &Dictionary) -> Result<Option<i64>, Pa
         level = Some(p);
     }
     Ok(level)
+}
+
+fn has_existing_signature_value(doc: &Document, catalog: &Dictionary) -> Result<bool, PadesError> {
+    let Ok(form_obj) = catalog.get(b"AcroForm") else {
+        return Ok(false);
+    };
+    let form = doc
+        .dereference(form_obj)?
+        .1
+        .as_dict()
+        .map_err(|_| PadesError::InvalidPdf)?;
+    let Ok(fields_obj) = form.get(b"Fields") else {
+        return Ok(false);
+    };
+    let fields = doc
+        .dereference(fields_obj)?
+        .1
+        .as_array()
+        .map_err(|_| PadesError::InvalidPdf)?;
+    let mut stack: Vec<(&Object, bool)> = fields.iter().map(|f| (f, false)).collect();
+    let mut seen = BTreeSet::new();
+    while let Some((field, inherited)) = stack.pop() {
+        if let Ok(id) = field.as_reference() {
+            if !seen.insert(id) {
+                return Err(PadesError::InvalidPdf);
+            }
+        }
+        let dict = doc
+            .dereference(field)?
+            .1
+            .as_dict()
+            .map_err(|_| PadesError::InvalidPdf)?;
+        let is_sig = dict
+            .get(b"FT")
+            .and_then(Object::as_name)
+            .map_or(inherited, |name| name == b"Sig");
+        if is_sig && dict.has(b"V") {
+            return Ok(true);
+        }
+        if let Ok(kids) = dict.get(b"Kids") {
+            let kids = doc
+                .dereference(kids)?
+                .1
+                .as_array()
+                .map_err(|_| PadesError::InvalidPdf)?;
+            stack.extend(kids.iter().map(|k| (k, is_sig)));
+        }
+    }
+    Ok(false)
 }
 
 /// Locate an existing empty `/FT /Sig` field by exact or qualified (`Parent.Child`) name.

@@ -22,14 +22,20 @@ mod header;
 mod ltv;
 mod verification;
 
-pub use encoding::{add_signature_timestamp, sign_compact, sign_json, sign_json_with_timestamp};
+pub use encoding::{
+    add_signature_timestamp, sign_compact, sign_detached_http_headers_json,
+    sign_detached_uri_hash_json, sign_json, sign_json_with_timestamp,
+};
 pub use error::{JadesError, VerificationError};
-pub use header::JadesOptions;
+pub use header::{
+    JadesDetachedDocument, JadesHttpHeader, JadesOptions, SIG_D_HTTP_HEADERS,
+    SIG_D_OBJECT_ID_BY_URI_HASH,
+};
 pub use ltv::{
     add_archive_timestamp, add_validation_data, archive_timestamp_input, extract_validation_data,
     inspect_ltv, JadesLtvSummary, JadesValidationData,
 };
-pub use verification::verify;
+pub use verification::{verify, verify_detached_http_headers, verify_detached_uri_hash};
 
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 

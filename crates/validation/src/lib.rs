@@ -27,9 +27,10 @@ pub use assessment::{
 pub use chain::{verify_certificate_chain, ChainStatus, ChainVerification, TrustAnchor};
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
 pub use etsi_engine::{
-    validate_signature_etsi, BuildingBlockResult, EtsiSignatureValidation, EtsiValidationPolicy,
-    PoeKind, ProofOfExistence, SignatureValidationInput, TimestampValidationInput,
-    TimestampValidationResult, ValidationIndication, ValidationSubIndication,
+    validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
+    EtsiValidationPolicy, PoeKind, ProofOfExistence, SignatureValidationInput,
+    TimestampValidationInput, TimestampValidationResult, ValidationConstraintLevels,
+    ValidationIndication, ValidationSubIndication,
 };
 pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification, CertificateQualification,

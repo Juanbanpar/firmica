@@ -750,6 +750,38 @@ impl From<ContentMode> for CadesOptions {
     }
 }
 
+/// ISO 32000-2 §12.8.2.2.2 PDF `/DocMDP` certification permission level (`/P`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocMdpPermission {
+    /// `/P 1`: No changes to the document are permitted; any change invalidates the signature.
+    NoChanges,
+    /// `/P 2`: Permitted changes are filling in forms, instantiating page templates, and signing.
+    FormFillAndSign,
+    /// `/P 3`: Permitted changes are `/P 2` plus annotation creation, deletion, and modification.
+    FormFillSignAndAnnotate,
+}
+
+impl DocMdpPermission {
+    /// Numeric ISO 32000 `/TransformParams /P` value (`1`, `2`, or `3`).
+    pub const fn pdf_p_value(self) -> i64 {
+        match self {
+            Self::NoChanges => 1,
+            Self::FormFillAndSign => 2,
+            Self::FormFillSignAndAnnotate => 3,
+        }
+    }
+
+    /// Decode an ISO 32000 `/TransformParams /P` integer (`1`, `2`, or `3`).
+    pub const fn from_pdf_p_value(p: i64) -> Option<Self> {
+        match p {
+            1 => Some(Self::NoChanges),
+            2 => Some(Self::FormFillAndSign),
+            3 => Some(Self::FormFillSignAndAnnotate),
+            _ => None,
+        }
+    }
+}
+
 /// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfOptions {
@@ -776,6 +808,9 @@ pub struct PdfOptions {
     /// Optional override for certified PDFs (`/DocMDP` `/P 2`/`/P 3`). `Some(false)` rejects
     /// certified PDFs; `/P 1` (no changes allowed) is always rejected unconditionally.
     pub allow_certified: Option<bool>,
+    /// Optional ISO 32000 `/DocMDP` certification level to apply when creating the **first**
+    /// signature in an unsigned PDF (`None` creates an ordinary approval signature).
+    pub certification_level: Option<DocMdpPermission>,
 }
 
 /// Placement of content relative to an XML Signature.

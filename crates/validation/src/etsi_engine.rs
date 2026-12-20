@@ -258,6 +258,45 @@ pub struct SignatureValidationInput {
     pub suspicious_later_modification: bool,
 }
 
+/// Enforcement severity for an individual ETSI EN 319 102-1 validation constraint
+/// (analogous to EU DSS `constraint.xml` `FAIL`/`WARN`/`INFORM`/`IGNORE` levels).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConstraintLevel {
+    /// Failing the check downgrades the signature indication (`TotalFailed` or `Indeterminate`).
+    #[default]
+    Fail,
+    /// Failing the check records a warning without downgrading the main indication.
+    Warn,
+    /// Failing the check records an informational notice without downgrading the main indication.
+    Inform,
+    /// The check is skipped entirely.
+    Ignore,
+}
+
+/// Per-constraint severity configuration for [`EtsiValidationPolicy`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValidationConstraintLevels {
+    /// Severity when no valid OCSP/CRL revocation data is available for a trusted leaf certificate.
+    pub revocation_missing: ConstraintLevel,
+    /// Severity for ETSI TS 119 312 cryptographic algorithm and key-size constraints.
+    pub crypto_constraints: ConstraintLevel,
+    /// Severity for local leaf-certificate signing constraints (`KeyUsage`, `EKU`, CA flags).
+    pub signing_cert_constraints: ConstraintLevel,
+    /// Severity when [`EtsiValidationPolicy::expected_signature_policy`] is configured and does not match.
+    pub signature_policy: ConstraintLevel,
+}
+
+impl Default for ValidationConstraintLevels {
+    fn default() -> Self {
+        Self {
+            revocation_missing: ConstraintLevel::Fail,
+            crypto_constraints: ConstraintLevel::Fail,
+            signing_cert_constraints: ConstraintLevel::Fail,
+            signature_policy: ConstraintLevel::Fail,
+        }
+    }
+}
+
 /// Policy and offline trust context for [`validate_signature_etsi`].
 #[derive(Clone, Debug)]
 pub struct EtsiValidationPolicy {
@@ -274,13 +313,18 @@ pub struct EtsiValidationPolicy {
     pub extra_crls_der: Vec<Vec<u8>>,
     /// Optional additional DER OCSP responses.
     pub extra_ocsps_der: Vec<Vec<u8>>,
-    /// When `true` (ETSI EN 319 102-1 default), missing revocation data yields `Indeterminate`.
+    /// When `true` (ETSI EN 319 102-1 default), missing revocation data is evaluated under
+    /// [`ValidationConstraintLevels::revocation_missing`].
     pub require_revocation_check: bool,
     /// When `true`, only [`TrustedListSummary`] entries with `signature_verified == true`
     /// are consulted for trust anchors and legal qualification.
     pub require_trusted_list_signature: bool,
     /// ETSI TS 119 312 validation-time cryptographic algorithm & key-size policy.
     pub crypto_policy: CryptoValidationPolicy,
+    /// Per-constraint severity levels (`Fail`, `Warn`, `Inform`, `Ignore`).
+    pub constraint_levels: ValidationConstraintLevels,
+    /// Optional expected signature policy OID or URI (ETSI EN 319 102-1 §5.2.4 VCI check).
+    pub expected_signature_policy: Option<String>,
 }
 
 impl Default for EtsiValidationPolicy {
@@ -295,6 +339,8 @@ impl Default for EtsiValidationPolicy {
             require_revocation_check: true,
             require_trusted_list_signature: false,
             crypto_policy: CryptoValidationPolicy::default_etsi_119_312(),
+            constraint_levels: ValidationConstraintLevels::default(),
+            expected_signature_policy: None,
         }
     }
 }
@@ -610,21 +656,78 @@ pub fn validate_signature_etsi(
                 | Restriction::UnhandledCriticalExtension
         )
     });
-    if has_non_time_restriction {
+    if has_non_time_restriction
+        && policy.constraint_levels.signing_cert_constraints != ConstraintLevel::Ignore
+    {
         let msg = "signing certificate violates local signing key-usage or extension constraints";
-        blocks.push(BuildingBlockResult {
-            name: "SAV".into(),
-            indication: ValidationIndication::TotalFailed,
-            sub_indication: Some(ValidationSubIndication::SigConstraintsFailure),
-            message: Some(msg.into()),
-        });
-        errors.push(msg.into());
-        result.indication = ValidationIndication::TotalFailed;
-        result.sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
-        result.building_blocks = blocks;
-        result.warnings = warnings;
-        result.errors = errors;
-        return result;
+        match policy.constraint_levels.signing_cert_constraints {
+            ConstraintLevel::Fail => {
+                blocks.push(BuildingBlockResult {
+                    name: "SAV".into(),
+                    indication: ValidationIndication::TotalFailed,
+                    sub_indication: Some(ValidationSubIndication::SigConstraintsFailure),
+                    message: Some(msg.into()),
+                });
+                errors.push(msg.into());
+                result.indication = ValidationIndication::TotalFailed;
+                result.sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+                result.building_blocks = blocks;
+                result.warnings = warnings;
+                result.errors = errors;
+                return result;
+            }
+            ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                warnings.push(msg.into());
+            }
+            ConstraintLevel::Ignore => {}
+        }
+    }
+
+    // 4b. Validation Context Initialization (VCI — §5.2.4) expected signature policy check
+    if let Some(expected_policy) = policy.expected_signature_policy.as_deref() {
+        if policy.constraint_levels.signature_policy != ConstraintLevel::Ignore {
+            fn norm_policy(s: &str) -> &str {
+                let t = s.trim();
+                t.strip_prefix("urn:oid:").unwrap_or(t)
+            }
+            let matched = input
+                .check
+                .policy
+                .as_deref()
+                .is_some_and(|actual| norm_policy(actual) == norm_policy(expected_policy));
+            if !matched {
+                let msg = "signature policy identifier does not match required validation policy";
+                match policy.constraint_levels.signature_policy {
+                    ConstraintLevel::Fail => {
+                        blocks.push(BuildingBlockResult {
+                            name: "VCI".into(),
+                            indication: ValidationIndication::Indeterminate,
+                            sub_indication: Some(ValidationSubIndication::PolicyProcessingError),
+                            message: Some(msg.into()),
+                        });
+                        errors.push(msg.into());
+                        result.indication = ValidationIndication::Indeterminate;
+                        result.sub_indication =
+                            Some(ValidationSubIndication::PolicyProcessingError);
+                        result.building_blocks = blocks;
+                        result.warnings = warnings;
+                        result.errors = errors;
+                        return result;
+                    }
+                    ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                        warnings.push(msg.into());
+                    }
+                    ConstraintLevel::Ignore => {}
+                }
+            } else {
+                blocks.push(BuildingBlockResult {
+                    name: "VCI".into(),
+                    indication: ValidationIndication::TotalPassed,
+                    sub_indication: None,
+                    message: None,
+                });
+            }
+        }
     }
 
     // 5. X.509 Certificate Validation (XCV) at Best Signature Time
@@ -656,12 +759,18 @@ pub fn validate_signature_etsi(
             });
             result.leaf_revocation = leaf_rev.clone();
 
+            let effective_rev_level = if policy.require_revocation_check {
+                policy.constraint_levels.revocation_missing
+            } else {
+                ConstraintLevel::Ignore
+            };
             let xcv_outcome = evaluate_revocation_outcome(
                 leaf_rev.as_ref(),
                 best_signature_time,
                 has_trusted_poe,
-                policy.require_revocation_check,
+                effective_rev_level,
                 false,
+                &mut warnings,
                 &mut errors,
             );
 
@@ -674,6 +783,7 @@ pub fn validate_signature_etsi(
                     &rev_probe_times,
                     best_signature_time,
                     has_trusted_poe,
+                    &mut warnings,
                     &mut errors,
                 )
             } else {
@@ -840,7 +950,9 @@ pub fn validate_signature_etsi(
     };
 
     // 6. Signature Acceptance Validation (SAV) — ETSI TS 119 312 cryptographic constraints at Best Signature Time
-    if final_indication == ValidationIndication::TotalPassed {
+    if final_indication == ValidationIndication::TotalPassed
+        && policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore
+    {
         let crypto_outcome = check_all_crypto_constraints(
             input.check.algorithm,
             &leaf_at_bst,
@@ -859,17 +971,29 @@ pub fn validate_signature_etsi(
                     message: None,
                 });
             }
-            Err((ind, sub, msg)) => {
-                errors.push(msg.clone());
-                blocks.push(BuildingBlockResult {
-                    name: "SAV".into(),
-                    indication: ind,
-                    sub_indication: Some(sub),
-                    message: Some(msg),
-                });
-                final_indication = ind;
-                final_sub_indication = Some(sub);
-            }
+            Err((ind, sub, msg)) => match policy.constraint_levels.crypto_constraints {
+                ConstraintLevel::Fail => {
+                    errors.push(msg.clone());
+                    blocks.push(BuildingBlockResult {
+                        name: "SAV".into(),
+                        indication: ind,
+                        sub_indication: Some(sub),
+                        message: Some(msg),
+                    });
+                    final_indication = ind;
+                    final_sub_indication = Some(sub);
+                }
+                ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                    warnings.push(msg.clone());
+                    blocks.push(BuildingBlockResult {
+                        name: "SAV".into(),
+                        indication: ValidationIndication::TotalPassed,
+                        sub_indication: None,
+                        message: Some(msg),
+                    });
+                }
+                ConstraintLevel::Ignore => {}
+            },
         }
     }
 
@@ -1127,8 +1251,9 @@ fn evaluate_revocation_outcome(
     status: Option<&RevocationStatus>,
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
-    require_revocation_check: bool,
+    missing_revocation_level: ConstraintLevel,
     is_ca: bool,
+    warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) -> (ValidationIndication, Option<ValidationSubIndication>) {
     match status {
@@ -1168,20 +1293,29 @@ fn evaluate_revocation_outcome(
             }
         }
         Some(RevocationStatus::Unknown | RevocationStatus::Invalid) | None => {
-            if require_revocation_check {
-                errors
-                    .push("no valid revocation evidence available for signing certificate".into());
-                (
-                    ValidationIndication::Indeterminate,
-                    Some(ValidationSubIndication::CertificateChainGeneralFailure),
-                )
-            } else {
-                (ValidationIndication::TotalPassed, None)
+            match missing_revocation_level {
+                ConstraintLevel::Fail => {
+                    errors.push(
+                        "no valid revocation evidence available for signing certificate".into(),
+                    );
+                    (
+                        ValidationIndication::Indeterminate,
+                        Some(ValidationSubIndication::CertificateChainGeneralFailure),
+                    )
+                }
+                ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                    warnings.push(
+                        "no valid revocation evidence available for signing certificate".into(),
+                    );
+                    (ValidationIndication::TotalPassed, None)
+                }
+                ConstraintLevel::Ignore => (ValidationIndication::TotalPassed, None),
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_intermediate_revocation(
     verified_chain_der: &[Vec<u8>],
     ocsps: &[Vec<u8>],
@@ -1189,6 +1323,7 @@ fn check_intermediate_revocation(
     probe_times: &[SystemTime],
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
+    warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) -> (ValidationIndication, Option<ValidationSubIndication>) {
     if verified_chain_der.len() <= 2 {
@@ -1205,8 +1340,9 @@ fn check_intermediate_revocation(
                     Some(&status),
                     best_signature_time,
                     has_trusted_poe,
-                    false,
+                    ConstraintLevel::Ignore,
                     true,
+                    warnings,
                     errors,
                 );
             }

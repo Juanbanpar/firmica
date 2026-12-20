@@ -41,6 +41,42 @@ impl DocumentValidationReport {
     pub fn to_etsi_json(&self, options: &ReportExportOptions) -> Result<String, ReportError> {
         export_etsi_validation_report_json(&self.signatures, options)
     }
+
+    /// Export this report as an **ETSI TS 119 102-2 V1.4.1** XML document wrapped with an
+    /// enveloped XAdES-B-B `<ds:Signature>` (matching `<xs:element ref="ds:Signature" minOccurs="0"/>`
+    /// in the official ETSI TS 119 102-2 XSD).
+    #[cfg(feature = "xades")]
+    pub fn to_signed_etsi_xml(
+        &self,
+        key: &mut dyn firmica_signing::SigningKey,
+        algorithm: firmica_signing::SignatureAlgorithm,
+        options: &ReportExportOptions,
+        signing_time: SystemTime,
+    ) -> Result<Vec<u8>, SignedReportError> {
+        let xml = self
+            .to_etsi_xml(options)
+            .map_err(SignedReportError::Report)?;
+        firmica_xades::sign(
+            key,
+            xml.as_bytes(),
+            algorithm,
+            firmica_xades::XmlMode::Enveloped,
+            signing_time,
+        )
+        .map_err(|_| SignedReportError::Signing)
+    }
+}
+
+/// Failure to export and sign an ETSI TS 119 102-2 XML validation report.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SignedReportError {
+    /// Exporting the underlying ETSI TS 119 102-2 XML report failed.
+    #[error("validation report export failed: {0}")]
+    Report(#[from] ReportError),
+    /// Signing the exported XML report failed.
+    #[error("failed to sign ETSI TS 119 102-2 XML report")]
+    Signing,
 }
 
 #[derive(Default)]

@@ -2,7 +2,11 @@
 
 use crate::{
     error::VerificationError,
-    header::{parse_jws_alg, RFC7515_STANDARD_HEADERS, SUPPORTED_CRIT_HEADERS},
+    header::{
+        build_http_headers_payload, parse_jws_alg, JadesDetachedDocument, JadesHttpHeader,
+        RFC7515_STANDARD_HEADERS, SIG_D_HTTP_HEADERS, SIG_D_OBJECT_ID_BY_URI_HASH,
+        SUPPORTED_CRIT_HEADERS,
+    },
     MAX_SIGNATURE_BYTES,
 };
 use base64::{
@@ -24,12 +28,43 @@ const MAX_PROTECTED_HEADER_BYTES: usize = 256 * 1024;
 const MAX_ETSI_U_ITEMS: usize = 32;
 const MAX_TST_TOKEN_BYTES: usize = 256 * 1024;
 
-/// Verify one or more JAdES signatures in RFC 7515 JWS Compact Serialization,
+enum DetachedVerificationInput<'a> {
+    None,
+    UriHash(&'a [JadesDetachedDocument<'a>]),
+    HttpHeaders(&'a [JadesHttpHeader<'a>]),
+}
+
+/// Verify one or more attached JAdES signatures in RFC 7515 JWS Compact Serialization,
 /// Flattened JSON Serialization, or General JSON Serialization.
 ///
 /// Returns `Err(VerificationError::Unsupported)` when `bytes` is not a JAdES JWS
 /// document, and `Err(VerificationError::Invalid)` when a JWS document is malformed.
 pub fn verify(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError> {
+    verify_with_detached(bytes, DetachedVerificationInput::None)
+}
+
+/// Verify a detached JAdES `sigD` (`ObjectIdByURIHash`, ETSI TS 119 182-1 §5.2.8.3.2)
+/// JSON signature against the exact detached `documents`.
+pub fn verify_detached_uri_hash(
+    bytes: &[u8],
+    documents: &[JadesDetachedDocument<'_>],
+) -> Result<Vec<SignatureCheck>, VerificationError> {
+    verify_with_detached(bytes, DetachedVerificationInput::UriHash(documents))
+}
+
+/// Verify a detached JAdES `sigD` (`HttpHeaders`, ETSI TS 119 182-1 §5.2.8.3.3, `b64: false`)
+/// JSON signature against the exact HTTP `headers`.
+pub fn verify_detached_http_headers(
+    bytes: &[u8],
+    headers: &[JadesHttpHeader<'_>],
+) -> Result<Vec<SignatureCheck>, VerificationError> {
+    verify_with_detached(bytes, DetachedVerificationInput::HttpHeaders(headers))
+}
+
+fn verify_with_detached(
+    bytes: &[u8],
+    detached: DetachedVerificationInput<'_>,
+) -> Result<Vec<SignatureCheck>, VerificationError> {
     if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
@@ -40,9 +75,11 @@ pub fn verify(bytes: &[u8]) -> Result<Vec<SignatureCheck>, VerificationError> {
     }
 
     if trimmed.starts_with('{') {
-        verify_json(trimmed)
-    } else {
+        verify_json(trimmed, detached)
+    } else if matches!(detached, DetachedVerificationInput::None) {
         verify_compact(trimmed)
+    } else {
+        Err(VerificationError::Unsupported)
     }
 }
 
@@ -70,23 +107,44 @@ fn verify_compact(compact: &str) -> Result<Vec<SignatureCheck>, VerificationErro
     if !header_map.contains_key("x5c") && !header_map.contains_key("x5t#S256") {
         return Err(VerificationError::Unsupported);
     }
-    let check = verify_single_signature(protected_b64, payload_b64, signature_b64, None);
+    let check = verify_single_signature(
+        protected_b64,
+        Some(payload_b64),
+        signature_b64,
+        None,
+        DetachedVerificationInput::None,
+    );
     Ok(vec![check])
 }
 
-fn verify_json(text: &str) -> Result<Vec<SignatureCheck>, VerificationError> {
+fn verify_json(
+    text: &str,
+    detached: DetachedVerificationInput<'_>,
+) -> Result<Vec<SignatureCheck>, VerificationError> {
     let root: Value = serde_json::from_str(text).map_err(|_| VerificationError::Unsupported)?;
     let Some(obj) = root.as_object() else {
         return Err(VerificationError::Unsupported);
     };
-    let Some(payload_b64) = obj.get("payload").and_then(Value::as_str) else {
-        return Err(VerificationError::Unsupported);
+    let payload_b64 = match obj.get("payload") {
+        Some(v) => {
+            let s = v.as_str().ok_or(VerificationError::Invalid)?;
+            if !is_base64url(s) {
+                return Err(VerificationError::Invalid);
+            }
+            Some(s)
+        }
+        None => {
+            if matches!(detached, DetachedVerificationInput::None)
+                && obj.get("protected").is_none()
+                && obj.get("signatures").is_none()
+            {
+                return Err(VerificationError::Unsupported);
+            }
+            None
+        }
     };
-    if !is_base64url(payload_b64) {
-        return Err(VerificationError::Invalid);
-    }
 
-    // JWS General JSON Serialization: { "payload": "...", "signatures": [ ... ] }
+    // JWS General JSON Serialization: { "payload"?: "...", "signatures": [ ... ] }
     if let Some(sigs_val) = obj.get("signatures") {
         let Some(sigs) = sigs_val.as_array() else {
             return Err(VerificationError::Invalid);
@@ -114,12 +172,19 @@ fn verify_json(text: &str) -> Result<Vec<SignatureCheck>, VerificationError> {
                 payload_b64,
                 signature_b64,
                 unprotected,
+                match detached {
+                    DetachedVerificationInput::None => DetachedVerificationInput::None,
+                    DetachedVerificationInput::UriHash(d) => DetachedVerificationInput::UriHash(d),
+                    DetachedVerificationInput::HttpHeaders(h) => {
+                        DetachedVerificationInput::HttpHeaders(h)
+                    }
+                },
             ));
         }
         return Ok(results);
     }
 
-    // JWS Flattened JSON Serialization: { "payload": "...", "protected": "...", "signature": "..." }
+    // JWS Flattened JSON Serialization: { "payload"?: "...", "protected": "...", "signature": "..." }
     let (Some(protected_b64), Some(signature_b64)) = (
         obj.get("protected").and_then(Value::as_str),
         obj.get("signature").and_then(Value::as_str),
@@ -135,16 +200,24 @@ fn verify_json(text: &str) -> Result<Vec<SignatureCheck>, VerificationError> {
         payload_b64,
         signature_b64,
         unprotected,
+        detached,
     )])
 }
 
 fn verify_single_signature(
     protected_b64: &str,
-    payload_b64: &str,
+    payload_b64: Option<&str>,
     signature_b64: &str,
     unprotected: Option<&Map<String, Value>>,
+    detached: DetachedVerificationInput<'_>,
 ) -> SignatureCheck {
-    match check_single_signature(protected_b64, payload_b64, signature_b64, unprotected) {
+    match check_single_signature(
+        protected_b64,
+        payload_b64,
+        signature_b64,
+        unprotected,
+        detached,
+    ) {
         Ok(check) => check,
         Err(status) => status.into(),
     }
@@ -152,22 +225,18 @@ fn verify_single_signature(
 
 fn check_single_signature(
     protected_b64: &str,
-    payload_b64: &str,
+    payload_b64: Option<&str>,
     signature_b64: &str,
     unprotected: Option<&Map<String, Value>>,
+    detached: DetachedVerificationInput<'_>,
 ) -> Result<SignatureCheck, Integrity> {
     if protected_b64.is_empty()
         || signature_b64.is_empty()
         || !is_base64url(protected_b64)
-        || !is_base64url(payload_b64)
         || !is_base64url(signature_b64)
     {
         return Err(Integrity::Invalid);
     }
-    // Validate payload is valid Base64URL (strict RFC 7515).
-    B64_URL
-        .decode(payload_b64)
-        .map_err(|_| Integrity::Invalid)?;
     let sig_bytes = B64_URL
         .decode(signature_b64)
         .map_err(|_| Integrity::Invalid)?;
@@ -202,6 +271,60 @@ fn check_single_signature(
         }
     }
 
+    let b64_flag = match header.get("b64") {
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(Integrity::Invalid),
+        None => true,
+    };
+
+    // Determine signing input and verify any ETSI TS 119 182-1 §5.2.8 `sigD` detached bindings.
+    let signing_input: Vec<u8> = if let Some(sig_d_val) = header.get("sigD") {
+        if payload_b64.is_some_and(|p| !p.is_empty()) {
+            // ETSI TS 119 182-1 §5.2.8: `sigD` is only valid for detached signatures.
+            return Err(Integrity::Invalid);
+        }
+        let sig_d = sig_d_val.as_object().ok_or(Integrity::Invalid)?;
+        let m_id = sig_d
+            .get("mId")
+            .and_then(Value::as_str)
+            .ok_or(Integrity::Invalid)?;
+        match (m_id, detached) {
+            (SIG_D_OBJECT_ID_BY_URI_HASH, DetachedVerificationInput::UriHash(docs)) => {
+                verify_sig_d_uri_hash(sig_d, docs, b64_flag)?;
+                let mut buf = Vec::with_capacity(protected_b64.len() + 1);
+                buf.extend_from_slice(protected_b64.as_bytes());
+                buf.push(b'.');
+                buf
+            }
+            (SIG_D_HTTP_HEADERS, DetachedVerificationInput::HttpHeaders(headers)) => {
+                if b64_flag {
+                    return Err(Integrity::Invalid);
+                }
+                let raw_payload = verify_sig_d_http_headers(sig_d, headers)?;
+                let mut buf = Vec::with_capacity(protected_b64.len() + 1 + raw_payload.len());
+                buf.extend_from_slice(protected_b64.as_bytes());
+                buf.push(b'.');
+                buf.extend_from_slice(&raw_payload);
+                buf
+            }
+            (SIG_D_OBJECT_ID_BY_URI_HASH | SIG_D_HTTP_HEADERS, _) => {
+                // Fail closed when detached evidence was not supplied.
+                return Err(Integrity::Unsupported);
+            }
+            _ => return Err(Integrity::Unsupported),
+        }
+    } else {
+        if !b64_flag || !matches!(detached, DetachedVerificationInput::None) {
+            return Err(Integrity::Unsupported);
+        }
+        let p = payload_b64.ok_or(Integrity::Invalid)?;
+        if !is_base64url(p) {
+            return Err(Integrity::Invalid);
+        }
+        B64_URL.decode(p).map_err(|_| Integrity::Invalid)?;
+        format!("{protected_b64}.{p}").into_bytes()
+    };
+
     // JAdES-B-B requires signing certificate binding (`x5t#S256`) and embedded leaf cert (`x5c[0]`).
     let x5c_arr = header
         .get("x5c")
@@ -227,14 +350,7 @@ fn check_single_signature(
 
     let certificate = Certificate::from_der(&leaf_der).map_err(|_| Integrity::Invalid)?;
 
-    let signing_input = format!("{protected_b64}.{payload_b64}");
-    let mut check = check_signature(
-        &certificate,
-        algorithm,
-        signing_input.as_bytes(),
-        &sig_bytes,
-        true,
-    );
+    let mut check = check_signature(&certificate, algorithm, &signing_input, &sig_bytes, true);
 
     if check.status == Integrity::Valid {
         if header.contains_key("iat") && header.contains_key("sigT") {
@@ -407,6 +523,98 @@ fn extract_and_verify_sig_tst(
         ));
     }
     None
+}
+
+fn verify_sig_d_uri_hash(
+    sig_d: &Map<String, Value>,
+    docs: &[JadesDetachedDocument<'_>],
+    b64_flag: bool,
+) -> Result<(), Integrity> {
+    let pars = sig_d
+        .get("pars")
+        .and_then(Value::as_array)
+        .ok_or(Integrity::Invalid)?;
+    let hash_v = sig_d
+        .get("hashV")
+        .and_then(Value::as_array)
+        .ok_or(Integrity::Invalid)?;
+    let hash_m = sig_d
+        .get("hashM")
+        .and_then(Value::as_str)
+        .ok_or(Integrity::Invalid)?;
+    let digest_alg = match hash_m {
+        "S256" => DigestAlgorithm::Sha256,
+        "S384" => DigestAlgorithm::Sha384,
+        "S512" => DigestAlgorithm::Sha512,
+        _ => return Err(Integrity::Unsupported),
+    };
+    if pars.is_empty() || pars.len() != hash_v.len() || pars.len() != docs.len() {
+        return Err(Integrity::Invalid);
+    }
+    for (par_val, hv_val) in pars.iter().zip(hash_v.iter()) {
+        let uri = par_val.as_str().ok_or(Integrity::Invalid)?;
+        let expected_b64 = hv_val.as_str().ok_or(Integrity::Invalid)?;
+        let expected = B64_URL
+            .decode(expected_b64)
+            .map_err(|_| Integrity::Invalid)?;
+        let matched_doc = docs
+            .iter()
+            .find(|d| d.uri == uri)
+            .ok_or(Integrity::Invalid)?;
+        let actual = if b64_flag {
+            // ETSI TS 119 182-1 §5.2.8.3.2: hash Base64URL-encoded octets when `b64` is true/omitted.
+            let b64_doc = B64_URL.encode(matched_doc.bytes);
+            digest_alg.digest(b64_doc.as_bytes())
+        } else {
+            digest_alg.digest(matched_doc.bytes)
+        };
+        if actual != expected {
+            return Err(Integrity::Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn verify_sig_d_http_headers(
+    sig_d: &Map<String, Value>,
+    headers: &[JadesHttpHeader<'_>],
+) -> Result<Vec<u8>, Integrity> {
+    let pars = sig_d
+        .get("pars")
+        .and_then(Value::as_array)
+        .ok_or(Integrity::Invalid)?;
+    if pars.is_empty() || pars.len() > 64 {
+        return Err(Integrity::Invalid);
+    }
+    let expected_names: Vec<String> = pars
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or(Integrity::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Filter and order caller-supplied HTTP headers strictly according to `sigD.pars`.
+    let mut ordered_headers = Vec::new();
+    for name in &expected_names {
+        let mut found = false;
+        for h in headers {
+            if h.name.trim().eq_ignore_ascii_case(name) {
+                ordered_headers.push(*h);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Integrity::Invalid);
+        }
+    }
+    let (actual_pars, payload) =
+        build_http_headers_payload(&ordered_headers).map_err(|_| Integrity::Invalid)?;
+    if actual_pars != expected_names {
+        return Err(Integrity::Invalid);
+    }
+    Ok(payload)
 }
 
 fn is_base64url(s: &str) -> bool {

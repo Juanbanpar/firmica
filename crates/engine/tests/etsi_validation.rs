@@ -12,19 +12,21 @@ use der::{
 };
 use firmica_engine::{
     format::{
-        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesSerialization,
-        PdfOptions, XmlMode,
+        AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
+        JadesSerialization, PdfOptions, XmlMode,
     },
     format_iso8601_time,
     ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
     parse_trusted_list,
     signing::{sign, sign_with_timestamp, ApprovalError},
-    validate_document, CertificateIdentity, CertificateQualification, CryptoValidationPolicy,
-    DigestAlgorithm, EtsiValidationPolicy, ReportError, ReportExportOptions, SignatureAlgorithm,
-    SignatureQualification, TrustAnchor, ValidationIndication, ValidationSubIndication,
-    ASI_FOR_ESIGNATURES, ETSI_VALIDATION_REPORT_NS, QUALIFIER_NOT_QUALIFIED,
-    QUALIFIER_QC_WITH_QSCD, SERVICE_STATUS_GRANTED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC,
-    SERVICE_TYPE_QTST,
+    validate_document,
+    verification::{verify, Verification},
+    CertificateIdentity, CertificateQualification, ConstraintLevel, CryptoValidationPolicy,
+    DigestAlgorithm, EtsiValidationPolicy, Integrity, ReportError, ReportExportOptions,
+    SignatureAlgorithm, SignatureQualification, TrustAnchor, ValidationConstraintLevels,
+    ValidationIndication, ValidationSubIndication, ASI_FOR_ESIGNATURES, ETSI_VALIDATION_REPORT_NS,
+    QUALIFIER_NOT_QUALIFIED, QUALIFIER_QC_WITH_QSCD, SERVICE_STATUS_GRANTED,
+    SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
 };
 use firmica_signing::software_key::SoftwareKey;
 use openssl::{
@@ -941,4 +943,210 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         require_signed.signatures[0].sub_indication,
         Some(ValidationSubIndication::NoCertificateChainFound)
     );
+}
+
+#[test]
+fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels() {
+    let pki = TestPki::new(30);
+    let now = SystemTime::now() + Duration::from_secs(120);
+    let mut key = pki.software_key();
+    let alg = SignatureAlgorithm::RsaPkcs1v15Sha256;
+
+    // 1. PAdES DocMDP certification (/P 1 blocks further signatures; /P 2 allows approval sigs;
+    //    certifying an already-signed PDF fails closed).
+    let certified_p1 = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            certification_level: Some(DocMdpPermission::NoChanges),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let Verification::Signatures(sigs_p1) = verify(&certified_p1, None) else {
+        panic!("expected PAdES signature");
+    };
+    assert_eq!(
+        sigs_p1[0].pdf_certification_level,
+        Some(DocMdpPermission::NoChanges)
+    );
+    assert!(sign(
+        "doc.pdf",
+        certified_p1,
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions::default()),
+    )
+    .is_err());
+
+    let certified_p2 = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            certification_level: Some(DocMdpPermission::FormFillAndSign),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let Verification::Signatures(sigs_p2) = verify(&certified_p2, None) else {
+        panic!("expected certified P2 PAdES signature");
+    };
+    assert_eq!(
+        sigs_p2[0].pdf_certification_level,
+        Some(DocMdpPermission::FormFillAndSign)
+    );
+    // Second approval signature allowed on /P 2, but second certification signature rejected.
+    assert!(sign(
+        "doc.pdf",
+        certified_p2.clone(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            certification_level: Some(DocMdpPermission::FormFillAndSign),
+            ..PdfOptions::default()
+        }),
+    )
+    .is_err());
+    let cosigned_p2 = sign(
+        "doc.pdf",
+        certified_p2,
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions::default()),
+    )
+    .unwrap();
+    let Verification::Signatures(both) = verify(&cosigned_p2, None) else {
+        panic!("expected 2 PAdES signatures");
+    };
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|s| s.check.status == Integrity::Valid));
+
+    // 2. JAdES sigD detached modes (ObjectIdByURIHash & HttpHeaders with b64:false).
+    let docs = [
+        firmica_jades::JadesDetachedDocument {
+            uri: "contract.txt",
+            bytes: b"Detached contract payload",
+            content_type: Some("text/plain"),
+        },
+        firmica_jades::JadesDetachedDocument {
+            uri: "annex.bin",
+            bytes: b"\x01\x02\x03\x04",
+            content_type: Some("application/octet-stream"),
+        },
+    ];
+    let detached_uri_sig = firmica_jades::sign_detached_uri_hash_json(
+        &mut key,
+        &docs,
+        alg,
+        &firmica_jades::JadesOptions::default(),
+        now,
+    )
+    .unwrap();
+    assert!(!detached_uri_sig.contains("\"payload\""));
+    let checked =
+        firmica_jades::verify_detached_uri_hash(detached_uri_sig.as_bytes(), &docs).unwrap();
+    assert_eq!(checked[0].status, Integrity::Valid);
+    // Calling verify() without detached docs fails closed!
+    let without_docs = firmica_jades::verify(detached_uri_sig.as_bytes()).unwrap();
+    assert_eq!(without_docs[0].status, Integrity::Unsupported);
+    // Tampered detached document fails!
+    let tampered_docs = [
+        firmica_jades::JadesDetachedDocument {
+            uri: "contract.txt",
+            bytes: b"Tampered contract payload",
+            content_type: Some("text/plain"),
+        },
+        docs[1],
+    ];
+    let tampered =
+        firmica_jades::verify_detached_uri_hash(detached_uri_sig.as_bytes(), &tampered_docs)
+            .unwrap();
+    assert_eq!(tampered[0].status, Integrity::Invalid);
+
+    let headers = [
+        firmica_jades::JadesHttpHeader {
+            name: "Content-Type",
+            value: "application/json",
+        },
+        firmica_jades::JadesHttpHeader {
+            name: "X-Custom",
+            value: "alpha",
+        },
+        firmica_jades::JadesHttpHeader {
+            name: "X-Custom",
+            value: "beta",
+        },
+    ];
+    let http_sig = firmica_jades::sign_detached_http_headers_json(
+        &mut key,
+        &headers,
+        alg,
+        &firmica_jades::JadesOptions::default(),
+        now,
+    )
+    .unwrap();
+    let checked_http =
+        firmica_jades::verify_detached_http_headers(http_sig.as_bytes(), &headers).unwrap();
+    assert_eq!(checked_http[0].status, Integrity::Valid);
+    let bad_headers = [
+        firmica_jades::JadesHttpHeader {
+            name: "Content-Type",
+            value: "text/plain",
+        },
+        headers[1],
+        headers[2],
+    ];
+    let tampered_http =
+        firmica_jades::verify_detached_http_headers(http_sig.as_bytes(), &bad_headers).unwrap();
+    assert_eq!(tampered_http[0].status, Integrity::Invalid);
+
+    // 3. Per-constraint policy levels (`ConstraintLevel::Warn` + `expected_signature_policy`)
+    //    and signed ETSI TS 119 102-2 XML validation reports.
+    let ca_anchor = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
+    let warn_policy = EtsiValidationPolicy {
+        validation_time: now,
+        trust_anchors: vec![ca_anchor.clone()],
+        constraint_levels: ValidationConstraintLevels {
+            revocation_missing: ConstraintLevel::Warn,
+            ..ValidationConstraintLevels::default()
+        },
+        ..EtsiValidationPolicy::default()
+    };
+    let rep_warn = validate_document(&cosigned_p2, None, &warn_policy);
+    assert_eq!(
+        rep_warn.signatures[0].indication,
+        ValidationIndication::TotalPassed
+    );
+    assert!(!rep_warn.signatures[0].warnings.is_empty());
+
+    let policy_mismatch = validate_document(
+        &cosigned_p2,
+        None,
+        &EtsiValidationPolicy {
+            expected_signature_policy: Some("2.16.724.1.3.1.1.2.1.9".into()),
+            ..warn_policy
+        },
+    );
+    assert_eq!(
+        policy_mismatch.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        policy_mismatch.signatures[0].sub_indication,
+        Some(ValidationSubIndication::PolicyProcessingError)
+    );
+
+    // Signed ETSI TS 119 102-2 XML report verifies as an enveloped XAdES-B-B signature!
+    let signed_vr_xml = rep_warn
+        .to_signed_etsi_xml(&mut key, alg, &ReportExportOptions::default(), now)
+        .unwrap();
+    let Verification::Signatures(vr_sigs) = verify(&signed_vr_xml, None) else {
+        panic!("expected enveloped XAdES signature on ETSI ValidationReport");
+    };
+    assert_eq!(vr_sigs.len(), 1);
+    assert_eq!(vr_sigs[0].check.status, Integrity::Valid);
 }

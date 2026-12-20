@@ -932,6 +932,7 @@ impl SigningConfig {
                     signature_field: None,
                     append_page: false,
                     allow_certified: self.pades.allow_certified.then_some(true),
+                    certification_level: None,
                 })
             }
             FileFormatChoice::Cades => Format::Cades(CadesOptions {

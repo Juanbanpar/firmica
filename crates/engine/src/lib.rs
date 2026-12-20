@@ -47,7 +47,7 @@ pub mod signing;
 pub mod verification;
 
 pub use detect::detect_format;
-pub use etsi_validation::{validate_document, DocumentValidationReport};
+pub use etsi_validation::{validate_document, DocumentValidationReport, SignedReportError};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
 pub use firmica_signing::{
@@ -63,18 +63,19 @@ pub use firmica_validation::{
     parse_iso8601_time, parse_trusted_list, parse_verified_trusted_list,
     parse_verified_trusted_list_with_policy, validate_signature_etsi, verify_certificate_chain,
     verify_crl, verify_ocsp_response, AssessmentError, BuildingBlockResult, CertificateAssessment,
-    CertificateQualification, ChainStatus, ChainVerification, CriteriaAssert, CriteriaList,
-    CryptoAlgorithmStatus, CryptoValidationPolicy, EtsiSignatureValidation, EtsiValidationPolicy,
-    KeyUsageCriterion, KeyUsageFlags, OtherTslPointer, PoeKind, ProofOfExistence, QcType,
-    QualificationElement, ReportError, ReportExportOptions, Restriction, RevocationError,
-    RevocationSource, RevocationStatus, RsaKeySizeRule, ServiceStatusInterval,
+    CertificateQualification, ChainStatus, ChainVerification, ConstraintLevel, CriteriaAssert,
+    CriteriaList, CryptoAlgorithmStatus, CryptoValidationPolicy, EtsiSignatureValidation,
+    EtsiValidationPolicy, KeyUsageCriterion, KeyUsageFlags, OtherTslPointer, PoeKind,
+    ProofOfExistence, QcType, QualificationElement, ReportError, ReportExportOptions, Restriction,
+    RevocationError, RevocationSource, RevocationStatus, RsaKeySizeRule, ServiceStatusInterval,
     SignatureQualification, SignatureValidationInput, TimestampValidationInput,
     TimestampValidationResult, TrustAnchor, TrustService, TrustedListSummary, TslError,
-    TslVerificationPolicy, UncheckedCheck, ValidationIndication, ValidationSubIndication,
-    ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES, ASI_FOR_WSA, ETSI_VALIDATION_REPORT_NS,
-    QUALIFIER_NOT_QUALIFIED, QUALIFIER_QC_FOR_ESEAL, QUALIFIER_QC_FOR_ESIG, QUALIFIER_QC_FOR_WSA,
-    QUALIFIER_QC_NO_QSCD, QUALIFIER_QC_NO_SSCD, QUALIFIER_QC_STATEMENT, QUALIFIER_QC_WITH_QSCD,
-    QUALIFIER_QC_WITH_SSCD, SERVICE_STATUS_DEPRECATED, SERVICE_STATUS_GRANTED,
-    SERVICE_STATUS_RECOGNISED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC,
-    SERVICE_TYPE_OCSP_QC, SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
+    TslVerificationPolicy, UncheckedCheck, ValidationConstraintLevels, ValidationIndication,
+    ValidationSubIndication, ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES, ASI_FOR_WSA,
+    ETSI_VALIDATION_REPORT_NS, QUALIFIER_NOT_QUALIFIED, QUALIFIER_QC_FOR_ESEAL,
+    QUALIFIER_QC_FOR_ESIG, QUALIFIER_QC_FOR_WSA, QUALIFIER_QC_NO_QSCD, QUALIFIER_QC_NO_SSCD,
+    QUALIFIER_QC_STATEMENT, QUALIFIER_QC_WITH_QSCD, QUALIFIER_QC_WITH_SSCD,
+    SERVICE_STATUS_DEPRECATED, SERVICE_STATUS_GRANTED, SERVICE_STATUS_RECOGNISED,
+    SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC, SERVICE_TYPE_OCSP_QC,
+    SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };

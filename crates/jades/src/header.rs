@@ -19,7 +19,34 @@ pub(crate) const RFC7515_STANDARD_HEADERS: &[&str] = &[
 ];
 
 /// Supported JAdES protected extension header names allowed in `crit`.
-pub(crate) const SUPPORTED_CRIT_HEADERS: &[&str] = &["iat", "sigT", "sigPId", "sigPl"];
+pub(crate) const SUPPORTED_CRIT_HEADERS: &[&str] =
+    &["iat", "sigT", "sigPId", "sigPl", "sigD", "b64"];
+
+/// ETSI TS 119 182-1 §5.2.8.3.2 `sigD` mechanism URI (`ObjectIdByURIHash`).
+pub const SIG_D_OBJECT_ID_BY_URI_HASH: &str = "http://uri.etsi.org/19182/ObjectIdByURIHash";
+
+/// ETSI TS 119 182-1 §5.2.8.3.3 `sigD` mechanism URI (`HttpHeaders`).
+pub const SIG_D_HTTP_HEADERS: &str = "http://uri.etsi.org/19182/HttpHeaders";
+
+/// One detached document signed via JAdES `sigD` (`ObjectIdByURIHash`, ETSI TS 119 182-1 §5.2.8.3.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JadesDetachedDocument<'a> {
+    /// Document identifier or URI placed into `sigD.pars`.
+    pub uri: &'a str,
+    /// Exact detached document bytes hashed into `sigD.hashV`.
+    pub bytes: &'a [u8],
+    /// Optional MIME content type placed into `sigD.ctys`.
+    pub content_type: Option<&'a str>,
+}
+
+/// One HTTP header signed via JAdES `sigD` (`HttpHeaders`, ETSI TS 119 182-1 §5.2.8.3.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JadesHttpHeader<'a> {
+    /// HTTP header name (normalized to lowercase in `sigD.pars` and the signing input).
+    pub name: &'a str,
+    /// HTTP header value (leading/trailing whitespace trimmed).
+    pub value: &'a str,
+}
 
 /// Optional metadata embedded into a JAdES-B-B / JAdES-B-T protected header.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -65,13 +92,16 @@ pub(crate) fn parse_jws_alg(alg: &str) -> Option<SignatureAlgorithm> {
     }
 }
 
-/// Build the Base64URL-encoded JAdES-B-B protected header JSON.
-pub(crate) fn build_protected_header_b64(
+/// Build the Base64URL-encoded JAdES-B-B protected header JSON, optionally embedding
+/// an ETSI TS 119 182-1 §5.2.8 `sigD` object and RFC 7797 `b64: false`.
+pub(crate) fn build_protected_header_b64_with_sig_d(
     algorithm: SignatureAlgorithm,
     leaf_cert_der: &[u8],
     chain_der: &[Vec<u8>],
     options: &JadesOptions,
     signing_time: SystemTime,
+    sig_d: Option<Map<String, Value>>,
+    unencoded_payload: bool,
 ) -> Result<String, JadesError> {
     let iat_secs = signing_time
         .duration_since(std::time::UNIX_EPOCH)
@@ -96,11 +126,19 @@ pub(crate) fn build_protected_header_b64(
     }
     header.insert("x5t#S256".into(), Value::String(x5t_s256));
     header.insert("x5c".into(), Value::Array(x5c));
-    // ETSI TS 119 182-1 V1.2.1 §5.2.1: `iat` (NumericDate) is mandatory for JAdES
-    // signatures produced on or after 2025-07-15T00:00:00Z (`sigT` is deprecated).
     header.insert("iat".into(), Value::Number(iat_secs.into()));
 
     let mut crit = vec![Value::String("iat".into())];
+
+    if unencoded_payload {
+        header.insert("b64".into(), Value::Bool(false));
+        crit.push(Value::String("b64".into()));
+    }
+
+    if let Some(sig_d_obj) = sig_d {
+        header.insert("sigD".into(), Value::Object(sig_d_obj));
+        crit.push(Value::String("sigD".into()));
+    }
 
     if let Some(policy) = &options.policy {
         let id = policy.identifier.trim();
@@ -157,6 +195,72 @@ pub(crate) fn build_protected_header_b64(
     Ok(B64_URL.encode(json))
 }
 
+/// Build the Base64URL-encoded JAdES-B-B protected header JSON.
+pub(crate) fn build_protected_header_b64(
+    algorithm: SignatureAlgorithm,
+    leaf_cert_der: &[u8],
+    chain_der: &[Vec<u8>],
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    build_protected_header_b64_with_sig_d(
+        algorithm,
+        leaf_cert_der,
+        chain_der,
+        options,
+        signing_time,
+        None,
+        false,
+    )
+}
+
+/// Build the ETSI TS 119 182-1 §5.2.8.3.3 `HttpHeaders` signing payload and header name list.
+pub(crate) fn build_http_headers_payload(
+    headers: &[JadesHttpHeader<'_>],
+) -> Result<(Vec<String>, Vec<u8>), JadesError> {
+    if headers.is_empty() || headers.len() > 64 {
+        return Err(JadesError::InvalidOptions);
+    }
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for h in headers {
+        let name = h.name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > 128
+            || name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
+            return Err(JadesError::InvalidOptions);
+        }
+        let value = h.value.trim();
+        if value.len() > 4096 || value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(JadesError::InvalidOptions);
+        }
+        if let Some((_, existing)) = merged.iter_mut().find(|(n, _)| *n == name) {
+            if name == "digest" {
+                return Err(JadesError::InvalidOptions);
+            }
+            existing.push_str(", ");
+            existing.push_str(value);
+        } else {
+            merged.push((name, value.to_owned()));
+        }
+    }
+
+    let mut pars = Vec::with_capacity(merged.len());
+    let mut payload = Vec::new();
+    for (idx, (name, val)) in merged.into_iter().enumerate() {
+        if idx > 0 {
+            payload.push(b'\n');
+        }
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(b": ");
+        payload.extend_from_slice(val.as_bytes());
+        pars.push(name);
+    }
+    Ok((pars, payload))
+}
+
 fn insert_opt_clean(
     map: &mut Map<String, Value>,
     key: &str,
@@ -199,6 +303,7 @@ pub(crate) fn build_sig_tst_entry(token_der: &[u8]) -> Result<Value, JadesError>
 /// JWS Flattened JSON Serialization envelope (RFC 7515 §7.2.2).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct FlattenedJws {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub payload: String,
     pub protected: String,
     #[serde(skip_serializing_if = "Option::is_none")]
