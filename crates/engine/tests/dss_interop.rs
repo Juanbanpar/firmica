@@ -21,8 +21,10 @@ use firmica_engine::{
     },
     ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
     signing::{sign, sign_with_timestamp, ApprovalError},
+    validate_document,
     verification::{verify, Verification},
-    CertificateIdentity, DigestAlgorithm, Integrity, SignatureAlgorithm, SoftwareKey,
+    CertificateIdentity, DigestAlgorithm, EtsiValidationPolicy, Integrity, SignatureAlgorithm,
+    SoftwareKey, TrustAnchor,
 };
 use std::{
     fs,
@@ -409,6 +411,11 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let alg = SignatureAlgorithm::EcdsaP256Sha256;
     let material = pki.validation_material();
+    let etsi_policy = EtsiValidationPolicy {
+        validation_time: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+        trust_anchors: vec![TrustAnchor::from_der(pki.ca_cert_der.clone()).unwrap()],
+        ..EtsiValidationPolicy::default()
+    };
     let mut manifest_lines: Vec<String> = Vec::new();
     let mut record = |label: &str,
                       filename: &str,
@@ -419,10 +426,36 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
                       detached: Option<&Path>| {
         let original = detached.map(|_| BINARY_DOC);
         assert_firmica_valid(bytes, original, label);
+        // Cross-check Firmica's ETSI EN 319 102-1 validation engine indication directly
+        // against official EU DSS 6.5.2 SimpleReport on the exact same offline evidence.
+        let etsi_rep = validate_document(bytes, original, &etsi_policy);
+        assert!(
+            !etsi_rep.signatures.is_empty(),
+            "Firmica ETSI validator found no signatures for {label}"
+        );
+        let firmica_sig = &etsi_rep.signatures[0];
+        let firmica_ind = match firmica_sig.sub_indication {
+            Some(sub) => format!("{}/{}", firmica_sig.indication.dss_code(), sub.dss_code()),
+            None => firmica_sig.indication.dss_code().to_owned(),
+        };
+        let expects_passed =
+            expected_dss_format.ends_with("_LT") || expected_dss_format.ends_with("_LTA");
+        if expects_passed {
+            assert_eq!(
+                firmica_ind, "TOTAL_PASSED",
+                "Firmica ETSI validator expected TOTAL_PASSED for {label}, got {firmica_ind} ({:?})",
+                firmica_sig.errors
+            );
+        } else {
+            assert_eq!(
+                firmica_ind, "INDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE",
+                "Firmica ETSI validator expected INDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE for {label}"
+            );
+        }
         let out_path = run_dir.join(filename);
         fs::write(&out_path, bytes).unwrap();
         manifest_lines.push(format!(
-            "{label}\t{expected_dss_format}\t{min_ts}\t{require_ats_idx}\t{}\t{}",
+            "{label}\t{expected_dss_format}\t{min_ts}\t{require_ats_idx}\t{}\t{}\t{firmica_ind}",
             out_path.display(),
             detached.map_or(String::new(), |p| p.display().to_string()),
         ));

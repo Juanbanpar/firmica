@@ -57,23 +57,27 @@ match verify(&signed, None) {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### Trust-chain, TSL & offline LTV verification
+### ETSI EN 319 102-1, TSL & offline LTV validation
 
-`verify(&bytes, original)` performs offline cryptographic integrity and leaf-constraint checks only. To evaluate RFC 5280 certificate chains, eIDAS TSL anchors, or OCSP/CRL responses, pass caller-supplied anchors and evidence to `verify_with_trust`:
+`verify(&bytes, original)` performs offline cryptographic integrity and leaf-constraint checks only. For full ETSI EN 319 102-1 validation (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE` with ETSI sub-indications, POE / Best Signature Time, ETSI TS 119 312 cryptographic policy, ETSI TS 119 172-4 qualification, and automatic extraction of embedded certificates, CRLs, OCSP responses, and timestamps across all five formats), call `validate_document`:
 
 ```rust,no_run
-use firmica_engine::{
-    ltv::load_trust_anchors,
-    verification::{verify_with_trust, TrustVerificationOptions},
-};
+use firmica_engine::{parse_trusted_list, validate_document, EtsiValidationPolicy};
 
-let anchors = load_trust_anchors(&std::fs::read("es-tsl.xml")?)?;
-let opts = TrustVerificationOptions {
-    trust_anchors: anchors,
-    ..TrustVerificationOptions::default()
+let tsl = parse_trusted_list(&std::fs::read("es-tsl.xml")?)?;
+let policy = EtsiValidationPolicy {
+    trusted_lists: vec![tsl],
+    ..EtsiValidationPolicy::default()
 };
-let result = verify_with_trust(&std::fs::read("signed.pdf")?, None, &opts);
-# let _ = result;
+let report = validate_document(&std::fs::read("signed-lta.pdf")?, None, &policy);
+for sig in &report.signatures {
+    println!(
+        "{:?} / {:?} ({})",
+        sig.indication,
+        sig.sub_indication,
+        sig.signature_qualification.short_code()
+    );
+}
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 

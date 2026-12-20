@@ -291,6 +291,71 @@ pub(crate) fn inspect_dss_document(
     }))
 }
 
+/// Extract embedded DER certificates, CRLs, and OCSP responses from a PDF catalog's
+/// Document Security Store (`/DSS`) without modifying the document.
+///
+/// Returns an empty [`ValidationData`] when the PDF has no `/DSS` dictionary.
+pub fn extract_dss(pdf: &[u8]) -> Result<ValidationData, VerificationError> {
+    if pdf.len() > MAX_SIGNATURE_BYTES {
+        return Err(VerificationError::Unsupported);
+    }
+    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
+        return Err(VerificationError::Invalid);
+    }
+    let doc = Document::load_mem_with_options(
+        pdf,
+        LoadOptions {
+            strict: true,
+            max_decompressed_size: Some(MAX_CONTENT_BYTES),
+            ..Default::default()
+        },
+    )
+    .map_err(|_| VerificationError::Invalid)?;
+    if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
+        return Err(VerificationError::Unsupported);
+    }
+    let root = doc.catalog().map_err(|_| VerificationError::Invalid)?;
+    let Ok(dss_obj) = root.get(b"DSS") else {
+        return Ok(ValidationData::default());
+    };
+    let dss = doc
+        .dereference(dss_obj)
+        .and_then(|(_, obj)| obj.as_dict())
+        .map_err(|_| VerificationError::Invalid)?;
+
+    let read_streams = |key: &[u8]| -> Result<Vec<Vec<u8>>, VerificationError> {
+        let Ok(arr_obj) = dss.get(key) else {
+            return Ok(Vec::new());
+        };
+        let arr = doc
+            .dereference(arr_obj)
+            .and_then(|(_, obj)| obj.as_array())
+            .map_err(|_| VerificationError::Invalid)?;
+        let mut out = Vec::new();
+        for item in arr.iter().take(MAX_DSS_ITEMS_PER_KIND) {
+            let (_, resolved) = doc
+                .dereference(item)
+                .map_err(|_| VerificationError::Invalid)?;
+            let stream = resolved
+                .as_stream()
+                .map_err(|_| VerificationError::Invalid)?;
+            let content = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            if !content.is_empty() && !out.contains(&content) {
+                out.push(content);
+            }
+        }
+        Ok(out)
+    };
+
+    Ok(ValidationData {
+        certificates: read_streams(b"Certs")?,
+        crls: read_streams(b"CRLs")?,
+        ocsps: read_streams(b"OCSPs")?,
+    })
+}
+
 fn validate_der_sequence(bytes: &[u8]) -> Result<(), PadesError> {
     let mut reader = SliceReader::new(bytes).map_err(|_| PadesError::Encoding)?;
     let any = Any::decode(&mut reader).map_err(|_| PadesError::Encoding)?;

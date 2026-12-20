@@ -314,6 +314,73 @@ pub fn inspect_ltv(
     })
 }
 
+/// Extract embedded DER certificates, CRLs, OCSP responses, and verified
+/// `id-aa-ets-archiveTimestampV3` checks from a CAdES `SignedData` container.
+pub fn extract_validation_data(
+    cades_der: &[u8],
+    original: Option<&[u8]>,
+) -> Result<(CadesValidationData, Vec<TimestampCheck>), VerificationError> {
+    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Invalid)?;
+    let mut data = CadesValidationData::default();
+    if let Some(certs) = &sd.certificates {
+        for choice in certs.0.iter() {
+            if let CertificateChoices::Certificate(cert) = choice {
+                if let Ok(der) = cert.to_der() {
+                    if !data.certificates.contains(&der) {
+                        data.certificates.push(der);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(crls) = &sd.crls {
+        for item in crls.0.iter() {
+            match item {
+                RevocationInfoChoice::Crl(crl) => {
+                    if let Ok(der) = crl.to_der() {
+                        if !data.crls.contains(&der) {
+                            data.crls.push(der);
+                        }
+                    }
+                }
+                RevocationInfoChoice::Other(other)
+                    if other.other_format.oid == ID_RI_OCSP_RESPONSE =>
+                {
+                    if let Ok(der) = other.other_format.parameters.to_der() {
+                        if !data.ocsps.contains(&der) {
+                            data.ocsps.push(der);
+                        }
+                    }
+                }
+                RevocationInfoChoice::Other(_) => {}
+            }
+        }
+    }
+
+    let mut archive_timestamps = Vec::new();
+    for signer in sd.signer_infos.0.iter() {
+        let Some(unsigned) = &signer.unsigned_attrs else {
+            continue;
+        };
+        for (attr_idx, attr) in unsigned.iter().enumerate() {
+            if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
+                continue;
+            }
+            for val in attr.values.iter() {
+                let Ok(token_der) = val.to_der() else {
+                    archive_timestamps.push(Integrity::Invalid.into());
+                    continue;
+                };
+                archive_timestamps.push(verify_archive_timestamp_v3(
+                    &sd, signer, original, attr_idx, &token_der,
+                ));
+            }
+        }
+    }
+
+    Ok((data, archive_timestamps))
+}
+
 fn verify_archive_timestamp_v3(
     sd: &SignedData,
     signer: &SignerInfo,

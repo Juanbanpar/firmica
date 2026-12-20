@@ -203,6 +203,88 @@ pub fn inspect_ltv(signed_xml: &[u8]) -> Result<XadesLtvSummary, VerificationErr
     Ok(summary)
 }
 
+/// Extract embedded DER certificates (including `<ds:KeyInfo>` and `<xades:CertificateValues>`),
+/// CRLs, OCSP responses, and `<xades141:ArchiveTimeStamp>` tokens from a signed XAdES XML document.
+pub fn extract_validation_data(
+    signed_xml: &[u8],
+) -> Result<(XadesValidationData, Vec<ExtractedTimestamp>), VerificationError> {
+    if signed_xml.len() > MAX_SIGNATURE_BYTES {
+        return Err(VerificationError::Unsupported);
+    }
+    let text = std::str::from_utf8(signed_xml).map_err(|_| VerificationError::Invalid)?;
+    let doc = parse_xml(text).map_err(|_| VerificationError::Invalid)?;
+    let mut data = XadesValidationData::default();
+    let mut archive_timestamps = Vec::new();
+
+    let decode_node = |node: Node<'_, '_>| -> Option<Vec<u8>> {
+        let b64: String = node
+            .text()?
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let bytes = B64.decode(b64).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    };
+
+    for sig in doc.descendants().filter(|n| {
+        n.has_tag_name((DS, "Signature"))
+            && !n
+                .ancestors()
+                .skip(1)
+                .any(|a| a.has_tag_name((DS, "Signature")))
+    }) {
+        for node in sig.descendants().filter(Node::is_element) {
+            if node.has_tag_name((XADES, "EncapsulatedX509Certificate"))
+                || node.has_tag_name((DS, "X509Certificate"))
+            {
+                if let Some(der) = decode_node(node) {
+                    if !data.certificates.contains(&der) {
+                        data.certificates.push(der);
+                    }
+                }
+            } else if node.has_tag_name((XADES, "EncapsulatedCRLValue")) {
+                if let Some(der) = decode_node(node) {
+                    if !data.crls.contains(&der) {
+                        data.crls.push(der);
+                    }
+                }
+            } else if node.has_tag_name((XADES, "EncapsulatedOCSPValue")) {
+                if let Some(der) = decode_node(node) {
+                    if !data.ocsps.contains(&der) {
+                        data.ocsps.push(der);
+                    }
+                }
+            } else if node.has_tag_name((XADES141, "ArchiveTimeStamp")) {
+                let c14n_mode = match node
+                    .children()
+                    .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
+                {
+                    Some(cm) => cm
+                        .attribute("Algorithm")
+                        .and_then(parse_c14n_mode)
+                        .ok_or(VerificationError::Unsupported)?,
+                    None => C14nMode::Inclusive,
+                };
+                let Some(enc) = node
+                    .children()
+                    .find(|c| c.has_tag_name((XADES, "EncapsulatedTimeStamp")))
+                else {
+                    return Err(VerificationError::Invalid);
+                };
+                let token_der = decode_node(enc).ok_or(VerificationError::Invalid)?;
+                let target_bytes =
+                    compute_archive_input_for_sig(text, &doc, sig, c14n_mode, Some(node.id()))
+                        .map_err(|_| VerificationError::Invalid)?;
+                archive_timestamps.push(ExtractedTimestamp {
+                    token_der,
+                    target_bytes,
+                });
+            }
+        }
+    }
+    Ok((data, archive_timestamps))
+}
+
 /// ETSI EN 319 132-1 §5.5.2.2 `ArchiveTimeStamp` message-imprint octet stream construction.
 fn compute_archive_input_for_sig(
     text: &str,

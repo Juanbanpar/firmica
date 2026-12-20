@@ -226,6 +226,179 @@ pub fn inspect_ltv(jades_json: &[u8]) -> Result<JadesLtvSummary, VerificationErr
     Ok(summary)
 }
 
+/// Extract embedded DER certificates (from protected `x5c` and `etsiU` `xVals`/`tstVD`/`anyValData`),
+/// CRLs, OCSP responses, and verified `arcTst` archive timestamp checks from a JAdES document.
+pub fn extract_validation_data(
+    jades_json: &[u8],
+) -> Result<(JadesValidationData, Vec<TimestampCheck>), VerificationError> {
+    if jades_json.is_empty() || jades_json.len() > MAX_SIGNATURE_BYTES {
+        return Err(VerificationError::Unsupported);
+    }
+    let text = std::str::from_utf8(jades_json).map_err(|_| VerificationError::Invalid)?;
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        // Compact JWS carries only protected header `x5c` and no unsigned `etsiU`.
+        let mut data = JadesValidationData::default();
+        if let Some(first_seg) = trimmed.split('.').next() {
+            extract_x5c_from_protected(first_seg, &mut data);
+        }
+        return Ok((data, Vec::new()));
+    }
+    let root: Value = serde_json::from_str(trimmed).map_err(|_| VerificationError::Invalid)?;
+    let obj = root.as_object().ok_or(VerificationError::Invalid)?;
+    let payload_b64 = obj
+        .get("payload")
+        .and_then(Value::as_str)
+        .ok_or(VerificationError::Invalid)?;
+
+    let mut data = JadesValidationData::default();
+    let mut archive_timestamps = Vec::new();
+    if let Some(sigs) = obj.get("signatures").and_then(Value::as_array) {
+        for sig in sigs {
+            let sig_obj = sig.as_object().ok_or(VerificationError::Invalid)?;
+            extract_one_signature(payload_b64, sig_obj, &mut data, &mut archive_timestamps)?;
+        }
+    } else {
+        extract_one_signature(payload_b64, obj, &mut data, &mut archive_timestamps)?;
+    }
+    Ok((data, archive_timestamps))
+}
+
+fn extract_x5c_from_protected(protected_b64: &str, data: &mut JadesValidationData) {
+    let Ok(raw) = B64_URL.decode(protected_b64) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    if let Some(x5c) = val.get("x5c").and_then(Value::as_array) {
+        for item in x5c {
+            if let Some(b64) = item.as_str() {
+                if let Ok(der) = B64_STD.decode(b64) {
+                    if !der.is_empty() && !data.certificates.contains(&der) {
+                        data.certificates.push(der);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_one_signature(
+    payload_b64: &str,
+    sig_obj: &Map<String, Value>,
+    data: &mut JadesValidationData,
+    archive_timestamps: &mut Vec<TimestampCheck>,
+) -> Result<(), VerificationError> {
+    let protected_b64 = sig_obj
+        .get("protected")
+        .and_then(Value::as_str)
+        .ok_or(VerificationError::Invalid)?;
+    let signature_b64 = sig_obj
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or(VerificationError::Invalid)?;
+    extract_x5c_from_protected(protected_b64, data);
+
+    let Some(etsi_u) = sig_obj
+        .get("header")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("etsiU"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+
+    let mut preceding_b64_strings: Vec<&str> = Vec::new();
+    let mut all_strings = true;
+
+    for item in etsi_u.iter().take(MAX_ETSI_U_ITEMS) {
+        let (raw_str, parsed_map) = match item {
+            Value::String(s) => {
+                let decoded = B64_URL.decode(s).map_err(|_| VerificationError::Invalid)?;
+                let val: Value =
+                    serde_json::from_slice(&decoded).map_err(|_| VerificationError::Invalid)?;
+                let map = val.as_object().cloned().ok_or(VerificationError::Invalid)?;
+                (Some(s.as_str()), map)
+            }
+            Value::Object(map) => {
+                all_strings = false;
+                (None, map.clone())
+            }
+            _ => return Err(VerificationError::Invalid),
+        };
+
+        extract_validation_data_from_map(&parsed_map, data);
+
+        if let Some(arc_tst) = parsed_map.get("arcTst").and_then(Value::as_object) {
+            let check = if !all_strings {
+                Integrity::Unsupported.into()
+            } else {
+                verify_arc_tst_object(
+                    arc_tst,
+                    payload_b64,
+                    protected_b64,
+                    signature_b64,
+                    &preceding_b64_strings,
+                )
+            };
+            archive_timestamps.push(check);
+        }
+
+        if let Some(s) = raw_str {
+            preceding_b64_strings.push(s);
+        }
+    }
+    Ok(())
+}
+
+fn extract_validation_data_from_map(map: &Map<String, Value>, data: &mut JadesValidationData) {
+    if let Some(x_vals) = map.get("xVals").and_then(Value::as_array) {
+        for entry in x_vals {
+            if let Some(b64) = entry
+                .get("x509Cert")
+                .and_then(|c| c.get("val"))
+                .and_then(Value::as_str)
+            {
+                if let Ok(der) = B64_STD.decode(b64) {
+                    if !der.is_empty() && !data.certificates.contains(&der) {
+                        data.certificates.push(der);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(r_vals) = map.get("rVals").and_then(Value::as_object) {
+        if let Some(crls) = r_vals.get("crlVals").and_then(Value::as_array) {
+            for entry in crls {
+                if let Some(b64) = entry.get("val").and_then(Value::as_str) {
+                    if let Ok(der) = B64_STD.decode(b64) {
+                        if !der.is_empty() && !data.crls.contains(&der) {
+                            data.crls.push(der);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ocsps) = r_vals.get("ocspVals").and_then(Value::as_array) {
+            for entry in ocsps {
+                if let Some(b64) = entry.get("val").and_then(Value::as_str) {
+                    if let Ok(der) = B64_STD.decode(b64) {
+                        if !der.is_empty() && !data.ocsps.contains(&der) {
+                            data.ocsps.push(der);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for container_key in ["tstVD", "anyValData"] {
+        if let Some(container) = map.get(container_key).and_then(Value::as_object) {
+            extract_validation_data_from_map(container, data);
+        }
+    }
+}
+
 fn inspect_one_signature(
     payload_b64: &str,
     sig_obj: &Map<String, Value>,

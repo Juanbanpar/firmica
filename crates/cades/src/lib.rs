@@ -56,8 +56,8 @@ pub use firmica_signing::format::{
 };
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use ltv::{
-    add_archive_timestamp_v3, add_validation_data, build_archive_timestamp_v3_input, inspect_ltv,
-    CadesLtvSummary, CadesValidationData,
+    add_archive_timestamp_v3, add_validation_data, build_archive_timestamp_v3_input,
+    extract_validation_data, inspect_ltv, CadesLtvSummary, CadesValidationData,
 };
 pub use timestamp::{
     add_timestamp_token, add_timestamp_token_for_signature, build_timestamp_request,

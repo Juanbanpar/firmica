@@ -27,7 +27,7 @@ pub use appearance::{
     page_transforms, preview, supports_appearance_text, MAX_DRAWING_POINTS, MAX_PLACEMENTS,
 };
 
-pub use dss::{add_dss, inspect_dss, DssSummary, ValidationData};
+pub use dss::{add_dss, extract_dss, inspect_dss, DssSummary, ValidationData};
 pub use error::PadesError;
 pub use firmica_signing::format::{
     Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition, PageTarget,

@@ -30,8 +30,8 @@ pub use encoding::{
 };
 pub use error::AsicError;
 pub use ltv::{
-    add_archive_timestamp, add_signature_timestamp, add_validation_data, inspect_ltv,
-    signature_timestamp_input, AsicLtvSummary, AsicValidationData,
+    add_archive_timestamp, add_signature_timestamp, add_validation_data, extract_validation_data,
+    inspect_ltv, signature_timestamp_input, AsicLtvSummary, AsicValidationData,
 };
 pub use verification::{verify, AsicSignatureCheck, AsicVerification};
 

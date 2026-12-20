@@ -1,0 +1,1259 @@
+//! ETSI EN 319 102-1 offline electronic signature validation engine.
+//!
+//! Implements the core building blocks of ETSI EN 319 102-1 (Format Checking,
+//! Identification of the Signing Certificate, Cryptographic Verification, X.509
+//! Certificate Validation with revocation and historical POE / Best Signature Time,
+//! Signature Acceptance Validation with ETSI TS 119 312 cryptographic constraints,
+//! and ETSI TS 119 172-4 qualification via ETSI TS 119 612 Trusted Lists).
+//!
+//! Performs zero network I/O and zero OS trust-store access; all trust anchors,
+//! Trusted Lists, extra certificates, and revocation responses are supplied explicitly
+//! or extracted offline from the signed document.
+
+use crate::{
+    assessment::{assess_document_signing, Restriction},
+    chain::{verify_certificate_chain, ChainStatus, TrustAnchor},
+    crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy},
+    qualification::{
+        evaluate_certificate_qualification, evaluate_signature_qualification,
+        CertificateQualification, SignatureQualification,
+    },
+    revocation::{verify_crl, verify_ocsp_response, RevocationStatus},
+    time::parse_iso8601_time,
+    tsl::{TrustService, TrustedListSummary, SERVICE_TYPE_QTST},
+};
+use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
+use std::time::SystemTime;
+
+/// ETSI EN 319 102-1 §5.1.2 main validation indication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValidationIndication {
+    /// Cryptographic, certificate chain, revocation, POE, and policy checks all passed.
+    TotalPassed,
+    /// A definitive failure was detected (e.g. broken signature, tampering, or proven prior revocation).
+    TotalFailed,
+    /// Validation could not reach a definitive pass/fail with available evidence (e.g. missing chain,
+    /// missing revocation data, or certificate expired/revoked without a trusted POE).
+    Indeterminate,
+}
+
+impl ValidationIndication {
+    /// ETSI EN 319 102-1 / TS 119 102-2 canonical URN.
+    pub const fn urn(self) -> &'static str {
+        match self {
+            Self::TotalPassed => "urn:etsi:019102:mainindication:total-passed",
+            Self::TotalFailed => "urn:etsi:019102:mainindication:total-failed",
+            Self::Indeterminate => "urn:etsi:019102:mainindication:indeterminate",
+        }
+    }
+
+    /// Uppercase EU DSS SimpleReport indication string.
+    pub const fn dss_code(self) -> &'static str {
+        match self {
+            Self::TotalPassed => "TOTAL_PASSED",
+            Self::TotalFailed => "TOTAL_FAILED",
+            Self::Indeterminate => "INDETERMINATE",
+        }
+    }
+}
+
+/// ETSI EN 319 102-1 §5.1.3 validation sub-indication explaining a `TotalFailed` or `Indeterminate` result.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValidationSubIndication {
+    /// Signature container or certificate format failed syntax/structure validation.
+    FormatFailure,
+    /// Digest mismatch over signed data or a signed reference.
+    HashFailure,
+    /// Cryptographic signature verification failed.
+    SigCryptoFailure,
+    /// Signing certificate was revoked at or before Best Signature Time.
+    Revoked,
+    /// Signature violates acceptance constraints (e.g. forbidden key usage, shadow modification, or expired algorithm at signing time).
+    SigConstraintsFailure,
+    /// Certificate chain violates RFC 5280 CA constraints (`BasicConstraints` / `pathLenConstraint` / `keyCertSign`).
+    ChainConstraintsFailure,
+    /// Cryptographic algorithm or key size expired without a trusted POE prior to expiration.
+    CryptoConstraintsFailureNoPoe,
+    /// Certificate expired at validation time.
+    Expired,
+    /// Certificate is not yet valid at validation or Best Signature Time.
+    NotYetValid,
+    /// Fresh revocation data is temporarily unavailable.
+    TryLater,
+    /// Signing certificate is revoked, but no trusted POE proves signing preceded revocation.
+    RevokedNoPoe,
+    /// An intermediate CA certificate is revoked without a trusted POE prior to revocation.
+    RevokedCaNoPoe,
+    /// Signing certificate is outside its validity window without a trusted POE within the window.
+    OutOfBoundsNoPoe,
+    /// Signing certificate is outside its validity window, confirmed not revoked after expiry, without a POE.
+    OutOfBoundsNotRevoked,
+    /// No valid certificate chain to a configured trust anchor was found.
+    NoCertificateChainFound,
+    /// No certificate chain found and no trusted POE exists.
+    NoCertificateChainFoundNoPoe,
+    /// Signing certificate could not be identified or extracted from the signature.
+    NoSigningCertificateFound,
+    /// Required Proof of Existence (POE) is missing.
+    NoPoe,
+    /// Timestamp ordering constraints were violated (e.g. timestamp precedes cert issuance or archive timestamp precedes signature timestamp).
+    TimestampOrderFailure,
+    /// Signature policy could not be processed or did not match.
+    PolicyProcessingError,
+    /// Detached signed data was not provided.
+    SignedDataNotFound,
+    /// Certificate chain validation could not complete (e.g. missing revocation data when required).
+    CertificateChainGeneralFailure,
+    /// Unclassified indeterminate condition.
+    Generic,
+}
+
+impl ValidationSubIndication {
+    /// ETSI EN 319 102-1 / TS 119 102-2 canonical URN.
+    pub const fn urn(self) -> &'static str {
+        match self {
+            Self::FormatFailure => "urn:etsi:019102:subindication:FORMAT_FAILURE",
+            Self::HashFailure => "urn:etsi:019102:subindication:HASH_FAILURE",
+            Self::SigCryptoFailure => "urn:etsi:019102:subindication:SIG_CRYPTO_FAILURE",
+            Self::Revoked => "urn:etsi:019102:subindication:REVOKED",
+            Self::SigConstraintsFailure => "urn:etsi:019102:subindication:SIG_CONSTRAINTS_FAILURE",
+            Self::ChainConstraintsFailure => {
+                "urn:etsi:019102:subindication:CHAIN_CONSTRAINTS_FAILURE"
+            }
+            Self::CryptoConstraintsFailureNoPoe => {
+                "urn:etsi:019102:subindication:CRYPTO_CONSTRAINTS_FAILURE_NO_POE"
+            }
+            Self::Expired => "urn:etsi:019102:subindication:EXPIRED",
+            Self::NotYetValid => "urn:etsi:019102:subindication:NOT_YET_VALID",
+            Self::TryLater => "urn:etsi:019102:subindication:TRY_LATER",
+            Self::RevokedNoPoe => "urn:etsi:019102:subindication:REVOKED_NO_POE",
+            Self::RevokedCaNoPoe => "urn:etsi:019102:subindication:REVOKED_CA_NO_POE",
+            Self::OutOfBoundsNoPoe => "urn:etsi:019102:subindication:OUT_OF_BOUNDS_NO_POE",
+            Self::OutOfBoundsNotRevoked => {
+                "urn:etsi:019102:subindication:OUT_OF_BOUNDS_NOT_REVOKED"
+            }
+            Self::NoCertificateChainFound => {
+                "urn:etsi:019102:subindication:NO_CERTIFICATE_CHAIN_FOUND"
+            }
+            Self::NoCertificateChainFoundNoPoe => {
+                "urn:etsi:019102:subindication:NO_CERTIFICATE_CHAIN_FOUND_NO_POE"
+            }
+            Self::NoSigningCertificateFound => {
+                "urn:etsi:019102:subindication:NO_SIGNING_CERTIFICATE_FOUND"
+            }
+            Self::NoPoe => "urn:etsi:019102:subindication:NO_POE",
+            Self::TimestampOrderFailure => "urn:etsi:019102:subindication:TIMESTAMP_ORDER_FAILURE",
+            Self::PolicyProcessingError => "urn:etsi:019102:subindication:POLICY_PROCESSING_ERROR",
+            Self::SignedDataNotFound => "urn:etsi:019102:subindication:SIGNED_DATA_NOT_FOUND",
+            Self::CertificateChainGeneralFailure => {
+                "urn:etsi:019102:subindication:CERTIFICATE_CHAIN_GENERAL_FAILURE"
+            }
+            Self::Generic => "urn:etsi:019102:subindication:GENERIC",
+        }
+    }
+
+    /// Uppercase EU DSS SimpleReport sub-indication code.
+    pub const fn dss_code(self) -> &'static str {
+        match self {
+            Self::FormatFailure => "FORMAT_FAILURE",
+            Self::HashFailure => "HASH_FAILURE",
+            Self::SigCryptoFailure => "SIG_CRYPTO_FAILURE",
+            Self::Revoked => "REVOKED",
+            Self::SigConstraintsFailure => "SIG_CONSTRAINTS_FAILURE",
+            Self::ChainConstraintsFailure => "CHAIN_CONSTRAINTS_FAILURE",
+            Self::CryptoConstraintsFailureNoPoe => "CRYPTO_CONSTRAINTS_FAILURE_NO_POE",
+            Self::Expired => "EXPIRED",
+            Self::NotYetValid => "NOT_YET_VALID",
+            Self::TryLater => "TRY_LATER",
+            Self::RevokedNoPoe => "REVOKED_NO_POE",
+            Self::RevokedCaNoPoe => "REVOKED_CA_NO_POE",
+            Self::OutOfBoundsNoPoe => "OUT_OF_BOUNDS_NO_POE",
+            Self::OutOfBoundsNotRevoked => "OUT_OF_BOUNDS_NOT_REVOKED",
+            Self::NoCertificateChainFound => "NO_CERTIFICATE_CHAIN_FOUND",
+            Self::NoCertificateChainFoundNoPoe => "NO_CERTIFICATE_CHAIN_FOUND_NO_POE",
+            Self::NoSigningCertificateFound => "NO_SIGNING_CERTIFICATE_FOUND",
+            Self::NoPoe => "NO_POE",
+            Self::TimestampOrderFailure => "TIMESTAMP_ORDER_FAILURE",
+            Self::PolicyProcessingError => "POLICY_PROCESSING_ERROR",
+            Self::SignedDataNotFound => "SIGNED_DATA_NOT_FOUND",
+            Self::CertificateChainGeneralFailure => "CERTIFICATE_CHAIN_GENERAL_FAILURE",
+            Self::Generic => "GENERIC",
+        }
+    }
+}
+
+/// Source of a Proof of Existence (POE) in ETSI EN 319 102-1 §5.6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoeKind {
+    /// Embedded signature time-stamp (`signature-time-stamp`, `<xades:SignatureTimeStamp>`, `sigTst`).
+    SignatureTimestamp,
+    /// Embedded archive time-stamp (`archive-time-stamp-v3`, `<xades141:ArchiveTimeStamp>`, `arcTst`, ASiC archive manifest).
+    ArchiveTimestamp,
+    /// PDF document time-stamp (`/SubFilter /ETSI.RFC3161`) covering a prior signature revision.
+    DocumentTimestamp,
+    /// Validation clock instant itself (default fallback POE when no trusted timestamp exists).
+    ValidationTime,
+    /// Caller-provided external POE.
+    External,
+}
+
+/// A verified Proof of Existence (POE) establishing that a signature existed no later than `time`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofOfExistence {
+    /// Proven existence instant.
+    pub time: SystemTime,
+    /// Mechanism that established this POE.
+    pub kind: PoeKind,
+    /// TSA subject claimed by the timestamp token, when applicable.
+    pub tsa_subject: Option<String>,
+    /// True when the timestamp's TSA certificate chained to a configured trust anchor.
+    pub tsa_trusted: bool,
+    /// True when the TSA chained to a granted `TSA/QTST` entry in a supplied Trusted List.
+    pub tsa_qualified: bool,
+}
+
+/// Pre-extracted RFC 3161 timestamp check fed into [`validate_signature_etsi`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimestampValidationInput {
+    /// Role of this timestamp in the signature lifecycle.
+    pub kind: PoeKind,
+    /// Cryptographic check of the RFC 3161 token over its covered bytes.
+    pub check: TimestampCheck,
+}
+
+/// Validation result for an individual embedded RFC 3161 timestamp.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimestampValidationResult {
+    /// Timestamp role.
+    pub kind: PoeKind,
+    /// Parsed `TSTInfo.genTime`, when available.
+    pub gen_time: Option<SystemTime>,
+    /// ETSI EN 319 102-1 indication for this timestamp.
+    pub indication: ValidationIndication,
+    /// Optional sub-indication when not `TotalPassed`.
+    pub sub_indication: Option<ValidationSubIndication>,
+    /// RFC 5280 chain verification status of the TSA certificate, when checked.
+    pub tsa_chain_status: Option<ChainStatus>,
+    /// True when the TSA certificate chained to a granted `TSA/QTST` service in a TSL at `genTime`.
+    pub tsa_qualified: bool,
+}
+
+/// Format-independent input for validating a single signature under ETSI EN 319 102-1.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureValidationInput {
+    /// Container format label (e.g. `"CAdES"`, `"PAdES"`, `"XAdES"`, `"ASiC-S"`, `"ASiC-E"`, `"JAdES"`).
+    pub format_label: String,
+    /// Offline cryptographic signature check.
+    pub check: SignatureCheck,
+    /// X.509 DER certificates embedded inside the signature container (e.g. intermediates, `/DSS /Certs`, `CertificateValues`, `xVals`).
+    pub embedded_certificates_der: Vec<Vec<u8>>,
+    /// RFC 5280 DER CRLs embedded inside the signature container.
+    pub embedded_crls_der: Vec<Vec<u8>>,
+    /// RFC 6960 DER OCSP responses embedded inside the signature container.
+    pub embedded_ocsps_der: Vec<Vec<u8>>,
+    /// Embedded signature, document, and archive timestamps covering this signature.
+    pub timestamps: Vec<TimestampValidationInput>,
+    /// True when container analysis detected unauthorized post-signature modification (e.g. PDF shadow attack).
+    pub suspicious_later_modification: bool,
+}
+
+/// Policy and offline trust context for [`validate_signature_etsi`].
+#[derive(Clone, Debug)]
+pub struct EtsiValidationPolicy {
+    /// Reference validation clock instant (`current_time` in ETSI EN 319 102-1).
+    pub validation_time: SystemTime,
+    /// Explicit X.509 trust anchors (CAs and/or TSAs).
+    pub trust_anchors: Vec<TrustAnchor>,
+    /// Optional parsed ETSI TS 119 612 Trusted Lists supplying temporal `ServiceHistory` trust
+    /// anchors and ETSI TS 119 172-4 qualification metadata.
+    pub trusted_lists: Vec<TrustedListSummary>,
+    /// Optional additional intermediate CA or TSA DER certificates.
+    pub extra_certificates_der: Vec<Vec<u8>>,
+    /// Optional additional DER CRLs.
+    pub extra_crls_der: Vec<Vec<u8>>,
+    /// Optional additional DER OCSP responses.
+    pub extra_ocsps_der: Vec<Vec<u8>>,
+    /// When `true` (ETSI EN 319 102-1 default), missing revocation data yields `Indeterminate`.
+    pub require_revocation_check: bool,
+    /// When `true`, only [`TrustedListSummary`] entries with `signature_verified == true`
+    /// are consulted for trust anchors and legal qualification.
+    pub require_trusted_list_signature: bool,
+    /// ETSI TS 119 312 validation-time cryptographic algorithm & key-size policy.
+    pub crypto_policy: CryptoValidationPolicy,
+}
+
+impl Default for EtsiValidationPolicy {
+    fn default() -> Self {
+        Self {
+            validation_time: SystemTime::now(),
+            trust_anchors: Vec::new(),
+            trusted_lists: Vec::new(),
+            extra_certificates_der: Vec::new(),
+            extra_crls_der: Vec::new(),
+            extra_ocsps_der: Vec::new(),
+            require_revocation_check: true,
+            require_trusted_list_signature: false,
+            crypto_policy: CryptoValidationPolicy::default_etsi_119_312(),
+        }
+    }
+}
+
+/// Result of an individual ETSI EN 319 102-1 validation building block (FC, ISC, CV, XCV, SAV, POE).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildingBlockResult {
+    /// Building block code (`"FC"`, `"ISC"`, `"CV"`, `"POE"`, `"XCV"`, `"SAV"`).
+    pub name: String,
+    /// Building block indication.
+    pub indication: ValidationIndication,
+    /// Optional sub-indication when not `TotalPassed`.
+    pub sub_indication: Option<ValidationSubIndication>,
+    /// Optional concise explanation (never contains PII or secrets).
+    pub message: Option<String>,
+}
+
+/// Complete ETSI EN 319 102-1 + TS 119 172-4 validation outcome for one electronic signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EtsiSignatureValidation {
+    /// Container format label (e.g. `"CAdES"`, `"PAdES"`, `"XAdES"`, `"ASiC-S"`, `"ASiC-E"`, `"JAdES"`).
+    pub format_label: String,
+    /// Final ETSI EN 319 102-1 main indication.
+    pub indication: ValidationIndication,
+    /// Final ETSI EN 319 102-1 sub-indication (`None` when `TotalPassed`).
+    pub sub_indication: Option<ValidationSubIndication>,
+    /// Validation clock instant used.
+    pub validation_time: SystemTime,
+    /// Computed Best Signature Time (earliest trusted POE instant, or `validation_time`).
+    pub best_signature_time: SystemTime,
+    /// All collected POEs (trusted timestamps plus fallback `ValidationTime`).
+    pub poes: Vec<ProofOfExistence>,
+    /// Validation results for each embedded timestamp.
+    pub timestamps: Vec<TimestampValidationResult>,
+    /// RFC 5280 chain status evaluated at Best Signature Time (or validity probe), when reached.
+    pub chain_status: Option<ChainStatus>,
+    /// Ordered DER certificate chain `[leaf, intermediate..., anchor]`, when built.
+    pub verified_chain_der: Vec<Vec<u8>>,
+    /// Cryptographically verified leaf revocation status, when revocation evidence was evaluated.
+    pub leaf_revocation: Option<RevocationStatus>,
+    /// ETSI TS 119 172-4 certificate qualification level.
+    pub certificate_qualification: CertificateQualification,
+    /// ETSI TS 119 172-4 signature qualification level.
+    pub signature_qualification: SignatureQualification,
+    /// Per-building-block trace (useful for diagnostics and ETSI TS 119 102-2 reporting).
+    pub building_blocks: Vec<BuildingBlockResult>,
+    /// Non-fatal warnings observed during validation.
+    pub warnings: Vec<String>,
+    /// Fatal or indeterminate error summaries (never contains PII or secrets).
+    pub errors: Vec<String>,
+}
+
+/// Validate a single signature according to **ETSI EN 319 102-1**, **ETSI TS 119 312**, and
+/// **ETSI TS 119 172-4** using purely offline evidence.
+pub fn validate_signature_etsi(
+    input: &SignatureValidationInput,
+    policy: &EtsiValidationPolicy,
+) -> EtsiSignatureValidation {
+    let mut blocks = Vec::new();
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    let mut result = EtsiSignatureValidation {
+        format_label: input.format_label.clone(),
+        indication: ValidationIndication::Indeterminate,
+        sub_indication: Some(ValidationSubIndication::Generic),
+        validation_time: policy.validation_time,
+        best_signature_time: policy.validation_time,
+        poes: vec![ProofOfExistence {
+            time: policy.validation_time,
+            kind: PoeKind::ValidationTime,
+            tsa_subject: None,
+            tsa_trusted: false,
+            tsa_qualified: false,
+        }],
+        timestamps: Vec::new(),
+        chain_status: None,
+        verified_chain_der: Vec::new(),
+        leaf_revocation: None,
+        certificate_qualification: CertificateQualification::NotApplicable,
+        signature_qualification: SignatureQualification::NotApplicable,
+        building_blocks: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    // 1. Format Checking (FC) & Cryptographic Verification (CV)
+    match input.check.status {
+        Integrity::Valid => {
+            blocks.push(BuildingBlockResult {
+                name: "FC".into(),
+                indication: ValidationIndication::TotalPassed,
+                sub_indication: None,
+                message: None,
+            });
+            blocks.push(BuildingBlockResult {
+                name: "CV".into(),
+                indication: ValidationIndication::TotalPassed,
+                sub_indication: None,
+                message: None,
+            });
+        }
+        Integrity::Invalid => {
+            let msg = "signature cryptographic value or signed digest verification failed";
+            blocks.push(BuildingBlockResult {
+                name: "CV".into(),
+                indication: ValidationIndication::TotalFailed,
+                sub_indication: Some(ValidationSubIndication::SigCryptoFailure),
+                message: Some(msg.into()),
+            });
+            errors.push(msg.into());
+            result.indication = ValidationIndication::TotalFailed;
+            result.sub_indication = Some(ValidationSubIndication::SigCryptoFailure);
+            result.building_blocks = blocks;
+            result.errors = errors;
+            return result;
+        }
+        Integrity::Unsupported => {
+            let msg = "signature construction or cryptographic algorithm is unsupported";
+            blocks.push(BuildingBlockResult {
+                name: "FC".into(),
+                indication: ValidationIndication::Indeterminate,
+                sub_indication: Some(ValidationSubIndication::FormatFailure),
+                message: Some(msg.into()),
+            });
+            errors.push(msg.into());
+            result.indication = ValidationIndication::Indeterminate;
+            result.sub_indication = Some(ValidationSubIndication::FormatFailure);
+            result.building_blocks = blocks;
+            result.errors = errors;
+            return result;
+        }
+    }
+
+    // 2. Identification of the Signing Certificate (ISC)
+    let Some(leaf_der) = input.check.certificate_der.as_deref() else {
+        let msg = "signing certificate could not be identified";
+        blocks.push(BuildingBlockResult {
+            name: "ISC".into(),
+            indication: ValidationIndication::Indeterminate,
+            sub_indication: Some(ValidationSubIndication::NoSigningCertificateFound),
+            message: Some(msg.into()),
+        });
+        errors.push(msg.into());
+        result.indication = ValidationIndication::Indeterminate;
+        result.sub_indication = Some(ValidationSubIndication::NoSigningCertificateFound);
+        result.building_blocks = blocks;
+        result.errors = errors;
+        return result;
+    };
+
+    let Ok(leaf_assessment_at_val) = assess_document_signing(leaf_der, policy.validation_time)
+    else {
+        let msg = "signing certificate DER is malformed";
+        blocks.push(BuildingBlockResult {
+            name: "ISC".into(),
+            indication: ValidationIndication::TotalFailed,
+            sub_indication: Some(ValidationSubIndication::FormatFailure),
+            message: Some(msg.into()),
+        });
+        errors.push(msg.into());
+        result.indication = ValidationIndication::TotalFailed;
+        result.sub_indication = Some(ValidationSubIndication::FormatFailure);
+        result.building_blocks = blocks;
+        result.errors = errors;
+        return result;
+    };
+    blocks.push(BuildingBlockResult {
+        name: "ISC".into(),
+        indication: ValidationIndication::TotalPassed,
+        sub_indication: None,
+        message: None,
+    });
+
+    // Merge embedded and caller-supplied certificates, CRLs, and OCSP responses.
+    let all_certs = merge_blobs(
+        &input.embedded_certificates_der,
+        &policy.extra_certificates_der,
+    );
+    let all_crls = merge_blobs(&input.embedded_crls_der, &policy.extra_crls_der);
+    let all_ocsps = merge_blobs(&input.embedded_ocsps_der, &policy.extra_ocsps_der);
+
+    // 3. Timestamp Validation & Proof of Existence (POE) collection
+    let mut trusted_poes: Vec<ProofOfExistence> = Vec::new();
+    let mut earliest_sig_ts: Option<SystemTime> = None;
+    let mut earliest_arc_ts: Option<SystemTime> = None;
+
+    for ts_in in &input.timestamps {
+        let ts_res = validate_timestamp(ts_in, &all_certs, &all_crls, &all_ocsps, policy);
+        if ts_res.indication == ValidationIndication::TotalPassed {
+            if let Some(gen_time) = ts_res.gen_time {
+                let poe = ProofOfExistence {
+                    time: gen_time,
+                    kind: ts_in.kind,
+                    tsa_subject: ts_in.check.tsa_subject.clone(),
+                    tsa_trusted: true,
+                    tsa_qualified: ts_res.tsa_qualified,
+                };
+                if ts_in.kind == PoeKind::SignatureTimestamp {
+                    earliest_sig_ts = Some(match earliest_sig_ts {
+                        Some(prev) => prev.min(gen_time),
+                        None => gen_time,
+                    });
+                } else if matches!(
+                    ts_in.kind,
+                    PoeKind::ArchiveTimestamp | PoeKind::DocumentTimestamp
+                ) {
+                    earliest_arc_ts = Some(match earliest_arc_ts {
+                        Some(prev) => prev.min(gen_time),
+                        None => gen_time,
+                    });
+                }
+                trusted_poes.push(poe.clone());
+                result.poes.push(poe);
+            }
+        } else if ts_in.check.status == Integrity::Invalid {
+            warnings.push(format!(
+                "embedded {:?} failed cryptographic integrity check",
+                ts_in.kind
+            ));
+        } else {
+            warnings.push(format!(
+                "embedded {:?} could not be established as a trusted POE ({:?})",
+                ts_in.kind, ts_res.sub_indication
+            ));
+        }
+        result.timestamps.push(ts_res);
+    }
+
+    // Sort POEs chronologically earliest-first.
+    result.poes.sort_by_key(|p| p.time);
+
+    let has_trusted_poe = !trusted_poes.is_empty();
+    let best_signature_time = trusted_poes
+        .iter()
+        .map(|p| p.time)
+        .min()
+        .unwrap_or(policy.validation_time);
+    result.best_signature_time = best_signature_time;
+
+    // Timestamp ordering checks (ETSI EN 319 102-1 §5.6.3.4).
+    if let (Some(sig_t), Some(arc_t)) = (earliest_sig_ts, earliest_arc_ts) {
+        if arc_t < sig_t {
+            let msg = "archive/document timestamp precedes signature timestamp";
+            blocks.push(BuildingBlockResult {
+                name: "POE".into(),
+                indication: ValidationIndication::Indeterminate,
+                sub_indication: Some(ValidationSubIndication::TimestampOrderFailure),
+                message: Some(msg.into()),
+            });
+            errors.push(msg.into());
+            result.indication = ValidationIndication::Indeterminate;
+            result.sub_indication = Some(ValidationSubIndication::TimestampOrderFailure);
+            result.building_blocks = blocks;
+            result.warnings = warnings;
+            result.errors = errors;
+            return result;
+        }
+    }
+    if has_trusted_poe && best_signature_time < leaf_assessment_at_val.not_before() {
+        let msg = "trusted timestamp precedes signing certificate notBefore";
+        blocks.push(BuildingBlockResult {
+            name: "POE".into(),
+            indication: ValidationIndication::Indeterminate,
+            sub_indication: Some(ValidationSubIndication::TimestampOrderFailure),
+            message: Some(msg.into()),
+        });
+        errors.push(msg.into());
+        result.indication = ValidationIndication::Indeterminate;
+        result.sub_indication = Some(ValidationSubIndication::TimestampOrderFailure);
+        result.building_blocks = blocks;
+        result.warnings = warnings;
+        result.errors = errors;
+        return result;
+    }
+    blocks.push(BuildingBlockResult {
+        name: "POE".into(),
+        indication: ValidationIndication::TotalPassed,
+        sub_indication: None,
+        message: if has_trusted_poe {
+            Some("trusted timestamp POE established Best Signature Time".into())
+        } else {
+            Some("no trusted timestamp POE; using validation time".into())
+        },
+    });
+
+    // 4. Signature Acceptance Constraints (PDF shadow attack & leaf key-usage restrictions)
+    if input.suspicious_later_modification {
+        let msg = "document contains unauthorized post-signature content modifications";
+        blocks.push(BuildingBlockResult {
+            name: "SAV".into(),
+            indication: ValidationIndication::TotalFailed,
+            sub_indication: Some(ValidationSubIndication::SigConstraintsFailure),
+            message: Some(msg.into()),
+        });
+        errors.push(msg.into());
+        result.indication = ValidationIndication::TotalFailed;
+        result.sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+        result.building_blocks = blocks;
+        result.warnings = warnings;
+        result.errors = errors;
+        return result;
+    }
+
+    let leaf_at_bst =
+        assess_document_signing(leaf_der, best_signature_time).unwrap_or(leaf_assessment_at_val);
+    let has_non_time_restriction = leaf_at_bst.restrictions().iter().any(|r| {
+        matches!(
+            r,
+            Restriction::CertificateAuthority
+                | Restriction::KeyUsage
+                | Restriction::ExtendedKeyUsage
+                | Restriction::UnhandledCriticalExtension
+        )
+    });
+    if has_non_time_restriction {
+        let msg = "signing certificate violates local signing key-usage or extension constraints";
+        blocks.push(BuildingBlockResult {
+            name: "SAV".into(),
+            indication: ValidationIndication::TotalFailed,
+            sub_indication: Some(ValidationSubIndication::SigConstraintsFailure),
+            message: Some(msg.into()),
+        });
+        errors.push(msg.into());
+        result.indication = ValidationIndication::TotalFailed;
+        result.sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+        result.building_blocks = blocks;
+        result.warnings = warnings;
+        result.errors = errors;
+        return result;
+    }
+
+    // 5. X.509 Certificate Validation (XCV) at Best Signature Time
+    let anchors_at_bst = collect_anchors_at(policy, best_signature_time);
+    let chain =
+        verify_certificate_chain(leaf_der, &all_certs, &anchors_at_bst, best_signature_time);
+    result.chain_status = Some(chain.status.clone());
+    result.verified_chain_der = chain.verified_chain_der.clone();
+
+    // Candidate instants at which revocation evidence may be cryptographically evaluated.
+    let mut rev_probe_times: Vec<SystemTime> = vec![policy.validation_time, best_signature_time];
+    for poe in &trusted_poes {
+        if !rev_probe_times.contains(&poe.time) {
+            rev_probe_times.push(poe.time);
+        }
+    }
+
+    let (mut final_indication, mut final_sub_indication, matched_anchor) = match &chain.status {
+        ChainStatus::Trusted { .. } => {
+            // Check leaf revocation.
+            let leaf_rev = chain.issuer_der.as_deref().and_then(|issuer_der| {
+                evaluate_cert_revocation(
+                    leaf_der,
+                    issuer_der,
+                    &all_ocsps,
+                    &all_crls,
+                    &rev_probe_times,
+                )
+            });
+            result.leaf_revocation = leaf_rev.clone();
+
+            let xcv_outcome = evaluate_revocation_outcome(
+                leaf_rev.as_ref(),
+                best_signature_time,
+                has_trusted_poe,
+                policy.require_revocation_check,
+                false,
+                &mut errors,
+            );
+
+            // If leaf passed, also check intermediate CA revocation if revocation data exists.
+            let xcv_outcome = if xcv_outcome.0 == ValidationIndication::TotalPassed {
+                check_intermediate_revocation(
+                    &chain.verified_chain_der,
+                    &all_ocsps,
+                    &all_crls,
+                    &rev_probe_times,
+                    best_signature_time,
+                    has_trusted_poe,
+                    &mut errors,
+                )
+            } else {
+                xcv_outcome
+            };
+
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: xcv_outcome.0,
+                sub_indication: xcv_outcome.1,
+                message: None,
+            });
+            (xcv_outcome.0, xcv_outcome.1, chain.matched_anchor.clone())
+        }
+        ChainStatus::ExpiredOrNotYetValid => {
+            // Probe chain at leaf `notBefore` to distinguish untrusted chain from out-of-bounds.
+            let probe_time = leaf_at_bst.not_before();
+            let probe_anchors = collect_anchors_at(policy, probe_time);
+            let probe_chain =
+                verify_certificate_chain(leaf_der, &all_certs, &probe_anchors, probe_time);
+            let probe_matched = probe_chain.matched_anchor.clone();
+            if !probe_chain.verified_chain_der.is_empty() {
+                result.verified_chain_der = probe_chain.verified_chain_der.clone();
+            }
+
+            let (ind, sub, msg) = if !matches!(probe_chain.status, ChainStatus::Trusted { .. }) {
+                (
+                    ValidationIndication::Indeterminate,
+                    Some(ValidationSubIndication::NoCertificateChainFound),
+                    "signing certificate expired and no trusted certification path was found",
+                )
+            } else if best_signature_time < leaf_at_bst.not_before() {
+                (
+                    ValidationIndication::Indeterminate,
+                    Some(ValidationSubIndication::NotYetValid),
+                    "signing certificate is not yet valid at validation time",
+                )
+            } else {
+                // Check revocation even when expired (ETSI EN 319 102-1 §5.2.6.4):
+                // revoked without POE -> REVOKED_NO_POE; confirmed not revoked -> OUT_OF_BOUNDS_NOT_REVOKED;
+                // otherwise -> OUT_OF_BOUNDS_NO_POE.
+                let mut expired_probe_times = rev_probe_times.clone();
+                expired_probe_times.push(leaf_at_bst.not_after());
+                let leaf_rev = probe_chain.issuer_der.as_deref().and_then(|issuer_der| {
+                    evaluate_cert_revocation(
+                        leaf_der,
+                        issuer_der,
+                        &all_ocsps,
+                        &all_crls,
+                        &expired_probe_times,
+                    )
+                });
+                result.leaf_revocation = leaf_rev.clone();
+                match leaf_rev {
+                    Some(RevocationStatus::Revoked { .. }) => (
+                        ValidationIndication::Indeterminate,
+                        Some(ValidationSubIndication::RevokedNoPoe),
+                        "signing certificate is expired and revoked with no trusted POE",
+                    ),
+                    Some(RevocationStatus::Good {
+                        ref this_update, ..
+                    }) if this_update
+                        .as_deref()
+                        .and_then(parse_iso8601_time)
+                        .is_some_and(|tu| tu >= leaf_at_bst.not_after()) =>
+                    {
+                        (
+                            ValidationIndication::Indeterminate,
+                            Some(ValidationSubIndication::OutOfBoundsNotRevoked),
+                            "signing certificate expired without POE but confirmed not revoked after expiry",
+                        )
+                    }
+                    _ => (
+                        ValidationIndication::Indeterminate,
+                        Some(ValidationSubIndication::OutOfBoundsNoPoe),
+                        "signing certificate is expired and no trusted POE within its validity window exists",
+                    ),
+                }
+            };
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ind,
+                sub_indication: sub,
+                message: Some(msg.into()),
+            });
+            (ind, sub, probe_matched)
+        }
+        ChainStatus::UntrustedRoot { .. } | ChainStatus::IncompleteChain => {
+            let msg = "certificate chain does not terminate at a trusted anchor";
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ValidationIndication::Indeterminate,
+                sub_indication: Some(ValidationSubIndication::NoCertificateChainFound),
+                message: Some(msg.into()),
+            });
+            (
+                ValidationIndication::Indeterminate,
+                Some(ValidationSubIndication::NoCertificateChainFound),
+                None,
+            )
+        }
+        ChainStatus::ConstraintViolation => {
+            let msg = "certificate chain violates RFC 5280 CA constraints";
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ValidationIndication::TotalFailed,
+                sub_indication: Some(ValidationSubIndication::ChainConstraintsFailure),
+                message: Some(msg.into()),
+            });
+            (
+                ValidationIndication::TotalFailed,
+                Some(ValidationSubIndication::ChainConstraintsFailure),
+                None,
+            )
+        }
+        ChainStatus::InvalidSignature => {
+            let msg = "certificate link signature verification failed";
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ValidationIndication::TotalFailed,
+                sub_indication: Some(ValidationSubIndication::SigCryptoFailure),
+                message: Some(msg.into()),
+            });
+            (
+                ValidationIndication::TotalFailed,
+                Some(ValidationSubIndication::SigCryptoFailure),
+                None,
+            )
+        }
+        ChainStatus::UnsupportedAlgorithm => {
+            let msg = "certificate link uses an unsupported signature algorithm";
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ValidationIndication::Indeterminate,
+                sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+                message: Some(msg.into()),
+            });
+            (
+                ValidationIndication::Indeterminate,
+                Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+                None,
+            )
+        }
+        ChainStatus::InvalidCertificate => {
+            let msg = "certificate DER encoding is invalid";
+            errors.push(msg.into());
+            blocks.push(BuildingBlockResult {
+                name: "XCV".into(),
+                indication: ValidationIndication::TotalFailed,
+                sub_indication: Some(ValidationSubIndication::FormatFailure),
+                message: Some(msg.into()),
+            });
+            (
+                ValidationIndication::TotalFailed,
+                Some(ValidationSubIndication::FormatFailure),
+                None,
+            )
+        }
+    };
+
+    // 6. Signature Acceptance Validation (SAV) — ETSI TS 119 312 cryptographic constraints at Best Signature Time
+    if final_indication == ValidationIndication::TotalPassed {
+        let crypto_outcome = check_all_crypto_constraints(
+            input.check.algorithm,
+            &leaf_at_bst,
+            leaf_der,
+            &result.verified_chain_der,
+            best_signature_time,
+            has_trusted_poe,
+            &policy.crypto_policy,
+        );
+        match crypto_outcome {
+            Ok(()) => {
+                blocks.push(BuildingBlockResult {
+                    name: "SAV".into(),
+                    indication: ValidationIndication::TotalPassed,
+                    sub_indication: None,
+                    message: None,
+                });
+            }
+            Err((ind, sub, msg)) => {
+                errors.push(msg.clone());
+                blocks.push(BuildingBlockResult {
+                    name: "SAV".into(),
+                    indication: ind,
+                    sub_indication: Some(sub),
+                    message: Some(msg),
+                });
+                final_indication = ind;
+                final_sub_indication = Some(sub);
+            }
+        }
+    }
+
+    // 7. ETSI TS 119 172-4 Certificate & Signature Qualification
+    let matched_service = matched_anchor
+        .as_ref()
+        .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
+    let cert_qual =
+        evaluate_certificate_qualification(&leaf_at_bst, matched_service, leaf_at_bst.not_before());
+    let sig_qual = evaluate_signature_qualification(final_indication, cert_qual);
+
+    result.indication = final_indication;
+    result.sub_indication = final_sub_indication;
+    result.certificate_qualification = cert_qual;
+    result.signature_qualification = sig_qual;
+    result.building_blocks = blocks;
+    result.warnings = warnings;
+    result.errors = errors;
+    result
+}
+
+fn validate_timestamp(
+    ts: &TimestampValidationInput,
+    all_certs: &[Vec<u8>],
+    all_crls: &[Vec<u8>],
+    all_ocsps: &[Vec<u8>],
+    policy: &EtsiValidationPolicy,
+) -> TimestampValidationResult {
+    let gen_time = ts.check.gen_time.as_deref().and_then(parse_iso8601_time);
+    if ts.check.status != Integrity::Valid {
+        let sub = if ts.check.status == Integrity::Invalid {
+            ValidationSubIndication::SigCryptoFailure
+        } else {
+            ValidationSubIndication::FormatFailure
+        };
+        return TimestampValidationResult {
+            kind: ts.kind,
+            gen_time,
+            indication: if ts.check.status == Integrity::Invalid {
+                ValidationIndication::TotalFailed
+            } else {
+                ValidationIndication::Indeterminate
+            },
+            sub_indication: Some(sub),
+            tsa_chain_status: None,
+            tsa_qualified: false,
+        };
+    }
+
+    let (Some(gen_t), Some(tsa_cert_der)) = (gen_time, ts.check.certificate_der.as_deref()) else {
+        return TimestampValidationResult {
+            kind: ts.kind,
+            gen_time,
+            indication: ValidationIndication::Indeterminate,
+            sub_indication: Some(ValidationSubIndication::NoSigningCertificateFound),
+            tsa_chain_status: None,
+            tsa_qualified: false,
+        };
+    };
+
+    // Check TSA digest & certificate key against ETSI TS 119 312 crypto policy at genTime.
+    if let Some(hash_alg) = ts.check.hash_algorithm {
+        if policy.crypto_policy.check_digest_algorithm(hash_alg, gen_t)
+            != CryptoAlgorithmStatus::Accepted
+        {
+            return TimestampValidationResult {
+                kind: ts.kind,
+                gen_time: Some(gen_t),
+                indication: ValidationIndication::Indeterminate,
+                sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+                tsa_chain_status: None,
+                tsa_qualified: false,
+            };
+        }
+    }
+    if policy
+        .crypto_policy
+        .check_certificate_crypto(tsa_cert_der, gen_t)
+        != CryptoAlgorithmStatus::Accepted
+    {
+        return TimestampValidationResult {
+            kind: ts.kind,
+            gen_time: Some(gen_t),
+            indication: ValidationIndication::Indeterminate,
+            sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+            tsa_chain_status: None,
+            tsa_qualified: false,
+        };
+    }
+
+    let anchors_at_gen = collect_anchors_at(policy, gen_t);
+    let tsa_chain = verify_certificate_chain(tsa_cert_der, all_certs, &anchors_at_gen, gen_t);
+    let ChainStatus::Trusted { .. } = &tsa_chain.status else {
+        let sub = match tsa_chain.status {
+            ChainStatus::ExpiredOrNotYetValid => ValidationSubIndication::OutOfBoundsNoPoe,
+            ChainStatus::ConstraintViolation => ValidationSubIndication::ChainConstraintsFailure,
+            ChainStatus::InvalidSignature => ValidationSubIndication::SigCryptoFailure,
+            _ => ValidationSubIndication::NoCertificateChainFound,
+        };
+        return TimestampValidationResult {
+            kind: ts.kind,
+            gen_time: Some(gen_t),
+            indication: ValidationIndication::Indeterminate,
+            sub_indication: Some(sub),
+            tsa_chain_status: Some(tsa_chain.status),
+            tsa_qualified: false,
+        };
+    };
+
+    // If revocation evidence for the TSA certificate is supplied and shows revocation <= genTime,
+    // reject the timestamp as a trusted POE.
+    if let Some(issuer_der) = tsa_chain.issuer_der.as_deref() {
+        let probe = [policy.validation_time, gen_t];
+        if let Some(RevocationStatus::Revoked {
+            revocation_time, ..
+        }) = evaluate_cert_revocation(tsa_cert_der, issuer_der, all_ocsps, all_crls, &probe)
+        {
+            if parse_iso8601_time(&revocation_time).is_none_or(|rev_t| rev_t <= gen_t) {
+                return TimestampValidationResult {
+                    kind: ts.kind,
+                    gen_time: Some(gen_t),
+                    indication: ValidationIndication::TotalFailed,
+                    sub_indication: Some(ValidationSubIndication::Revoked),
+                    tsa_chain_status: Some(tsa_chain.status),
+                    tsa_qualified: false,
+                };
+            }
+        }
+    }
+
+    let tsa_qualified = tsa_chain.matched_anchor.as_ref().is_some_and(|anchor| {
+        find_tsl_service(policy, &anchor.certificate_der).is_some_and(|svc| {
+            svc.interval_at(gen_t)
+                .is_some_and(|iv| iv.is_granted() && iv.service_type == SERVICE_TYPE_QTST)
+        }) || anchor.qualified_service_type.as_deref() == Some(SERVICE_TYPE_QTST)
+    });
+
+    TimestampValidationResult {
+        kind: ts.kind,
+        gen_time: Some(gen_t),
+        indication: ValidationIndication::TotalPassed,
+        sub_indication: None,
+        tsa_chain_status: Some(tsa_chain.status),
+        tsa_qualified,
+    }
+}
+
+fn check_all_crypto_constraints(
+    sig_alg: Option<firmica_signing::SignatureAlgorithm>,
+    leaf_assessment: &crate::assessment::CertificateAssessment,
+    leaf_der: &[u8],
+    verified_chain_der: &[Vec<u8>],
+    best_signature_time: SystemTime,
+    has_trusted_poe: bool,
+    crypto_policy: &CryptoValidationPolicy,
+) -> Result<(), (ValidationIndication, ValidationSubIndication, String)> {
+    let check_status = |status: CryptoAlgorithmStatus| match status {
+        CryptoAlgorithmStatus::Accepted => Ok(()),
+        CryptoAlgorithmStatus::Rejected(reason) => Err((
+            ValidationIndication::TotalFailed,
+            ValidationSubIndication::SigConstraintsFailure,
+            reason,
+        )),
+        CryptoAlgorithmStatus::ExpiredAt { expired_at, reason } => {
+            if has_trusted_poe && best_signature_time >= expired_at {
+                Err((
+                    ValidationIndication::TotalFailed,
+                    ValidationSubIndication::SigConstraintsFailure,
+                    reason,
+                ))
+            } else {
+                Err((
+                    ValidationIndication::Indeterminate,
+                    ValidationSubIndication::CryptoConstraintsFailureNoPoe,
+                    reason,
+                ))
+            }
+        }
+    };
+
+    if let Some(alg) = sig_alg {
+        check_status(crypto_policy.check_signature_algorithm(
+            alg,
+            leaf_assessment.rsa_modulus_bits(),
+            best_signature_time,
+        ))?;
+    }
+    check_status(crypto_policy.check_certificate_crypto(leaf_der, best_signature_time))?;
+
+    // Check intermediate CA certificates (all links except the self-trusted root anchor at the end).
+    if verified_chain_der.len() > 2 {
+        for inter_der in &verified_chain_der[1..verified_chain_der.len() - 1] {
+            check_status(crypto_policy.check_certificate_crypto(inter_der, best_signature_time))?;
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_cert_revocation(
+    cert_der: &[u8],
+    issuer_der: &[u8],
+    ocsps: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    probe_times: &[SystemTime],
+) -> Option<RevocationStatus> {
+    if ocsps.is_empty() && crls.is_empty() {
+        return None;
+    }
+    let mut best: Option<RevocationStatus> = None;
+
+    for &t in probe_times {
+        for ocsp in ocsps {
+            let st = verify_ocsp_response(ocsp, cert_der, issuer_der, t);
+            match &st {
+                RevocationStatus::Revoked { .. } => return Some(st),
+                RevocationStatus::Good { .. } => {
+                    best = Some(st);
+                }
+                _ => {
+                    if best.is_none() {
+                        best = Some(st);
+                    }
+                }
+            }
+        }
+        if matches!(best, Some(RevocationStatus::Good { .. })) {
+            return best;
+        }
+    }
+
+    for &t in probe_times {
+        for crl in crls {
+            let st = verify_crl(crl, cert_der, issuer_der, t);
+            match &st {
+                RevocationStatus::Revoked { .. } => return Some(st),
+                RevocationStatus::Good { .. } => {
+                    best = Some(st);
+                }
+                _ => {
+                    if best.is_none() {
+                        best = Some(st);
+                    }
+                }
+            }
+        }
+        if matches!(best, Some(RevocationStatus::Good { .. })) {
+            return best;
+        }
+    }
+
+    best
+}
+
+fn evaluate_revocation_outcome(
+    status: Option<&RevocationStatus>,
+    best_signature_time: SystemTime,
+    has_trusted_poe: bool,
+    require_revocation_check: bool,
+    is_ca: bool,
+    errors: &mut Vec<String>,
+) -> (ValidationIndication, Option<ValidationSubIndication>) {
+    match status {
+        Some(RevocationStatus::Good { .. }) => (ValidationIndication::TotalPassed, None),
+        Some(RevocationStatus::Revoked {
+            revocation_time, ..
+        }) => {
+            let rev_t = parse_iso8601_time(revocation_time);
+            if has_trusted_poe {
+                if rev_t.is_some_and(|rt| rt > best_signature_time) {
+                    // Revocation happened strictly after a trusted POE: signature was valid when made.
+                    return (ValidationIndication::TotalPassed, None);
+                }
+                errors.push(if is_ca {
+                    "intermediate CA was revoked at or before Best Signature Time".into()
+                } else {
+                    "signing certificate was revoked at or before Best Signature Time".into()
+                });
+                (
+                    ValidationIndication::TotalFailed,
+                    Some(ValidationSubIndication::Revoked),
+                )
+            } else {
+                errors.push(if is_ca {
+                    "intermediate CA is revoked with no trusted POE prior to revocation".into()
+                } else {
+                    "signing certificate is revoked with no trusted POE prior to revocation".into()
+                });
+                (
+                    ValidationIndication::Indeterminate,
+                    Some(if is_ca {
+                        ValidationSubIndication::RevokedCaNoPoe
+                    } else {
+                        ValidationSubIndication::RevokedNoPoe
+                    }),
+                )
+            }
+        }
+        Some(RevocationStatus::Unknown | RevocationStatus::Invalid) | None => {
+            if require_revocation_check {
+                errors
+                    .push("no valid revocation evidence available for signing certificate".into());
+                (
+                    ValidationIndication::Indeterminate,
+                    Some(ValidationSubIndication::CertificateChainGeneralFailure),
+                )
+            } else {
+                (ValidationIndication::TotalPassed, None)
+            }
+        }
+    }
+}
+
+fn check_intermediate_revocation(
+    verified_chain_der: &[Vec<u8>],
+    ocsps: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    probe_times: &[SystemTime],
+    best_signature_time: SystemTime,
+    has_trusted_poe: bool,
+    errors: &mut Vec<String>,
+) -> (ValidationIndication, Option<ValidationSubIndication>) {
+    if verified_chain_der.len() <= 2 {
+        return (ValidationIndication::TotalPassed, None);
+    }
+    for idx in 1..verified_chain_der.len() - 1 {
+        let cert_der = &verified_chain_der[idx];
+        let issuer_der = &verified_chain_der[idx + 1];
+        if let Some(status) =
+            evaluate_cert_revocation(cert_der, issuer_der, ocsps, crls, probe_times)
+        {
+            if matches!(status, RevocationStatus::Revoked { .. }) {
+                return evaluate_revocation_outcome(
+                    Some(&status),
+                    best_signature_time,
+                    has_trusted_poe,
+                    false,
+                    true,
+                    errors,
+                );
+            }
+        }
+    }
+    (ValidationIndication::TotalPassed, None)
+}
+
+fn collect_anchors_at(policy: &EtsiValidationPolicy, at_time: SystemTime) -> Vec<TrustAnchor> {
+    let mut anchors = policy.trust_anchors.clone();
+    for tsl in &policy.trusted_lists {
+        if policy.require_trusted_list_signature && !tsl.signature_verified {
+            continue;
+        }
+        for anchor in tsl.anchors_at(at_time) {
+            if !anchors
+                .iter()
+                .any(|a| a.certificate_der == anchor.certificate_der)
+            {
+                anchors.push(anchor);
+            }
+        }
+    }
+    anchors
+}
+
+fn find_tsl_service<'a>(
+    policy: &'a EtsiValidationPolicy,
+    anchor_der: &[u8],
+) -> Option<&'a TrustService> {
+    for tsl in &policy.trusted_lists {
+        if policy.require_trusted_list_signature && !tsl.signature_verified {
+            continue;
+        }
+        if let Some(svc) = tsl.find_service_for_anchor(anchor_der) {
+            return Some(svc);
+        }
+    }
+    None
+}
+
+fn merge_blobs(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for item in a.iter().chain(b.iter()) {
+        if !out.iter().any(|existing: &Vec<u8>| existing == item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}

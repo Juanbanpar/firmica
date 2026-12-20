@@ -374,6 +374,170 @@ pub fn inspect_ltv(container_bytes: &[u8]) -> Result<AsicLtvSummary, AsicError> 
     Ok(summary)
 }
 
+/// Extract embedded DER certificates, CRLs, OCSP responses, and verified archive
+/// timestamps from an ASiC-S or ASiC-E container (CAdES or XAdES).
+pub fn extract_validation_data(
+    container_bytes: &[u8],
+) -> Result<(AsicValidationData, Vec<TimestampCheck>), AsicError> {
+    let container = read_container(container_bytes)?;
+    let mut data = AsicValidationData::default();
+    let mut archive_timestamps = Vec::new();
+
+    let push_unique = |dest: &mut Vec<Vec<u8>>, src: Vec<Vec<u8>>| {
+        for item in src {
+            if !dest.contains(&item) {
+                dest.push(item);
+            }
+        }
+    };
+
+    if container.kind == AsicKind::Simple {
+        if let Some(p7s) = container.entries.get("META-INF/signature.p7s") {
+            let payload_name = container
+                .entries
+                .keys()
+                .find(|name| name.as_str() != "mimetype" && !name.starts_with("META-INF/"))
+                .ok_or(AsicError::InvalidContainer)?;
+            let payload = container
+                .entries
+                .get(payload_name)
+                .ok_or(AsicError::InvalidContainer)?;
+            let (cades_data, cades_ats) =
+                firmica_cades::extract_validation_data(p7s, Some(payload))
+                    .map_err(|_| AsicError::InvalidContainer)?;
+            push_unique(&mut data.certificates, cades_data.certificates);
+            push_unique(&mut data.crls, cades_data.crls);
+            push_unique(&mut data.ocsps, cades_data.ocsps);
+            archive_timestamps.extend(cades_ats);
+        }
+    } else {
+        for (name, bytes) in &container.entries {
+            let Some(leaf) = name.strip_prefix("META-INF/") else {
+                continue;
+            };
+            if !leaf.contains('/') && leaf.contains("ASiCManifest") && leaf.ends_with(".xml") {
+                let parsed = crate::manifest::parse_and_verify_manifest(bytes, &container.entries)?;
+                if let Some(p7s) = container.entries.get(&parsed.sig_uri) {
+                    let (cades_data, cades_ats) =
+                        firmica_cades::extract_validation_data(p7s, Some(bytes))
+                            .map_err(|_| AsicError::InvalidContainer)?;
+                    push_unique(&mut data.certificates, cades_data.certificates);
+                    push_unique(&mut data.crls, cades_data.crls);
+                    push_unique(&mut data.ocsps, cades_data.ocsps);
+                    archive_timestamps.extend(cades_ats);
+                }
+            }
+        }
+
+        for (name, manifest_bytes) in &container.entries {
+            let Some(leaf) = name.strip_prefix("META-INF/") else {
+                continue;
+            };
+            if !leaf.contains('/')
+                && leaf.starts_with("ASiCArchiveManifest")
+                && leaf.ends_with(".xml")
+            {
+                match parse_and_verify_archive_manifest(manifest_bytes, &container.entries) {
+                    Ok(tst_uri) => {
+                        let check = container
+                            .entries
+                            .get(&tst_uri)
+                            .map(|tst| {
+                                firmica_cades::verify_timestamp_token(tst, &[manifest_bytes])
+                            })
+                            .unwrap_or_else(|| Integrity::Invalid.into());
+                        archive_timestamps.push(check);
+                    }
+                    Err(_) => archive_timestamps.push(Integrity::Invalid.into()),
+                }
+            }
+        }
+    }
+
+    for (name, xml_bytes) in &container.entries {
+        let Some(leaf) = name.strip_prefix("META-INF/") else {
+            continue;
+        };
+        if !leaf.contains('/') && leaf.contains("signatures") && leaf.ends_with(".xml") {
+            let text = std::str::from_utf8(xml_bytes).map_err(|_| AsicError::InvalidContainer)?;
+            let doc = Document::parse_with_options(
+                text,
+                roxmltree::ParsingOptions {
+                    allow_dtd: false,
+                    nodes_limit: 100_000,
+                },
+            )
+            .map_err(|_| AsicError::InvalidContainer)?;
+
+            let decode_node = |node: Node<'_, '_>| -> Option<Vec<u8>> {
+                let b64: String = node
+                    .text()?
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let bytes = B64.decode(b64).ok()?;
+                (!bytes.is_empty()).then_some(bytes)
+            };
+
+            for node in doc.descendants().filter(Node::is_element) {
+                if node.has_tag_name((XADES, "EncapsulatedX509Certificate"))
+                    || node.has_tag_name((DS, "X509Certificate"))
+                {
+                    if let Some(der) = decode_node(node) {
+                        if !data.certificates.contains(&der) {
+                            data.certificates.push(der);
+                        }
+                    }
+                } else if node.has_tag_name((XADES, "EncapsulatedCRLValue")) {
+                    if let Some(der) = decode_node(node) {
+                        if !data.crls.contains(&der) {
+                            data.crls.push(der);
+                        }
+                    }
+                } else if node.has_tag_name((XADES, "EncapsulatedOCSPValue")) {
+                    if let Some(der) = decode_node(node) {
+                        if !data.ocsps.contains(&der) {
+                            data.ocsps.push(der);
+                        }
+                    }
+                } else if node.has_tag_name((XADES141, "ArchiveTimeStamp")) {
+                    let c14n_mode = match node
+                        .children()
+                        .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
+                    {
+                        Some(cm) => cm
+                            .attribute("Algorithm")
+                            .and_then(parse_c14n_mode)
+                            .ok_or(AsicError::UnsupportedContainer)?,
+                        None => C14nMode::Inclusive,
+                    };
+                    let check = node
+                        .children()
+                        .find(|c| c.has_tag_name((XADES, "EncapsulatedTimeStamp")))
+                        .and_then(decode_node)
+                        .and_then(|token_der| {
+                            let imprint = compute_asic_xades_archive_input(
+                                xml_bytes,
+                                &container.entries,
+                                c14n_mode,
+                                Some(node.id()),
+                            )
+                            .ok()?;
+                            Some(firmica_cades::verify_timestamp_token(
+                                &token_der,
+                                &[&imprint],
+                            ))
+                        })
+                        .unwrap_or_else(|| Integrity::Invalid.into());
+                    archive_timestamps.push(check);
+                }
+            }
+        }
+    }
+
+    Ok((data, archive_timestamps))
+}
+
 fn inspect_asic_xades_ltv(
     xml_bytes: &[u8],
     entries: &BTreeMap<String, Vec<u8>>,

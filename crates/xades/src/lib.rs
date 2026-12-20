@@ -25,8 +25,8 @@ pub use error::XadesError;
 pub use firmica_signing::format::{CountersignTarget, SignaturePolicy, XadesOptions, XmlMode};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use ltv::{
-    add_archive_timestamp, add_validation_data, archive_timestamp_input, inspect_ltv,
-    XadesLtvSummary, XadesValidationData, XADES141,
+    add_archive_timestamp, add_validation_data, archive_timestamp_input, extract_validation_data,
+    inspect_ltv, XadesLtvSummary, XadesValidationData, XADES141,
 };
 pub use preflight::{
     is_facturae_xml, preflight, preflight_cosign, preflight_countersign, preflight_facturae,

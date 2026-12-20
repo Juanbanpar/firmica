@@ -1,0 +1,905 @@
+#![cfg(all(
+    feature = "cades",
+    feature = "pades",
+    feature = "xades",
+    feature = "asic",
+    feature = "jades"
+))]
+
+use der::{
+    asn1::{BitString, GeneralizedTime, ObjectIdentifier, OctetString, Uint},
+    Any, Decode, Encode, Reader, SliceReader, Tag, Tagged,
+};
+use firmica_engine::{
+    format::{
+        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesSerialization,
+        PdfOptions, XmlMode,
+    },
+    format_iso8601_time,
+    ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
+    parse_trusted_list,
+    signing::{sign, sign_with_timestamp, ApprovalError},
+    validate_document, CertificateIdentity, CertificateQualification, CryptoValidationPolicy,
+    DigestAlgorithm, EtsiValidationPolicy, SignatureAlgorithm, SignatureQualification, TrustAnchor,
+    ValidationIndication, ValidationSubIndication, ASI_FOR_ESIGNATURES, QUALIFIER_NOT_QUALIFIED,
+    QUALIFIER_QC_WITH_QSCD, SERVICE_STATUS_GRANTED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC,
+    SERVICE_TYPE_QTST,
+};
+use firmica_signing::software_key::SoftwareKey;
+use openssl::{
+    asn1::{Asn1Integer, Asn1Time},
+    base64::encode_block,
+    bn::BigNum,
+    hash::MessageDigest,
+    nid::Nid,
+    pkey::{PKey, Private},
+    rsa::Rsa,
+    sign::Signer,
+    x509::{
+        extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
+        X509Builder, X509NameBuilder, X509,
+    },
+};
+use std::time::{Duration, SystemTime};
+
+const PDF: &[u8] = include_bytes!("fixtures/document.pdf");
+
+struct TestPki {
+    ca_der: Vec<u8>,
+    ca_subject_der: Vec<u8>,
+    ca_key: PKey<Private>,
+    tsa_cert_der: Vec<u8>,
+    tsa_issuer_der: Vec<u8>,
+    tsa_serial_der: Vec<u8>,
+    tsa_key: PKey<Private>,
+    leaf_der: Vec<u8>,
+    leaf_key: PKey<Private>,
+}
+
+impl TestPki {
+    fn new(leaf_days_valid: u32) -> Self {
+        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let tsa_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+
+        let mut ca_name = X509NameBuilder::new().unwrap();
+        ca_name
+            .append_entry_by_nid(Nid::COMMONNAME, "ETSI Validation Test CA")
+            .unwrap();
+        let ca_name = ca_name.build();
+
+        let mut ca = X509Builder::new().unwrap();
+        ca.set_version(2).unwrap();
+        ca.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        ca.set_subject_name(&ca_name).unwrap();
+        ca.set_issuer_name(&ca_name).unwrap();
+        ca.set_pubkey(&ca_key).unwrap();
+        ca.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        ca.set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        ca.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        ca.append_extension(
+            KeyUsage::new()
+                .critical()
+                .key_cert_sign()
+                .crl_sign()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let ski = SubjectKeyIdentifier::new()
+            .build(&ca.x509v3_context(None, None))
+            .unwrap();
+        ca.append_extension(ski).unwrap();
+        ca.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let ca_cert = ca.build();
+        let ca_der = ca_cert.to_der().unwrap();
+        let ca_subject_der = ca_cert.subject_name().to_der().unwrap();
+
+        let (tsa_x509, tsa_cert_der) = build_leaf(
+            "ETSI Validation TSA",
+            2,
+            &tsa_key,
+            &ca_cert,
+            &ca_key,
+            180,
+            true,
+        );
+        let tsa_issuer_der = tsa_x509.issuer_name().to_der().unwrap();
+        let tsa_serial_der = Uint::new(&[2]).unwrap().to_der().unwrap();
+
+        let (_, leaf_der) = build_leaf(
+            "ETSI Validation Signer",
+            3,
+            &leaf_key,
+            &ca_cert,
+            &ca_key,
+            leaf_days_valid,
+            false,
+        );
+
+        Self {
+            ca_der,
+            ca_subject_der,
+            ca_key,
+            tsa_cert_der,
+            tsa_issuer_der,
+            tsa_serial_der,
+            tsa_key,
+            leaf_der,
+            leaf_key,
+        }
+    }
+
+    fn software_key(&self) -> SoftwareKey {
+        SoftwareKey::from_pkcs8_der(
+            &self.leaf_key.private_key_to_pkcs8().unwrap(),
+            CertificateIdentity {
+                certificate_der: self.leaf_der.clone(),
+                additional_certificates: vec![self.ca_der.clone()],
+            },
+        )
+        .unwrap()
+    }
+
+    fn sign_crl(
+        &self,
+        this_update: SystemTime,
+        next_update: SystemTime,
+        revoked: Option<(u8, SystemTime)>,
+    ) -> Vec<u8> {
+        let sha256_rsa = alg_id_with_null("1.2.840.113549.1.1.11");
+        let this_up = GeneralizedTime::from_system_time(this_update)
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let next_up = GeneralizedTime::from_system_time(next_update)
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&[0x02, 0x01, 0x01]); // version v2(1)
+        tbs_body.extend_from_slice(&sha256_rsa);
+        tbs_body.extend_from_slice(&self.ca_subject_der);
+        tbs_body.extend_from_slice(&this_up);
+        tbs_body.extend_from_slice(&next_up);
+
+        if let Some((serial, rev_time)) = revoked {
+            let serial_der = Uint::new(&[serial]).unwrap().to_der().unwrap();
+            let rev_date = GeneralizedTime::from_system_time(rev_time)
+                .unwrap()
+                .to_der()
+                .unwrap();
+            let mut ext_body = ObjectIdentifier::new_unwrap("2.5.29.21").to_der().unwrap();
+            ext_body.extend_from_slice(
+                &OctetString::new(vec![0x0A, 0x01, 0x01])
+                    .unwrap()
+                    .to_der()
+                    .unwrap(),
+            );
+            let entry_exts = wrap_tlv(0x30, &wrap_tlv(0x30, &ext_body));
+            let mut entry_body = Vec::new();
+            entry_body.extend_from_slice(&serial_der);
+            entry_body.extend_from_slice(&rev_date);
+            entry_body.extend_from_slice(&entry_exts);
+            tbs_body.extend_from_slice(&wrap_tlv(0x30, &wrap_tlv(0x30, &entry_body)));
+        }
+
+        let tbs_der = wrap_tlv(0x30, &tbs_body);
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.ca_key).unwrap();
+        signer.update(&tbs_der).unwrap();
+        let sig = signer.sign_to_vec().unwrap();
+
+        let mut crl_body = Vec::new();
+        crl_body.extend_from_slice(&tbs_der);
+        crl_body.extend_from_slice(&sha256_rsa);
+        crl_body.extend_from_slice(&BitString::from_bytes(&sig).unwrap().to_der().unwrap());
+        wrap_tlv(0x30, &crl_body)
+    }
+
+    /// Mint an RFC 3161 `TimeStampResp` matching `req_der`'s `messageImprint` and optional `nonce`
+    /// with an explicit `genTime`.
+    fn reply_rfc3161(&self, req_der: &[u8], gen_time: SystemTime, serial: u8) -> Vec<u8> {
+        let (message_imprint_der, nonce_der) = parse_tsq(req_der);
+        let token_der =
+            self.mint_timestamp_token(&message_imprint_der, nonce_der.as_deref(), gen_time, serial);
+        // PKIStatusInfo { status INTEGER granted(0) }
+        let status_info = wrap_tlv(0x30, &[0x02, 0x01, 0x00]);
+        let mut resp_body = Vec::new();
+        resp_body.extend_from_slice(&status_info);
+        resp_body.extend_from_slice(&token_der);
+        wrap_tlv(0x30, &resp_body)
+    }
+
+    fn mint_timestamp_token(
+        &self,
+        message_imprint_der: &[u8],
+        nonce_der: Option<&[u8]>,
+        gen_time: SystemTime,
+        serial: u8,
+    ) -> Vec<u8> {
+        let version = [0x02, 0x01, 0x01];
+        let policy = ObjectIdentifier::new_unwrap("1.2.3.4.1").to_der().unwrap();
+        let serial_der = Uint::new(&[serial]).unwrap().to_der().unwrap();
+        let gen_time_der = GeneralizedTime::from_system_time(gen_time)
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        let mut tst_body = Vec::new();
+        tst_body.extend_from_slice(&version);
+        tst_body.extend_from_slice(&policy);
+        tst_body.extend_from_slice(message_imprint_der);
+        tst_body.extend_from_slice(&serial_der);
+        tst_body.extend_from_slice(&gen_time_der);
+        if let Some(nonce) = nonce_der {
+            tst_body.extend_from_slice(nonce);
+        }
+        let tst_info_der = wrap_tlv(0x30, &tst_body);
+
+        let ct_attr = build_attr(
+            "1.2.840.113549.1.9.3",
+            &ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4")
+                .to_der()
+                .unwrap(),
+        );
+        let tst_digest = DigestAlgorithm::Sha256.digest(&tst_info_der);
+        let md_attr = build_attr(
+            "1.2.840.113549.1.9.4",
+            &OctetString::new(tst_digest).unwrap().to_der().unwrap(),
+        );
+        let cert_hash = DigestAlgorithm::Sha256.digest(&self.tsa_cert_der);
+        let ess_cert_v2 = wrap_tlv(
+            0x30,
+            &OctetString::new(cert_hash).unwrap().to_der().unwrap(),
+        );
+        let scv2 = wrap_tlv(0x30, &wrap_tlv(0x30, &ess_cert_v2));
+        let scv2_attr = build_attr("1.2.840.113549.1.9.16.2.47", &scv2);
+
+        let mut attrs = vec![ct_attr, md_attr, scv2_attr];
+        attrs.sort();
+        let mut attrs_body = Vec::new();
+        for a in &attrs {
+            attrs_body.extend_from_slice(a);
+        }
+        let signed_attrs_set = wrap_tlv(0x31, &attrs_body);
+        let signed_attrs_implicit = wrap_tlv(0xA0, &attrs_body);
+
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.tsa_key).unwrap();
+        signer.update(&signed_attrs_set).unwrap();
+        let sig = signer.sign_to_vec().unwrap();
+
+        let mut ias_body = Vec::new();
+        ias_body.extend_from_slice(&self.tsa_issuer_der);
+        ias_body.extend_from_slice(&self.tsa_serial_der);
+        let sid = wrap_tlv(0x30, &ias_body);
+
+        let sha256_alg = alg_id_with_null("2.16.840.1.101.3.4.2.1");
+        let rsa_enc_alg = alg_id_with_null("1.2.840.113549.1.1.1");
+
+        let mut si_body = Vec::new();
+        si_body.extend_from_slice(&[0x02, 0x01, 0x01]); // v1
+        si_body.extend_from_slice(&sid);
+        si_body.extend_from_slice(&sha256_alg);
+        si_body.extend_from_slice(&signed_attrs_implicit);
+        si_body.extend_from_slice(&rsa_enc_alg);
+        si_body.extend_from_slice(&OctetString::new(sig).unwrap().to_der().unwrap());
+        let signer_infos = wrap_tlv(0x31, &wrap_tlv(0x30, &si_body));
+
+        let mut eci_body = Vec::new();
+        eci_body.extend_from_slice(
+            &ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4")
+                .to_der()
+                .unwrap(),
+        );
+        eci_body.extend_from_slice(&wrap_tlv(
+            0xA0,
+            &OctetString::new(tst_info_der).unwrap().to_der().unwrap(),
+        ));
+        let eci = wrap_tlv(0x30, &eci_body);
+
+        let mut certs_body = Vec::new();
+        certs_body.extend_from_slice(&self.tsa_cert_der);
+        certs_body.extend_from_slice(&self.ca_der);
+        let certs_implicit = wrap_tlv(0xA0, &certs_body);
+
+        let mut sd_body = Vec::new();
+        sd_body.extend_from_slice(&[0x02, 0x01, 0x03]); // v3
+        sd_body.extend_from_slice(&wrap_tlv(0x31, &sha256_alg));
+        sd_body.extend_from_slice(&eci);
+        sd_body.extend_from_slice(&certs_implicit);
+        sd_body.extend_from_slice(&signer_infos);
+        let sd = wrap_tlv(0x30, &sd_body);
+
+        let mut ci_body = Vec::new();
+        ci_body.extend_from_slice(
+            &ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2")
+                .to_der()
+                .unwrap(),
+        );
+        ci_body.extend_from_slice(&wrap_tlv(0xA0, &sd));
+        wrap_tlv(0x30, &ci_body)
+    }
+}
+
+fn parse_tsq(req_der: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let outer = Any::from_der(req_der).unwrap();
+    let mut reader = SliceReader::new(outer.value()).unwrap();
+    let _version = Any::decode(&mut reader).unwrap();
+    let mi = Any::decode(&mut reader).unwrap();
+    let mi_der = mi.to_der().unwrap();
+    let mut nonce = None;
+    while !reader.is_finished() {
+        let item = Any::decode(&mut reader).unwrap();
+        if item.tag() == Tag::Integer {
+            nonce = Some(item.to_der().unwrap());
+        }
+    }
+    (mi_der, nonce)
+}
+
+fn alg_id_with_null(oid: &str) -> Vec<u8> {
+    let mut body = ObjectIdentifier::new_unwrap(oid).to_der().unwrap();
+    body.extend_from_slice(&[0x05, 0x00]); // NULL
+    wrap_tlv(0x30, &body)
+}
+
+fn build_leaf(
+    cn: &str,
+    serial: u32,
+    subject_key: &PKey<Private>,
+    ca_cert: &X509,
+    ca_key: &PKey<Private>,
+    days_valid: u32,
+    is_tsa: bool,
+) -> (X509, Vec<u8>) {
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+    let name = name.build();
+
+    let mut b = X509Builder::new().unwrap();
+    b.set_version(2).unwrap();
+    let sn = Asn1Integer::from_bn(&BigNum::from_u32(serial).unwrap()).unwrap();
+    b.set_serial_number(&sn).unwrap();
+    b.set_subject_name(&name).unwrap();
+    b.set_issuer_name(ca_cert.subject_name()).unwrap();
+    b.set_pubkey(subject_key).unwrap();
+    b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    b.set_not_after(&Asn1Time::days_from_now(days_valid).unwrap())
+        .unwrap();
+    b.append_extension(BasicConstraints::new().critical().build().unwrap())
+        .unwrap();
+    if is_tsa {
+        b.append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        b.append_extension(
+            ExtendedKeyUsage::new()
+                .critical()
+                .time_stamping()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    } else {
+        b.append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .non_repudiation()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        b.append_extension(
+            ExtendedKeyUsage::new()
+                .other("1.3.6.1.5.5.7.3.36")
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    b.sign(ca_key, MessageDigest::sha256()).unwrap();
+    let cert = b.build();
+    let der = cert.to_der().unwrap();
+    (cert, der)
+}
+
+fn build_attr(oid: &str, val_der: &[u8]) -> Vec<u8> {
+    let mut body = ObjectIdentifier::new_unwrap(oid).to_der().unwrap();
+    body.extend_from_slice(&wrap_tlv(0x31, val_der));
+    wrap_tlv(0x30, &body)
+}
+
+fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    if body.len() < 128 {
+        out.push(body.len() as u8);
+    } else if body.len() < 256 {
+        out.push(0x81);
+        out.push(body.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((body.len() >> 8) as u8);
+        out.push((body.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn validates_all_five_formats_lta_with_embedded_evidence_only() {
+    let pki = TestPki::new(30);
+    let now = SystemTime::now() + Duration::from_secs(120);
+    let crl = pki.sign_crl(
+        now - Duration::from_secs(60),
+        now + Duration::from_secs(86_400 * 7),
+        None,
+    );
+    let material = ValidationMaterial {
+        certificates: vec![pki.ca_der.clone(), pki.tsa_cert_der.clone()],
+        crls: vec![crl],
+        ocsps: Vec::new(),
+    };
+    let mut key = pki.software_key();
+    let alg = SignatureAlgorithm::RsaPkcs1v15Sha256;
+
+    let make_lta = |name: &str,
+                    payload: Vec<u8>,
+                    fmt: Format,
+                    nonce: u64,
+                    serial_base: u8,
+                    key: &mut SoftwareKey|
+     -> Vec<u8> {
+        let bt = sign_with_timestamp(name, payload, key, alg, fmt, nonce, |req| {
+            Ok::<_, ApprovalError>(pki.reply_rfc3161(req, now, serial_base))
+        })
+        .unwrap();
+        let blt = embed_validation_data(&bt, None, &material).unwrap();
+        upgrade_archive_timestamp(&blt, None, DigestAlgorithm::Sha256, nonce + 1000, |req| {
+            Ok::<_, LtvError>(pki.reply_rfc3161(
+                req,
+                now + Duration::from_secs(10),
+                serial_base + 1,
+            ))
+        })
+        .unwrap()
+    };
+
+    let cades_lta = make_lta(
+        "doc.bin",
+        b"ETSI 319 102-1 CAdES payload".to_vec(),
+        Format::cades(ContentMode::Attached),
+        10,
+        10,
+        &mut key,
+    );
+    let pades_lta = make_lta(
+        "doc.pdf",
+        PDF.to_vec(),
+        Format::Pades(PdfOptions::default()),
+        20,
+        20,
+        &mut key,
+    );
+    let xades_lta = make_lta(
+        "doc.xml",
+        b"<doc><item>ETSI</item></doc>".to_vec(),
+        Format::xades(XmlMode::Enveloped),
+        30,
+        30,
+        &mut key,
+    );
+    let asic_lta = make_lta(
+        "doc.txt",
+        b"ETSI ASiC-E payload".to_vec(),
+        Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+        40,
+        40,
+        &mut key,
+    );
+    let jades_lta = make_lta(
+        "doc.json",
+        br#"{"etsi":true}"#.to_vec(),
+        Format::jades(JadesSerialization::FlattenedJson),
+        50,
+        50,
+        &mut key,
+    );
+
+    // Validate ALL FIVE formats at `now` AND 60 days later (past leaf 30-day expiry!),
+    // supplying ONLY the CA trust anchor (zero external CRLs or intermediates!).
+    let ca_anchor = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
+    let policy_now = EtsiValidationPolicy {
+        validation_time: now + Duration::from_secs(60),
+        trust_anchors: vec![ca_anchor.clone()],
+        ..EtsiValidationPolicy::default()
+    };
+    let policy_after_expiry = EtsiValidationPolicy {
+        validation_time: now + Duration::from_secs(86_400 * 60),
+        trust_anchors: vec![ca_anchor],
+        ..EtsiValidationPolicy::default()
+    };
+
+    for (label, doc) in [
+        ("CAdES-LTA", &cades_lta),
+        ("PAdES-LTA", &pades_lta),
+        ("XAdES-LTA", &xades_lta),
+        ("ASiC-E-LTA", &asic_lta),
+        ("JAdES-LTA", &jades_lta),
+    ] {
+        let rep_now = validate_document(doc, None, &policy_now);
+        assert_eq!(rep_now.signatures.len(), 1, "{label} sig count at now");
+        assert_eq!(
+            rep_now.signatures[0].indication,
+            ValidationIndication::TotalPassed,
+            "{label} at now failed: {:?} ({:?})",
+            rep_now.signatures[0].sub_indication,
+            rep_now.signatures[0].errors
+        );
+
+        let rep_past = validate_document(doc, None, &policy_after_expiry);
+        assert_eq!(
+            rep_past.signatures.len(),
+            1,
+            "{label} sig count after expiry"
+        );
+        assert_eq!(
+            rep_past.signatures[0].indication,
+            ValidationIndication::TotalPassed,
+            "{label} after cert expiry with POE failed: {:?} ({:?})",
+            rep_past.signatures[0].sub_indication,
+            rep_past.signatures[0].errors
+        );
+        assert!(
+            rep_past.signatures[0].best_signature_time < policy_after_expiry.validation_time,
+            "{label} should establish historical Best Signature Time from POE"
+        );
+    }
+}
+
+#[test]
+fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
+    let pki = TestPki::new(10);
+    let now = SystemTime::now() + Duration::from_secs(120);
+    let mut key = pki.software_key();
+    let alg = SignatureAlgorithm::RsaPkcs1v15Sha256;
+
+    let cades_b = sign(
+        "doc.bin",
+        b"ETSI policy matrix".to_vec(),
+        &mut key,
+        alg,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    let cades_t = sign_with_timestamp(
+        "doc.bin",
+        b"ETSI policy matrix".to_vec(),
+        &mut key,
+        alg,
+        Format::cades(ContentMode::Attached),
+        200,
+        |req| Ok::<_, ApprovalError>(pki.reply_rfc3161(req, now, 60)),
+    )
+    .unwrap();
+
+    let ca_anchor = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
+    let good_crl = pki.sign_crl(
+        now - Duration::from_secs(60),
+        now + Duration::from_secs(86_400 * 5),
+        None,
+    );
+
+    // 1. Missing trust anchor -> Indeterminate / NoCertificateChainFound
+    let untrusted = validate_document(
+        &cades_b,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now,
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        untrusted.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        untrusted.signatures[0].sub_indication,
+        Some(ValidationSubIndication::NoCertificateChainFound)
+    );
+
+    // 2. Trusted chain, missing revocation with require_revocation_check = true -> CertificateChainGeneralFailure
+    let no_rev = validate_document(
+        &cades_b,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now,
+            trust_anchors: vec![ca_anchor.clone()],
+            require_revocation_check: true,
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        no_rev.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        no_rev.signatures[0].sub_indication,
+        Some(ValidationSubIndication::CertificateChainGeneralFailure)
+    );
+
+    // 3. B-B validated after leaf 10-day expiry with NO POE -> OutOfBoundsNoPoe
+    let expired_no_poe = validate_document(
+        &cades_b,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(86_400 * 20),
+            trust_anchors: vec![ca_anchor.clone()],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        expired_no_poe.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        expired_no_poe.signatures[0].sub_indication,
+        Some(ValidationSubIndication::OutOfBoundsNoPoe)
+    );
+
+    // 4. Revocation timing vs POE:
+    let crl_rev_before = pki.sign_crl(
+        now - Duration::from_secs(60),
+        now + Duration::from_secs(86_400 * 5),
+        Some((3, now - Duration::from_secs(30))),
+    );
+    let rev_no_poe = validate_document(
+        &cades_b,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(30),
+            trust_anchors: vec![ca_anchor.clone()],
+            extra_crls_der: vec![crl_rev_before.clone()],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        rev_no_poe.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        rev_no_poe.signatures[0].sub_indication,
+        Some(ValidationSubIndication::RevokedNoPoe)
+    );
+
+    let rev_before_poe = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(30),
+            trust_anchors: vec![ca_anchor.clone()],
+            extra_crls_der: vec![crl_rev_before],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        rev_before_poe.signatures[0].indication,
+        ValidationIndication::TotalFailed
+    );
+    assert_eq!(
+        rev_before_poe.signatures[0].sub_indication,
+        Some(ValidationSubIndication::Revoked)
+    );
+
+    let crl_rev_after = pki.sign_crl(
+        now - Duration::from_secs(60),
+        now + Duration::from_secs(86_400 * 5),
+        Some((3, now + Duration::from_secs(60))),
+    );
+    let rev_after_poe = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(120),
+            trust_anchors: vec![ca_anchor.clone()],
+            extra_crls_der: vec![crl_rev_after],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        rev_after_poe.signatures[0].indication,
+        ValidationIndication::TotalPassed
+    );
+
+    // 5. ETSI TS 119 312 crypto policy expiration vs POE:
+    let strict_crypto = CryptoValidationPolicy::default_etsi_119_312()
+        .with_digest_expiration(DigestAlgorithm::Sha256, now + Duration::from_secs(60));
+    let crypto_no_poe = validate_document(
+        &cades_b,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(120),
+            trust_anchors: vec![ca_anchor.clone()],
+            extra_crls_der: vec![good_crl.clone()],
+            crypto_policy: strict_crypto.clone(),
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        crypto_no_poe.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        crypto_no_poe.signatures[0].sub_indication,
+        Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe)
+    );
+
+    let crypto_with_poe = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(120),
+            trust_anchors: vec![ca_anchor],
+            extra_crls_der: vec![good_crl.clone()],
+            crypto_policy: strict_crypto,
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        crypto_with_poe.signatures[0].indication,
+        ValidationIndication::TotalPassed
+    );
+
+    // 6. ETSI TS 119 172-4 qualification via TSL ServiceHistory + Qualifications overrule:
+    let t_start = format_iso8601_time(now - Duration::from_secs(86_400));
+    let t_withdrawn = format_iso8601_time(now + Duration::from_secs(86_400));
+    let tsl_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>1</TSLSequenceNumber>
+    <SchemeTerritory>ES</SchemeTerritory>
+  </SchemeInformation>
+  <TrustServiceProviderList>
+    <TrustServiceProvider>
+      <TSPInformation><TSPName><Name xml:lang="en">Synthetic QTSP</Name></TSPName></TSPInformation>
+      <TSPServices>
+        <TSPService>
+          <ServiceInformation>
+            <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+            <ServiceName><Name xml:lang="en">Synthetic CA/QC</Name></ServiceName>
+            <ServiceDigitalIdentity>
+              <DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId>
+            </ServiceDigitalIdentity>
+            <ServiceStatus>{SERVICE_STATUS_WITHDRAWN}</ServiceStatus>
+            <StatusStartingTime>{t_withdrawn}</StatusStartingTime>
+          </ServiceInformation>
+          <ServiceHistory>
+            <ServiceHistoryInstance>
+              <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+              <ServiceName><Name xml:lang="en">Synthetic CA/QC</Name></ServiceName>
+              <ServiceDigitalIdentity>
+                <DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId>
+              </ServiceDigitalIdentity>
+              <ServiceStatus>{SERVICE_STATUS_GRANTED}</ServiceStatus>
+              <StatusStartingTime>{t_start}</StatusStartingTime>
+              <ServiceInformationExtensions>
+                <Extension Critical="true">
+                  <AdditionalServiceInformation>
+                    <URI>{ASI_FOR_ESIGNATURES}</URI>
+                  </AdditionalServiceInformation>
+                </Extension>
+                <Extension Critical="true">
+                  <Qualifications>
+                    <QualificationElement>
+                      <Qualifiers>
+                        <Qualifier uri="{QUALIFIER_QC_WITH_QSCD}"/>
+                      </Qualifiers>
+                      <CriteriaList assert="all">
+                        <KeyUsage>
+                          <KeyUsageBit name="nonRepudiation">true</KeyUsageBit>
+                        </KeyUsage>
+                      </CriteriaList>
+                    </QualificationElement>
+                  </Qualifications>
+                </Extension>
+              </ServiceInformationExtensions>
+            </ServiceHistoryInstance>
+          </ServiceHistory>
+        </TSPService>
+        <TSPService>
+          <ServiceInformation>
+            <ServiceTypeIdentifier>{SERVICE_TYPE_QTST}</ServiceTypeIdentifier>
+            <ServiceName><Name xml:lang="en">Synthetic QTST</Name></ServiceName>
+            <ServiceDigitalIdentity>
+              <DigitalId><X509Certificate>{tsa}</X509Certificate></DigitalId>
+            </ServiceDigitalIdentity>
+            <ServiceStatus>{SERVICE_STATUS_GRANTED}</ServiceStatus>
+            <StatusStartingTime>{t_start}</StatusStartingTime>
+          </ServiceInformation>
+        </TSPService>
+      </TSPServices>
+    </TrustServiceProvider>
+  </TrustServiceProviderList>
+</TrustServiceStatusList>"#,
+        ca = encode_block(&pki.ca_der),
+        tsa = encode_block(&pki.tsa_cert_der),
+    );
+    let tsl = parse_trusted_list(tsl_xml.as_bytes()).unwrap();
+
+    let qes_rep = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(60),
+            trusted_lists: vec![tsl.clone()],
+            extra_crls_der: vec![good_crl.clone()],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        qes_rep.signatures[0].indication,
+        ValidationIndication::TotalPassed
+    );
+    assert_eq!(
+        qes_rep.signatures[0].certificate_qualification,
+        CertificateQualification::CertForEsigQualifiedWithQscd
+    );
+    assert_eq!(
+        qes_rep.signatures[0].signature_qualification,
+        SignatureQualification::Qes
+    );
+    assert!(qes_rep.signatures[0].timestamps[0].tsa_qualified);
+
+    let nq_xml = tsl_xml.replace(QUALIFIER_QC_WITH_QSCD, QUALIFIER_NOT_QUALIFIED);
+    let nq_tsl = parse_trusted_list(nq_xml.as_bytes()).unwrap();
+    let ades_rep = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(60),
+            trusted_lists: vec![nq_tsl],
+            extra_crls_der: vec![good_crl],
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        ades_rep.signatures[0].indication,
+        ValidationIndication::TotalPassed
+    );
+    assert_eq!(
+        ades_rep.signatures[0].signature_qualification,
+        SignatureQualification::Ades
+    );
+
+    let require_signed = validate_document(
+        &cades_t,
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now + Duration::from_secs(60),
+            trusted_lists: vec![tsl],
+            require_trusted_list_signature: true,
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        require_signed.signatures[0].indication,
+        ValidationIndication::Indeterminate
+    );
+    assert_eq!(
+        require_signed.signatures[0].sub_indication,
+        Some(ValidationSubIndication::NoCertificateChainFound)
+    );
+}

@@ -64,6 +64,26 @@ pub(crate) fn parse_digest_method_uri(uri: &str) -> Option<DigestAlgorithm> {
     }
 }
 
+/// Build an OASIS OpenDocument 1.2 `META-INF/manifest.xml` required by
+/// ETSI EN 319 162-1 §4.3.2 for ASiC-E with XAdES containers.
+pub(crate) fn build_odf_manifest(payloads: &[AsicPayload<'_>]) -> Vec<u8> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\">\
+         <manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.etsi.asic-e+zip\"/>",
+    );
+    for payload in payloads {
+        let mime = payload.mime_type.unwrap_or("application/octet-stream");
+        xml.push_str("<manifest:file-entry manifest:full-path=\"");
+        xml.push_str(&escape_xml_attr(payload.name));
+        xml.push_str("\" manifest:media-type=\"");
+        xml.push_str(&escape_xml_attr(mime));
+        xml.push_str("\"/>");
+    }
+    xml.push_str("</manifest:manifest>");
+    xml.into_bytes()
+}
+
 pub(crate) fn escape_xml_attr(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {

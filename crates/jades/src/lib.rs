@@ -26,8 +26,8 @@ pub use encoding::{add_signature_timestamp, sign_compact, sign_json, sign_json_w
 pub use error::{JadesError, VerificationError};
 pub use header::JadesOptions;
 pub use ltv::{
-    add_archive_timestamp, add_validation_data, archive_timestamp_input, inspect_ltv,
-    JadesLtvSummary, JadesValidationData,
+    add_archive_timestamp, add_validation_data, archive_timestamp_input, extract_validation_data,
+    inspect_ltv, JadesLtvSummary, JadesValidationData,
 };
 pub use verification::verify;
 

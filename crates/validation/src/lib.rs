@@ -10,6 +10,9 @@
 
 mod assessment;
 mod chain;
+mod crypto_policy;
+mod etsi_engine;
+mod qualification;
 mod restrictions;
 mod revocation;
 mod time;
@@ -21,6 +24,16 @@ pub use assessment::{
     Restriction, UncheckedCheck,
 };
 pub use chain::{verify_certificate_chain, ChainStatus, ChainVerification, TrustAnchor};
+pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
+pub use etsi_engine::{
+    validate_signature_etsi, BuildingBlockResult, EtsiSignatureValidation, EtsiValidationPolicy,
+    PoeKind, ProofOfExistence, SignatureValidationInput, TimestampValidationInput,
+    TimestampValidationResult, ValidationIndication, ValidationSubIndication,
+};
+pub use qualification::{
+    evaluate_certificate_qualification, evaluate_signature_qualification, CertificateQualification,
+    SignatureQualification,
+};
 pub use revocation::{
     build_ocsp_request, build_ocsp_request_sha1, verify_crl, verify_ocsp_response, RevocationError,
     RevocationSource, RevocationStatus,

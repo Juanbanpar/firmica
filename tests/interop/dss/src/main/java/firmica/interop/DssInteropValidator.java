@@ -3,10 +3,13 @@ package firmica.interop;
 import eu.europa.esig.dss.diagnostic.DiagnosticData;
 import eu.europa.esig.dss.diagnostic.SignatureWrapper;
 import eu.europa.esig.dss.diagnostic.TimestampWrapper;
+import eu.europa.esig.dss.enumerations.Indication;
+import eu.europa.esig.dss.enumerations.SubIndication;
 import eu.europa.esig.dss.enumerations.TimestampType;
 import eu.europa.esig.dss.model.DSSDocument;
 import eu.europa.esig.dss.model.FileDocument;
 import eu.europa.esig.dss.model.x509.CertificateToken;
+import eu.europa.esig.dss.simplereport.SimpleReport;
 import eu.europa.esig.dss.spi.DSSUtils;
 import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
 import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
@@ -53,7 +56,7 @@ public final class DssInteropValidator {
                 continue;
             }
             String[] parts = line.split("\t", -1);
-            if (parts.length != 6) {
+            if (parts.length != 6 && parts.length != 7) {
                 throw new IllegalArgumentException("Malformed manifest line: " + line);
             }
             String label = parts[0];
@@ -62,6 +65,7 @@ public final class DssInteropValidator {
             boolean requireAtsHashIndex = Boolean.parseBoolean(parts[3]);
             Path signedPath = Path.of(parts[4]);
             String detachedPath = parts[5];
+            String expectedIndication = parts.length == 7 ? parts[6] : "";
 
             try {
                 validateOne(
@@ -71,7 +75,8 @@ public final class DssInteropValidator {
                         minTimestamps,
                         requireAtsHashIndex,
                         signedPath,
-                        detachedPath);
+                        detachedPath,
+                        expectedIndication);
                 passed++;
             } catch (Throwable t) {
                 failures++;
@@ -93,7 +98,8 @@ public final class DssInteropValidator {
             int minTimestamps,
             boolean requireAtsHashIndex,
             Path signedPath,
-            String detachedPath) {
+            String detachedPath,
+            String expectedIndication) {
         DSSDocument signedDoc = new FileDocument(signedPath.toFile());
         SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(signedDoc);
         validator.setCertificateVerifier(verifier);
@@ -159,10 +165,28 @@ public final class DssInteropValidator {
                     "Expected valid CAdES ATSHashIndexV3 archive timestamp, but none passed isAtsHashIndexValid()");
         }
 
+        SimpleReport simple = reports.getSimpleReport();
+        String sigId = simple.getFirstSignatureId();
+        Indication ind = simple.getIndication(sigId);
+        SubIndication sub = simple.getSubIndication(sigId);
+        String actualInd = ind != null ? ind.name() : "NULL";
+        String actualCombined = sub != null ? actualInd + "/" + sub.name() : actualInd;
+
+        if (!expectedIndication.isEmpty() && !actualCombined.equals(expectedIndication)) {
+            List<String> errTexts = simple.getAdESValidationErrors(sigId).stream()
+                    .map(m -> m.getKey() + ": " + m.getValue())
+                    .toList();
+            throw new AssertionError(
+                    "Expected EU DSS SimpleReport indication " + expectedIndication
+                            + " but got " + actualCombined
+                            + " (errors=" + errTexts + ")");
+        }
+
         System.out.println(
                 "PASS [" + label + "] format=" + sigs.get(0).getSignatureFormat().name()
                         + " sigs=" + sigs.size()
                         + " timestamps=" + timestamps.size()
+                        + " dss=" + actualCombined
                         + (requireAtsHashIndex ? " atsHashIndexV3=VALID" : ""));
     }
 }

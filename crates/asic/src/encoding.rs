@@ -1,5 +1,5 @@
 use crate::{
-    manifest::build_asic_manifest,
+    manifest::{build_asic_manifest, build_odf_manifest},
     xades_container::build_xades_signatures,
     zip_io::{validate_entry_name, write_container},
     AsicError, ASIC_E_MIMETYPE, ASIC_S_MIMETYPE,
@@ -140,7 +140,9 @@ pub fn sign_asic_e(
             write_container(ASIC_E_MIMETYPE, &entries)
         }
         AsicSignatureKind::Xades => {
+            let odf_manifest = build_odf_manifest(payloads);
             let sig_xml = build_xades_signatures(key, payloads, &options)?;
+            entries.push(("META-INF/manifest.xml", &odf_manifest));
             entries.push(("META-INF/signatures001.xml", &sig_xml));
             write_container(ASIC_E_MIMETYPE, &entries)
         }
