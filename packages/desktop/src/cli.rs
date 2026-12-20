@@ -22,11 +22,11 @@ use crate::{
 };
 use clap::{Args, ValueEnum};
 use firmica_core::verification::{
-    self, format_iso8601_time, parse_trusted_list, parse_verified_trusted_list, validate_document,
-    ChainStatus, DocumentSignature, DocumentValidationReport, EtsiSignatureValidation,
-    EtsiValidationPolicy, PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions,
-    RevocationStatus, TrustVerificationOptions, ValidationSubIndication, Verification,
-    MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+    self, format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
+    parse_verified_trusted_list, validate_document, ChainStatus, DocumentSignature,
+    DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, PdfLaterRevisionKind,
+    QualifiedTrustStatus, ReportExportOptions, RevocationStatus, TrustVerificationOptions,
+    ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
@@ -228,6 +228,9 @@ pub struct VerifyArgs {
     /// Write an ETSI TS 119 102-2 JSON validation report to this new file path.
     #[arg(long = "report-json")]
     pub report_json: Option<PathBuf>,
+    /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`) overriding constraint levels and crypto rules.
+    #[arg(long = "policy")]
+    pub policy: Option<PathBuf>,
 }
 
 /// Static error outcomes for headless CLI subcommands (never logs secrets or document bytes).
@@ -256,6 +259,9 @@ pub enum CliError {
     /// Trust anchor or TSL file could not be read or parsed.
     #[error("failed to load trust anchor or Trusted List file")]
     InvalidTrustAnchor,
+    /// XML validation policy file could not be read or parsed.
+    #[error("failed to load or parse XML validation policy file")]
+    InvalidValidationPolicy,
     /// Input signed document or original file could not be read within bounds.
     #[error("failed to read input file or file exceeds size limit")]
     ReadInput,
@@ -477,6 +483,19 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         trusted_lists.push(summary);
     }
 
+    let mut base_etsi_policy = match &args.policy {
+        Some(policy_path) => {
+            let raw = read_file_bounded(policy_path, 2 * 1024 * 1024)
+                .map_err(|_| CliError::InvalidValidationPolicy)?;
+            parse_validation_policy_xml(&raw)
+                .map_err(|_| CliError::InvalidValidationPolicy)?
+                .policy
+        }
+        None => EtsiValidationPolicy::default(),
+    };
+    base_etsi_policy.trust_anchors = anchors.clone();
+    base_etsi_policy.trusted_lists = trusted_lists;
+
     let anchors_loaded = anchors.len();
     let (result, etsi_report) = if args.check_revocation {
         let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
@@ -484,23 +503,18 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             .enable_all()
             .build()
             .map_err(|_| CliError::Runtime)?;
-        rt.block_on(ltv::check_document_trust_with_etsi(
+        rt.block_on(ltv::check_document_trust_with_policy(
             doc_bytes,
             original_bytes,
             anchors,
-            trusted_lists,
+            base_etsi_policy,
             true,
             proxy,
         ))
     } else {
         let now = SystemTime::now();
-        let etsi_policy = EtsiValidationPolicy {
-            validation_time: now,
-            trust_anchors: anchors.clone(),
-            trusted_lists,
-            ..EtsiValidationPolicy::default()
-        };
-        let etsi = validate_document(&doc_bytes, original_bytes.as_deref(), &etsi_policy);
+        base_etsi_policy.validation_time = now;
+        let etsi = validate_document(&doc_bytes, original_bytes.as_deref(), &base_etsi_policy);
         let verification = if !anchors.is_empty() {
             let opts = TrustVerificationOptions {
                 trust_anchors: anchors,

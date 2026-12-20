@@ -923,6 +923,101 @@ fn parses_service_history_intervals_and_qualification_criteria() {
         .matches_certificate(&leaf_assessment));
 }
 
+#[test]
+fn parses_eu_dss_constraint_xml_policy_and_rejects_malformed_or_dtd() {
+    use firmica_validation::{
+        parse_iso8601_time, parse_validation_policy_xml, ConstraintLevel, ValidationPolicyXmlError,
+    };
+
+    let dss_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ConstraintsParameters Name="Custom Strict eIDAS Policy" xmlns="http://dss.esig.europa.eu/validation/policy">
+  <Description>Test policy modeled after EU DSS 6.5.2 constraint.xml</Description>
+  <SignatureConstraints>
+    <AcceptablePolicies Level="FAIL">
+      <Id>urn:oid:2.16.724.1.3.1.1.2.1.9</Id>
+    </AcceptablePolicies>
+    <BasicSignatureConstraints>
+      <SigningCertificate>
+        <RevocationDataAvailable Level="WARN" />
+        <KeyUsage Level="INFORM" />
+      </SigningCertificate>
+    </BasicSignatureConstraints>
+  </SignatureConstraints>
+  <Cryptographic Level="FAIL">
+    <AcceptableEncryptionAlgo>
+      <Algo>RSA</Algo>
+      <Algo>RSASSA-PSS</Algo>
+      <Algo>ECDSA</Algo>
+      <Algo>EdDSA</Algo>
+    </AcceptableEncryptionAlgo>
+    <AlgoExpirationDate Level="FAIL" Format="yyyy-MM-dd">
+      <Algo Date="2012-08-01">SHA1</Algo>
+      <Algo Date="2035-01-01">SHA256</Algo>
+      <Algo Date="2019-10-01" Size="1536">RSA</Algo>
+      <Algo Date="2029-01-01" Size="1900">RSA</Algo>
+      <Algo Size="3000">RSA</Algo>
+    </AlgoExpirationDate>
+  </Cryptographic>
+  <eIDAS>
+    <TLWellSigned Level="FAIL" />
+  </eIDAS>
+</ConstraintsParameters>"#;
+
+    let parsed = parse_validation_policy_xml(dss_xml).unwrap();
+    assert_eq!(parsed.name.as_deref(), Some("Custom Strict eIDAS Policy"));
+    assert!(parsed
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("EU DSS 6.5.2"));
+    assert_eq!(
+        parsed.policy.expected_signature_policy.as_deref(),
+        Some("urn:oid:2.16.724.1.3.1.1.2.1.9")
+    );
+    assert_eq!(
+        parsed.policy.constraint_levels.revocation_missing,
+        ConstraintLevel::Warn
+    );
+    assert_eq!(
+        parsed.policy.constraint_levels.signing_cert_constraints,
+        ConstraintLevel::Inform
+    );
+    assert_eq!(
+        parsed.policy.constraint_levels.crypto_constraints,
+        ConstraintLevel::Fail
+    );
+    assert!(parsed.policy.require_trusted_list_signature);
+    assert!(parsed.policy.crypto_policy.allow_ed25519);
+    assert!(parsed.policy.crypto_policy.allow_ecdsa_nist);
+    assert_eq!(
+        parsed.policy.crypto_policy.sha1_expiration,
+        parse_iso8601_time("2012-08-01T00:00:00Z")
+    );
+    assert_eq!(parsed.policy.crypto_policy.rsa_key_size_rules.len(), 2);
+    assert_eq!(
+        parsed.policy.crypto_policy.rsa_key_size_rules[0].min_bits,
+        1900
+    );
+    assert_eq!(
+        parsed.policy.crypto_policy.rsa_key_size_rules[1].min_bits,
+        3000
+    );
+
+    // Reject DTD / XXE
+    let dtd = b"<!DOCTYPE foo><ConstraintsParameters/>";
+    assert_eq!(
+        parse_validation_policy_xml(dtd).unwrap_err(),
+        ValidationPolicyXmlError::InvalidXml
+    );
+
+    // Reject unrecognized Level
+    let bad_level = br#"<ConstraintsParameters xmlns="http://dss.esig.europa.eu/validation/policy"><Cryptographic Level="BOGUS"/></ConstraintsParameters>"#;
+    assert_eq!(
+        parse_validation_policy_xml(bad_level).unwrap_err(),
+        ValidationPolicyXmlError::Unsupported
+    );
+}
+
 fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(tag);

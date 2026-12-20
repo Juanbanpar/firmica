@@ -12,6 +12,7 @@ mod assessment;
 mod chain;
 mod crypto_policy;
 mod etsi_engine;
+mod policy_xml;
 mod qualification;
 mod report;
 mod restrictions;
@@ -31,6 +32,10 @@ pub use etsi_engine::{
     EtsiValidationPolicy, PoeKind, ProofOfExistence, SignatureValidationInput,
     TimestampValidationInput, TimestampValidationResult, ValidationConstraintLevels,
     ValidationIndication, ValidationSubIndication,
+};
+pub use policy_xml::{
+    parse_validation_policy_xml, ParsedValidationPolicy, ValidationPolicyXmlError, DSS_POLICY_NS,
+    MAX_POLICY_XML_BYTES,
 };
 pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification, CertificateQualification,

@@ -90,7 +90,7 @@ pub async fn check_document_trust(
 
 /// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
 /// qualification, and optional consent-gated online OCSP/CRL revocation checks
-/// on `document_bytes`.
+/// on `document_bytes` using the default ETSI validation policy.
 pub async fn check_document_trust_with_etsi(
     document_bytes: Vec<u8>,
     original_bytes: Option<Vec<u8>>,
@@ -99,14 +99,37 @@ pub async fn check_document_trust_with_etsi(
     fetch_online_revocation: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    let now = SystemTime::now();
-    let base = verify(&document_bytes, original_bytes.as_deref());
-    let mut etsi_policy = EtsiValidationPolicy {
-        validation_time: now,
+    let base_policy = EtsiValidationPolicy {
         trust_anchors: trust_anchors.clone(),
         trusted_lists,
         ..EtsiValidationPolicy::default()
     };
+    check_document_trust_with_policy(
+        document_bytes,
+        original_bytes,
+        trust_anchors,
+        base_policy,
+        fetch_online_revocation,
+        proxy,
+    )
+    .await
+}
+
+/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
+/// qualification, and optional consent-gated online OCSP/CRL revocation checks
+/// on `document_bytes` under an explicit [`EtsiValidationPolicy`].
+pub async fn check_document_trust_with_policy(
+    document_bytes: Vec<u8>,
+    original_bytes: Option<Vec<u8>>,
+    trust_anchors: Vec<TrustAnchor>,
+    mut etsi_policy: EtsiValidationPolicy,
+    fetch_online_revocation: bool,
+    proxy: Option<ProxyConfig>,
+) -> (Verification, DocumentValidationReport) {
+    let now = SystemTime::now();
+    let base = verify(&document_bytes, original_bytes.as_deref());
+    etsi_policy.validation_time = now;
+    etsi_policy.trust_anchors = trust_anchors.clone();
     let Verification::Signatures(ref sigs) = base else {
         let etsi = validate_document(&document_bytes, original_bytes.as_deref(), &etsi_policy);
         return (base, etsi);

@@ -242,6 +242,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Unsigned);
@@ -294,6 +295,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
             json: true,
             report_xml: None,
             report_json: None,
+            policy: None,
         })
         .unwrap();
         assert_eq!(st, CliVerifyStatus::Valid, "format fixture {name}");
@@ -325,6 +327,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(st_missing, CliVerifyStatus::NeedsOriginal);
@@ -339,6 +342,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(st_paired, CliVerifyStatus::Valid);
@@ -365,6 +369,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: true,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(st_trusted, CliVerifyStatus::Valid);
@@ -385,6 +390,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(st_untrusted, CliVerifyStatus::Untrusted);
@@ -400,6 +406,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap_err();
     assert!(matches!(err, CliError::RevocationRequiresAnchors));
@@ -444,6 +451,7 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
         json: false,
         report_xml: Some(report_xml_path.clone()),
         report_json: Some(report_json_path.clone()),
+        policy: None,
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Valid);
@@ -469,13 +477,14 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
         json: false,
         report_xml: Some(report_xml_path),
         report_json: None,
+        policy: None,
     })
     .unwrap_err();
     assert!(matches!(err, CliError::ReportSave(_)));
 
     // Wrong --tsl-signer fails closed.
     let err = verify_document(&VerifyArgs {
-        input: pades_path,
+        input: pades_path.clone(),
         original: None,
         trust_anchors: Vec::new(),
         tsl: vec![signed_tsl_path],
@@ -484,9 +493,84 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap_err();
     assert!(matches!(err, CliError::InvalidTrustAnchor));
+
+    // --policy XML with RevocationDataAvailable Level="IGNORE" elevates trusted offline PAdES to TOTAL_PASSED.
+    let ca_pem = dir.path().join("etsi-ca.pem");
+    fs::write(&ca_pem, id.ca.to_pem().unwrap()).unwrap();
+    let relaxed_policy_path = dir.path().join("relaxed-policy.xml");
+    fs::write(
+        &relaxed_policy_path,
+        br#"<ConstraintsParameters Name="Offline Relaxed" xmlns="http://dss.esig.europa.eu/validation/policy">
+  <SignatureConstraints>
+    <BasicSignatureConstraints>
+      <SigningCertificate>
+        <RevocationDataAvailable Level="IGNORE" />
+      </SigningCertificate>
+    </BasicSignatureConstraints>
+  </SignatureConstraints>
+</ConstraintsParameters>"#,
+    )
+    .unwrap();
+    let (st_relaxed, json_relaxed) = verify_document(&VerifyArgs {
+        input: pades_path.clone(),
+        original: None,
+        trust_anchors: vec![ca_pem.clone()],
+        tsl: Vec::new(),
+        tsl_signers: Vec::new(),
+        check_revocation: false,
+        json: true,
+        report_xml: None,
+        report_json: None,
+        policy: Some(relaxed_policy_path),
+    })
+    .unwrap();
+    assert_eq!(st_relaxed, CliVerifyStatus::Valid);
+    let parsed_relaxed: serde_json::Value = serde_json::from_str(&json_relaxed).unwrap();
+    assert_eq!(
+        parsed_relaxed["signatures"][0]["etsi_indication"],
+        "TOTAL_PASSED"
+    );
+
+    // --policy XML requiring an unmatched signature policy OID produces POLICY_PROCESSING_ERROR.
+    let strict_policy_path = dir.path().join("strict-policy.xml");
+    fs::write(
+        &strict_policy_path,
+        br#"<ConstraintsParameters Name="AGE Required" xmlns="http://dss.esig.europa.eu/validation/policy">
+  <SignatureConstraints>
+    <AcceptablePolicies Level="FAIL">
+      <Id>urn:oid:2.16.724.1.3.1.1.2.1.9</Id>
+    </AcceptablePolicies>
+    <BasicSignatureConstraints>
+      <SigningCertificate>
+        <RevocationDataAvailable Level="IGNORE" />
+      </SigningCertificate>
+    </BasicSignatureConstraints>
+  </SignatureConstraints>
+</ConstraintsParameters>"#,
+    )
+    .unwrap();
+    let (_, json_strict) = verify_document(&VerifyArgs {
+        input: pades_path,
+        original: None,
+        trust_anchors: vec![ca_pem],
+        tsl: Vec::new(),
+        tsl_signers: Vec::new(),
+        check_revocation: false,
+        json: true,
+        report_xml: None,
+        report_json: None,
+        policy: Some(strict_policy_path),
+    })
+    .unwrap();
+    let parsed_strict: serde_json::Value = serde_json::from_str(&json_strict).unwrap();
+    assert_eq!(
+        parsed_strict["signatures"][0]["etsi_sub_indication"],
+        "POLICY_PROCESSING_ERROR"
+    );
 }
 
 #[test]
@@ -591,6 +675,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
         json: false,
         report_xml: None,
         report_json: None,
+        policy: None,
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Valid);
@@ -650,6 +735,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             json: false,
             report_xml: None,
             report_json: None,
+            policy: None,
         })
         .unwrap();
         assert_eq!(st, CliVerifyStatus::Valid);
