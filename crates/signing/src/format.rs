@@ -716,7 +716,173 @@ pub enum CountersignTarget {
     Tree,
 }
 
-/// CAdES signature options including optional EPES policy, claimed roles, and operation kind.
+/// Standard ETSI commitment type indication (ETSI EN 319 122-1 §5.2.3 / EN 319 132-1 §5.2.6 / TS 119 182-1 §5.2.5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommitmentType {
+    /// Commitment type OID (e.g. `1.2.840.113549.1.9.16.6.1`) or ETSI URI.
+    pub identifier: String,
+    /// Optional human-readable description (used in XAdES/JAdES).
+    pub description: Option<String>,
+    /// Optional DER-encoded `CommitmentTypeQualifier` values (CAdES).
+    pub qualifiers_der: Vec<Vec<u8>>,
+}
+
+impl CommitmentType {
+    /// Proof of origin (`1.2.840.113549.1.9.16.6.1`).
+    pub fn proof_of_origin() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.1", "Proof of origin")
+    }
+
+    /// Proof of receipt (`1.2.840.113549.1.9.16.6.2`).
+    pub fn proof_of_receipt() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.2", "Proof of receipt")
+    }
+
+    /// Proof of delivery (`1.2.840.113549.1.9.16.6.3`).
+    pub fn proof_of_delivery() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.3", "Proof of delivery")
+    }
+
+    /// Proof of sender (`1.2.840.113549.1.9.16.6.4`).
+    pub fn proof_of_sender() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.4", "Proof of sender")
+    }
+
+    /// Proof of approval (`1.2.840.113549.1.9.16.6.5`).
+    pub fn proof_of_approval() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.5", "Proof of approval")
+    }
+
+    /// Proof of creation (`1.2.840.113549.1.9.16.6.6`).
+    pub fn proof_of_creation() -> Self {
+        Self::from_oid("1.2.840.113549.1.9.16.6.6", "Proof of creation")
+    }
+
+    /// Custom commitment type OID or URI.
+    pub fn custom(identifier: impl Into<String>, description: Option<String>) -> Self {
+        Self {
+            identifier: identifier.into(),
+            description,
+            qualifiers_der: Vec::new(),
+        }
+    }
+
+    fn from_oid(oid: &str, desc: &str) -> Self {
+        Self {
+            identifier: oid.to_owned(),
+            description: Some(desc.to_owned()),
+            qualifiers_der: Vec::new(),
+        }
+    }
+
+    /// Return the dotted OID when [`Self::identifier`] is a dotted OID or `urn:oid:` URN.
+    pub fn oid(&self) -> Option<&str> {
+        let candidate = self
+            .identifier
+            .strip_prefix("urn:oid:")
+            .or_else(|| self.identifier.strip_prefix("URN:OID:"))
+            .unwrap_or(&self.identifier);
+        is_valid_oid(candidate).then_some(candidate)
+    }
+
+    /// Validate identifier and optional description bounds.
+    pub fn is_valid(&self) -> bool {
+        is_valid_policy_text(&self.identifier)
+            && self.description.as_deref().is_none_or(is_valid_policy_text)
+            && self.qualifiers_der.len() <= 8
+            && self
+                .qualifiers_der
+                .iter()
+                .all(|q| !q.is_empty() && q.len() <= 4096)
+    }
+}
+
+/// ETSI `SPUserNotice` qualifier for a signature policy (RFC 5126 §5.8.1 / EN 319 122-1 §5.2.9).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpUserNotice {
+    /// Optional organization name (`NoticeReference.organization`).
+    pub organization: Option<String>,
+    /// Notice numbers paired with [`Self::organization`].
+    pub notice_numbers: Vec<u32>,
+    /// Optional explicit notice text (`explicitText`).
+    pub explicit_text: Option<String>,
+}
+
+impl SpUserNotice {
+    /// Validate that at least one notice field is present and bounded.
+    pub fn is_valid(&self) -> bool {
+        let has_ref = self.organization.is_some();
+        let has_text = self.explicit_text.is_some();
+        if !has_ref && !has_text {
+            return false;
+        }
+        if has_ref && self.notice_numbers.is_empty() {
+            return false;
+        }
+        if !has_ref && !self.notice_numbers.is_empty() {
+            return false;
+        }
+        self.notice_numbers.len() <= 16
+            && self
+                .organization
+                .as_deref()
+                .is_none_or(is_valid_policy_text)
+            && self
+                .explicit_text
+                .as_deref()
+                .is_none_or(is_valid_policy_text)
+    }
+}
+
+/// ETSI `SPDocSpecification` identifying the technical specification of a signature policy
+/// (ETSI EN 319 122-1 §5.2.9 / EN 319 132-1 §5.2.9 / TS 119 182-1 §5.2.6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpDocSpecification {
+    /// Specification OID (`2.16...`) or URI.
+    pub identifier: String,
+    /// Optional human-readable description.
+    pub description: Option<String>,
+}
+
+impl SpDocSpecification {
+    /// Validate identifier and optional description bounds.
+    pub fn is_valid(&self) -> bool {
+        is_valid_policy_text(&self.identifier)
+            && self.description.as_deref().is_none_or(is_valid_policy_text)
+    }
+}
+
+/// CMS `SignerIdentifier` selection (RFC 5652 §5.3).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignerIdentifierMode {
+    /// Standard `IssuerAndSerialNumber` (`SignerInfo.version = 1`).
+    #[default]
+    IssuerAndSerialNumber,
+    /// `SubjectKeyIdentifier` (`SignerInfo.version = 3`, `SignedData.version = 3`).
+    SubjectKeyIdentifier,
+}
+
+/// CAdES `id-aa-ets-contentHints` (`1.2.840.113549.1.9.16.2.4`, RFC 2634 §5.2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CadesContentHints {
+    /// Optional human-readable description of the signed content.
+    pub content_description: Option<String>,
+    /// Dotted OID of the inner content type (e.g. `1.2.840.113549.1.7.1` for `id-data`).
+    pub content_type_oid: String,
+}
+
+impl CadesContentHints {
+    /// Validate OID and optional description.
+    pub fn is_valid(&self) -> bool {
+        is_valid_oid(&self.content_type_oid)
+            && self
+                .content_description
+                .as_deref()
+                .is_none_or(is_valid_policy_text)
+    }
+}
+
+/// CAdES signature options including optional EPES policy, claimed roles, production place, and operation kind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CadesOptions {
     /// Whether signed content is embedded or detached.
@@ -729,6 +895,8 @@ pub struct CadesOptions {
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles (`id-aa-ets-signerAttr`).
     pub claimed_roles: Vec<String>,
+    /// Optional claimed signing production place (`id-aa-ets-signerLocation`).
+    pub production_place: Option<SignatureProductionPlace>,
 }
 
 impl CadesOptions {
@@ -740,6 +908,7 @@ impl CadesOptions {
             countersign_target: CountersignTarget::Leafs,
             policy: None,
             claimed_roles: Vec::new(),
+            production_place: None,
         }
     }
 }

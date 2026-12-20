@@ -196,9 +196,12 @@ impl ApprovedSignature {
                     claimed_roles: options.claimed_roles,
                 };
                 match options.operation {
-                    SignOperation::Sign => {
-                        firmica_cades::sign(key, &review.document, signing_options)?
-                    }
+                    SignOperation::Sign => firmica_cades::sign_with_location(
+                        key,
+                        &review.document,
+                        signing_options,
+                        options.production_place.as_ref(),
+                    )?,
                     SignOperation::Cosign => {
                         firmica_cades::cosign(key, &review.document, signing_options)?
                     }
@@ -320,13 +323,6 @@ impl ApprovedSignature {
         if nonce == 0 {
             return Err(ApprovalError::TimestampFailed);
         }
-        #[cfg(feature = "cades")]
-        if matches!(
-            &review.format,
-            Format::Cades(options) if options.operation == SignOperation::Countersign
-        ) {
-            return Err(ApprovalError::TimestampFailed);
-        }
         #[cfg(feature = "xades")]
         if matches!(
             &review.format,
@@ -355,7 +351,12 @@ impl ApprovedSignature {
                 };
                 let (cms, sig_bytes) = match options.operation {
                     SignOperation::Sign => {
-                        let cms = firmica_cades::sign(key, &review.document, signing_options)?;
+                        let cms = firmica_cades::sign_with_location(
+                            key,
+                            &review.document,
+                            signing_options,
+                            options.production_place.as_ref(),
+                        )?;
                         let sig = firmica_cades::latest_signature_value(&cms)
                             .map_err(|_| ApprovalError::TimestampFailed)?;
                         (cms, sig)
@@ -365,7 +366,18 @@ impl ApprovedSignature {
                         &review.document,
                         signing_options,
                     )?,
-                    SignOperation::Countersign => return Err(ApprovalError::TimestampFailed),
+                    SignOperation::Countersign => {
+                        let (cms, sigs) = firmica_cades::countersign_with_signature_values(
+                            key,
+                            &review.document,
+                            signing_options,
+                            options.countersign_target,
+                        )?;
+                        let [only_sig]: [Vec<u8>; 1] = sigs
+                            .try_into()
+                            .map_err(|_| ApprovalError::TimestampFailed)?;
+                        (cms, only_sig)
+                    }
                 };
                 let token = fetch_verified_token(tsa_digest, &sig_bytes, nonce, exchange_tsa)?;
                 firmica_cades::add_timestamp_token_for_signature(&cms, &sig_bytes, &token)

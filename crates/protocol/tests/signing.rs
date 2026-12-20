@@ -1012,6 +1012,7 @@ fn wave_3a_policies_claimed_roles_and_facturae() {
                 countersign_target: firmica_signing::format::CountersignTarget::Leafs,
                 policy: Some(expected),
                 claimed_roles: vec!["Apoderado".into(), "Representante".into()],
+                production_place: None,
             })
         );
     }
@@ -1327,6 +1328,7 @@ fn decodes_cosign_countersign_and_optional_dat_deferred_requests() {
             countersign_target: firmica_signing::format::CountersignTarget::Leafs,
             policy: None,
             claimed_roles: Vec::new(),
+            production_place: None,
         })
     );
 

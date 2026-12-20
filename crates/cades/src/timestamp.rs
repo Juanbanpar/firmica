@@ -5,8 +5,10 @@
 //! bytes. Performs no network access, trust-chain validation, or revocation checks.
 
 use crate::{
+    ber::normalize_ber_to_der,
     verification::{check_signed_data_signer, digest_algorithm, CertBindingPolicy},
-    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, ID_KP_TIMESTAMPING, SIGNED_DATA,
+    CadesError, COUNTERSIGNATURE, ID_AA_ETS_CONTENT_TIMESTAMP, ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
+    ID_CT_TST_INFO, ID_KP_TIMESTAMPING, SIGNED_DATA,
 };
 use cms::{
     content_info::ContentInfo,
@@ -49,6 +51,17 @@ struct TimeStampReq {
     message_imprint: MessageImprint,
     nonce: u64,
     cert_req: bool,
+}
+
+/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` for an ETSI EN 319 122-1 §5.2.8
+/// `id-aa-ets-contentTimestamp` (`1.2.840.113549.1.9.16.2.20`) over the raw document bytes
+/// before signing.
+pub fn build_content_timestamp_request(
+    digest_alg: DigestAlgorithm,
+    content: &[u8],
+    nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    build_timestamp_request(digest_alg, content, nonce)
 }
 
 /// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over the hash of `data` only
@@ -234,33 +247,80 @@ pub fn add_timestamp_token_for_signature(
         .decode_as()
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut infos: Vec<SignerInfo> = sd.signer_infos.0.as_slice().to_vec();
-    let target_signer = infos
-        .iter_mut()
-        .find(|info| info.signature.as_bytes() == target_signature_value)
-        .ok_or(CadesError::InvalidExistingSignature)?;
-    if verify_timestamp_token(token_der, &[target_signer.signature.as_bytes()]).status
-        != Integrity::Valid
-    {
+    if !attach_timestamp_recursive(&mut infos, target_signature_value, token_der, 0)? {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let token_any = Any::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
-    let ts_attr = Attribute {
-        oid: ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
-        values: SetOfVec::try_from(vec![token_any])?,
-    };
-    let mut unsigned: Vec<Attribute> = target_signer
-        .unsigned_attrs
-        .take()
-        .map(|attrs| attrs.as_slice().to_vec())
-        .unwrap_or_default();
-    unsigned.push(ts_attr);
-    target_signer.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos(SetOfVec::try_from(infos)?);
     Ok(ContentInfo {
         content_type: SIGNED_DATA,
         content: Any::encode_from(&sd)?,
     }
     .to_der()?)
+}
+
+fn attach_timestamp_recursive(
+    infos: &mut [SignerInfo],
+    target_signature_value: &[u8],
+    token_der: &[u8],
+    depth: usize,
+) -> Result<bool, CadesError> {
+    if depth >= 8 {
+        return Ok(false);
+    }
+    for info in infos.iter_mut() {
+        if info.signature.as_bytes() == target_signature_value {
+            if verify_timestamp_token(token_der, &[info.signature.as_bytes()]).status
+                != Integrity::Valid
+            {
+                return Err(CadesError::InvalidExistingSignature);
+            }
+            let token_any =
+                Any::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+            let ts_attr = Attribute {
+                oid: ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
+                values: SetOfVec::try_from(vec![token_any])?,
+            };
+            let mut unsigned: Vec<Attribute> = info
+                .unsigned_attrs
+                .take()
+                .map(|attrs| attrs.as_slice().to_vec())
+                .unwrap_or_default();
+            unsigned.push(ts_attr);
+            info.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
+            return Ok(true);
+        }
+        if let Some(unsigned) = info.unsigned_attrs.as_mut() {
+            let mut attrs_vec: Vec<Attribute> = unsigned.as_slice().to_vec();
+            let mut matched = false;
+            for attr in attrs_vec.iter_mut().filter(|a| a.oid == COUNTERSIGNATURE) {
+                let mut children: Vec<SignerInfo> = Vec::with_capacity(attr.values.len());
+                for val in attr.values.iter() {
+                    if let Ok(child) = val.decode_as::<SignerInfo>() {
+                        children.push(child);
+                    }
+                }
+                if attach_timestamp_recursive(
+                    &mut children,
+                    target_signature_value,
+                    token_der,
+                    depth + 1,
+                )? {
+                    let encoded: Vec<Any> = children
+                        .iter()
+                        .map(Any::encode_from)
+                        .collect::<der::Result<Vec<_>>>()?;
+                    attr.values = SetOfVec::try_from(encoded)?;
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                info.unsigned_attrs = Some(UnsignedAttributes::try_from(attrs_vec)?);
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn minimal_u64_be(value: u64) -> Vec<u8> {
@@ -325,22 +385,61 @@ pub(crate) fn extract_tst_hash_algorithm(token_der: &[u8]) -> Option<DigestAlgor
     parse_tst_info(tst_bytes).ok().map(|tst| tst.hash_algorithm)
 }
 
+/// Inspect a CMS `SignerInfo`'s unsigned attributes for all `id-aa-signatureTimeStampToken`
+/// (`1.2.840.113549.1.9.16.2.14`) values and verify each against `signer.signature` bytes.
+pub(crate) fn verify_all_cades_timestamps(signer: &SignerInfo) -> Vec<TimestampCheck> {
+    let Some(unsigned) = signer.unsigned_attrs.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for attr in unsigned
+        .iter()
+        .filter(|attr| attr.oid == ID_AA_SIGNATURE_TIMESTAMP_TOKEN)
+    {
+        for value in attr.values.iter().take(16) {
+            let Ok(token_der) = value.to_der() else {
+                out.push(TimestampCheck::from(Integrity::Invalid));
+                continue;
+            };
+            out.push(verify_token_inner(
+                &token_der,
+                &[signer.signature.as_bytes()],
+                false,
+            ));
+        }
+    }
+    out
+}
+
+/// Inspect a CMS `SignerInfo`'s signed attributes for all `id-aa-ets-contentTimestamp`
+/// (`1.2.840.113549.1.9.16.2.20`) tokens and verify each against `content`.
+pub(crate) fn verify_all_content_timestamps(
+    signer: &SignerInfo,
+    content: &[u8],
+) -> Vec<TimestampCheck> {
+    let Some(signed) = signer.signed_attrs.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for attr in signed
+        .iter()
+        .filter(|attr| attr.oid == ID_AA_ETS_CONTENT_TIMESTAMP)
+    {
+        for value in attr.values.iter().take(16) {
+            let Ok(token_der) = value.to_der() else {
+                out.push(TimestampCheck::from(Integrity::Invalid));
+                continue;
+            };
+            out.push(verify_token_inner(&token_der, &[content], false));
+        }
+    }
+    out
+}
+
 /// Inspect a CMS `SignerInfo`'s unsigned attributes for `id-aa-signatureTimeStampToken`
 /// (`1.2.840.113549.1.9.16.2.14`) and verify it against `signer.signature` bytes.
 pub(crate) fn verify_cades_timestamp(signer: &SignerInfo) -> Option<TimestampCheck> {
-    let unsigned = signer.unsigned_attrs.as_ref()?;
-    let attr = unsigned
-        .iter()
-        .find(|attr| attr.oid == ID_AA_SIGNATURE_TIMESTAMP_TOKEN)?;
-    let value = attr.values.get(0)?;
-    let Ok(token_der) = value.to_der() else {
-        return Some(TimestampCheck::from(Integrity::Invalid));
-    };
-    Some(verify_token_inner(
-        &token_der,
-        &[signer.signature.as_bytes()],
-        false,
-    ))
+    verify_all_cades_timestamps(signer).into_iter().next()
 }
 
 #[derive(Clone, Copy)]
@@ -373,10 +472,27 @@ fn verify_token_with_tst(
     if token_der.is_empty() || token_der.len() > MAX_TIMESTAMP_TOKEN_BYTES {
         return Err(Integrity::Unsupported);
     }
-    let mut reader = SliceReader::new(token_der).map_err(|_| Integrity::Invalid)?;
+    let normalized;
+    let effective = match SliceReader::new(token_der).ok().and_then(|mut r| {
+        let _ = ContentInfo::decode(&mut r).ok()?;
+        usize::try_from(r.position()).ok()
+    }) {
+        Some(pos)
+            if token_der[pos..].is_empty()
+                || (padded && token_der[pos..].iter().all(|b| *b == 0)) =>
+        {
+            token_der
+        }
+        _ => {
+            normalized = normalize_ber_to_der(token_der, MAX_TIMESTAMP_TOKEN_BYTES, padded)
+                .ok_or(Integrity::Invalid)?;
+            normalized.as_slice()
+        }
+    };
+    let mut reader = SliceReader::new(effective).map_err(|_| Integrity::Invalid)?;
     let content = ContentInfo::decode(&mut reader).map_err(|_| Integrity::Invalid)?;
     let pos = usize::try_from(reader.position()).map_err(|_| Integrity::Invalid)?;
-    let remaining = &token_der[pos..];
+    let remaining = &effective[pos..];
     if !(remaining.is_empty() || padded && remaining.iter().all(|b| *b == 0)) {
         return Err(Integrity::Invalid);
     }

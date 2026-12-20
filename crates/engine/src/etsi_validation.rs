@@ -109,6 +109,8 @@ struct ExtractedContainerEvidence {
     container_archive_timestamps: Vec<TimestampCheck>,
     /// Optional per-signature archive timestamps aligned with non-DocTimeStamp signatures.
     per_signature_archive_timestamps: Option<Vec<Vec<TimestampCheck>>>,
+    /// Optional per-signature extra timestamps (multiple sigTst, legacy CAdES-X) aligned with top-level signatures.
+    per_signature_extra_timestamps: Option<Vec<Vec<TimestampValidationInput>>>,
 }
 
 /// Extract all embedded DER X.509 certificates (signer chains, intermediates, DSS `/Certs`,
@@ -223,6 +225,11 @@ pub fn validate_document(
                 });
             }
         }
+        if let Some(per_sig_extra) = &evidence.per_signature_extra_timestamps {
+            if let Some(extra_list) = per_sig_extra.get(current_ordinal) {
+                timestamps.extend(extra_list.iter().cloned());
+            }
+        }
         if let Some(per_sig) = &evidence.per_signature_archive_timestamps {
             if let Some(own_ats) = per_sig.get(current_ordinal) {
                 for arc_ts in own_ats {
@@ -272,6 +279,28 @@ fn extract_container_evidence(
     match format {
         #[cfg(feature = "cades")]
         SignatureFormat::Cades => {
+            let per_sig_extra = firmica_cades::extract_all_timestamps(bytes, original)
+                .ok()
+                .map(|all| {
+                    all.into_iter()
+                        .map(|ts| {
+                            let mut extra = Vec::new();
+                            for sig_ts in ts.signature_timestamps.into_iter().skip(1) {
+                                extra.push(TimestampValidationInput {
+                                    kind: PoeKind::SignatureTimestamp,
+                                    check: sig_ts,
+                                });
+                            }
+                            for x_ts in ts.legacy_x_timestamps {
+                                extra.push(TimestampValidationInput {
+                                    kind: PoeKind::SignatureTimestamp,
+                                    check: x_ts,
+                                });
+                            }
+                            extra
+                        })
+                        .collect()
+                });
             firmica_cades::extract_validation_data_per_signer(bytes, original)
                 .map(|(data, per_signer_ats)| ExtractedContainerEvidence {
                     certificates: data.certificates,
@@ -279,6 +308,7 @@ fn extract_container_evidence(
                     ocsps: data.ocsps,
                     container_archive_timestamps: Vec::new(),
                     per_signature_archive_timestamps: Some(per_signer_ats),
+                    per_signature_extra_timestamps: per_sig_extra,
                 })
                 .unwrap_or_default()
         }
@@ -290,6 +320,7 @@ fn extract_container_evidence(
                 ocsps: dss.ocsps,
                 container_archive_timestamps: Vec::new(),
                 per_signature_archive_timestamps: None,
+                per_signature_extra_timestamps: None,
             })
             .unwrap_or_default(),
         #[cfg(feature = "xades")]
@@ -313,6 +344,7 @@ fn extract_container_evidence(
                     ocsps: data.ocsps,
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
+                    per_signature_extra_timestamps: None,
                 }
             })
             .unwrap_or_default(),
@@ -325,6 +357,7 @@ fn extract_container_evidence(
                     ocsps: data.ocsps,
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
+                    per_signature_extra_timestamps: None,
                 })
                 .unwrap_or_default()
         }
@@ -336,6 +369,7 @@ fn extract_container_evidence(
                 ocsps: data.ocsps,
                 container_archive_timestamps: archive_timestamps,
                 per_signature_archive_timestamps: None,
+                per_signature_extra_timestamps: None,
             })
             .unwrap_or_default(),
         #[allow(unreachable_patterns)]

@@ -16,11 +16,14 @@ use der::{
     Any, Decode, Encode, Reader, Sequence, SliceReader,
 };
 use firmica_signing::{
-    format::{CountersignTarget, SignaturePolicy, SignatureProductionPlace},
-    SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
+    format::{
+        CadesContentHints, CommitmentType, CountersignTarget, SignaturePolicy,
+        SignatureProductionPlace, SignerIdentifierMode, SpDocSpecification, SpUserNotice,
+    },
+    DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
 use std::time::SystemTime;
-use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
+use x509_cert::{ext::pkix::SubjectKeyIdentifier, spki::AlgorithmIdentifierOwned, Certificate};
 
 const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 const MAX_EXISTING_CMS_BYTES: usize = MAX_CONTENT_BYTES + 5 * 1024 * 1024;
@@ -45,6 +48,39 @@ pub struct SigningOptions {
     pub claimed_roles: Vec<String>,
 }
 
+/// Optional extended ETSI EN 319 122-1 §5.2 signed attributes and CMS encoding knobs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CadesExtendedOptions {
+    /// Optional claimed signing production place (`id-aa-ets-signerLocation`).
+    pub production_place: Option<SignatureProductionPlace>,
+    /// Optional commitment type indications (`id-aa-ets-commitmentType`).
+    pub commitments: Vec<CommitmentType>,
+    /// Optional pre-verified RFC 3161 content timestamp tokens (`id-aa-ets-contentTimestamp`).
+    pub content_timestamps: Vec<Vec<u8>>,
+    /// Optional content hints (`id-aa-ets-contentHints`).
+    pub content_hints: Option<CadesContentHints>,
+    /// Optional opaque content identifier (`id-aa-ets-contentIdentifier`).
+    pub content_identifier: Option<Vec<u8>>,
+    /// Optional content MIME type (`id-aa-ets-mimeType`).
+    pub mime_type: Option<String>,
+    /// Optional DER-encoded X.509 Attribute Certificates (`SignerAttributesV2.certifiedAttributesV2`).
+    pub certified_attributes_der: Vec<Vec<u8>>,
+    /// Optional DER-encoded signed assertions (`SignerAttributesV2.signedAssertions`).
+    pub signed_assertions_der: Vec<Vec<u8>>,
+    /// Optional `SPUserNotice` qualifier appended to `id-aa-ets-sigPolicyId`.
+    pub policy_user_notice: Option<SpUserNotice>,
+    /// Optional `SPDocSpecification` qualifier appended to `id-aa-ets-sigPolicyId`.
+    pub policy_doc_spec: Option<SpDocSpecification>,
+    /// When `true`, encodes the ETSI EN 319 122-1 §5.2.9 zero-hash (`0x00`) policy convention.
+    pub policy_zero_hash: bool,
+    /// Optional digest algorithm for `ESSCertIDv2`; defaults to SHA-256 (omitted per RFC 5035 §4).
+    pub signing_certificate_digest: Option<DigestAlgorithm>,
+    /// When `true`, includes `issuerSerial` inside `ESSCertIDv2`.
+    pub include_issuer_serial_in_ess_cert_id: bool,
+    /// CMS `SignerIdentifier` mode (`IssuerAndSerialNumber` or `SubjectKeyIdentifier`).
+    pub signer_identifier: SignerIdentifierMode,
+}
+
 /// Encode a CAdES signature, invoking the key exactly once after validating inputs.
 ///
 /// Signs the DER **SET OF** attributes (RFC 5652 §5.4), never the context-specific
@@ -63,7 +99,7 @@ pub fn sign(
     content: &[u8],
     options: SigningOptions,
 ) -> Result<Vec<u8>, CadesError> {
-    sign_with_location(key, content, options, None)
+    sign_with_extended_options(key, content, options, &CadesExtendedOptions::default())
 }
 
 /// Encode a CAdES signature with an optional ETSI EN 319 122-1 §5.2.5
@@ -74,8 +110,30 @@ pub fn sign_with_location(
     options: SigningOptions,
     production_place: Option<&SignatureProductionPlace>,
 ) -> Result<Vec<u8>, CadesError> {
+    let ext = CadesExtendedOptions {
+        production_place: production_place.cloned(),
+        ..Default::default()
+    };
+    sign_with_extended_options(key, content, options, &ext)
+}
+
+/// Encode a CAdES signature with full ETSI EN 319 122-1 §5.2 extended signed attributes.
+pub fn sign_with_extended_options(
+    key: &mut dyn SigningKey,
+    content: &[u8],
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<Vec<u8>, CadesError> {
     if content.len() > MAX_CONTENT_BYTES {
         return Err(CadesError::InputTooLarge);
+    }
+    // Verify any supplied content timestamps against the exact signed content bytes before signing.
+    for tst_der in &ext.content_timestamps {
+        if crate::timestamp::verify_timestamp_token(tst_der, &[content]).status
+            != firmica_signing::verification::Integrity::Valid
+        {
+            return Err(CadesError::InvalidExistingSignature);
+        }
     }
     let digest = options.algorithm.digest().digest(content);
     encode(
@@ -87,7 +145,42 @@ pub fn sign_with_location(
         Some(options.signing_time),
         options.policy.as_ref(),
         &options.claimed_roles,
-        production_place,
+        ext,
+    )
+}
+
+/// Encode a **detached** CAdES signature directly from a pre-computed content digest
+/// (`DigestDocument` workflow, e.g. large-file or server-side digest signing without raw bytes).
+///
+/// The caller must supply the exact digest computed with `options.algorithm.digest()`.
+pub fn sign_detached_digest(
+    key: &mut dyn SigningKey,
+    content_digest: &[u8],
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<Vec<u8>, CadesError> {
+    let expected_alg = options.algorithm.digest();
+    if content_digest.len() != expected_alg.digest_len() {
+        return Err(SigningError::UnsupportedOperation.into());
+    }
+    for tst_der in &ext.content_timestamps {
+        if crate::timestamp::verify_timestamp_token_digest(tst_der, expected_alg, content_digest)
+            .status
+            != firmica_signing::verification::Integrity::Valid
+        {
+            return Err(CadesError::InvalidExistingSignature);
+        }
+    }
+    encode(
+        key,
+        &[],
+        content_digest,
+        options.algorithm,
+        ContentMode::Detached,
+        Some(options.signing_time),
+        options.policy.as_ref(),
+        &options.claimed_roles,
+        ext,
     )
 }
 
@@ -131,11 +224,56 @@ pub fn cosign_with_signature_value(
     existing: &[u8],
     options: SigningOptions,
 ) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
+    cosign_inner(
+        key,
+        existing,
+        None,
+        options,
+        &CadesExtendedOptions::default(),
+    )
+}
+
+/// Add a parallel CAdES cosignature (`SignerInfo`) to an existing **detached** CMS `SignedData`
+/// using the exact external `original` document bytes.
+pub fn cosign_detached(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    original: &[u8],
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<Vec<u8>, CadesError> {
+    cosign_detached_with_signature_value(key, existing, original, options, ext).map(|(cms, _)| cms)
+}
+
+/// Detached variant of [`cosign_with_signature_value`], returning both the updated CMS DER
+/// and the raw signature value of the newly appended `SignerInfo`.
+pub fn cosign_detached_with_signature_value(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    original: &[u8],
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
+    cosign_inner(key, existing, Some(original), options, ext)
+}
+
+fn cosign_inner(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    detached_original: Option<&[u8]>,
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
     let mut data = parse_existing_signed_data(existing)?;
     if data.signer_infos.0.len() >= MAX_COSIGNERS {
         return Err(CadesError::InputTooLarge);
     }
-    let content = extract_attached_content(&data)?;
+    let content: Vec<u8> = match (&data.encap_content_info.econtent, detached_original) {
+        (Some(_), None) => extract_attached_content(&data)?,
+        (None, Some(orig)) => orig.to_vec(),
+        (Some(_), Some(_)) => return Err(CadesError::InvalidExistingSignature),
+        (None, None) => return Err(CadesError::InvalidExistingSignature),
+    };
     if content.len() > MAX_CONTENT_BYTES {
         return Err(CadesError::InputTooLarge);
     }
@@ -147,9 +285,12 @@ pub fn cosign_with_signature_value(
         Some(options.signing_time),
         options.policy.as_ref(),
         &options.claimed_roles,
-        None,
+        ext,
         true,
     )?;
+    if signer_info.version == CmsVersion::V3 && (data.version as u8) < (CmsVersion::V3 as u8) {
+        data.version = CmsVersion::V3;
+    }
     let new_signature_value = signer_info.signature.as_bytes().to_vec();
     merge_digest_algorithm(&mut data, digest_algorithm)?;
     merge_certificates(&mut data, new_certs)?;
@@ -189,6 +330,62 @@ pub fn countersign(
     countersign_with_target(key, existing, options, CountersignTarget::Leafs)
 }
 
+/// Add an RFC 5652 §11.4 `id-countersignature` unsigned attribute targeting a single
+/// top-level `SignerInfo` selected by 0-based `target_signer_index`.
+pub fn countersign_signer(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    target_signer_index: usize,
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
+    let mut data = parse_existing_signed_data(existing)?;
+    let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
+    let target = infos
+        .get_mut(target_signer_index)
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    if target.signature.as_bytes().is_empty() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let sig_digest = options
+        .algorithm
+        .digest()
+        .digest(target.signature.as_bytes());
+    let (counter_si, digest_algorithm, new_certs) = build_signer_info(
+        key,
+        &sig_digest,
+        options.algorithm,
+        Some(options.signing_time),
+        options.policy.as_ref(),
+        &options.claimed_roles,
+        ext,
+        false,
+    )?;
+    let counter_sig_bytes = counter_si.signature.as_bytes().to_vec();
+    let mut unsigned: Vec<x509_cert::attr::Attribute> = target
+        .unsigned_attrs
+        .as_ref()
+        .map(|attrs| attrs.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Some(existing_attr) = unsigned.iter_mut().find(|a| a.oid == COUNTERSIGNATURE) {
+        let mut values: Vec<Any> = existing_attr.values.iter().cloned().collect();
+        values.push(Any::encode_from(&counter_si)?);
+        existing_attr.values = SetOfVec::try_from(values)?;
+    } else {
+        unsigned.push(countersignature_attribute(&counter_si)?);
+    }
+    target.unsigned_attrs = Some(SetOfVec::try_from(unsigned)?);
+    merge_digest_algorithm(&mut data, digest_algorithm)?;
+    merge_certificates(&mut data, new_certs)?;
+    data.signer_infos = SignerInfos::try_from(infos)?;
+    let der = ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&data)?,
+    }
+    .to_der()?;
+    Ok((der, counter_sig_bytes))
+}
+
 /// Add RFC 5652 §11.4 `id-countersignature` unsigned attributes over either leaf
 /// signatures ([`CountersignTarget::Leafs`]) or every node in the signature tree
 /// ([`CountersignTarget::Tree`]) in an existing attached or detached CMS `SignedData`.
@@ -202,6 +399,18 @@ pub fn countersign_with_target(
     options: SigningOptions,
     target: CountersignTarget,
 ) -> Result<Vec<u8>, CadesError> {
+    countersign_with_signature_values(key, existing, options, target).map(|(cms, _)| cms)
+}
+
+/// Variant of [`countersign_with_target`] that also returns the raw signature bytes of
+/// every newly created countersignature `SignerInfo`, allowing callers to timestamp each
+/// new countersignature via [`crate::add_timestamp_token_for_signature`].
+pub fn countersign_with_signature_values(
+    key: &mut dyn SigningKey,
+    existing: &[u8],
+    options: SigningOptions,
+    target: CountersignTarget,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), CadesError> {
     let mut data = parse_existing_signed_data(existing)?;
     let total_targets = count_countersign_targets(data.signer_infos.0.as_slice(), target, 0)?;
     if total_targets == 0 || total_targets > MAX_COUNTERSIGN_TARGETS {
@@ -210,6 +419,7 @@ pub fn countersign_with_target(
     let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
     let mut merged_digest_alg = None;
     let mut merged_certs = Vec::new();
+    let mut added_sigs = Vec::new();
     for info in &mut infos {
         apply_countersign_tree(
             key,
@@ -219,6 +429,7 @@ pub fn countersign_with_target(
             0,
             &mut merged_digest_alg,
             &mut merged_certs,
+            &mut added_sigs,
         )?;
     }
     if let Some(digest_alg) = merged_digest_alg {
@@ -226,11 +437,12 @@ pub fn countersign_with_target(
     }
     merge_certificates(&mut data, merged_certs)?;
     data.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
+    let der = ContentInfo {
         content_type: SIGNED_DATA,
         content: Any::encode_from(&data)?,
     }
-    .to_der()?)
+    .to_der()?;
+    Ok((der, added_sigs))
 }
 
 fn count_countersign_targets(
@@ -272,6 +484,7 @@ fn count_countersign_targets(
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_countersign_tree(
     key: &mut dyn SigningKey,
     node: &mut SignerInfo,
@@ -280,6 +493,7 @@ fn apply_countersign_tree(
     depth: usize,
     merged_digest_alg: &mut Option<AlgorithmIdentifierOwned>,
     merged_certs: &mut Vec<CertificateChoices>,
+    added_sigs: &mut Vec<Vec<u8>>,
 ) -> Result<(), CadesError> {
     if depth >= MAX_COUNTERSIGN_DEPTH {
         return Err(CadesError::InputTooLarge);
@@ -308,6 +522,7 @@ fn apply_countersign_tree(
                 depth + 1,
                 merged_digest_alg,
                 merged_certs,
+                added_sigs,
             )?;
             updated_values.push(Any::encode_from(&child)?);
         }
@@ -322,9 +537,10 @@ fn apply_countersign_tree(
             Some(options.signing_time),
             options.policy.as_ref(),
             &options.claimed_roles,
-            None,
+            &CadesExtendedOptions::default(),
             false,
         )?;
+        added_sigs.push(counter_si.signature.as_bytes().to_vec());
         *merged_digest_alg = Some(digest_algorithm);
         if merged_certs.is_empty() {
             *merged_certs = new_certs;
@@ -379,7 +595,7 @@ pub fn sign_pdf_digest_with_options(
         None,
         policy,
         claimed_roles,
-        None,
+        &CadesExtendedOptions::default(),
     )
 }
 
@@ -393,7 +609,7 @@ fn encode(
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
-    production_place: Option<&SignatureProductionPlace>,
+    ext: &CadesExtendedOptions,
 ) -> Result<Vec<u8>, CadesError> {
     // Prepare the potentially large content encoding before touching the private key.
     let econtent = match mode {
@@ -407,11 +623,16 @@ fn encode(
         signing_time,
         policy,
         claimed_roles,
-        production_place,
+        ext,
         true,
     )?;
+    let sd_version = if signer_info.version == CmsVersion::V3 {
+        CmsVersion::V3
+    } else {
+        CmsVersion::V1
+    };
     let signed_data = SignedData {
-        version: CmsVersion::V1,
+        version: sd_version,
         digest_algorithms: SetOfVec::try_from(vec![digest_algorithm])?,
         encap_content_info: EncapsulatedContentInfo {
             econtent_type: DATA,
@@ -436,7 +657,7 @@ fn build_signer_info(
     signing_time: Option<SystemTime>,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
-    production_place: Option<&SignatureProductionPlace>,
+    ext: &CadesExtendedOptions,
     include_content_type: bool,
 ) -> Result<
     (
@@ -453,10 +674,34 @@ fn build_signer_info(
     let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
         .ok_or(SigningError::UnsupportedOperation)?;
     let leaf = decode_certificate(&identity.certificate_der)?;
-    let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-        issuer: leaf.tbs_certificate.issuer.clone(),
-        serial_number: leaf.tbs_certificate.serial_number.clone(),
-    });
+    let (signer_version, sid) = match ext.signer_identifier {
+        SignerIdentifierMode::IssuerAndSerialNumber => (
+            CmsVersion::V1,
+            SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                issuer: leaf.tbs_certificate.issuer.clone(),
+                serial_number: leaf.tbs_certificate.serial_number.clone(),
+            }),
+        ),
+        SignerIdentifierMode::SubjectKeyIdentifier => {
+            let ski = leaf
+                .tbs_certificate
+                .get::<SubjectKeyIdentifier>()
+                .map_err(|_| CadesError::InvalidCertificate)?
+                .ok_or(CadesError::InvalidCertificate)?
+                .1;
+            (CmsVersion::V3, SignerIdentifier::SubjectKeyIdentifier(ski))
+        }
+    };
+    let attrs = signed_attributes(
+        &leaf,
+        &identity.certificate_der,
+        content_digest,
+        signing_time,
+        policy,
+        claimed_roles,
+        ext,
+        include_content_type,
+    )?;
     let mut certificates = vec![CertificateChoices::Certificate(leaf)];
     for encoded in &identity.additional_certificates {
         let certificate = CertificateChoices::Certificate(decode_certificate(encoded)?);
@@ -464,15 +709,6 @@ fn build_signer_info(
             certificates.push(certificate);
         }
     }
-    let attrs = signed_attributes(
-        &identity.certificate_der,
-        content_digest,
-        signing_time,
-        policy,
-        claimed_roles,
-        production_place,
-        include_content_type,
-    )?;
     let signed_bytes = attrs.to_der()?;
     let signature = input_kind.sign_message(key, algorithm, &signed_bytes)?;
     if signature.algorithm != algorithm
@@ -565,7 +801,7 @@ fn build_signer_info(
             },
         };
     let signer_info = SignerInfo {
-        version: CmsVersion::V1,
+        version: signer_version,
         sid,
         digest_alg: digest_algorithm.clone(),
         signed_attrs: Some(attrs),

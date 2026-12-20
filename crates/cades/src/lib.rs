@@ -37,9 +37,11 @@
 #![deny(missing_docs)]
 
 mod attributes;
+mod ber;
 mod encoding;
 mod error;
 pub mod ers;
+pub mod legacy;
 mod ltv;
 mod timestamp;
 mod verification;
@@ -47,29 +49,35 @@ mod verification;
 use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
-    cosign, cosign_with_signature_value, countersign, countersign_with_target, preflight_cosign,
-    preflight_countersign, sign, sign_pdf_digest, sign_pdf_digest_with_options, sign_with_location,
-    SigningOptions,
+    cosign, cosign_detached, cosign_detached_with_signature_value, cosign_with_signature_value,
+    countersign, countersign_signer, countersign_with_signature_values, countersign_with_target,
+    preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_pdf_digest,
+    sign_pdf_digest_with_options, sign_with_extended_options, sign_with_location,
+    CadesExtendedOptions, SigningOptions,
 };
 pub use error::CadesError;
 pub use firmica_signing::format::{
-    ContentMode, CountersignTarget, SignaturePolicy, SignatureProductionPlace,
+    CadesContentHints, CommitmentType, ContentMode, CountersignTarget, SignaturePolicy,
+    SignatureProductionPlace, SignerIdentifierMode, SpDocSpecification, SpUserNotice,
 };
 pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES};
 pub use ltv::{
-    add_archive_timestamp_v3, add_validation_data, build_archive_timestamp_v3_input,
-    extract_validation_data, extract_validation_data_per_signer, inspect_ltv, CadesLtvSummary,
-    CadesValidationData,
+    add_archive_timestamp_v3, add_archive_timestamp_v3_for_signer, add_signature_policy_store,
+    add_validation_data, build_archive_timestamp_v3_input,
+    build_archive_timestamp_v3_input_for_signer, extract_all_timestamps, extract_validation_data,
+    extract_validation_data_per_signer, inspect_ltv, CadesLtvSummary, CadesPolicyStoreInput,
+    CadesSignerTimestamps, CadesValidationData,
 };
 pub use timestamp::{
-    add_timestamp_token, add_timestamp_token_for_signature, build_timestamp_request,
-    build_timestamp_request_digest, build_timestamp_request_slices,
+    add_timestamp_token, add_timestamp_token_for_signature, build_content_timestamp_request,
+    build_timestamp_request, build_timestamp_request_digest, build_timestamp_request_slices,
     extract_verified_timestamp_token, extract_verified_timestamp_token_digest,
     extract_verified_timestamp_token_slices, latest_signature_value, verify_pdf_timestamp_slices,
     verify_timestamp_token, verify_timestamp_token_digest, MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
-    verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,
+    extract_signature_details, verify, verify_pdf_digest, verify_pdf_slices, CadesSignatureDetails,
+    Verification, VerificationError,
 };
 
 const DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
@@ -89,15 +97,45 @@ const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1
 const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
 const COUNTERSIGNATURE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.6");
 const ID_CT_TST_INFO: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
+const ID_AA_ETS_CONTENT_HINTS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.4");
+const ID_AA_ETS_CONTENT_IDENTIFIER: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.7");
 const SIGNING_CERTIFICATE_V1: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.12");
 const ID_AA_SIGNATURE_TIMESTAMP_TOKEN: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 const SIG_POLICY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.15");
+const ID_AA_ETS_COMMITMENT_TYPE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.16");
 const SIGNER_LOCATION: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.17");
 const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.18");
+const ID_AA_ETS_CONTENT_TIMESTAMP: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.20");
+const ID_AA_ETS_CERTIFICATE_REFS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.21");
+const ID_AA_ETS_REVOCATION_REFS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.22");
+const ID_AA_ETS_CERT_VALUES: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.23");
+const ID_AA_ETS_REVOCATION_VALUES: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.24");
+const ID_AA_ETS_ESC_TIMESTAMP: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.25");
+const ID_AA_ETS_CERT_CRL_TIMESTAMP: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.26");
+const ID_AA_ETS_ATTR_CERTIFICATE_REFS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.44");
+const ID_AA_ETS_ATTR_REVOCATION_REFS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.45");
+const ID_AA_ETS_ARCHIVE_TIMESTAMP_V2: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.48");
 const SIGNER_ATTR_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.1");
+const SPQ_ETS_DOC_SPEC: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.2");
+const ID_AA_ETS_SIG_POLICY_STORE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("0.4.0.19122.1.3");
+const ID_AA_ETS_MIME_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1733.2.1");
 const ID_AA_ETS_ARCHIVE_TIMESTAMP_V3: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("0.4.0.1733.2.4");
 const ID_AA_ATS_HASH_INDEX_V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1733.2.5");
@@ -105,6 +143,7 @@ const ID_AA_ATS_HASH_INDEX_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("
 const ID_AA_ATS_HASH_INDEX_V3: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.5");
 const ID_RI_OCSP_RESPONSE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.16.2");
 const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");
+const SPQ_ETS_UNOTICE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.2");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
 const ID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");

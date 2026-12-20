@@ -593,6 +593,7 @@ pub(super) fn decode_format(
                 countersign_target,
                 policy,
                 claimed_roles,
+                production_place: None,
             })
         }
         "cades detached" | "cades explicit" => {
@@ -611,6 +612,7 @@ pub(super) fn decode_format(
                 countersign_target,
                 policy,
                 claimed_roles,
+                production_place: None,
             })
         }
         "cades attached" | "cades implicit" => {
@@ -626,6 +628,7 @@ pub(super) fn decode_format(
                 countersign_target,
                 policy,
                 claimed_roles,
+                production_place: None,
             })
         }
         "pades" | "adobe pdf" | "adobe pdf signed" => {

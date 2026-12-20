@@ -3,10 +3,15 @@
 //! (`0.4.0.19122.1.5`) per ETSI EN 319 122-1 §5.4–§5.5.
 
 use crate::{
-    timestamp::{extract_tst_hash_algorithm, verify_timestamp_token},
+    ber::normalize_ber_to_der,
+    legacy::inspect_legacy_signer_attributes,
+    timestamp::{
+        extract_tst_hash_algorithm, verify_all_cades_timestamps, verify_all_content_timestamps,
+        verify_timestamp_token,
+    },
     CadesError, VerificationError, DATA, ID_AA_ATS_HASH_INDEX_V1, ID_AA_ATS_HASH_INDEX_V2,
-    ID_AA_ATS_HASH_INDEX_V3, ID_AA_ETS_ARCHIVE_TIMESTAMP_V3, ID_CT_TST_INFO, ID_RI_OCSP_RESPONSE,
-    MAX_CONTENT_BYTES, SIGNED_DATA,
+    ID_AA_ATS_HASH_INDEX_V3, ID_AA_ETS_ARCHIVE_TIMESTAMP_V3, ID_AA_ETS_SIG_POLICY_STORE,
+    ID_CT_TST_INFO, ID_RI_OCSP_RESPONSE, MAX_CONTENT_BYTES, SIGNED_DATA,
 };
 use cms::{
     cert::CertificateChoices,
@@ -47,14 +52,36 @@ pub struct CadesValidationData {
 /// Offline summary of CAdES-B-LT / B-LTA validation data and archive timestamps.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CadesLtvSummary {
-    /// Total X.509 certificates stored in `SignedData.certificates`.
+    /// Total X.509 certificates stored in `SignedData.certificates` (and legacy `certValues`).
     pub certificate_count: usize,
-    /// Number of RFC 5280 CRLs stored in `SignedData.crls`.
+    /// Number of RFC 5280 CRLs stored in `SignedData.crls` (and legacy `revocationValues`).
     pub crl_count: usize,
-    /// Number of RFC 6960 OCSP responses (`id-ri-ocsp-response`) stored in `SignedData.crls`.
+    /// Number of RFC 6960 OCSP responses stored in `SignedData.crls` (and legacy `revocationValues`).
     pub ocsp_count: usize,
-    /// Offline cryptographic checks of any `id-aa-ets-archiveTimestampV3` attributes.
+    /// Offline cryptographic checks of any `archiveTimestampV3` and legacy `archiveTimestampV2` attributes.
     pub archive_timestamps: Vec<TimestampCheck>,
+}
+
+/// Per-`SignerInfo` categorized timestamp checks extracted from a CAdES container.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CadesSignerTimestamps {
+    /// All verified `id-aa-ets-contentTimestamp` (`1.2.840.113549.1.9.16.2.20`) tokens.
+    pub content_timestamps: Vec<TimestampCheck>,
+    /// All verified `id-aa-signatureTimeStampToken` (`1.2.840.113549.1.9.16.2.14`) tokens.
+    pub signature_timestamps: Vec<TimestampCheck>,
+    /// All verified legacy CAdES-X Type 1 (`escTimeStamp`) and Type 2 (`certCRLTimestamp`) tokens.
+    pub legacy_x_timestamps: Vec<TimestampCheck>,
+    /// All verified `archiveTimestampV3` and legacy `archiveTimestampV2` tokens.
+    pub archive_timestamps: Vec<TimestampCheck>,
+}
+
+/// Content placed inside ETSI EN 319 122-1 §5.3.2 `id-aa-ets-sigPolicyStore` (`0.4.0.19122.1.3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CadesPolicyStoreInput {
+    /// Raw policy document bytes (`spDocument.sigPolicyEncoded OCTET STRING`).
+    PolicyDocument(Vec<u8>),
+    /// Local reference URI (`spDocument.sigPolicyLocalURI IA5String`).
+    LocalUri(String),
 }
 
 /// ETSI EN 319 122-1 §5.5.2.2 `ATSHashIndexV3` (`0.4.0.19122.1.5`).
@@ -191,14 +218,31 @@ pub fn build_archive_timestamp_v3_input(
     digest_alg: DigestAlgorithm,
 ) -> Result<Vec<u8>, CadesError> {
     let sd = decode_signed_data(cades_der)?;
-    let last = sd
+    let last_idx = sd
         .signer_infos
         .0
-        .iter()
-        .last()
+        .len()
+        .checked_sub(1)
         .ok_or(CadesError::InvalidExistingSignature)?;
-    let ats_hash_index_der = build_ats_hash_index_v3_der(&sd, last, digest_alg)?;
-    archive_imprint_bytes(&sd, last, original, digest_alg, &ats_hash_index_der)
+    build_archive_timestamp_v3_input_for_signer(cades_der, original, last_idx, digest_alg)
+}
+
+/// Per-signer variant of [`build_archive_timestamp_v3_input`] targeting the top-level
+/// `SignerInfo` at 0-based `signer_index`.
+pub fn build_archive_timestamp_v3_input_for_signer(
+    cades_der: &[u8],
+    original: Option<&[u8]>,
+    signer_index: usize,
+    digest_alg: DigestAlgorithm,
+) -> Result<Vec<u8>, CadesError> {
+    let sd = decode_signed_data(cades_der)?;
+    let target = sd
+        .signer_infos
+        .0
+        .get(signer_index)
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    let ats_hash_index_der = build_ats_hash_index_v3_der(&sd, target, digest_alg)?;
+    archive_imprint_bytes(&sd, target, original, digest_alg, &ats_hash_index_der)
 }
 
 /// Attach a verified RFC 3161 `TimeStampToken` as an ETSI EN 319 122-1 §5.5.3
@@ -211,13 +255,30 @@ pub fn build_archive_timestamp_v3_input(
 /// per ETSI EN 319 122-1 §5.5.2, and ensures the archive timestamp's digest algorithm
 /// appears in `SignedData.digestAlgorithms` per §5.5.3.
 pub fn add_archive_timestamp_v3(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>, CadesError> {
+    let sd = decode_signed_data(cades_der)?;
+    let last_idx = sd
+        .signer_infos
+        .0
+        .len()
+        .checked_sub(1)
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    add_archive_timestamp_v3_for_signer(cades_der, last_idx, token_der)
+}
+
+/// Per-signer variant of [`add_archive_timestamp_v3`] attaching the archive timestamp
+/// to the top-level `SignerInfo` at 0-based `signer_index`.
+pub fn add_archive_timestamp_v3_for_signer(
+    cades_der: &[u8],
+    signer_index: usize,
+    token_der: &[u8],
+) -> Result<Vec<u8>, CadesError> {
     if token_der.is_empty() || token_der.len() > crate::MAX_TIMESTAMP_TOKEN_BYTES {
         return Err(CadesError::InputTooLarge);
     }
     let mut sd = decode_signed_data(cades_der)?;
     let mut infos: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
     let target = infos
-        .last_mut()
+        .get_mut(signer_index)
         .ok_or(CadesError::InvalidExistingSignature)?;
 
     let tst_digest_alg =
@@ -261,55 +322,144 @@ pub fn add_archive_timestamp_v3(cades_der: &[u8], token_der: &[u8]) -> Result<Ve
     .to_der()?)
 }
 
+/// Embed an ETSI EN 319 122-1 §5.3.2 `id-aa-ets-sigPolicyStore` (`0.4.0.19122.1.3`)
+/// unsigned attribute into the target `SignerInfo` (or last signer when `target_signer_index` is `None`).
+pub fn add_signature_policy_store(
+    cades_der: &[u8],
+    sp_doc_spec_id: &str,
+    input: &CadesPolicyStoreInput,
+    target_signer_index: Option<usize>,
+) -> Result<Vec<u8>, CadesError> {
+    let trimmed_spec = sp_doc_spec_id.trim();
+    if trimmed_spec.is_empty()
+        || trimmed_spec.len() > 512
+        || trimmed_spec.chars().any(char::is_control)
+    {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let spec_any = if let Ok(oid) = ObjectIdentifier::new(trimmed_spec) {
+        Any::encode_from(&oid)?
+    } else {
+        let utf8 =
+            der::asn1::Utf8StringRef::new(trimmed_spec).map_err(|_| CadesError::InvalidPolicy)?;
+        Any::encode_from(&utf8)?
+    };
+    let doc_any = match input {
+        CadesPolicyStoreInput::PolicyDocument(bytes) => {
+            if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+                return Err(CadesError::InputTooLarge);
+            }
+            Any::encode_from(&OctetString::new(bytes.as_slice())?)?
+        }
+        CadesPolicyStoreInput::LocalUri(uri) => {
+            let trimmed = uri.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || !trimmed.is_ascii() {
+                return Err(CadesError::InvalidPolicy);
+            }
+            let ia5 = der::asn1::Ia5String::new(trimmed).map_err(|_| CadesError::InvalidPolicy)?;
+            Any::encode_from(&ia5)?
+        }
+    };
+
+    #[derive(Sequence)]
+    struct SignaturePolicyStoreAsn1 {
+        sp_doc_spec: Any,
+        sp_document: Any,
+    }
+
+    let store_any = Any::encode_from(&SignaturePolicyStoreAsn1 {
+        sp_doc_spec: spec_any,
+        sp_document: doc_any,
+    })?;
+
+    let mut sd = decode_signed_data(cades_der)?;
+    let mut infos: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let idx = target_signer_index.unwrap_or_else(|| infos.len().saturating_sub(1));
+    let target = infos
+        .get_mut(idx)
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    let mut unsigned: Vec<Attribute> = target
+        .unsigned_attrs
+        .as_ref()
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+    unsigned.push(Attribute {
+        oid: ID_AA_ETS_SIG_POLICY_STORE,
+        values: SetOfVec::try_from(vec![store_any])?,
+    });
+    target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
+    sd.signer_infos = SignerInfos::try_from(infos)?;
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&sd)?,
+    }
+    .to_der()?)
+}
+
+/// Extract all per-`SignerInfo` timestamps (content, signature, legacy CAdES-X, and archive v2/v3)
+/// from a CAdES container.
+pub fn extract_all_timestamps(
+    cades_der: &[u8],
+    original: Option<&[u8]>,
+) -> Result<Vec<CadesSignerTimestamps>, VerificationError> {
+    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Invalid)?;
+    let content_opt: Option<Vec<u8>> = match &sd.encap_content_info.econtent {
+        Some(ec) => ec
+            .decode_as::<OctetStringRef<'_>>()
+            .ok()
+            .map(|o| o.as_bytes().to_vec()),
+        None => original.map(|o| o.to_vec()),
+    };
+
+    let mut out = Vec::with_capacity(sd.signer_infos.0.len());
+    let mut dummy_data = CadesValidationData::default();
+    for signer in sd.signer_infos.0.iter() {
+        let content_timestamps = content_opt
+            .as_deref()
+            .map(|c| verify_all_content_timestamps(signer, c))
+            .unwrap_or_default();
+        let signature_timestamps = verify_all_cades_timestamps(signer);
+        let legacy = inspect_legacy_signer_attributes(&sd, signer, original, &mut dummy_data);
+        let mut archive_timestamps = Vec::new();
+        if let Some(unsigned) = &signer.unsigned_attrs {
+            for (attr_idx, attr) in unsigned.iter().enumerate() {
+                if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
+                    continue;
+                }
+                for (val_idx, val) in attr.values.iter().enumerate() {
+                    let Ok(token_der) = val.to_der() else {
+                        archive_timestamps.push(Integrity::Invalid.into());
+                        continue;
+                    };
+                    archive_timestamps.push(verify_archive_timestamp_v3(
+                        &sd, signer, original, attr_idx, val_idx, &token_der,
+                    ));
+                }
+            }
+        }
+        archive_timestamps.extend(legacy.archive_v2_timestamps);
+        out.push(CadesSignerTimestamps {
+            content_timestamps,
+            signature_timestamps,
+            legacy_x_timestamps: legacy.cades_x_timestamps,
+            archive_timestamps,
+        });
+    }
+    Ok(out)
+}
+
 /// Inspect a CAdES container's embedded LTV validation data (`certificates`, `crls`, OCSP)
 /// and offline-verify any `id-aa-ets-archiveTimestampV3` tokens per ETSI EN 319 122-1 §5.5.
 pub fn inspect_ltv(
     cades_der: &[u8],
     original: Option<&[u8]>,
 ) -> Result<CadesLtvSummary, VerificationError> {
-    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Invalid)?;
-    let certificate_count = sd.certificates.as_ref().map_or(0, |c| c.0.len());
-    let mut crl_count = 0;
-    let mut ocsp_count = 0;
-    if let Some(crls) = &sd.crls {
-        for item in crls.0.iter() {
-            match item {
-                RevocationInfoChoice::Crl(_) => crl_count += 1,
-                RevocationInfoChoice::Other(other)
-                    if other.other_format.oid == ID_RI_OCSP_RESPONSE =>
-                {
-                    ocsp_count += 1;
-                }
-                RevocationInfoChoice::Other(_) => {}
-            }
-        }
-    }
-
-    let mut archive_timestamps = Vec::new();
-    for signer in sd.signer_infos.0.iter() {
-        let Some(unsigned) = &signer.unsigned_attrs else {
-            continue;
-        };
-        for (attr_idx, attr) in unsigned.iter().enumerate() {
-            if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
-                continue;
-            }
-            for (val_idx, val) in attr.values.iter().enumerate() {
-                let Ok(token_der) = val.to_der() else {
-                    archive_timestamps.push(Integrity::Invalid.into());
-                    continue;
-                };
-                archive_timestamps.push(verify_archive_timestamp_v3(
-                    &sd, signer, original, attr_idx, val_idx, &token_der,
-                ));
-            }
-        }
-    }
-
+    let (data, per_signer) = extract_validation_data_per_signer(cades_der, original)?;
+    let archive_timestamps = per_signer.into_iter().flatten().collect();
     Ok(CadesLtvSummary {
-        certificate_count,
-        crl_count,
-        ocsp_count,
+        certificate_count: data.certificates.len(),
+        crl_count: data.crls.len(),
+        ocsp_count: data.ocsps.len(),
         archive_timestamps,
     })
 }
@@ -372,6 +522,7 @@ pub fn extract_validation_data_per_signer(
     let mut per_signer_archive_timestamps = Vec::with_capacity(sd.signer_infos.0.len());
     for signer in sd.signer_infos.0.iter() {
         let mut signer_ats = Vec::new();
+        let legacy = inspect_legacy_signer_attributes(&sd, signer, original, &mut data);
         if let Some(unsigned) = &signer.unsigned_attrs {
             for (attr_idx, attr) in unsigned.iter().enumerate() {
                 if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
@@ -388,6 +539,7 @@ pub fn extract_validation_data_per_signer(
                 }
             }
         }
+        signer_ats.extend(legacy.archive_v2_timestamps);
         per_signer_archive_timestamps.push(signer_ats);
     }
 
@@ -770,11 +922,24 @@ fn oid_to_digest(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
     crate::oid_to_digest(oid)
 }
 
-fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError> {
+pub(crate) fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError> {
     if bytes.len() > MAX_EXISTING_CMS_BYTES {
         return Err(CadesError::InputTooLarge);
     }
-    let mut reader = SliceReader::new(bytes).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let normalized;
+    let effective = match SliceReader::new(bytes).ok().and_then(|mut r| {
+        let _ = ContentInfo::decode(&mut r).ok()?;
+        r.is_finished().then_some(())
+    }) {
+        Some(()) => bytes,
+        None => {
+            normalized = normalize_ber_to_der(bytes, MAX_EXISTING_CMS_BYTES, false)
+                .ok_or(CadesError::InvalidExistingSignature)?;
+            normalized.as_slice()
+        }
+    };
+    let mut reader =
+        SliceReader::new(effective).map_err(|_| CadesError::InvalidExistingSignature)?;
     let content =
         ContentInfo::decode(&mut reader).map_err(|_| CadesError::InvalidExistingSignature)?;
     if !reader.is_finished() || content.content_type != SIGNED_DATA {

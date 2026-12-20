@@ -890,6 +890,7 @@ impl SigningConfig {
                 countersign_target,
                 policy: self.resolve_policy(&self.cades.policy).ok().flatten(),
                 claimed_roles: Vec::new(),
+                production_place: None,
             });
         }
         if looks_like_signed_xml(bytes) {
@@ -950,6 +951,7 @@ impl SigningConfig {
                     .unwrap_or(CountersignTarget::Leafs),
                 policy: self.resolve_policy(&self.cades.policy).ok().flatten(),
                 claimed_roles: Vec::new(),
+                production_place: None,
             }),
             FileFormatChoice::Facturae => Format::Xades(XadesOptions {
                 mode: XmlMode::Enveloped,

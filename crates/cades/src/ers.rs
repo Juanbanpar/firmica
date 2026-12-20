@@ -37,6 +37,11 @@ use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned};
 pub const ID_AA_ER_INTERNAL: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.49");
 
+/// RFC 4998 §6.2 / ETSI EN 319 122-3 `id-aa-er-external` unsigned attribute OID
+/// (`1.2.840.113549.1.9.16.2.50`) for embedding an external ASN.1 `EvidenceRecord` in CAdES.
+pub const ID_AA_ER_EXTERNAL: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.50");
+
 /// Maximum accepted DER size of an RFC 4998 `EvidenceRecord` (16 MiB).
 pub const MAX_EVIDENCE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHAINS: usize = 32;
@@ -261,8 +266,211 @@ where
     encode_cms_content_info(&sd)
 }
 
+/// Embed a pre-built RFC 4998 ASN.1 `EvidenceRecord` inside a CAdES `SignedData`
+/// signature as an `id-aa-er-external` (`1.2.840.113549.1.9.16.2.50`) unsigned attribute.
+pub fn add_external_evidence_record(
+    cades_der: &[u8],
+    er_der: &[u8],
+    target_signer_index: Option<usize>,
+) -> Result<Vec<u8>, CadesError> {
+    if cades_der.is_empty()
+        || cades_der.len() > MAX_EVIDENCE_RECORD_BYTES
+        || er_der.is_empty()
+        || er_der.len() > MAX_EVIDENCE_RECORD_BYTES
+    {
+        return Err(CadesError::InputTooLarge);
+    }
+    let _ = parse_evidence_record(er_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let ci = ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if ci.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut sd = ci
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let idx = target_signer_index.unwrap_or_else(|| signers.len().saturating_sub(1));
+    let target = signers
+        .get_mut(idx)
+        .ok_or(CadesError::InvalidExistingSignature)?;
+
+    let er_any = Any::from_der(er_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut values = SetOfVec::new();
+    values
+        .insert(er_any)
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let attr = Attribute {
+        oid: ID_AA_ER_EXTERNAL,
+        values,
+    };
+    let mut unsigned: Vec<Attribute> = target
+        .unsigned_attrs
+        .as_ref()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    unsigned.push(attr);
+    let mut new_set = SetOfVec::new();
+    for a in unsigned {
+        new_set
+            .insert(a)
+            .map_err(|_| CadesError::InvalidExistingSignature)?;
+    }
+    target.unsigned_attrs = Some(new_set);
+    let mut new_signers = SetOfVec::new();
+    for s in signers {
+        new_signers
+            .insert(s)
+            .map_err(|_| CadesError::InvalidExistingSignature)?;
+    }
+    sd.signer_infos = SignerInfos(new_signers);
+    encode_cms_content_info(&sd)
+}
+
+/// Perform in-place **RFC 4998 §5.2 Simple Archive Time-Stamp Renewal** on the last
+/// embedded `id-aa-er-internal` or `id-aa-er-external` Evidence Record inside a CAdES container.
+pub fn renew_embedded_evidence_record_timestamp<F, E>(
+    cades_der: &[u8],
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, CadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let ci = ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if ci.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut sd = ci
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let mut renewed = false;
+    for signer in signers.iter_mut().rev() {
+        let Some(unsigned) = signer.unsigned_attrs.as_ref() else {
+            continue;
+        };
+        let mut attrs: Vec<Attribute> = unsigned.iter().cloned().collect();
+        if let Some(attr) = attrs
+            .iter_mut()
+            .rev()
+            .find(|a| a.oid == ID_AA_ER_INTERNAL || a.oid == ID_AA_ER_EXTERNAL)
+        {
+            let mut vals: Vec<Any> = attr.values.iter().cloned().collect();
+            let last_val = vals
+                .last_mut()
+                .ok_or(CadesError::InvalidExistingSignature)?;
+            let er_der = last_val.to_der()?;
+            let updated_er = renew_evidence_record_timestamp(&er_der, nonce, exchange_tsa)?;
+            *last_val = Any::from_der(&updated_er)?;
+            attr.values = SetOfVec::try_from(vals)?;
+            signer.unsigned_attrs = Some(SetOfVec::try_from(attrs)?);
+            renewed = true;
+            break;
+        }
+    }
+    if !renewed {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    sd.signer_infos = SignerInfos(SetOfVec::try_from(signers)?);
+    encode_cms_content_info(&sd)
+}
+
+/// Perform in-place **RFC 4998 §5.3 Hash-Tree Renewal** on the last embedded
+/// `id-aa-er-internal` or `id-aa-er-external` Evidence Record inside a CAdES container.
+pub fn renew_embedded_evidence_record_hash_tree<F, E>(
+    cades_der: &[u8],
+    detached_content: Option<&[u8]>,
+    new_digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, CadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let ci = ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if ci.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut sd = ci
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let is_detached = sd.encap_content_info.econtent.is_none();
+    let all_signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let mut signers = all_signers.clone();
+    let mut renewed = false;
+    for signer_idx in (0..signers.len()).rev() {
+        let Some(unsigned) = signers[signer_idx].unsigned_attrs.as_ref() else {
+            continue;
+        };
+        let mut attrs: Vec<Attribute> = unsigned.iter().cloned().collect();
+        let Some(attr_pos) = attrs
+            .iter()
+            .rposition(|a| a.oid == ID_AA_ER_INTERNAL || a.oid == ID_AA_ER_EXTERNAL)
+        else {
+            continue;
+        };
+        let attr_oid = attrs[attr_pos].oid;
+        let pre_er_der = reconstruct_pre_er_cms(&sd, &all_signers, signer_idx, &attrs, attr_oid)?;
+        let mut data_objects: Vec<&[u8]> = vec![pre_er_der.as_slice()];
+        if is_detached {
+            if let Some(content) = detached_content {
+                data_objects.push(content);
+            }
+        }
+        let mut vals: Vec<Any> = attrs[attr_pos].values.iter().cloned().collect();
+        let last_val = vals
+            .last_mut()
+            .ok_or(CadesError::InvalidExistingSignature)?;
+        let er_der = last_val.to_der()?;
+        let updated_er = renew_evidence_record_hash_tree(
+            &er_der,
+            &data_objects,
+            new_digest_alg,
+            nonce,
+            exchange_tsa,
+        )?;
+        *last_val = Any::from_der(&updated_er)?;
+        attrs[attr_pos].values = SetOfVec::try_from(vals)?;
+        signers[signer_idx].unsigned_attrs = Some(SetOfVec::try_from(attrs)?);
+        renewed = true;
+        break;
+    }
+    if !renewed {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    sd.signer_infos = SignerInfos(SetOfVec::try_from(signers)?);
+    encode_cms_content_info(&sd)
+}
+
+fn reconstruct_pre_er_cms(
+    sd: &SignedData,
+    all_signers: &[SignerInfo],
+    signer_idx: usize,
+    attrs: &[Attribute],
+    er_oid: ObjectIdentifier,
+) -> Result<Vec<u8>, CadesError> {
+    let mut prev_sd = sd.clone();
+    let mut prev_signers = all_signers.to_vec();
+    let remaining: Vec<Attribute> = attrs
+        .iter()
+        .filter(|candidate| candidate.oid != er_oid)
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        prev_signers[signer_idx].unsigned_attrs = None;
+    } else {
+        prev_signers[signer_idx].unsigned_attrs = Some(SetOfVec::try_from(remaining)?);
+    }
+    prev_sd.signer_infos = SignerInfos(SetOfVec::try_from(prev_signers)?);
+    encode_cms_content_info(&prev_sd)
+}
+
 /// Extract and offline-verify all embedded `id-aa-er-internal` (`1.2.840.113549.1.9.16.2.49`)
-/// RFC 4998 ASN.1 Evidence Records present in a CAdES `SignedData` container.
+/// and `id-aa-er-external` (`1.2.840.113549.1.9.16.2.50`) RFC 4998 ASN.1 Evidence Records
+/// present in a CAdES `SignedData` container.
 pub fn verify_embedded_evidence_records(
     cades_der: &[u8],
     detached_content: Option<&[u8]>,
@@ -288,37 +496,14 @@ pub fn verify_embedded_evidence_records(
         };
         let attrs: Vec<Attribute> = unsigned.iter().cloned().collect();
         for attr in &attrs {
-            if attr.oid != ID_AA_ER_INTERNAL {
+            if attr.oid != ID_AA_ER_INTERNAL && attr.oid != ID_AA_ER_EXTERNAL {
                 continue;
             }
-            // Reconstruct the CMS ContentInfo without `id-aa-er-internal`, independent
+            // Reconstruct the CMS ContentInfo without this ER attribute, independent
             // of DER `SET OF` lexicographical attribute ordering (RFC 4998 §6 / ETSI TS 119 122-3).
-            let mut prev_sd = sd.clone();
-            let mut prev_signers = all_signers.clone();
-            let remaining: Vec<Attribute> = attrs
-                .iter()
-                .filter(|candidate| candidate.oid != ID_AA_ER_INTERNAL)
-                .cloned()
-                .collect();
-            if remaining.is_empty() {
-                prev_signers[signer_idx].unsigned_attrs = None;
-            } else {
-                let mut kept = SetOfVec::new();
-                for kept_attr in remaining {
-                    kept.insert(kept_attr)
-                        .map_err(|_| VerificationError::Invalid)?;
-                }
-                prev_signers[signer_idx].unsigned_attrs = Some(kept);
-            }
-            let mut prev_signer_set = SetOfVec::new();
-            for s in prev_signers {
-                prev_signer_set
-                    .insert(s)
-                    .map_err(|_| VerificationError::Invalid)?;
-            }
-            prev_sd.signer_infos = SignerInfos(prev_signer_set);
             let pre_er_der =
-                encode_cms_content_info(&prev_sd).map_err(|_| VerificationError::Invalid)?;
+                reconstruct_pre_er_cms(&sd, &all_signers, signer_idx, &attrs, attr.oid)
+                    .map_err(|_| VerificationError::Invalid)?;
 
             let mut data_objects: Vec<&[u8]> = vec![pre_er_der.as_slice()];
             if is_detached {

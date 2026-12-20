@@ -1,8 +1,14 @@
 use crate::{
-    CONTENT_TYPE, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ED25519,
-    MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1, RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384,
-    RSA_SHA512, SHA1, SHA256, SHA384, SHA512, SIGNED_DATA, SIGNER_ATTR, SIGNER_ATTR_V2,
-    SIGNER_LOCATION, SIGNING_CERTIFICATE_V1, SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID,
+    ber::normalize_ber_to_der,
+    legacy::{inspect_legacy_signer_attributes, LegacyCadesInfo},
+    ltv::CadesValidationData,
+    timestamp::{verify_all_cades_timestamps, verify_all_content_timestamps},
+    CONTENT_TYPE, COUNTERSIGNATURE, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ED25519,
+    ID_AA_ETS_COMMITMENT_TYPE, ID_AA_ETS_CONTENT_HINTS, ID_AA_ETS_CONTENT_IDENTIFIER,
+    ID_AA_ETS_MIME_TYPE, ID_AA_ETS_SIG_POLICY_STORE, MAX_CONTENT_BYTES, MESSAGE_DIGEST, MGF1,
+    RSASSA_PSS, RSA_ENCRYPTION, RSA_SHA256, RSA_SHA384, RSA_SHA512, SHA1, SHA256, SHA384, SHA512,
+    SIGNED_DATA, SIGNER_ATTR, SIGNER_ATTR_V2, SIGNER_LOCATION, SIGNING_CERTIFICATE_V1,
+    SIGNING_CERTIFICATE_V2, SIGNING_TIME, SIG_POLICY_ID, SPQ_ETS_DOC_SPEC, SPQ_ETS_UNOTICE,
 };
 use cms::{
     cert::CertificateChoices,
@@ -93,9 +99,136 @@ pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, V
     };
     Ok(Verification::Signatures(check(
         &data,
+        Some(content),
         &|alg| Ok(alg.digest(content)),
         false,
     )))
+}
+
+/// Detailed ETSI EN 319 122-1 signed/unsigned metadata extracted from one top-level `SignerInfo`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CadesSignatureDetails {
+    /// Commitment type OIDs from `id-aa-ets-commitmentType` (`1.2.840.113549.1.9.16.2.16`).
+    pub commitment_type_oids: Vec<String>,
+    /// Content hints (`contentDescription`, `contentType` OID) from `id-aa-ets-contentHints`.
+    pub content_hints: Option<(Option<String>, String)>,
+    /// Opaque bytes from `id-aa-ets-contentIdentifier`.
+    pub content_identifier: Option<Vec<u8>>,
+    /// Content MIME type from `id-aa-ets-mimeType`.
+    pub mime_type: Option<String>,
+    /// Number of certified attributes (`SignerAttributesV2.certifiedAttributesV2`).
+    pub certified_attributes_count: usize,
+    /// Number of signed assertions (`SignerAttributesV2.signedAssertions`).
+    pub signed_assertions_count: usize,
+    /// Explicit notice text from `SPUserNotice`, when present in `id-aa-ets-sigPolicyId`.
+    pub policy_user_notice_text: Option<String>,
+    /// `SPDocSpecification` OID/URI, when present in `id-aa-ets-sigPolicyId`.
+    pub policy_doc_spec: Option<String>,
+    /// Whether `id-aa-ets-sigPolicyId` used the zero-hash (`0x00`) convention.
+    pub policy_zero_hash: bool,
+    /// Present when `id-aa-ets-sigPolicyStore` is embedded: `Some(true)` if the embedded
+    /// policy document bytes hash to `sigPolicyId.sigPolicyHash` (or store uses a local URI),
+    /// `Some(false)` if the stored policy document bytes do NOT match `sigPolicyHash`.
+    pub policy_store_hash_valid: Option<bool>,
+    /// All verified `id-aa-ets-contentTimestamp` tokens.
+    pub content_timestamps: Vec<firmica_signing::verification::TimestampCheck>,
+    /// All verified `id-aa-signatureTimeStampToken` tokens.
+    pub signature_timestamps: Vec<firmica_signing::verification::TimestampCheck>,
+    /// Legacy ETSI TS 101 733 (`-C`, `-X`, `-XL`, `-A v2`) inspection summary.
+    pub legacy: LegacyCadesInfo,
+}
+
+/// Extract extended ETSI EN 319 122-1 / TS 101 733 metadata for every top-level `SignerInfo`.
+pub fn extract_signature_details(
+    encoded: &[u8],
+    original: Option<&[u8]>,
+) -> Result<Vec<CadesSignatureDetails>, VerificationError> {
+    let data = decode(encoded, false)?;
+    let attached: Option<Vec<u8>> = data.encap_content_info.econtent.as_ref().and_then(|c| {
+        c.decode_as::<der::asn1::OctetStringRef<'_>>()
+            .ok()
+            .map(|o| o.as_bytes().to_vec())
+    });
+    let content_ref = attached.as_deref().or(original);
+    let mut results = Vec::with_capacity(data.signer_infos.0.len());
+    let mut dummy_ltv = CadesValidationData::default();
+    for signer in data.signer_infos.0.iter() {
+        let mut details = CadesSignatureDetails::default();
+        let mut declared_policy_hash: Option<(DigestAlgorithm, Vec<u8>)> = None;
+        if let Some(attrs) = &signer.signed_attrs {
+            for attr in attrs.iter() {
+                if attr.oid == ID_AA_ETS_COMMITMENT_TYPE {
+                    for v in attr.values.iter() {
+                        if let Ok(ct) = v.decode_as::<CommitmentTypeRef>() {
+                            details
+                                .commitment_type_oids
+                                .push(ct.commitment_type_id.to_string());
+                        }
+                    }
+                } else if attr.oid == ID_AA_ETS_CONTENT_HINTS {
+                    if let Some(v) = attr.values.get(0) {
+                        if let Ok(ch) = v.decode_as::<ContentHintsRef>() {
+                            let desc = ch.content_description.as_ref().and_then(decode_dir_string);
+                            details.content_hints = Some((desc, ch.content_type.to_string()));
+                        }
+                    }
+                } else if attr.oid == ID_AA_ETS_CONTENT_IDENTIFIER {
+                    if let Some(v) = attr.values.get(0) {
+                        if let Ok(oct) = v.decode_as::<OctetString>() {
+                            details.content_identifier = Some(oct.as_bytes().to_vec());
+                        }
+                    }
+                } else if attr.oid == ID_AA_ETS_MIME_TYPE {
+                    if let Some(v) = attr.values.get(0) {
+                        details.mime_type = decode_dir_string(v);
+                    }
+                } else if attr.oid == SIGNER_ATTR_V2 {
+                    if let Some(v) = attr.values.get(0) {
+                        if let Ok((_, cert_cnt, assert_cnt)) = decode_signer_attr_v2_counts(v) {
+                            details.certified_attributes_count = cert_cnt;
+                            details.signed_assertions_count = assert_cnt;
+                        }
+                    }
+                } else if attr.oid == SIG_POLICY_ID {
+                    if let Some(v) = attr.values.get(0) {
+                        if let Ok(pol) = v.decode_as::<SignaturePolicyIdRef>() {
+                            if pol.sig_policy_hash.hash_value.as_bytes() == [0x00] {
+                                details.policy_zero_hash = true;
+                            } else if let Some(d_alg) =
+                                digest_algorithm(pol.sig_policy_hash.hash_algorithm.oid)
+                            {
+                                declared_policy_hash = Some((
+                                    d_alg,
+                                    pol.sig_policy_hash.hash_value.as_bytes().to_vec(),
+                                ));
+                            }
+                            if let Some(quals_any) = &pol._sig_policy_qualifiers {
+                                extract_policy_qualifiers(quals_any, &mut details);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(unsigned) = &signer.unsigned_attrs {
+            for attr in unsigned
+                .iter()
+                .filter(|a| a.oid == ID_AA_ETS_SIG_POLICY_STORE)
+            {
+                if let Some(v) = attr.values.get(0) {
+                    details.policy_store_hash_valid =
+                        Some(verify_policy_store(v, declared_policy_hash.as_ref()));
+                }
+            }
+        }
+        if let Some(content) = content_ref {
+            details.content_timestamps = verify_all_content_timestamps(signer, content);
+        }
+        details.signature_timestamps = verify_all_cades_timestamps(signer);
+        details.legacy = inspect_legacy_signer_attributes(&data, signer, original, &mut dummy_ltv);
+        results.push(details);
+    }
+    Ok(results)
 }
 
 /// Verify detached CMS from a PDF's hexadecimal Contents slot against a precomputed SHA-256 digest.
@@ -111,6 +244,7 @@ pub fn verify_pdf_digest(
     }
     Ok(check(
         &data,
+        None,
         &|alg| match alg {
             DigestAlgorithm::Sha256 => Ok(digest.to_vec()),
             _ => Err(Integrity::Unsupported),
@@ -130,17 +264,39 @@ pub fn verify_pdf_slices(
     if data.encap_content_info.econtent.is_some() || data.signer_infos.0.len() != 1 {
         return Err(VerificationError::Invalid);
     }
-    Ok(check(&data, &|alg| Ok(alg.digest_slices(slices)), etsi))
+    Ok(check(
+        &data,
+        None,
+        &|alg| Ok(alg.digest_slices(slices)),
+        etsi,
+    ))
 }
 
 fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError> {
-    if encoded.len() > MAX_CONTENT_BYTES + 5 * 1024 * 1024 {
+    let max_len = MAX_CONTENT_BYTES + 5 * 1024 * 1024;
+    if encoded.len() > max_len {
         return Err(VerificationError::Unsupported);
     }
-    let mut reader = SliceReader::new(encoded).map_err(|_| VerificationError::Invalid)?;
+    let normalized;
+    let effective = match SliceReader::new(encoded).ok().and_then(|mut r| {
+        let _ = ContentInfo::decode(&mut r).ok()?;
+        usize::try_from(r.position()).ok()
+    }) {
+        Some(pos)
+            if encoded[pos..].is_empty() || (padded && encoded[pos..].iter().all(|b| *b == 0)) =>
+        {
+            encoded
+        }
+        _ => {
+            normalized =
+                normalize_ber_to_der(encoded, max_len, padded).ok_or(VerificationError::Invalid)?;
+            normalized.as_slice()
+        }
+    };
+    let mut reader = SliceReader::new(effective).map_err(|_| VerificationError::Invalid)?;
     let content = ContentInfo::decode(&mut reader).map_err(|_| VerificationError::Invalid)?;
     let remaining =
-        &encoded[usize::try_from(reader.position()).map_err(|_| VerificationError::Invalid)?..];
+        &effective[usize::try_from(reader.position()).map_err(|_| VerificationError::Invalid)?..];
     if !(remaining.is_empty() || padded && remaining.iter().all(|byte| *byte == 0)) {
         return Err(VerificationError::Invalid);
     }
@@ -151,7 +307,7 @@ fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError>
         .content
         .decode_as()
         .map_err(|_| VerificationError::Invalid)?;
-    if data.encap_content_info.econtent_type != DATA || data.signer_infos.0.len() > 32 {
+    if data.signer_infos.0.len() > 32 {
         return Err(VerificationError::Unsupported);
     }
     if data.signer_infos.0.is_empty() {
@@ -166,13 +322,15 @@ pub(crate) fn digest_algorithm(oid: ObjectIdentifier) -> Option<DigestAlgorithm>
 
 fn check(
     data: &SignedData,
+    raw_content: Option<&[u8]>,
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
 ) -> Vec<SignatureCheck> {
     let mut results = Vec::new();
     for signer in data.signer_infos.0.iter() {
         results.push(
-            check_signer(data, signer, content_digest, etsi, true).unwrap_or_else(Into::into),
+            check_signer(data, signer, raw_content, content_digest, etsi, true)
+                .unwrap_or_else(Into::into),
         );
         check_countersignatures(data, signer, etsi, 0, &mut results);
     }
@@ -204,6 +362,7 @@ fn check_countersignatures(
                     let mut check = check_signer(
                         data,
                         &counter,
+                        Some(parent.signature.as_bytes()),
                         &|alg| Ok(alg.digest(parent.signature.as_bytes())),
                         etsi,
                         false,
@@ -226,18 +385,25 @@ fn check_countersignatures(
 fn check_signer(
     data: &SignedData,
     signer: &SignerInfo,
+    raw_content: Option<&[u8]>,
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     etsi: bool,
     expect_content_type: bool,
 ) -> Result<SignatureCheck, Integrity> {
-    let expected_ct = expect_content_type.then_some(DATA);
+    let expected_ct = expect_content_type.then_some(data.encap_content_info.econtent_type);
     let binding_policy = if etsi {
         CertBindingPolicy::RequireV2
     } else {
         CertBindingPolicy::Optional
     };
-    let mut check =
-        check_signed_data_signer(data, signer, content_digest, expected_ct, binding_policy)?;
+    let mut check = check_signed_data_signer_inner(
+        data,
+        signer,
+        raw_content,
+        content_digest,
+        expected_ct,
+        binding_policy,
+    )?;
     check.is_countersignature = !expect_content_type;
     if check.status == Integrity::Valid {
         check.timestamp = crate::timestamp::verify_cades_timestamp(signer);
@@ -248,6 +414,24 @@ fn check_signer(
 pub(crate) fn check_signed_data_signer(
     data: &SignedData,
     signer: &SignerInfo,
+    content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
+    expected_content_type: Option<ObjectIdentifier>,
+    binding_policy: CertBindingPolicy,
+) -> Result<SignatureCheck, Integrity> {
+    check_signed_data_signer_inner(
+        data,
+        signer,
+        None,
+        content_digest,
+        expected_content_type,
+        binding_policy,
+    )
+}
+
+fn check_signed_data_signer_inner(
+    data: &SignedData,
+    signer: &SignerInfo,
+    raw_content: Option<&[u8]>,
     content_digest: &dyn Fn(DigestAlgorithm) -> Result<Vec<u8>, Integrity>,
     expected_content_type: Option<ObjectIdentifier>,
     binding_policy: CertBindingPolicy,
@@ -412,7 +596,72 @@ pub(crate) fn check_signed_data_signer(
         }
         _ => return Err(Integrity::Unsupported),
     };
-    let attrs = signer.signed_attrs.as_ref().ok_or(Integrity::Unsupported)?;
+    let mut certificates = data
+        .certificates
+        .iter()
+        .flat_map(|set| set.0.iter())
+        .filter_map(|cert| {
+            let CertificateChoices::Certificate(cert) = cert else {
+                return None;
+            };
+            matches_certificate(&signer.sid, cert).then_some(cert)
+        });
+    let certificate = certificates.next().ok_or(Integrity::Unsupported)?;
+    if certificates.next().is_some() {
+        return Err(Integrity::Invalid);
+    }
+
+    // Legacy RFC 5652 §5.4 SignerInfo without signedAttrs (pure CMS): sign/verify directly over raw content.
+    let Some(attrs) = signer.signed_attrs.as_ref() else {
+        if binding_policy != CertBindingPolicy::Optional {
+            return Err(Integrity::Unsupported);
+        }
+        let direct_bytes = raw_content.ok_or(Integrity::Unsupported)?;
+        let check = match algorithm {
+            VerifierAlgorithm::Standard(alg) => check_signature(
+                certificate,
+                alg,
+                direct_bytes,
+                signer.signature.as_bytes(),
+                false,
+            ),
+            VerifierAlgorithm::RsaPkcs1(digest) => {
+                firmica_signing::verification::check_rsa_pkcs1_with_digest(
+                    certificate,
+                    digest,
+                    direct_bytes,
+                    signer.signature.as_bytes(),
+                )
+            }
+            VerifierAlgorithm::RsaPss {
+                hash,
+                mgf1,
+                salt_len,
+            } => firmica_signing::verification::check_rsa_pss_with_params(
+                certificate,
+                hash,
+                mgf1,
+                salt_len,
+                direct_bytes,
+                signer.signature.as_bytes(),
+            ),
+            VerifierAlgorithm::Ecdsa { digest, fixed } => check_ecdsa_with_digest(
+                certificate,
+                digest,
+                direct_bytes,
+                signer.signature.as_bytes(),
+                fixed,
+            ),
+            VerifierAlgorithm::Dsa(digest) => firmica_signing::verification::check_dsa_with_digest(
+                certificate,
+                digest,
+                direct_bytes,
+                signer.signature.as_bytes(),
+            ),
+        };
+        return Ok(check);
+    };
+
     let attribute = |oid| {
         let mut matches = attrs.iter().filter(|a| a.oid == oid);
         match (matches.next(), matches.next()) {
@@ -433,21 +682,6 @@ pub(crate) fn check_signed_data_signer(
     if !content_type_ok
         || message_digest.as_ref().map(OctetString::as_bytes) != Some(expected_digest.as_slice())
     {
-        return Err(Integrity::Invalid);
-    }
-
-    let mut certificates = data
-        .certificates
-        .iter()
-        .flat_map(|set| set.0.iter())
-        .filter_map(|cert| {
-            let CertificateChoices::Certificate(cert) = cert else {
-                return None;
-            };
-            matches_certificate(&signer.sid, cert).then_some(cert)
-        });
-    let certificate = certificates.next().ok_or(Integrity::Unsupported)?;
-    if certificates.next().is_some() {
         return Err(Integrity::Invalid);
     }
     let encoded_cert = certificate.to_der().map_err(|_| Integrity::Invalid)?;
@@ -673,12 +907,18 @@ fn validate_policy_hash(hash: &OtherHashAlgAndValueRef) -> Result<(), Integrity>
     {
         return Err(Integrity::Unsupported);
     }
+    // ETSI EN 319 122-1 §5.2.9: single zero octet (0x00) denotes zero-hash / implied policy hash.
+    if hash.hash_value.as_bytes() == [0x00] {
+        return Ok(());
+    }
     let expected_len = match hash.hash_algorithm.oid {
         SHA1 => 20,
         SHA256 => 32,
         SHA384 => 48,
         SHA512 => 64,
-        _ => return Err(Integrity::Unsupported),
+        other => digest_algorithm(other)
+            .ok_or(Integrity::Unsupported)?
+            .digest_len(),
     };
     if hash.hash_value.as_bytes().len() != expected_len {
         return Err(Integrity::Invalid);
@@ -686,12 +926,16 @@ fn validate_policy_hash(hash: &OtherHashAlgAndValueRef) -> Result<(), Integrity>
     Ok(())
 }
 
-fn decode_signer_attr_v2(value: &der::Any) -> Result<Vec<Attribute>, Integrity> {
+fn decode_signer_attr_v2_counts(
+    value: &der::Any,
+) -> Result<(Vec<Attribute>, usize, usize), Integrity> {
     if value.tag() != Tag::Sequence {
         return Err(Integrity::Invalid);
     }
     let mut reader = SliceReader::new(value.value()).map_err(|_| Integrity::Invalid)?;
     let mut claimed = Vec::new();
+    let mut certified_count = 0usize;
+    let mut assertions_count = 0usize;
     let mut saw_any = false;
     while !reader.is_finished() {
         let field = der::Any::decode(&mut reader).map_err(|_| Integrity::Invalid)?;
@@ -708,14 +952,110 @@ fn decode_signer_attr_v2(value: &der::Any) -> Result<Vec<Attribute>, Integrity> 
             Tag::ContextSpecific {
                 number,
                 constructed: true,
-            } if number.value() == 1 || number.value() == 2 => {}
+            } if number.value() == 1 => {
+                let items: Vec<der::Any> =
+                    der::Decode::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                certified_count += items.len();
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 2 => {
+                let items: Vec<der::Any> =
+                    der::Decode::from_der(field.value()).map_err(|_| Integrity::Invalid)?;
+                assertions_count += items.len();
+            }
             _ => return Err(Integrity::Invalid),
         }
     }
     if !saw_any {
         return Err(Integrity::Invalid);
     }
-    Ok(claimed)
+    Ok((claimed, certified_count, assertions_count))
+}
+
+fn decode_signer_attr_v2(value: &der::Any) -> Result<Vec<Attribute>, Integrity> {
+    decode_signer_attr_v2_counts(value).map(|(claimed, _, _)| claimed)
+}
+
+#[derive(Sequence)]
+struct CommitmentTypeRef {
+    commitment_type_id: ObjectIdentifier,
+    _commitment_type_qualifier: Option<der::Any>,
+}
+
+#[derive(Sequence)]
+struct ContentHintsRef {
+    content_description: Option<der::Any>,
+    content_type: ObjectIdentifier,
+}
+
+#[derive(Sequence)]
+struct SigPolicyQualifierInfoRef {
+    sig_policy_qualifier_id: ObjectIdentifier,
+    sig_qualifier: der::Any,
+}
+
+#[derive(Sequence)]
+struct SpUserNoticeRef {
+    _notice_ref: Option<der::Any>,
+    explicit_text: Option<der::Any>,
+}
+
+fn extract_policy_qualifiers(quals_any: &der::Any, details: &mut CadesSignatureDetails) {
+    if quals_any.tag() != Tag::Sequence {
+        return;
+    }
+    let Ok(mut reader) = SliceReader::new(quals_any.value()) else {
+        return;
+    };
+    while !reader.is_finished() {
+        let Ok(info) = SigPolicyQualifierInfoRef::decode(&mut reader) else {
+            break;
+        };
+        if info.sig_policy_qualifier_id == SPQ_ETS_UNOTICE {
+            if let Ok(notice) = info.sig_qualifier.decode_as::<SpUserNoticeRef>() {
+                if let Some(t) = notice.explicit_text.as_ref().and_then(decode_dir_string) {
+                    details.policy_user_notice_text = Some(t);
+                }
+            }
+        } else if info.sig_policy_qualifier_id == SPQ_ETS_DOC_SPEC {
+            if let Ok(oid) = info.sig_qualifier.decode_as::<ObjectIdentifier>() {
+                details.policy_doc_spec = Some(oid.to_string());
+            } else if let Some(s) = decode_dir_string(&info.sig_qualifier) {
+                details.policy_doc_spec = Some(s);
+            }
+        }
+    }
+}
+
+fn verify_policy_store(
+    val: &der::Any,
+    declared_policy_hash: Option<&(DigestAlgorithm, Vec<u8>)>,
+) -> bool {
+    if val.tag() != Tag::Sequence {
+        return false;
+    }
+    let Ok(mut r) = SliceReader::new(val.value()) else {
+        return false;
+    };
+    let Ok(_sp_doc_spec) = der::Any::decode(&mut r) else {
+        return false;
+    };
+    let Ok(sp_document) = der::Any::decode(&mut r) else {
+        return false;
+    };
+    if !r.is_finished() {
+        return false;
+    }
+    if let Ok(oct) = sp_document.decode_as::<OctetString>() {
+        if let Some((alg, expected_hash)) = declared_policy_hash {
+            return alg.digest(oct.as_bytes()).as_slice() == expected_hash.as_slice();
+        }
+        return !oct.as_bytes().is_empty();
+    }
+    // Local URI (`IA5String`) cannot be fetched offline; accept syntactically valid URI.
+    sp_document.decode_as::<Ia5StringRef<'_>>().is_ok()
 }
 
 fn decode_signer_attr_v1(value: &der::Any) -> Result<Vec<Attribute>, Integrity> {
