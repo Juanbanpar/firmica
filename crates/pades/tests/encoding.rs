@@ -24,22 +24,46 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         SignatureAlgorithm::RsaPkcs1v15Sha256
         | SignatureAlgorithm::RsaPkcs1v15Sha384
         | SignatureAlgorithm::RsaPkcs1v15Sha512
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_256
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_512
         | SignatureAlgorithm::RsaPssSha256
         | SignatureAlgorithm::RsaPssSha384
-        | SignatureAlgorithm::RsaPssSha512 => PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap(),
-        SignatureAlgorithm::EcdsaP256Sha256 => PKey::from_ec_key(
-            EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        | SignatureAlgorithm::RsaPssSha512
+        | SignatureAlgorithm::RsaPssSha3_256
+        | SignatureAlgorithm::RsaPssSha3_384
+        | SignatureAlgorithm::RsaPssSha3_512 => {
+            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+        }
+        SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaP256Sha3_256 => {
+            PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+            )
+            .unwrap()
+        }
+        SignatureAlgorithm::EcdsaP384Sha384 | SignatureAlgorithm::EcdsaP384Sha3_384 => {
+            PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+            )
+            .unwrap()
+        }
+        SignatureAlgorithm::EcdsaP521Sha512 | SignatureAlgorithm::EcdsaP521Sha3_512 => {
+            PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
+            )
+            .unwrap()
+        }
+        SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::BRAINPOOL_P256R1).unwrap()).unwrap(),
         )
         .unwrap(),
-        SignatureAlgorithm::EcdsaP384Sha384 => PKey::from_ec_key(
-            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
-        )
-        .unwrap(),
-        SignatureAlgorithm::EcdsaP521Sha512 => PKey::from_ec_key(
-            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
+        SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::BRAINPOOL_P384R1).unwrap()).unwrap(),
         )
         .unwrap(),
         SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
+        SignatureAlgorithm::Ed448 => PKey::generate_ed448().unwrap(),
+        other => panic!("unexpected algorithm in default PAdES fixture: {other:?}"),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_text("CN", "Firmica synthetic PDF test")
@@ -56,7 +80,7 @@ fn key(algorithm: SignatureAlgorithm) -> SoftwareKey {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
-    let md = if algorithm.is_ed25519() {
+    let md = if algorithm.is_eddsa() {
         MessageDigest::null()
     } else {
         MessageDigest::sha256()
@@ -152,6 +176,10 @@ fn verify(bytes: &[u8]) -> bool {
 #[test]
 fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl() {
     for &algorithm in SignatureAlgorithm::ALL {
+        if algorithm == SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 {
+            // Pure-Rust SoftwareKey supports brainpoolP512r1 verification only.
+            continue;
+        }
         let mut key = key(algorithm);
         let original = pdf();
         let first = sign(

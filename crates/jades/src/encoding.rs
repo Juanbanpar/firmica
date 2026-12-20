@@ -275,6 +275,13 @@ pub fn sign_detached_uri_hash_json(
         DigestAlgorithm::Sha256 => "S256",
         DigestAlgorithm::Sha384 => "S384",
         DigestAlgorithm::Sha512 => "S512",
+        DigestAlgorithm::Sha1 => "S1",
+        DigestAlgorithm::Sha224 => "S224",
+        DigestAlgorithm::Sha3_224 => "SHA3-224",
+        DigestAlgorithm::Sha3_256 => "SHA3-256",
+        DigestAlgorithm::Sha3_384 => "SHA3-384",
+        DigestAlgorithm::Sha3_512 => "SHA3-512",
+        DigestAlgorithm::Ripemd160 => return Err(JadesError::InvalidOptions),
     };
 
     let mut pars = Vec::with_capacity(documents.len());
@@ -505,13 +512,17 @@ fn encode_jws_signature(algorithm: SignatureAlgorithm, raw: &[u8]) -> Result<Vec
             }
             Ok(raw.to_vec())
         }
+        SignatureEncoding::Ed448Raw => {
+            if raw.len() != 114 {
+                return Err(JadesError::InvalidSignatureEncoding);
+            }
+            Ok(raw.to_vec())
+        }
+        SignatureEncoding::DsaDer => Err(JadesError::InvalidSignatureEncoding),
         SignatureEncoding::EcdsaDer => {
-            let coord_len = match algorithm {
-                SignatureAlgorithm::EcdsaP256Sha256 => 32,
-                SignatureAlgorithm::EcdsaP384Sha384 => 48,
-                SignatureAlgorithm::EcdsaP521Sha512 => 66,
-                _ => return Err(JadesError::InvalidSignatureEncoding),
-            };
+            let coord_len = algorithm
+                .ecdsa_coord_len()
+                .ok_or(JadesError::InvalidSignatureEncoding)?;
             let mut reader =
                 SliceReader::new(raw).map_err(|_| JadesError::InvalidSignatureEncoding)?;
             let sig = EcdsaSigValue::decode(&mut reader)

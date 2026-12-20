@@ -476,13 +476,43 @@ fn parse_sig_method(sig_method: Node<'_, '_>) -> Result<VerifierAlg, TslError> {
         RSA_SHA256 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPkcs1v15Sha256)),
         RSA_SHA384 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPkcs1v15Sha384)),
         RSA_SHA512 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPkcs1v15Sha512)),
+        "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-256" => Ok(VerifierAlg::Standard(
+            SignatureAlgorithm::RsaPkcs1v15Sha3_256,
+        )),
+        "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-384" => Ok(VerifierAlg::Standard(
+            SignatureAlgorithm::RsaPkcs1v15Sha3_384,
+        )),
+        "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-512" => Ok(VerifierAlg::Standard(
+            SignatureAlgorithm::RsaPkcs1v15Sha3_512,
+        )),
         RSA_PSS_SHA256 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha256)),
         RSA_PSS_SHA384 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha384)),
         RSA_PSS_SHA512 => Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha512)),
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-256-rsa-MGF1" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha3_256))
+        }
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-384-rsa-MGF1" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha3_384))
+        }
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-512-rsa-MGF1" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::RsaPssSha3_512))
+        }
         ECDSA_SHA256 => Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha256)),
         ECDSA_SHA384 => Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha384)),
         ECDSA_SHA512 => Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha512)),
+        "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-256" => {
+            Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha3_256))
+        }
+        "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-384" => {
+            Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha3_384))
+        }
+        "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-512" => {
+            Ok(VerifierAlg::Ecdsa(DigestAlgorithm::Sha3_512))
+        }
         EDDSA_ED25519 => Ok(VerifierAlg::Standard(SignatureAlgorithm::Ed25519)),
+        "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::Ed448))
+        }
         _ => Err(TslError::InvalidSignature),
     }
 }
@@ -497,6 +527,9 @@ fn verify_digest(
         SHA256 => DigestAlgorithm::Sha256.digest(data),
         SHA384 => DigestAlgorithm::Sha384.digest(data),
         SHA512 => DigestAlgorithm::Sha512.digest(data),
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-256" => DigestAlgorithm::Sha3_256.digest(data),
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-384" => DigestAlgorithm::Sha3_384.digest(data),
+        "http://www.w3.org/2007/05/xmldsig-more#sha3-512" => DigestAlgorithm::Sha3_512.digest(data),
         SHA1 if allow_sha1 => legacy_sha1_digest(data).to_vec(),
         _ => return Err(TslError::InvalidSignature),
     };

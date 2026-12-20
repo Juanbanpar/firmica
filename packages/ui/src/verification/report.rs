@@ -59,9 +59,16 @@ pub(super) fn policy_display(raw: &str, es: bool) -> String {
 
 pub(super) fn digest_label(digest: DigestAlgorithm) -> &'static str {
     match digest {
+        DigestAlgorithm::Sha1 => "SHA-1",
+        DigestAlgorithm::Sha224 => "SHA-224",
         DigestAlgorithm::Sha256 => "SHA-256",
         DigestAlgorithm::Sha384 => "SHA-384",
         DigestAlgorithm::Sha512 => "SHA-512",
+        DigestAlgorithm::Sha3_224 => "SHA3-224",
+        DigestAlgorithm::Sha3_256 => "SHA3-256",
+        DigestAlgorithm::Sha3_384 => "SHA3-384",
+        DigestAlgorithm::Sha3_512 => "SHA3-512",
+        DigestAlgorithm::Ripemd160 => "RIPEMD-160",
     }
 }
 

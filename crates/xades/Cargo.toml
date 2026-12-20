@@ -18,7 +18,6 @@ roxmltree.workspace = true
 base64.workspace = true
 der = { workspace = true, features = ["derive"] }
 x509-cert.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

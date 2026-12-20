@@ -11,6 +11,8 @@
 
 /// Crypto-agility algorithm selection and policy enforcement.
 pub mod agility;
+#[cfg(feature = "verification")]
+mod brainpool512;
 pub mod format;
 pub mod limits;
 /// Pure-Rust in-memory PKCS#8 software signing key (no OpenSSL required).
@@ -22,44 +24,85 @@ pub mod verification;
 
 pub use agility::{CryptoAgilityPolicy, RsaPaddingPreference};
 
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use ripemd::Ripemd160;
+use sha1_11::Sha1;
+use sha2_11::{Digest, Sha224, Sha256, Sha384, Sha512};
+use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 
-/// Hash algorithm paired with a [`SignatureAlgorithm`].
+/// Hash algorithm paired with a [`SignatureAlgorithm`] or digest reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DigestAlgorithm {
+    /// Legacy SHA-1 (20 bytes; verification and explicit opt-in legacy creation only).
+    Sha1,
+    /// Legacy SHA-224 (28 bytes; verification and explicit opt-in legacy creation only).
+    Sha224,
     /// SHA-256 (32 bytes).
     Sha256,
     /// SHA-384 (48 bytes).
     Sha384,
     /// SHA-512 (64 bytes).
     Sha512,
+    /// Legacy SHA3-224 (28 bytes; verification and explicit opt-in legacy creation only).
+    Sha3_224,
+    /// SHA3-256 (32 bytes, FIPS 202 / ETSI TS 119 312).
+    Sha3_256,
+    /// SHA3-384 (48 bytes, FIPS 202 / ETSI TS 119 312).
+    Sha3_384,
+    /// SHA3-512 (64 bytes, FIPS 202 / ETSI TS 119 312).
+    Sha3_512,
+    /// Legacy RIPEMD-160 (20 bytes; verification and explicit opt-in legacy creation only).
+    Ripemd160,
 }
 
 impl DigestAlgorithm {
     /// Output length in bytes.
     pub const fn digest_len(self) -> usize {
         match self {
-            Self::Sha256 => 32,
-            Self::Sha384 => 48,
-            Self::Sha512 => 64,
+            Self::Sha1 | Self::Ripemd160 => 20,
+            Self::Sha224 | Self::Sha3_224 => 28,
+            Self::Sha256 | Self::Sha3_256 => 32,
+            Self::Sha384 | Self::Sha3_384 => 48,
+            Self::Sha512 | Self::Sha3_512 => 64,
         }
+    }
+
+    /// Whether this digest algorithm is deprecated/legacy under ETSI TS 119 312.
+    pub const fn is_legacy(self) -> bool {
+        matches!(
+            self,
+            Self::Sha1 | Self::Sha224 | Self::Sha3_224 | Self::Ripemd160
+        )
     }
 
     /// Canonical lowercase configuration identifier.
     pub const fn as_config_id(self) -> &'static str {
         match self {
+            Self::Sha1 => "sha1",
+            Self::Sha224 => "sha224",
             Self::Sha256 => "sha256",
             Self::Sha384 => "sha384",
             Self::Sha512 => "sha512",
+            Self::Sha3_224 => "sha3_224",
+            Self::Sha3_256 => "sha3_256",
+            Self::Sha3_384 => "sha3_384",
+            Self::Sha3_512 => "sha3_512",
+            Self::Ripemd160 => "ripemd160",
         }
     }
 
     /// Parse a canonical configuration identifier.
     pub fn from_config_id(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "sha1" | "sha-1" => Some(Self::Sha1),
+            "sha224" | "sha-224" => Some(Self::Sha224),
             "sha256" | "sha-256" => Some(Self::Sha256),
             "sha384" | "sha-384" => Some(Self::Sha384),
             "sha512" | "sha-512" => Some(Self::Sha512),
+            "sha3_224" | "sha3-224" => Some(Self::Sha3_224),
+            "sha3_256" | "sha3-256" => Some(Self::Sha3_256),
+            "sha3_384" | "sha3-384" => Some(Self::Sha3_384),
+            "sha3_512" | "sha3-512" => Some(Self::Sha3_512),
+            "ripemd160" | "ripemd-160" => Some(Self::Ripemd160),
             _ => None,
         }
     }
@@ -72,6 +115,20 @@ impl DigestAlgorithm {
     /// Hash a sequence of slices without copying them into one buffer.
     pub fn digest_slices(self, slices: &[&[u8]]) -> Vec<u8> {
         match self {
+            Self::Sha1 => {
+                let mut h = Sha1::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha224 => {
+                let mut h = Sha224::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
             Self::Sha256 => {
                 let mut h = Sha256::new();
                 for slice in slices {
@@ -93,6 +150,41 @@ impl DigestAlgorithm {
                 }
                 h.finalize().to_vec()
             }
+            Self::Sha3_224 => {
+                let mut h = Sha3_224::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha3_256 => {
+                let mut h = Sha3_256::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha3_384 => {
+                let mut h = Sha3_384::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha3_512 => {
+                let mut h = Sha3_512::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Ripemd160 => {
+                let mut h = Ripemd160::new();
+                for slice in slices {
+                    h.update(slice);
+                }
+                h.finalize().to_vec()
+            }
         }
     }
 }
@@ -100,26 +192,60 @@ impl DigestAlgorithm {
 /// Supported signature algorithms; no implicit hash or RSA padding selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureAlgorithm {
+    /// Legacy RSASSA-PKCS1-v1_5 with SHA-1 (verification & explicit opt-in legacy creation only).
+    RsaPkcs1v15Sha1,
     /// RSASSA-PKCS1-v1_5 with SHA-256 and a modulus of at least 2048 bits.
     RsaPkcs1v15Sha256,
     /// RSASSA-PKCS1-v1_5 with SHA-384 and a modulus of at least 2048 bits.
     RsaPkcs1v15Sha384,
     /// RSASSA-PKCS1-v1_5 with SHA-512 and a modulus of at least 2048 bits.
     RsaPkcs1v15Sha512,
+    /// RSASSA-PKCS1-v1_5 with SHA3-256 (NIST FIPS 202 / ETSI TS 119 312).
+    RsaPkcs1v15Sha3_256,
+    /// RSASSA-PKCS1-v1_5 with SHA3-384 (NIST FIPS 202 / ETSI TS 119 312).
+    RsaPkcs1v15Sha3_384,
+    /// RSASSA-PKCS1-v1_5 with SHA3-512 (NIST FIPS 202 / ETSI TS 119 312).
+    RsaPkcs1v15Sha3_512,
     /// RSASSA-PSS with SHA-256, MGF1-SHA-256, 32-byte salt, and a modulus of at least 2048 bits.
     RsaPssSha256,
     /// RSASSA-PSS with SHA-384, MGF1-SHA-384, 48-byte salt, and a modulus of at least 2048 bits.
     RsaPssSha384,
     /// RSASSA-PSS with SHA-512, MGF1-SHA-512, 64-byte salt, and a modulus of at least 2048 bits.
     RsaPssSha512,
+    /// RSASSA-PSS with SHA3-256, MGF1-SHA3-256, and 32-byte salt (RFC 8702 / ETSI TS 119 312).
+    RsaPssSha3_256,
+    /// RSASSA-PSS with SHA3-384, MGF1-SHA3-384, and 48-byte salt (RFC 8702 / ETSI TS 119 312).
+    RsaPssSha3_384,
+    /// RSASSA-PSS with SHA3-512, MGF1-SHA3-512, and 64-byte salt (RFC 8702 / ETSI TS 119 312).
+    RsaPssSha3_512,
+    /// Legacy ECDSA on NIST P-256 with SHA-1 (verification & explicit opt-in legacy creation only).
+    EcdsaP256Sha1,
     /// ECDSA on NIST P-256 with SHA-256.
     EcdsaP256Sha256,
     /// ECDSA on NIST P-384 with SHA-384.
     EcdsaP384Sha384,
     /// ECDSA on NIST P-521 with SHA-512.
     EcdsaP521Sha512,
+    /// ECDSA on NIST P-256 with SHA3-256.
+    EcdsaP256Sha3_256,
+    /// ECDSA on NIST P-384 with SHA3-384.
+    EcdsaP384Sha3_384,
+    /// ECDSA on NIST P-521 with SHA3-512.
+    EcdsaP521Sha3_512,
+    /// ECDSA on Brainpool P-256r1 (RFC 5639) with SHA-256.
+    EcdsaBrainpoolP256r1Sha256,
+    /// ECDSA on Brainpool P-384r1 (RFC 5639) with SHA-384.
+    EcdsaBrainpoolP384r1Sha384,
+    /// ECDSA on Brainpool P-512r1 (RFC 5639) with SHA-512.
+    EcdsaBrainpoolP512r1Sha512,
     /// PureEdDSA on Curve25519 (RFC 8410 / RFC 8419 / RFC 9231 §2.3.11).
     Ed25519,
+    /// PureEdDSA on Curve448 (RFC 8410 / RFC 8419 / RFC 9231 §2.3.11).
+    Ed448,
+    /// Legacy FIPS 186-4 DSA with SHA-1 (verification & explicit opt-in legacy creation only).
+    DsaSha1,
+    /// Legacy FIPS 186-4 DSA with SHA-256 (verification & explicit opt-in legacy creation only).
+    DsaSha256,
 }
 
 /// Wire representation of the cryptographic signature, before a format embeds it.
@@ -131,88 +257,209 @@ pub enum SignatureEncoding {
     EcdsaDer,
     /// Fixed 64-byte raw Ed25519 signature (`R || S`, RFC 8032).
     Ed25519Raw,
+    /// Fixed 114-byte raw Ed448 signature (`R || S`, RFC 8032).
+    Ed448Raw,
+    /// DER SEQUENCE of positive INTEGERs r and s for FIPS 186-4 DSA.
+    DsaDer,
 }
 
 impl SignatureAlgorithm {
-    /// Every signature algorithm supported by Firmica.
+    /// Every modern (non-legacy) signature algorithm supported by Firmica.
     pub const ALL: &'static [Self] = &[
         Self::RsaPkcs1v15Sha256,
         Self::RsaPkcs1v15Sha384,
         Self::RsaPkcs1v15Sha512,
+        Self::RsaPkcs1v15Sha3_256,
+        Self::RsaPkcs1v15Sha3_384,
+        Self::RsaPkcs1v15Sha3_512,
         Self::RsaPssSha256,
         Self::RsaPssSha384,
         Self::RsaPssSha512,
+        Self::RsaPssSha3_256,
+        Self::RsaPssSha3_384,
+        Self::RsaPssSha3_512,
         Self::EcdsaP256Sha256,
         Self::EcdsaP384Sha384,
         Self::EcdsaP521Sha512,
+        Self::EcdsaP256Sha3_256,
+        Self::EcdsaP384Sha3_384,
+        Self::EcdsaP521Sha3_512,
+        Self::EcdsaBrainpoolP256r1Sha256,
+        Self::EcdsaBrainpoolP384r1Sha384,
+        Self::EcdsaBrainpoolP512r1Sha512,
         Self::Ed25519,
+        Self::Ed448,
     ];
+
+    /// Every signature algorithm including deprecated/legacy opt-in algorithms.
+    pub const ALL_INCLUDING_LEGACY: &'static [Self] = &[
+        Self::RsaPkcs1v15Sha1,
+        Self::RsaPkcs1v15Sha256,
+        Self::RsaPkcs1v15Sha384,
+        Self::RsaPkcs1v15Sha512,
+        Self::RsaPkcs1v15Sha3_256,
+        Self::RsaPkcs1v15Sha3_384,
+        Self::RsaPkcs1v15Sha3_512,
+        Self::RsaPssSha256,
+        Self::RsaPssSha384,
+        Self::RsaPssSha512,
+        Self::RsaPssSha3_256,
+        Self::RsaPssSha3_384,
+        Self::RsaPssSha3_512,
+        Self::EcdsaP256Sha1,
+        Self::EcdsaP256Sha256,
+        Self::EcdsaP384Sha384,
+        Self::EcdsaP521Sha512,
+        Self::EcdsaP256Sha3_256,
+        Self::EcdsaP384Sha3_384,
+        Self::EcdsaP521Sha3_512,
+        Self::EcdsaBrainpoolP256r1Sha256,
+        Self::EcdsaBrainpoolP384r1Sha384,
+        Self::EcdsaBrainpoolP512r1Sha512,
+        Self::Ed25519,
+        Self::Ed448,
+        Self::DsaSha1,
+        Self::DsaSha256,
+    ];
+
+    /// Whether this signature algorithm is deprecated/legacy under ETSI TS 119 312.
+    pub const fn is_legacy(self) -> bool {
+        matches!(
+            self,
+            Self::RsaPkcs1v15Sha1 | Self::EcdsaP256Sha1 | Self::DsaSha1 | Self::DsaSha256
+        )
+    }
 
     /// Canonical lowercase configuration identifier.
     pub const fn as_config_id(self) -> &'static str {
         match self {
+            Self::RsaPkcs1v15Sha1 => "rsa_pkcs1v15_sha1",
             Self::RsaPkcs1v15Sha256 => "rsa_pkcs1v15_sha256",
             Self::RsaPkcs1v15Sha384 => "rsa_pkcs1v15_sha384",
             Self::RsaPkcs1v15Sha512 => "rsa_pkcs1v15_sha512",
+            Self::RsaPkcs1v15Sha3_256 => "rsa_pkcs1v15_sha3_256",
+            Self::RsaPkcs1v15Sha3_384 => "rsa_pkcs1v15_sha3_384",
+            Self::RsaPkcs1v15Sha3_512 => "rsa_pkcs1v15_sha3_512",
             Self::RsaPssSha256 => "rsa_pss_sha256",
             Self::RsaPssSha384 => "rsa_pss_sha384",
             Self::RsaPssSha512 => "rsa_pss_sha512",
+            Self::RsaPssSha3_256 => "rsa_pss_sha3_256",
+            Self::RsaPssSha3_384 => "rsa_pss_sha3_384",
+            Self::RsaPssSha3_512 => "rsa_pss_sha3_512",
+            Self::EcdsaP256Sha1 => "ecdsa_p256_sha1",
             Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
             Self::EcdsaP384Sha384 => "ecdsa_p384_sha384",
             Self::EcdsaP521Sha512 => "ecdsa_p521_sha512",
+            Self::EcdsaP256Sha3_256 => "ecdsa_p256_sha3_256",
+            Self::EcdsaP384Sha3_384 => "ecdsa_p384_sha3_384",
+            Self::EcdsaP521Sha3_512 => "ecdsa_p521_sha3_512",
+            Self::EcdsaBrainpoolP256r1Sha256 => "ecdsa_brainpool_p256r1_sha256",
+            Self::EcdsaBrainpoolP384r1Sha384 => "ecdsa_brainpool_p384r1_sha384",
+            Self::EcdsaBrainpoolP512r1Sha512 => "ecdsa_brainpool_p512r1_sha512",
             Self::Ed25519 => "ed25519",
+            Self::Ed448 => "ed448",
+            Self::DsaSha1 => "dsa_sha1",
+            Self::DsaSha256 => "dsa_sha256",
         }
     }
 
     /// Parse a canonical configuration identifier.
     pub fn from_config_id(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "rsa_pkcs1v15_sha1" => Some(Self::RsaPkcs1v15Sha1),
             "rsa_pkcs1v15_sha256" => Some(Self::RsaPkcs1v15Sha256),
             "rsa_pkcs1v15_sha384" => Some(Self::RsaPkcs1v15Sha384),
             "rsa_pkcs1v15_sha512" => Some(Self::RsaPkcs1v15Sha512),
+            "rsa_pkcs1v15_sha3_256" => Some(Self::RsaPkcs1v15Sha3_256),
+            "rsa_pkcs1v15_sha3_384" => Some(Self::RsaPkcs1v15Sha3_384),
+            "rsa_pkcs1v15_sha3_512" => Some(Self::RsaPkcs1v15Sha3_512),
             "rsa_pss_sha256" => Some(Self::RsaPssSha256),
             "rsa_pss_sha384" => Some(Self::RsaPssSha384),
             "rsa_pss_sha512" => Some(Self::RsaPssSha512),
+            "rsa_pss_sha3_256" => Some(Self::RsaPssSha3_256),
+            "rsa_pss_sha3_384" => Some(Self::RsaPssSha3_384),
+            "rsa_pss_sha3_512" => Some(Self::RsaPssSha3_512),
+            "ecdsa_p256_sha1" => Some(Self::EcdsaP256Sha1),
             "ecdsa_p256_sha256" => Some(Self::EcdsaP256Sha256),
             "ecdsa_p384_sha384" => Some(Self::EcdsaP384Sha384),
             "ecdsa_p521_sha512" => Some(Self::EcdsaP521Sha512),
+            "ecdsa_p256_sha3_256" => Some(Self::EcdsaP256Sha3_256),
+            "ecdsa_p384_sha3_384" => Some(Self::EcdsaP384Sha3_384),
+            "ecdsa_p521_sha3_512" => Some(Self::EcdsaP521Sha3_512),
+            "ecdsa_brainpool_p256r1_sha256" => Some(Self::EcdsaBrainpoolP256r1Sha256),
+            "ecdsa_brainpool_p384r1_sha384" => Some(Self::EcdsaBrainpoolP384r1Sha384),
+            "ecdsa_brainpool_p512r1_sha512" => Some(Self::EcdsaBrainpoolP512r1Sha512),
             "ed25519" => Some(Self::Ed25519),
+            "ed448" => Some(Self::Ed448),
+            "dsa_sha1" => Some(Self::DsaSha1),
+            "dsa_sha256" => Some(Self::DsaSha256),
             _ => None,
         }
     }
 
     /// Digest algorithm paired with this signature algorithm.
     ///
-    /// For [`Self::Ed25519`], returns [`DigestAlgorithm::Sha512`] as required by
-    /// RFC 8419 §3.1 for CMS `SignedData` (`signedAttrs`) and XMLDSig references.
+    /// For [`Self::Ed25519`] and [`Self::Ed448`], returns [`DigestAlgorithm::Sha512`]
+    /// (for Ed25519 per RFC 8419 §3.1) / [`DigestAlgorithm::Sha512`] (for CMS/XMLDSig digests).
     pub const fn digest(self) -> DigestAlgorithm {
         match self {
-            Self::RsaPkcs1v15Sha256 | Self::RsaPssSha256 | Self::EcdsaP256Sha256 => {
-                DigestAlgorithm::Sha256
-            }
-            Self::RsaPkcs1v15Sha384 | Self::RsaPssSha384 | Self::EcdsaP384Sha384 => {
-                DigestAlgorithm::Sha384
-            }
+            Self::RsaPkcs1v15Sha1 | Self::EcdsaP256Sha1 | Self::DsaSha1 => DigestAlgorithm::Sha1,
+            Self::RsaPkcs1v15Sha256
+            | Self::RsaPssSha256
+            | Self::EcdsaP256Sha256
+            | Self::EcdsaBrainpoolP256r1Sha256
+            | Self::DsaSha256 => DigestAlgorithm::Sha256,
+            Self::RsaPkcs1v15Sha384
+            | Self::RsaPssSha384
+            | Self::EcdsaP384Sha384
+            | Self::EcdsaBrainpoolP384r1Sha384 => DigestAlgorithm::Sha384,
             Self::RsaPkcs1v15Sha512
             | Self::RsaPssSha512
             | Self::EcdsaP521Sha512
-            | Self::Ed25519 => DigestAlgorithm::Sha512,
+            | Self::EcdsaBrainpoolP512r1Sha512
+            | Self::Ed25519
+            | Self::Ed448 => DigestAlgorithm::Sha512,
+            Self::RsaPkcs1v15Sha3_256 | Self::RsaPssSha3_256 | Self::EcdsaP256Sha3_256 => {
+                DigestAlgorithm::Sha3_256
+            }
+            Self::RsaPkcs1v15Sha3_384 | Self::RsaPssSha3_384 | Self::EcdsaP384Sha3_384 => {
+                DigestAlgorithm::Sha3_384
+            }
+            Self::RsaPkcs1v15Sha3_512 | Self::RsaPssSha3_512 | Self::EcdsaP521Sha3_512 => {
+                DigestAlgorithm::Sha3_512
+            }
         }
     }
 
     /// Required output encoding for this algorithm.
     pub const fn encoding(self) -> SignatureEncoding {
         match self {
-            Self::RsaPkcs1v15Sha256
+            Self::RsaPkcs1v15Sha1
+            | Self::RsaPkcs1v15Sha256
             | Self::RsaPkcs1v15Sha384
             | Self::RsaPkcs1v15Sha512
+            | Self::RsaPkcs1v15Sha3_256
+            | Self::RsaPkcs1v15Sha3_384
+            | Self::RsaPkcs1v15Sha3_512
             | Self::RsaPssSha256
             | Self::RsaPssSha384
-            | Self::RsaPssSha512 => SignatureEncoding::RsaBigEndian,
-            Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 | Self::EcdsaP521Sha512 => {
-                SignatureEncoding::EcdsaDer
-            }
+            | Self::RsaPssSha512
+            | Self::RsaPssSha3_256
+            | Self::RsaPssSha3_384
+            | Self::RsaPssSha3_512 => SignatureEncoding::RsaBigEndian,
+            Self::EcdsaP256Sha1
+            | Self::EcdsaP256Sha256
+            | Self::EcdsaP384Sha384
+            | Self::EcdsaP521Sha512
+            | Self::EcdsaP256Sha3_256
+            | Self::EcdsaP384Sha3_384
+            | Self::EcdsaP521Sha3_512
+            | Self::EcdsaBrainpoolP256r1Sha256
+            | Self::EcdsaBrainpoolP384r1Sha384
+            | Self::EcdsaBrainpoolP512r1Sha512 => SignatureEncoding::EcdsaDer,
             Self::Ed25519 => SignatureEncoding::Ed25519Raw,
+            Self::Ed448 => SignatureEncoding::Ed448Raw,
+            Self::DsaSha1 | Self::DsaSha256 => SignatureEncoding::DsaDer,
         }
     }
 
@@ -225,7 +472,12 @@ impl SignatureAlgorithm {
     pub const fn is_rsa_pss(self) -> bool {
         matches!(
             self,
-            Self::RsaPssSha256 | Self::RsaPssSha384 | Self::RsaPssSha512
+            Self::RsaPssSha256
+                | Self::RsaPssSha384
+                | Self::RsaPssSha512
+                | Self::RsaPssSha3_256
+                | Self::RsaPssSha3_384
+                | Self::RsaPssSha3_512
         )
     }
 
@@ -234,28 +486,61 @@ impl SignatureAlgorithm {
         matches!(self, Self::Ed25519)
     }
 
-    /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA/Ed25519.
+    /// Whether this algorithm is PureEdDSA (`Ed25519` or `Ed448`, signing raw message bytes directly).
+    pub const fn is_eddsa(self) -> bool {
+        matches!(self, Self::Ed25519 | Self::Ed448)
+    }
+
+    /// Whether this algorithm uses FIPS 186-4 DSA.
+    pub const fn is_dsa(self) -> bool {
+        matches!(self, Self::DsaSha1 | Self::DsaSha256)
+    }
+
+    /// Coordinate byte width (`r` and `s` each) for ECDSA algorithms, or `None` for RSA/EdDSA/DSA.
     pub const fn ecdsa_coord_len(self) -> Option<usize> {
         match self {
-            Self::EcdsaP256Sha256 => Some(32),
-            Self::EcdsaP384Sha384 => Some(48),
-            Self::EcdsaP521Sha512 => Some(66),
-            Self::RsaPkcs1v15Sha256
+            Self::EcdsaP256Sha1
+            | Self::EcdsaP256Sha256
+            | Self::EcdsaP256Sha3_256
+            | Self::EcdsaBrainpoolP256r1Sha256 => Some(32),
+            Self::EcdsaP384Sha384 | Self::EcdsaP384Sha3_384 | Self::EcdsaBrainpoolP384r1Sha384 => {
+                Some(48)
+            }
+            Self::EcdsaP521Sha512 | Self::EcdsaP521Sha3_512 => Some(66),
+            Self::EcdsaBrainpoolP512r1Sha512 => Some(64),
+            Self::RsaPkcs1v15Sha1
+            | Self::RsaPkcs1v15Sha256
             | Self::RsaPkcs1v15Sha384
             | Self::RsaPkcs1v15Sha512
+            | Self::RsaPkcs1v15Sha3_256
+            | Self::RsaPkcs1v15Sha3_384
+            | Self::RsaPkcs1v15Sha3_512
             | Self::RsaPssSha256
             | Self::RsaPssSha384
             | Self::RsaPssSha512
-            | Self::Ed25519 => None,
+            | Self::RsaPssSha3_256
+            | Self::RsaPssSha3_384
+            | Self::RsaPssSha3_512
+            | Self::Ed25519
+            | Self::Ed448
+            | Self::DsaSha1
+            | Self::DsaSha256 => None,
         }
     }
 
     /// Precomputed digest input kind matching this algorithm's hash.
     pub const fn digest_input_kind(self) -> InputKind {
         match self.digest() {
+            DigestAlgorithm::Sha1 => InputKind::Sha1Digest,
             DigestAlgorithm::Sha256 => InputKind::Sha256Digest,
             DigestAlgorithm::Sha384 => InputKind::Sha384Digest,
             DigestAlgorithm::Sha512 => InputKind::Sha512Digest,
+            DigestAlgorithm::Sha3_256 => InputKind::Sha3_256Digest,
+            DigestAlgorithm::Sha3_384 => InputKind::Sha3_384Digest,
+            DigestAlgorithm::Sha3_512 => InputKind::Sha3_512Digest,
+            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => {
+                InputKind::Message
+            }
         }
     }
 
@@ -268,35 +553,67 @@ impl SignatureAlgorithm {
         ]
     }
 
-    /// All signature algorithms usable with a key whose default profile is `self`.
-    ///
-    /// RSA keys (≥ 2048 bits) support PKCS#1 v1.5 and RSASSA-PSS with SHA-256,
-    /// SHA-384, and SHA-512; ECDSA keys are paired with their curve's matching digest.
+    /// All modern signature algorithms usable with a key whose default profile is `self`.
     pub const fn supported_for_key(self) -> &'static [Self] {
         match self {
-            Self::RsaPkcs1v15Sha256
+            Self::RsaPkcs1v15Sha1
+            | Self::RsaPkcs1v15Sha256
             | Self::RsaPkcs1v15Sha384
             | Self::RsaPkcs1v15Sha512
+            | Self::RsaPkcs1v15Sha3_256
+            | Self::RsaPkcs1v15Sha3_384
+            | Self::RsaPkcs1v15Sha3_512
             | Self::RsaPssSha256
             | Self::RsaPssSha384
-            | Self::RsaPssSha512 => &[
+            | Self::RsaPssSha512
+            | Self::RsaPssSha3_256
+            | Self::RsaPssSha3_384
+            | Self::RsaPssSha3_512 => &[
                 Self::RsaPkcs1v15Sha256,
                 Self::RsaPkcs1v15Sha384,
                 Self::RsaPkcs1v15Sha512,
                 Self::RsaPssSha256,
                 Self::RsaPssSha384,
                 Self::RsaPssSha512,
+                Self::RsaPkcs1v15Sha3_256,
+                Self::RsaPkcs1v15Sha3_384,
+                Self::RsaPkcs1v15Sha3_512,
+                Self::RsaPssSha3_256,
+                Self::RsaPssSha3_384,
+                Self::RsaPssSha3_512,
             ],
-            Self::EcdsaP256Sha256 => &[Self::EcdsaP256Sha256],
-            Self::EcdsaP384Sha384 => &[Self::EcdsaP384Sha384],
-            Self::EcdsaP521Sha512 => &[Self::EcdsaP521Sha512],
+            Self::EcdsaP256Sha1 | Self::EcdsaP256Sha256 | Self::EcdsaP256Sha3_256 => {
+                &[Self::EcdsaP256Sha256, Self::EcdsaP256Sha3_256]
+            }
+            Self::EcdsaP384Sha384 | Self::EcdsaP384Sha3_384 => {
+                &[Self::EcdsaP384Sha384, Self::EcdsaP384Sha3_384]
+            }
+            Self::EcdsaP521Sha512 | Self::EcdsaP521Sha3_512 => {
+                &[Self::EcdsaP521Sha512, Self::EcdsaP521Sha3_512]
+            }
+            Self::EcdsaBrainpoolP256r1Sha256 => &[Self::EcdsaBrainpoolP256r1Sha256],
+            Self::EcdsaBrainpoolP384r1Sha384 => &[Self::EcdsaBrainpoolP384r1Sha384],
+            Self::EcdsaBrainpoolP512r1Sha512 => &[Self::EcdsaBrainpoolP512r1Sha512],
             Self::Ed25519 => &[Self::Ed25519],
+            Self::Ed448 => &[Self::Ed448],
+            Self::DsaSha1 | Self::DsaSha256 => &[Self::DsaSha256, Self::DsaSha1],
         }
     }
 
     /// Whether a key with default profile `self` can perform `other`.
     pub fn compatible_with(self, other: Self) -> bool {
-        self.supported_for_key().contains(&other)
+        if self.supported_for_key().contains(&other) {
+            return true;
+        }
+        // Explicitly allow opting into legacy SHA-1 on matching RSA/P-256 keys.
+        matches!((self.is_rsa(), other), (true, Self::RsaPkcs1v15Sha1))
+            || matches!(
+                (self, other),
+                (
+                    Self::EcdsaP256Sha256 | Self::EcdsaP256Sha3_256 | Self::EcdsaP256Sha1,
+                    Self::EcdsaP256Sha1
+                )
+            )
     }
 }
 
@@ -305,12 +622,20 @@ impl SignatureAlgorithm {
 pub enum InputKind {
     /// Hash the supplied message exactly once with the algorithm's digest.
     Message,
+    /// Sign an existing 20-byte legacy SHA-1 digest without hashing it again.
+    Sha1Digest,
     /// Sign an existing 32-byte SHA-256 digest without hashing it again.
     Sha256Digest,
     /// Sign an existing 48-byte SHA-384 digest without hashing it again.
     Sha384Digest,
     /// Sign an existing 64-byte SHA-512 digest without hashing it again.
     Sha512Digest,
+    /// Sign an existing 32-byte SHA3-256 digest without hashing it again.
+    Sha3_256Digest,
+    /// Sign an existing 48-byte SHA3-384 digest without hashing it again.
+    Sha3_384Digest,
+    /// Sign an existing 64-byte SHA3-512 digest without hashing it again.
+    Sha3_512Digest,
 }
 
 impl InputKind {
@@ -328,7 +653,11 @@ impl InputKind {
     ) -> Result<Signature, SigningError> {
         match self {
             Self::Message => key.sign(algorithm, SigningInput::Message(message)),
-            _ if algorithm.is_ed25519() => Err(SigningError::UnsupportedOperation),
+            _ if algorithm.is_eddsa() => Err(SigningError::UnsupportedOperation),
+            Self::Sha1Digest if algorithm.digest() == DigestAlgorithm::Sha1 => {
+                let digest: [u8; 20] = Sha1::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha1Digest(&digest))
+            }
             Self::Sha256Digest if algorithm.digest() == DigestAlgorithm::Sha256 => {
                 let digest: [u8; 32] = Sha256::digest(message).into();
                 key.sign(algorithm, SigningInput::Sha256Digest(&digest))
@@ -341,6 +670,18 @@ impl InputKind {
                 let digest: [u8; 64] = Sha512::digest(message).into();
                 key.sign(algorithm, SigningInput::Sha512Digest(&digest))
             }
+            Self::Sha3_256Digest if algorithm.digest() == DigestAlgorithm::Sha3_256 => {
+                let digest: [u8; 32] = Sha3_256::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha3_256Digest(&digest))
+            }
+            Self::Sha3_384Digest if algorithm.digest() == DigestAlgorithm::Sha3_384 => {
+                let digest: [u8; 48] = Sha3_384::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha3_384Digest(&digest))
+            }
+            Self::Sha3_512Digest if algorithm.digest() == DigestAlgorithm::Sha3_512 => {
+                let digest: [u8; 64] = Sha3_512::digest(message).into();
+                key.sign(algorithm, SigningInput::Sha3_512Digest(&digest))
+            }
             _ => Err(SigningError::UnsupportedOperation),
         }
     }
@@ -351,12 +692,20 @@ impl InputKind {
 pub enum SigningInput<'a> {
     /// Message bytes; the provider computes the algorithm's digest.
     Message(&'a [u8]),
+    /// A legacy SHA-1 digest, with its size enforced by the type system.
+    Sha1Digest(&'a [u8; 20]),
     /// A SHA-256 digest, with its size enforced by the type system.
     Sha256Digest(&'a [u8; 32]),
     /// A SHA-384 digest, with its size enforced by the type system.
     Sha384Digest(&'a [u8; 48]),
     /// A SHA-512 digest, with its size enforced by the type system.
     Sha512Digest(&'a [u8; 64]),
+    /// A SHA3-256 digest, with its size enforced by the type system.
+    Sha3_256Digest(&'a [u8; 32]),
+    /// A SHA3-384 digest, with its size enforced by the type system.
+    Sha3_384Digest(&'a [u8; 48]),
+    /// A SHA3-512 digest, with its size enforced by the type system.
+    Sha3_512Digest(&'a [u8; 64]),
 }
 
 impl<'a> SigningInput<'a> {
@@ -370,9 +719,16 @@ impl<'a> SigningInput<'a> {
         digest: &'a [u8],
     ) -> Result<Self, SigningError> {
         match algorithm.digest() {
+            DigestAlgorithm::Sha1 => digest.try_into().map(Self::Sha1Digest),
             DigestAlgorithm::Sha256 => digest.try_into().map(Self::Sha256Digest),
             DigestAlgorithm::Sha384 => digest.try_into().map(Self::Sha384Digest),
             DigestAlgorithm::Sha512 => digest.try_into().map(Self::Sha512Digest),
+            DigestAlgorithm::Sha3_256 => digest.try_into().map(Self::Sha3_256Digest),
+            DigestAlgorithm::Sha3_384 => digest.try_into().map(Self::Sha3_384Digest),
+            DigestAlgorithm::Sha3_512 => digest.try_into().map(Self::Sha3_512Digest),
+            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => {
+                return Err(SigningError::UnsupportedOperation);
+            }
         }
         .map_err(|_| SigningError::UnsupportedOperation)
     }
@@ -381,9 +737,13 @@ impl<'a> SigningInput<'a> {
     pub const fn kind(self) -> InputKind {
         match self {
             Self::Message(_) => InputKind::Message,
+            Self::Sha1Digest(_) => InputKind::Sha1Digest,
             Self::Sha256Digest(_) => InputKind::Sha256Digest,
             Self::Sha384Digest(_) => InputKind::Sha384Digest,
             Self::Sha512Digest(_) => InputKind::Sha512Digest,
+            Self::Sha3_256Digest(_) => InputKind::Sha3_256Digest,
+            Self::Sha3_384Digest(_) => InputKind::Sha3_384Digest,
+            Self::Sha3_512Digest(_) => InputKind::Sha3_512Digest,
         }
     }
 
@@ -395,9 +755,13 @@ impl<'a> SigningInput<'a> {
     pub fn digest_for(self, algorithm: SignatureAlgorithm) -> Result<Vec<u8>, SigningError> {
         match (self, algorithm.digest()) {
             (Self::Message(message), digest) => Ok(digest.digest(message)),
+            (Self::Sha1Digest(digest), DigestAlgorithm::Sha1) => Ok(digest.to_vec()),
             (Self::Sha256Digest(digest), DigestAlgorithm::Sha256) => Ok(digest.to_vec()),
             (Self::Sha384Digest(digest), DigestAlgorithm::Sha384) => Ok(digest.to_vec()),
             (Self::Sha512Digest(digest), DigestAlgorithm::Sha512) => Ok(digest.to_vec()),
+            (Self::Sha3_256Digest(digest), DigestAlgorithm::Sha3_256) => Ok(digest.to_vec()),
+            (Self::Sha3_384Digest(digest), DigestAlgorithm::Sha3_384) => Ok(digest.to_vec()),
+            (Self::Sha3_512Digest(digest), DigestAlgorithm::Sha3_512) => Ok(digest.to_vec()),
             _ => Err(SigningError::UnsupportedOperation),
         }
     }
@@ -429,11 +793,11 @@ impl SigningCapability {
 
     /// All message and digest capabilities for an explicit slice of algorithms.
     ///
-    /// PureEd25519 advertises message-only input (RFC 8032 / RFC 8419).
+    /// PureEdDSA (`Ed25519`, `Ed448`) advertises message-only input (RFC 8032 / RFC 8419).
     pub fn for_key_algorithms(algorithms: &[SignatureAlgorithm]) -> Vec<Self> {
         let mut out = Vec::with_capacity(algorithms.len() * 2);
         for &algorithm in algorithms {
-            if algorithm.is_ed25519() {
+            if algorithm.is_eddsa() {
                 out.push(Self {
                     algorithm,
                     input: InputKind::Message,
@@ -471,7 +835,7 @@ impl SigningCapability {
         capabilities: &[Self],
         algorithm: SignatureAlgorithm,
     ) -> Option<InputKind> {
-        if algorithm.is_ed25519() {
+        if algorithm.is_eddsa() {
             return capabilities
                 .contains(&Self {
                     algorithm,

@@ -55,10 +55,16 @@ firmica-validation = { version = "0.1.0", path = "crates/validation" }
 # Shared dependencies
 async-channel = "2"
 base64 = "0.22"
+bp256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha256", "pkcs8", "std"] }
+bp384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha384", "pkcs8", "std"] }
 cesu8 = "1.1"
 clap = { version = "4", features = ["derive"] }
 core-foundation = "0.10.1"
+crypto-bigint = { version = "0.7.11", default-features = false }
 der = { version = "0.7", features = ["std"] }
+dsa = { version = "0.7.0", default-features = false, features = ["pkcs8", "hazmat"] }
+ecdsa = { version = "0.17.1", default-features = false, features = ["algorithm", "der", "digest", "pkcs8", "std"] }
+ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing", "pkcs8"] }
 jni = "0.21"
 openssl = "0.10.82"
 p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "sha512"] }
@@ -66,6 +72,7 @@ pem-rfc7468 = { version = "0.7", features = ["alloc"] }
 percent-encoding = "2.3"
 pkcs11-client = "0.1.1"
 reqwest = { version = "0.12", default-features = false }
+ripemd = { version = "0.2.0", default-features = false, features = ["alloc", "oid"] }
 roxmltree = "0.20"
 rustix = "1"
 secrecy = "0.10.3"
@@ -73,7 +80,9 @@ security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1_11 = { package = "sha1", version = "0.11.0" }
 sha2 = "0.10"
+sha3 = "0.12.0"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }

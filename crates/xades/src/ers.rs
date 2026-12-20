@@ -14,7 +14,7 @@ use crate::{
         collect_signature_components_for_sig, insert_into_unsigned_sig_props,
         last_top_level_signature, parse_xml,
     },
-    XadesError, DS, EXC, MAX_SIGNATURE_BYTES, SHA256, SHA384, SHA512,
+    XadesError, DS, EXC, MAX_SIGNATURE_BYTES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::C14nMode;
@@ -963,20 +963,11 @@ fn hash_sorted_digests(digest_alg: DigestAlgorithm, digests: &[Vec<u8>]) -> Vec<
 }
 
 fn digest_uri(alg: DigestAlgorithm) -> &'static str {
-    match alg {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    }
+    crate::digest_to_uri(alg)
 }
 
 fn parse_digest_uri(uri: &str) -> Option<DigestAlgorithm> {
-    match uri {
-        SHA256 => Some(DigestAlgorithm::Sha256),
-        SHA384 => Some(DigestAlgorithm::Sha384),
-        SHA512 => Some(DigestAlgorithm::Sha512),
-        _ => None,
-    }
+    crate::uri_to_digest(uri)
 }
 
 fn find_last_closing_tag<'a>(xml: &'a str, local_name: &str) -> Option<(usize, Option<&'a str>)> {

@@ -92,6 +92,7 @@ fn fixture_with_identity(algorithm: SignatureAlgorithm, cn: &str, serial: u32) -
         )
         .unwrap(),
         SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
+        other => panic!("unexpected algorithm in default CAdES fixture: {other:?}"),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
@@ -248,6 +249,7 @@ fn attached_and_detached_rsa_and_ecdsa_pass_cades_verification() {
             DigestAlgorithm::Sha256 => oid("2.16.840.1.101.3.4.2.1"),
             DigestAlgorithm::Sha384 => oid("2.16.840.1.101.3.4.2.2"),
             DigestAlgorithm::Sha512 => oid("2.16.840.1.101.3.4.2.3"),
+            other => panic!("unexpected digest in default CAdES test: {other:?}"),
         };
         for content in [MESSAGE, b"".as_slice()] {
             for mode in [ContentMode::Attached, ContentMode::Detached] {

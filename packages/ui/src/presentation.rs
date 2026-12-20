@@ -12,16 +12,33 @@ pub fn tr(spanish: bool, es: &'static str, en: &'static str) -> &'static str {
 /// Display label for a review's selected signature algorithm.
 pub fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
     match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha1 => "RSA PKCS#1 v1.5 / SHA-1 (legacy)",
         SignatureAlgorithm::RsaPkcs1v15Sha256 => "RSA PKCS#1 v1.5 / SHA-256",
         SignatureAlgorithm::RsaPkcs1v15Sha384 => "RSA PKCS#1 v1.5 / SHA-384",
         SignatureAlgorithm::RsaPkcs1v15Sha512 => "RSA PKCS#1 v1.5 / SHA-512",
+        SignatureAlgorithm::RsaPkcs1v15Sha3_256 => "RSA PKCS#1 v1.5 / SHA3-256",
+        SignatureAlgorithm::RsaPkcs1v15Sha3_384 => "RSA PKCS#1 v1.5 / SHA3-384",
+        SignatureAlgorithm::RsaPkcs1v15Sha3_512 => "RSA PKCS#1 v1.5 / SHA3-512",
         SignatureAlgorithm::RsaPssSha256 => "RSA-PSS / SHA-256",
         SignatureAlgorithm::RsaPssSha384 => "RSA-PSS / SHA-384",
         SignatureAlgorithm::RsaPssSha512 => "RSA-PSS / SHA-512",
+        SignatureAlgorithm::RsaPssSha3_256 => "RSA-PSS / SHA3-256",
+        SignatureAlgorithm::RsaPssSha3_384 => "RSA-PSS / SHA3-384",
+        SignatureAlgorithm::RsaPssSha3_512 => "RSA-PSS / SHA3-512",
+        SignatureAlgorithm::EcdsaP256Sha1 => "ECDSA P-256 / SHA-1 (legacy)",
         SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA P-256 / SHA-256",
         SignatureAlgorithm::EcdsaP384Sha384 => "ECDSA P-384 / SHA-384",
         SignatureAlgorithm::EcdsaP521Sha512 => "ECDSA P-521 / SHA-512",
+        SignatureAlgorithm::EcdsaP256Sha3_256 => "ECDSA P-256 / SHA3-256",
+        SignatureAlgorithm::EcdsaP384Sha3_384 => "ECDSA P-384 / SHA3-384",
+        SignatureAlgorithm::EcdsaP521Sha3_512 => "ECDSA P-521 / SHA3-512",
+        SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => "ECDSA brainpoolP256r1 / SHA-256",
+        SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => "ECDSA brainpoolP384r1 / SHA-384",
+        SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => "ECDSA brainpoolP512r1 / SHA-512",
         SignatureAlgorithm::Ed25519 => "Ed25519 (PureEdDSA)",
+        SignatureAlgorithm::Ed448 => "Ed448 (PureEdDSA)",
+        SignatureAlgorithm::DsaSha1 => "DSA / SHA-1 (legacy)",
+        SignatureAlgorithm::DsaSha256 => "DSA / SHA-256 (legacy)",
     }
 }
 

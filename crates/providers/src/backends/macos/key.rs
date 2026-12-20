@@ -18,26 +18,24 @@ pub(super) fn profile(der: &[u8]) -> Result<(X509, SignatureAlgorithm), Error> {
         .public_key()
         .map_err(|_| Error::NotSigningIdentity)?;
     let algorithm = signature_algorithm(&key).map_err(|_| Error::NotSigningIdentity)?;
-    if algorithm.is_ed25519() {
+    if algorithm.is_eddsa() || algorithm.is_dsa() {
         return Err(Error::NotSigningIdentity);
     }
     Ok((certificate, algorithm))
 }
 
-pub(super) fn native_algorithm(algorithm: SignatureAlgorithm) -> Algorithm {
+pub(super) fn native_algorithm(algorithm: SignatureAlgorithm) -> Option<Algorithm> {
     match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => Algorithm::RSASignatureDigestPKCS1v15SHA256,
-        SignatureAlgorithm::RsaPkcs1v15Sha384 => Algorithm::RSASignatureDigestPKCS1v15SHA384,
-        SignatureAlgorithm::RsaPkcs1v15Sha512 => Algorithm::RSASignatureDigestPKCS1v15SHA512,
-        SignatureAlgorithm::RsaPssSha256 => Algorithm::RSASignatureDigestPSSSHA256,
-        SignatureAlgorithm::RsaPssSha384 => Algorithm::RSASignatureDigestPSSSHA384,
-        SignatureAlgorithm::RsaPssSha512 => Algorithm::RSASignatureDigestPSSSHA512,
-        SignatureAlgorithm::EcdsaP256Sha256 => Algorithm::ECDSASignatureDigestX962SHA256,
-        SignatureAlgorithm::EcdsaP384Sha384 => Algorithm::ECDSASignatureDigestX962SHA384,
-        SignatureAlgorithm::EcdsaP521Sha512 => Algorithm::ECDSASignatureDigestX962SHA512,
-        SignatureAlgorithm::Ed25519 => {
-            unreachable!("Ed25519 is rejected in macOS Keychain profile()")
-        }
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => Some(Algorithm::RSASignatureDigestPKCS1v15SHA256),
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => Some(Algorithm::RSASignatureDigestPKCS1v15SHA384),
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => Some(Algorithm::RSASignatureDigestPKCS1v15SHA512),
+        SignatureAlgorithm::RsaPssSha256 => Some(Algorithm::RSASignatureDigestPSSSHA256),
+        SignatureAlgorithm::RsaPssSha384 => Some(Algorithm::RSASignatureDigestPSSSHA384),
+        SignatureAlgorithm::RsaPssSha512 => Some(Algorithm::RSASignatureDigestPSSSHA512),
+        SignatureAlgorithm::EcdsaP256Sha256 => Some(Algorithm::ECDSASignatureDigestX962SHA256),
+        SignatureAlgorithm::EcdsaP384Sha384 => Some(Algorithm::ECDSASignatureDigestX962SHA384),
+        SignatureAlgorithm::EcdsaP521Sha512 => Some(Algorithm::ECDSASignatureDigestX962SHA512),
+        _ => None,
     }
 }
 
@@ -53,7 +51,7 @@ pub(super) fn capabilities_for_identity(
     let supported: Vec<SignatureAlgorithm> = SignatureAlgorithm::supported_for_key(algorithm)
         .iter()
         .copied()
-        .filter(|&alg| native::supports_signing(&key, native_algorithm(alg)))
+        .filter(|&alg| native_algorithm(alg).is_some_and(|na| native::supports_signing(&key, na)))
         .collect();
     if supported.is_empty() {
         SigningCapability::for_key(algorithm)
@@ -175,7 +173,9 @@ impl ProviderKey for KeychainKey {
         let key = identity
             .private_key()
             .map_err(|_| SigningError::BackendFailure)?;
-        let native_alg = native_algorithm(algorithm);
+        let Some(native_alg) = native_algorithm(algorithm) else {
+            return Err(SigningError::UnsupportedOperation);
+        };
         if !native::supports_signing(&key, native_alg) {
             return Err(SigningError::UnsupportedOperation);
         }

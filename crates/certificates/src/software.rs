@@ -91,7 +91,7 @@ impl SigningKey for SoftwareKey {
         }) {
             return Err(SigningError::UnsupportedOperation);
         }
-        if algorithm.is_ed25519() {
+        if algorithm.is_eddsa() {
             let SigningInput::Message(message) = input else {
                 return Err(SigningError::UnsupportedOperation);
             };

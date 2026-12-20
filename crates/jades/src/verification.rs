@@ -349,6 +349,7 @@ fn check_single_signature(
     }
 
     let certificate = Certificate::from_der(&leaf_der).map_err(|_| Integrity::Invalid)?;
+    let algorithm = resolve_jws_algorithm_for_cert(algorithm, &certificate);
 
     let mut check = check_signature(&certificate, algorithm, &signing_input, &sig_bytes, true);
 
@@ -543,9 +544,15 @@ fn verify_sig_d_uri_hash(
         .and_then(Value::as_str)
         .ok_or(Integrity::Invalid)?;
     let digest_alg = match hash_m {
+        "S1" | "SHA1" => DigestAlgorithm::Sha1,
+        "S224" | "SHA224" => DigestAlgorithm::Sha224,
         "S256" => DigestAlgorithm::Sha256,
         "S384" => DigestAlgorithm::Sha384,
         "S512" => DigestAlgorithm::Sha512,
+        "SHA3-224" => DigestAlgorithm::Sha3_224,
+        "SHA3-256" => DigestAlgorithm::Sha3_256,
+        "SHA3-384" => DigestAlgorithm::Sha3_384,
+        "SHA3-512" => DigestAlgorithm::Sha3_512,
         _ => return Err(Integrity::Unsupported),
     };
     if pars.is_empty() || pars.len() != hash_v.len() || pars.len() != docs.len() {
@@ -615,6 +622,47 @@ fn verify_sig_d_http_headers(
         return Err(Integrity::Invalid);
     }
     Ok(payload)
+}
+
+fn resolve_jws_algorithm_for_cert(
+    algorithm: firmica_signing::SignatureAlgorithm,
+    cert: &Certificate,
+) -> firmica_signing::SignatureAlgorithm {
+    use der::asn1::ObjectIdentifier;
+    use firmica_signing::SignatureAlgorithm;
+
+    const OID_ED448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.113");
+    const OID_BRAINPOOL_P256R1: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.36.3.3.2.8.1.1.7");
+    const OID_BRAINPOOL_P384R1: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.36.3.3.2.8.1.1.11");
+    const OID_BRAINPOOL_P512R1: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.36.3.3.2.8.1.1.13");
+
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    if algorithm == SignatureAlgorithm::Ed25519 && spki.algorithm.oid == OID_ED448 {
+        return SignatureAlgorithm::Ed448;
+    }
+    if let Some(curve) = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| p.decode_as::<ObjectIdentifier>().ok())
+    {
+        return match (algorithm, curve) {
+            (SignatureAlgorithm::EcdsaP256Sha256, OID_BRAINPOOL_P256R1) => {
+                SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256
+            }
+            (SignatureAlgorithm::EcdsaP384Sha384, OID_BRAINPOOL_P384R1) => {
+                SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384
+            }
+            (SignatureAlgorithm::EcdsaP521Sha512, OID_BRAINPOOL_P512R1) => {
+                SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512
+            }
+            _ => algorithm,
+        };
+    }
+    algorithm
 }
 
 fn is_base64url(s: &str) -> bool {

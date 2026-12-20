@@ -16,7 +16,7 @@ use crate::{
         MAX_TIMESTAMP_TOKEN_BYTES,
     },
     verification::digest_algorithm,
-    CadesError, VerificationError, SHA256, SHA384, SHA512, SIGNED_DATA,
+    CadesError, VerificationError, SIGNED_DATA,
 };
 use cms::{
     content_info::ContentInfo,
@@ -911,11 +911,7 @@ fn encode_digest_alg_id(alg: DigestAlgorithm) -> Result<Vec<u8>, CadesError> {
 }
 
 fn digest_oid(alg: DigestAlgorithm) -> ObjectIdentifier {
-    match alg {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    }
+    crate::digest_to_oid(alg)
 }
 
 fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {

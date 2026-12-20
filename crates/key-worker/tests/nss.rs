@@ -204,6 +204,13 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
                     DigestAlgorithm::Sha256 => MessageDigest::sha256(),
                     DigestAlgorithm::Sha384 => MessageDigest::sha384(),
                     DigestAlgorithm::Sha512 => MessageDigest::sha512(),
+                    DigestAlgorithm::Sha3_256 => MessageDigest::sha3_256(),
+                    DigestAlgorithm::Sha3_384 => MessageDigest::sha3_384(),
+                    DigestAlgorithm::Sha3_512 => MessageDigest::sha3_512(),
+                    DigestAlgorithm::Sha1 => MessageDigest::sha1(),
+                    DigestAlgorithm::Sha224 => MessageDigest::sha224(),
+                    DigestAlgorithm::Sha3_224 => MessageDigest::sha3_224(),
+                    DigestAlgorithm::Ripemd160 => MessageDigest::ripemd160(),
                 };
                 for input in [
                     SigningInput::Message(document),

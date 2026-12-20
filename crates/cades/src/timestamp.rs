@@ -6,8 +6,7 @@
 
 use crate::{
     verification::{check_signed_data_signer, digest_algorithm, CertBindingPolicy},
-    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, ID_KP_TIMESTAMPING, SHA256,
-    SHA384, SHA512, SIGNED_DATA,
+    CadesError, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, ID_CT_TST_INFO, ID_KP_TIMESTAMPING, SIGNED_DATA,
 };
 use cms::{
     content_info::ContentInfo,
@@ -74,11 +73,7 @@ pub fn build_timestamp_request_digest(
     if nonce == 0 || digest.len() != digest_alg.digest_len() {
         return Err(CadesError::InvalidPolicy);
     }
-    let oid = match digest_alg {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    };
+    let oid = crate::digest_to_oid(digest_alg);
     let req = TimeStampReq {
         version: 1,
         message_imprint: MessageImprint {

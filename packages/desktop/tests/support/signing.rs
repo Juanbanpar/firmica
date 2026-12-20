@@ -108,6 +108,7 @@ pub fn synthetic_identity(
         )
         .unwrap(),
         SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
+        other => panic!("unexpected algorithm in desktop fixture: {other:?}"),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, "Firmica synthetic desktop")

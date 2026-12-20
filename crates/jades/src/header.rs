@@ -60,18 +60,39 @@ pub struct JadesOptions {
 }
 
 /// Map a Firmica [`SignatureAlgorithm`] to its RFC 7518 / RFC 8037 JWS `alg` identifier.
-pub(crate) const fn jws_alg(algorithm: SignatureAlgorithm) -> &'static str {
+pub(crate) fn jws_alg(algorithm: SignatureAlgorithm) -> Result<&'static str, JadesError> {
     match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256 => "RS256",
-        SignatureAlgorithm::RsaPkcs1v15Sha384 => "RS384",
-        SignatureAlgorithm::RsaPkcs1v15Sha512 => "RS512",
-        SignatureAlgorithm::RsaPssSha256 => "PS256",
-        SignatureAlgorithm::RsaPssSha384 => "PS384",
-        SignatureAlgorithm::RsaPssSha512 => "PS512",
-        SignatureAlgorithm::EcdsaP256Sha256 => "ES256",
-        SignatureAlgorithm::EcdsaP384Sha384 => "ES384",
-        SignatureAlgorithm::EcdsaP521Sha512 => "ES512",
-        SignatureAlgorithm::Ed25519 => "EdDSA",
+        SignatureAlgorithm::RsaPkcs1v15Sha256 => Ok("RS256"),
+        SignatureAlgorithm::RsaPkcs1v15Sha384 => Ok("RS384"),
+        SignatureAlgorithm::RsaPkcs1v15Sha512 => Ok("RS512"),
+        SignatureAlgorithm::RsaPssSha256 => Ok("PS256"),
+        SignatureAlgorithm::RsaPssSha384 => Ok("PS384"),
+        SignatureAlgorithm::RsaPssSha512 => Ok("PS512"),
+        SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => {
+            Ok("ES256")
+        }
+        SignatureAlgorithm::EcdsaP384Sha384 | SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => {
+            Ok("ES384")
+        }
+        SignatureAlgorithm::EcdsaP521Sha512 | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => {
+            Ok("ES512")
+        }
+        SignatureAlgorithm::Ed25519 | SignatureAlgorithm::Ed448 => Ok("EdDSA"),
+        SignatureAlgorithm::RsaPkcs1v15Sha1
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_256
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+        | SignatureAlgorithm::RsaPkcs1v15Sha3_512
+        | SignatureAlgorithm::RsaPssSha3_256
+        | SignatureAlgorithm::RsaPssSha3_384
+        | SignatureAlgorithm::RsaPssSha3_512
+        | SignatureAlgorithm::EcdsaP256Sha1
+        | SignatureAlgorithm::EcdsaP256Sha3_256
+        | SignatureAlgorithm::EcdsaP384Sha3_384
+        | SignatureAlgorithm::EcdsaP521Sha3_512
+        | SignatureAlgorithm::DsaSha1
+        | SignatureAlgorithm::DsaSha256 => Err(JadesError::Signing(
+            firmica_signing::SigningError::UnsupportedOperation,
+        )),
     }
 }
 
@@ -116,7 +137,7 @@ pub(crate) fn build_protected_header_b64_with_sig_d(
     }
 
     let mut header = Map::new();
-    header.insert("alg".into(), Value::String(jws_alg(algorithm).into()));
+    header.insert("alg".into(), Value::String(jws_alg(algorithm)?.into()));
     if let Some(cty) = options.content_type.as_deref() {
         let trimmed = cty.trim();
         if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {

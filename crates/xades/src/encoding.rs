@@ -660,16 +660,36 @@ fn collect_certificates(key: &dyn SigningKey) -> Result<(String, Vec<u8>), Xades
 
 fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
     match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha1 => crate::RSA_SHA1,
         SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
         SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
         SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_256 => crate::RSA_SHA3_256,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_384 => crate::RSA_SHA3_384,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_512 => crate::RSA_SHA3_512,
         SignatureAlgorithm::RsaPssSha256 => RSA_PSS_SHA256,
         SignatureAlgorithm::RsaPssSha384 => RSA_PSS_SHA384,
         SignatureAlgorithm::RsaPssSha512 => RSA_PSS_SHA512,
-        SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
-        SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
-        SignatureAlgorithm::EcdsaP521Sha512 => ECDSA_SHA512,
+        SignatureAlgorithm::RsaPssSha3_256 => crate::RSA_PSS_SHA3_256,
+        SignatureAlgorithm::RsaPssSha3_384 => crate::RSA_PSS_SHA3_384,
+        SignatureAlgorithm::RsaPssSha3_512 => crate::RSA_PSS_SHA3_512,
+        SignatureAlgorithm::EcdsaP256Sha1 => crate::ECDSA_SHA1,
+        SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => {
+            ECDSA_SHA256
+        }
+        SignatureAlgorithm::EcdsaP384Sha384 | SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => {
+            ECDSA_SHA384
+        }
+        SignatureAlgorithm::EcdsaP521Sha512 | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => {
+            ECDSA_SHA512
+        }
+        SignatureAlgorithm::EcdsaP256Sha3_256 => crate::ECDSA_SHA3_256,
+        SignatureAlgorithm::EcdsaP384Sha3_384 => crate::ECDSA_SHA3_384,
+        SignatureAlgorithm::EcdsaP521Sha3_512 => crate::ECDSA_SHA3_512,
         SignatureAlgorithm::Ed25519 => EDDSA_ED25519,
+        SignatureAlgorithm::Ed448 => crate::EDDSA_ED448,
+        SignatureAlgorithm::DsaSha1 => crate::DSA_SHA1,
+        SignatureAlgorithm::DsaSha256 => crate::DSA_SHA256,
     }
 }
 

@@ -66,9 +66,14 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
             Some(Nid::X9_62_PRIME256V1) => Ok(SignatureAlgorithm::EcdsaP256Sha256),
             Some(Nid::SECP384R1) => Ok(SignatureAlgorithm::EcdsaP384Sha384),
             Some(Nid::SECP521R1) => Ok(SignatureAlgorithm::EcdsaP521Sha512),
+            Some(Nid::BRAINPOOL_P256R1) => Ok(SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256),
+            Some(Nid::BRAINPOOL_P384R1) => Ok(SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384),
+            Some(Nid::BRAINPOOL_P512R1) => Ok(SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512),
             _ => Err(CertificateError::UnsupportedKey),
         },
         Id::ED25519 => Ok(SignatureAlgorithm::Ed25519),
+        Id::ED448 => Ok(SignatureAlgorithm::Ed448),
+        Id::DSA => Ok(SignatureAlgorithm::DsaSha256),
         _ => Err(CertificateError::UnsupportedKey),
     }
 }
@@ -88,9 +93,16 @@ pub fn ecdsa_fixed_to_der(bytes: &[u8], coord_len: usize) -> Result<Vec<u8>, Sig
 
 pub(crate) fn openssl_md(digest: DigestAlgorithm) -> &'static MdRef {
     match digest {
+        DigestAlgorithm::Sha1 => Md::sha1(),
+        DigestAlgorithm::Sha224 => Md::sha224(),
         DigestAlgorithm::Sha256 => Md::sha256(),
         DigestAlgorithm::Sha384 => Md::sha384(),
         DigestAlgorithm::Sha512 => Md::sha512(),
+        DigestAlgorithm::Sha3_224 => Md::sha3_224(),
+        DigestAlgorithm::Sha3_256 => Md::sha3_256(),
+        DigestAlgorithm::Sha3_384 => Md::sha3_384(),
+        DigestAlgorithm::Sha3_512 => Md::sha3_512(),
+        DigestAlgorithm::Ripemd160 => Md::ripemd160(),
     }
 }
 
@@ -105,7 +117,7 @@ pub fn verify_digest_signature(
     digest: &[u8],
     signature: &[u8],
 ) -> Result<(), SigningError> {
-    if algorithm.is_ed25519() || digest.len() != algorithm.digest().digest_len() {
+    if algorithm.is_eddsa() || digest.len() != algorithm.digest().digest_len() {
         return Err(SigningError::InvalidSignature);
     }
     let check = || {
@@ -129,17 +141,22 @@ pub fn verify_digest_signature(
     }
 }
 
-/// Verify a PureEd25519 signature directly over raw `message` bytes against `certificate`.
+/// Verify a PureEdDSA (Ed25519 or Ed448) signature directly over raw `message` bytes against `certificate`.
 ///
 /// # Errors
-/// Returns [`SigningError::InvalidSignature`] when verification fails or `algorithm` is not Ed25519.
+/// Returns [`SigningError::InvalidSignature`] when verification fails or `algorithm` is not Ed25519/Ed448.
 pub fn verify_ed25519_signature(
     certificate: &X509,
     algorithm: SignatureAlgorithm,
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), SigningError> {
-    if !algorithm.is_ed25519() || signature.len() != 64 {
+    let expected_len = match algorithm {
+        SignatureAlgorithm::Ed25519 => 64,
+        SignatureAlgorithm::Ed448 => 114,
+        _ => return Err(SigningError::InvalidSignature),
+    };
+    if signature.len() != expected_len {
         return Err(SigningError::InvalidSignature);
     }
     let check = || {

@@ -6,7 +6,7 @@ use crate::{
     timestamp::{extract_tst_hash_algorithm, verify_timestamp_token},
     CadesError, VerificationError, DATA, ID_AA_ATS_HASH_INDEX_V1, ID_AA_ATS_HASH_INDEX_V2,
     ID_AA_ATS_HASH_INDEX_V3, ID_AA_ETS_ARCHIVE_TIMESTAMP_V3, ID_CT_TST_INFO, ID_RI_OCSP_RESPONSE,
-    MAX_CONTENT_BYTES, SHA256, SHA384, SHA512, SIGNED_DATA,
+    MAX_CONTENT_BYTES, SIGNED_DATA,
 };
 use cms::{
     cert::CertificateChoices,
@@ -763,23 +763,11 @@ fn archive_imprint_bytes(
 }
 
 fn digest_oid(alg: DigestAlgorithm) -> ObjectIdentifier {
-    match alg {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    }
+    crate::digest_to_oid(alg)
 }
 
 fn oid_to_digest(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
-    if oid == SHA256 {
-        Some(DigestAlgorithm::Sha256)
-    } else if oid == SHA384 {
-        Some(DigestAlgorithm::Sha384)
-    } else if oid == SHA512 {
-        Some(DigestAlgorithm::Sha512)
-    } else {
-        None
-    }
+    crate::oid_to_digest(oid)
 }
 
 fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError> {

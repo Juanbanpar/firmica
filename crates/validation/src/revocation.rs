@@ -117,11 +117,25 @@ pub fn build_ocsp_request(
     hash_alg: DigestAlgorithm,
 ) -> Result<Vec<u8>, RevocationError> {
     let oid = match hash_alg {
+        DigestAlgorithm::Sha1 => SHA1_OID,
+        DigestAlgorithm::Sha224 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.4"),
         DigestAlgorithm::Sha256 => SHA256_OID,
         DigestAlgorithm::Sha384 => SHA384_OID,
         DigestAlgorithm::Sha512 => SHA512_OID,
+        DigestAlgorithm::Sha3_224 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.7"),
+        DigestAlgorithm::Sha3_256 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.8"),
+        DigestAlgorithm::Sha3_384 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.9"),
+        DigestAlgorithm::Sha3_512 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.10"),
+        DigestAlgorithm::Ripemd160 => ObjectIdentifier::new_unwrap("1.3.36.3.2.1"),
     };
     build_ocsp_request_with_hash(cert_der, issuer_der, oid, |bytes| hash_alg.digest(bytes))
+}
+
+/// Extract the outer `BasicOCSPResponse.signatureAlgorithm` for cryptographic policy checks.
+pub(crate) fn extract_ocsp_signature_algorithm(
+    ocsp_der: &[u8],
+) -> Option<AlgorithmIdentifierOwned> {
+    parse_basic_ocsp(ocsp_der).ok().map(|b| b.sig_alg)
 }
 
 /// Build a DER-encoded RFC 6960 `OCSPRequest` using SHA-1 `CertID` hashes (still required

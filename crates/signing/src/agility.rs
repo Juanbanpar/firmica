@@ -94,26 +94,76 @@ impl CryptoAgilityPolicy {
         if available.is_empty() {
             return None;
         }
-        // ECDSA keys only advertise their single curve-matched algorithm.
-        if let Some(&ecdsa) = available.iter().find(|alg| !alg.is_rsa()) {
-            return Some(ecdsa);
+        // Non-RSA keys (ECDSA, EdDSA, DSA): honor preferred digest family when multiple options exist.
+        if !available.iter().any(|alg| alg.is_rsa()) {
+            if let Some(&exact) = available
+                .iter()
+                .find(|alg| alg.digest() == self.preferred_digest)
+            {
+                return Some(exact);
+            }
+            return available.first().copied();
         }
         // For RSA keys, build a deterministic preference order honoring preferred padding & digest.
-        let digest_order = match self.preferred_digest {
-            DigestAlgorithm::Sha256 => [
+        let digest_order: &[DigestAlgorithm] = match self.preferred_digest {
+            DigestAlgorithm::Sha256 => &[
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha512,
+                DigestAlgorithm::Sha3_256,
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_512,
+            ],
+            DigestAlgorithm::Sha384 => &[
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha512,
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_512,
+                DigestAlgorithm::Sha3_256,
+            ],
+            DigestAlgorithm::Sha512 => &[
+                DigestAlgorithm::Sha512,
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha3_512,
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_256,
+            ],
+            DigestAlgorithm::Sha3_256 => &[
+                DigestAlgorithm::Sha3_256,
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_512,
                 DigestAlgorithm::Sha256,
                 DigestAlgorithm::Sha384,
                 DigestAlgorithm::Sha512,
             ],
-            DigestAlgorithm::Sha384 => [
+            DigestAlgorithm::Sha3_384 => &[
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_512,
+                DigestAlgorithm::Sha3_256,
                 DigestAlgorithm::Sha384,
                 DigestAlgorithm::Sha512,
                 DigestAlgorithm::Sha256,
             ],
-            DigestAlgorithm::Sha512 => [
+            DigestAlgorithm::Sha3_512 => &[
+                DigestAlgorithm::Sha3_512,
+                DigestAlgorithm::Sha3_384,
+                DigestAlgorithm::Sha3_256,
                 DigestAlgorithm::Sha512,
                 DigestAlgorithm::Sha384,
                 DigestAlgorithm::Sha256,
+            ],
+            DigestAlgorithm::Sha1 => &[
+                DigestAlgorithm::Sha1,
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha512,
+            ],
+            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => &[
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha512,
             ],
         };
         let padding_order = match self.preferred_rsa_padding {
@@ -125,29 +175,53 @@ impl CryptoAgilityPolicy {
             }
         };
         for padding in padding_order {
-            for digest in digest_order {
+            for &digest in digest_order {
                 let candidate = match (padding, digest) {
+                    (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha1) => {
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha1)
+                    }
                     (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha256) => {
-                        SignatureAlgorithm::RsaPkcs1v15Sha256
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
                     }
                     (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha384) => {
-                        SignatureAlgorithm::RsaPkcs1v15Sha384
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha384)
                     }
                     (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha512) => {
-                        SignatureAlgorithm::RsaPkcs1v15Sha512
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha512)
+                    }
+                    (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha3_256) => {
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha3_256)
+                    }
+                    (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha3_384) => {
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha3_384)
+                    }
+                    (RsaPaddingPreference::Pkcs1v15, DigestAlgorithm::Sha3_512) => {
+                        Some(SignatureAlgorithm::RsaPkcs1v15Sha3_512)
                     }
                     (RsaPaddingPreference::Pss, DigestAlgorithm::Sha256) => {
-                        SignatureAlgorithm::RsaPssSha256
+                        Some(SignatureAlgorithm::RsaPssSha256)
                     }
                     (RsaPaddingPreference::Pss, DigestAlgorithm::Sha384) => {
-                        SignatureAlgorithm::RsaPssSha384
+                        Some(SignatureAlgorithm::RsaPssSha384)
                     }
                     (RsaPaddingPreference::Pss, DigestAlgorithm::Sha512) => {
-                        SignatureAlgorithm::RsaPssSha512
+                        Some(SignatureAlgorithm::RsaPssSha512)
                     }
+                    (RsaPaddingPreference::Pss, DigestAlgorithm::Sha3_256) => {
+                        Some(SignatureAlgorithm::RsaPssSha3_256)
+                    }
+                    (RsaPaddingPreference::Pss, DigestAlgorithm::Sha3_384) => {
+                        Some(SignatureAlgorithm::RsaPssSha3_384)
+                    }
+                    (RsaPaddingPreference::Pss, DigestAlgorithm::Sha3_512) => {
+                        Some(SignatureAlgorithm::RsaPssSha3_512)
+                    }
+                    _ => None,
                 };
-                if available.contains(&candidate) {
-                    return Some(candidate);
+                if let Some(cand) = candidate {
+                    if available.contains(&cand) {
+                        return Some(cand);
+                    }
                 }
             }
         }

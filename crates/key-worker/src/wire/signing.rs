@@ -24,9 +24,13 @@ pub(crate) fn sign_request(
 ) -> Result<Frame, WorkerError> {
     let payload = match input {
         SigningInput::Message(bytes) => bytes,
+        SigningInput::Sha1Digest(bytes) => bytes,
         SigningInput::Sha256Digest(bytes) => bytes,
         SigningInput::Sha384Digest(bytes) => bytes,
         SigningInput::Sha512Digest(bytes) => bytes,
+        SigningInput::Sha3_256Digest(bytes) => bytes,
+        SigningInput::Sha3_384Digest(bytes) => bytes,
+        SigningInput::Sha3_512Digest(bytes) => bytes,
     };
     let mut bytes = Vec::with_capacity(7 + payload.len());
     bytes.extend([SIGN, algorithm_code(algorithm), input_code(input.kind())]);
@@ -47,6 +51,23 @@ pub(super) fn algorithm_code(algorithm: SignatureAlgorithm) -> u8 {
         SignatureAlgorithm::RsaPssSha512 => 8,
         SignatureAlgorithm::EcdsaP521Sha512 => 9,
         SignatureAlgorithm::Ed25519 => 10,
+        SignatureAlgorithm::RsaPkcs1v15Sha1 => 11,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_256 => 12,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_384 => 13,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_512 => 14,
+        SignatureAlgorithm::RsaPssSha3_256 => 15,
+        SignatureAlgorithm::RsaPssSha3_384 => 16,
+        SignatureAlgorithm::RsaPssSha3_512 => 17,
+        SignatureAlgorithm::EcdsaP256Sha1 => 18,
+        SignatureAlgorithm::EcdsaP256Sha3_256 => 19,
+        SignatureAlgorithm::EcdsaP384Sha3_384 => 20,
+        SignatureAlgorithm::EcdsaP521Sha3_512 => 21,
+        SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => 22,
+        SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => 23,
+        SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => 24,
+        SignatureAlgorithm::Ed448 => 25,
+        SignatureAlgorithm::DsaSha1 => 26,
+        SignatureAlgorithm::DsaSha256 => 27,
     }
 }
 pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerError> {
@@ -61,6 +82,23 @@ pub(super) fn decode_algorithm(code: u8) -> Result<SignatureAlgorithm, WorkerErr
         8 => Ok(SignatureAlgorithm::RsaPssSha512),
         9 => Ok(SignatureAlgorithm::EcdsaP521Sha512),
         10 => Ok(SignatureAlgorithm::Ed25519),
+        11 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha1),
+        12 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha3_256),
+        13 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha3_384),
+        14 => Ok(SignatureAlgorithm::RsaPkcs1v15Sha3_512),
+        15 => Ok(SignatureAlgorithm::RsaPssSha3_256),
+        16 => Ok(SignatureAlgorithm::RsaPssSha3_384),
+        17 => Ok(SignatureAlgorithm::RsaPssSha3_512),
+        18 => Ok(SignatureAlgorithm::EcdsaP256Sha1),
+        19 => Ok(SignatureAlgorithm::EcdsaP256Sha3_256),
+        20 => Ok(SignatureAlgorithm::EcdsaP384Sha3_384),
+        21 => Ok(SignatureAlgorithm::EcdsaP521Sha3_512),
+        22 => Ok(SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256),
+        23 => Ok(SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384),
+        24 => Ok(SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512),
+        25 => Ok(SignatureAlgorithm::Ed448),
+        26 => Ok(SignatureAlgorithm::DsaSha1),
+        27 => Ok(SignatureAlgorithm::DsaSha256),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -70,6 +108,10 @@ fn input_code(input: InputKind) -> u8 {
         InputKind::Sha256Digest => 2,
         InputKind::Sha384Digest => 3,
         InputKind::Sha512Digest => 4,
+        InputKind::Sha1Digest => 5,
+        InputKind::Sha3_256Digest => 6,
+        InputKind::Sha3_384Digest => 7,
+        InputKind::Sha3_512Digest => 8,
     }
 }
 fn decode_input(code: u8) -> Result<InputKind, WorkerError> {
@@ -78,6 +120,10 @@ fn decode_input(code: u8) -> Result<InputKind, WorkerError> {
         2 => Ok(InputKind::Sha256Digest),
         3 => Ok(InputKind::Sha384Digest),
         4 => Ok(InputKind::Sha512Digest),
+        5 => Ok(InputKind::Sha1Digest),
+        6 => Ok(InputKind::Sha3_256Digest),
+        7 => Ok(InputKind::Sha3_384Digest),
+        8 => Ok(InputKind::Sha3_512Digest),
         _ => Err(WorkerError::Protocol),
     }
 }
@@ -230,6 +276,9 @@ pub(crate) fn decode_sign_request(
     decoder.end()?;
     let input = match kind {
         InputKind::Message => SigningInput::Message(message),
+        InputKind::Sha1Digest => {
+            SigningInput::Sha1Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
         InputKind::Sha256Digest => {
             SigningInput::Sha256Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
         }
@@ -238,6 +287,15 @@ pub(crate) fn decode_sign_request(
         }
         InputKind::Sha512Digest => {
             SigningInput::Sha512Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
+        InputKind::Sha3_256Digest => {
+            SigningInput::Sha3_256Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
+        InputKind::Sha3_384Digest => {
+            SigningInput::Sha3_384Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
+        }
+        InputKind::Sha3_512Digest => {
+            SigningInput::Sha3_512Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
         }
     };
     Ok((algorithm, input))

@@ -24,16 +24,30 @@ const C14N_10: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 const C14N_11: &str = "http://www.w3.org/2006/12/xml-c14n11";
 const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const SHA1_URI: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
+const RSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
 const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const RSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
 const RSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
+const RSA_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-256";
+const RSA_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-384";
+const RSA_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-512";
 const RSA_PSS_SHA256: &str = "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1";
 const RSA_PSS_SHA384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1";
 const RSA_PSS_SHA512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1";
+const RSA_PSS_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-256-rsa-MGF1";
+const RSA_PSS_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-384-rsa-MGF1";
+const RSA_PSS_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-512-rsa-MGF1";
+const ECDSA_SHA1: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
 const ECDSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512";
+const ECDSA_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-256";
+const ECDSA_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-384";
+const ECDSA_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-512";
 const EDDSA_ED25519: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed25519";
+const EDDSA_ED448: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448";
+const DSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
+const DSA_SHA256: &str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
 
 const MAX_XML_SIGNATURES: usize = 32;
 
@@ -286,16 +300,30 @@ fn verify_single_signature<'a, 'i>(
         return Err(Integrity::Unsupported);
     }
     let algorithm = match method_node.attribute("Algorithm") {
+        Some(RSA_SHA1) => SignatureAlgorithm::RsaPkcs1v15Sha1,
         Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
         Some(RSA_SHA384) => SignatureAlgorithm::RsaPkcs1v15Sha384,
         Some(RSA_SHA512) => SignatureAlgorithm::RsaPkcs1v15Sha512,
+        Some(RSA_SHA3_256) => SignatureAlgorithm::RsaPkcs1v15Sha3_256,
+        Some(RSA_SHA3_384) => SignatureAlgorithm::RsaPkcs1v15Sha3_384,
+        Some(RSA_SHA3_512) => SignatureAlgorithm::RsaPkcs1v15Sha3_512,
         Some(RSA_PSS_SHA256) => SignatureAlgorithm::RsaPssSha256,
         Some(RSA_PSS_SHA384) => SignatureAlgorithm::RsaPssSha384,
         Some(RSA_PSS_SHA512) => SignatureAlgorithm::RsaPssSha512,
+        Some(RSA_PSS_SHA3_256) => SignatureAlgorithm::RsaPssSha3_256,
+        Some(RSA_PSS_SHA3_384) => SignatureAlgorithm::RsaPssSha3_384,
+        Some(RSA_PSS_SHA3_512) => SignatureAlgorithm::RsaPssSha3_512,
+        Some(ECDSA_SHA1) => SignatureAlgorithm::EcdsaP256Sha1,
         Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
         Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
         Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
+        Some(ECDSA_SHA3_256) => SignatureAlgorithm::EcdsaP256Sha3_256,
+        Some(ECDSA_SHA3_384) => SignatureAlgorithm::EcdsaP384Sha3_384,
+        Some(ECDSA_SHA3_512) => SignatureAlgorithm::EcdsaP521Sha3_512,
         Some(EDDSA_ED25519) => SignatureAlgorithm::Ed25519,
+        Some(EDDSA_ED448) => SignatureAlgorithm::Ed448,
+        Some(DSA_SHA1) => SignatureAlgorithm::DsaSha1,
+        Some(DSA_SHA256) => SignatureAlgorithm::DsaSha256,
         _ => return Err(Integrity::Unsupported),
     };
 
@@ -548,16 +576,36 @@ fn subtree_c14n(
 
 fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
     match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha1 => RSA_SHA1,
         SignatureAlgorithm::RsaPkcs1v15Sha256 => RSA_SHA256,
         SignatureAlgorithm::RsaPkcs1v15Sha384 => RSA_SHA384,
         SignatureAlgorithm::RsaPkcs1v15Sha512 => RSA_SHA512,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_256 => RSA_SHA3_256,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_384 => RSA_SHA3_384,
+        SignatureAlgorithm::RsaPkcs1v15Sha3_512 => RSA_SHA3_512,
         SignatureAlgorithm::RsaPssSha256 => RSA_PSS_SHA256,
         SignatureAlgorithm::RsaPssSha384 => RSA_PSS_SHA384,
         SignatureAlgorithm::RsaPssSha512 => RSA_PSS_SHA512,
-        SignatureAlgorithm::EcdsaP256Sha256 => ECDSA_SHA256,
-        SignatureAlgorithm::EcdsaP384Sha384 => ECDSA_SHA384,
-        SignatureAlgorithm::EcdsaP521Sha512 => ECDSA_SHA512,
+        SignatureAlgorithm::RsaPssSha3_256 => RSA_PSS_SHA3_256,
+        SignatureAlgorithm::RsaPssSha3_384 => RSA_PSS_SHA3_384,
+        SignatureAlgorithm::RsaPssSha3_512 => RSA_PSS_SHA3_512,
+        SignatureAlgorithm::EcdsaP256Sha1 => ECDSA_SHA1,
+        SignatureAlgorithm::EcdsaP256Sha256 | SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => {
+            ECDSA_SHA256
+        }
+        SignatureAlgorithm::EcdsaP384Sha384 | SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => {
+            ECDSA_SHA384
+        }
+        SignatureAlgorithm::EcdsaP521Sha512 | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => {
+            ECDSA_SHA512
+        }
+        SignatureAlgorithm::EcdsaP256Sha3_256 => ECDSA_SHA3_256,
+        SignatureAlgorithm::EcdsaP384Sha3_384 => ECDSA_SHA3_384,
+        SignatureAlgorithm::EcdsaP521Sha3_512 => ECDSA_SHA3_512,
         SignatureAlgorithm::Ed25519 => EDDSA_ED25519,
+        SignatureAlgorithm::Ed448 => EDDSA_ED448,
+        SignatureAlgorithm::DsaSha1 => DSA_SHA1,
+        SignatureAlgorithm::DsaSha256 => DSA_SHA256,
     }
 }
 

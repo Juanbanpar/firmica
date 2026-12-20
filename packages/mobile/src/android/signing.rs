@@ -385,7 +385,7 @@ impl SigningKey for AndroidKey {
                 SignatureAlgorithm::EcdsaP256Sha256 => "SHA256withECDSA",
                 SignatureAlgorithm::EcdsaP384Sha384 => "SHA384withECDSA",
                 SignatureAlgorithm::EcdsaP521Sha512 => "SHA512withECDSA",
-                SignatureAlgorithm::Ed25519 => return Ok(None),
+                _ => return Ok(None),
             })?;
             let certificate = env.byte_array_from_slice(&self.identity.certificate_der)?;
             let message = env.byte_array_from_slice(message)?;

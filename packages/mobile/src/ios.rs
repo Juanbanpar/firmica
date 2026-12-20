@@ -188,7 +188,7 @@ fn native_algorithm(algorithm: SignatureAlgorithm) -> Result<Algorithm, SigningE
         SignatureAlgorithm::EcdsaP256Sha256 => Ok(Algorithm::ECDSASignatureMessageX962SHA256),
         SignatureAlgorithm::EcdsaP384Sha384 => Ok(Algorithm::ECDSASignatureMessageX962SHA384),
         SignatureAlgorithm::EcdsaP521Sha512 => Ok(Algorithm::ECDSASignatureMessageX962SHA512),
-        SignatureAlgorithm::Ed25519 => Err(SigningError::UnsupportedOperation),
+        _ => Err(SigningError::UnsupportedOperation),
     }
 }
 

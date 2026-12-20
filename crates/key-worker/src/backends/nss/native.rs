@@ -394,6 +394,7 @@ impl SigningKey for NssKey<'_> {
                 FirmicaDigest::Sha256 => (CKM_SHA256, CKG_MGF1_SHA256),
                 FirmicaDigest::Sha384 => (CKM_SHA384, CKG_MGF1_SHA384),
                 FirmicaDigest::Sha512 => (CKM_SHA512, CKG_MGF1_SHA512),
+                _ => return Err(SigningError::UnsupportedOperation),
             };
             (
                 CKM_RSA_PKCS_PSS,
@@ -409,6 +410,7 @@ impl SigningKey for NssKey<'_> {
                 FirmicaDigest::Sha256 => &SHA256_DIGEST_INFO,
                 FirmicaDigest::Sha384 => &SHA384_DIGEST_INFO,
                 FirmicaDigest::Sha512 => &SHA512_DIGEST_INFO,
+                _ => return Err(SigningError::UnsupportedOperation),
             };
             signing_input.extend_from_slice(prefix);
             signing_input.extend_from_slice(&digest);

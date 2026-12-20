@@ -161,12 +161,7 @@ fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError>
 }
 
 pub(crate) fn digest_algorithm(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
-    match oid {
-        SHA256 => Some(DigestAlgorithm::Sha256),
-        SHA384 => Some(DigestAlgorithm::Sha384),
-        SHA512 => Some(DigestAlgorithm::Sha512),
-        _ => None,
-    }
+    crate::oid_to_digest(oid)
 }
 
 fn check(
@@ -277,39 +272,143 @@ pub(crate) fn check_signed_data_signer(
         .is_none_or(|p| p.is_null());
     enum VerifierAlgorithm {
         Standard(SignatureAlgorithm),
-        Ecdsa(DigestAlgorithm),
+        RsaPkcs1(DigestAlgorithm),
+        RsaPss {
+            hash: DigestAlgorithm,
+            mgf1: DigestAlgorithm,
+            salt_len: usize,
+        },
+        Ecdsa {
+            digest: DigestAlgorithm,
+            fixed: bool,
+        },
+        Dsa(DigestAlgorithm),
     }
-    let algorithm = match (digest_alg, signer.signature_algorithm.oid) {
-        (DigestAlgorithm::Sha256, RSA_ENCRYPTION | RSA_SHA256) if rsa_params_ok => {
-            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha256)
+    let sig_oid = signer.signature_algorithm.oid;
+    let params_absent = signer.signature_algorithm.parameters.is_none();
+    let algorithm = match (digest_alg, sig_oid) {
+        (d, RSA_ENCRYPTION) if rsa_params_ok => VerifierAlgorithm::RsaPkcs1(d),
+        (DigestAlgorithm::Sha1, crate::RSA_SHA1) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha1)
         }
-        (DigestAlgorithm::Sha384, RSA_ENCRYPTION | RSA_SHA384) if rsa_params_ok => {
-            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha384)
+        (DigestAlgorithm::Sha224, crate::RSA_SHA224) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha224)
         }
-        (DigestAlgorithm::Sha512, RSA_ENCRYPTION | RSA_SHA512) if rsa_params_ok => {
-            VerifierAlgorithm::Standard(SignatureAlgorithm::RsaPkcs1v15Sha512)
+        (DigestAlgorithm::Sha256, RSA_SHA256) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256)
         }
-        (_, RSASSA_PSS) => VerifierAlgorithm::Standard(decode_rsassa_pss_algorithm(
-            digest_alg,
-            signer.signature_algorithm.parameters.as_ref(),
-        )?),
-        (DigestAlgorithm::Sha256, ECDSA_SHA256)
-            if signer.signature_algorithm.parameters.is_none() =>
-        {
-            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha256)
+        (DigestAlgorithm::Sha384, RSA_SHA384) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha384)
         }
-        (DigestAlgorithm::Sha384, ECDSA_SHA384)
-            if signer.signature_algorithm.parameters.is_none() =>
-        {
-            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha384)
+        (DigestAlgorithm::Sha512, RSA_SHA512) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha512)
         }
-        (DigestAlgorithm::Sha512, ECDSA_SHA512)
-            if signer.signature_algorithm.parameters.is_none() =>
-        {
-            VerifierAlgorithm::Ecdsa(DigestAlgorithm::Sha512)
+        (DigestAlgorithm::Sha3_256, crate::RSA_SHA3_256) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha3_256)
         }
-        (DigestAlgorithm::Sha512, ED25519) if signer.signature_algorithm.parameters.is_none() => {
+        (DigestAlgorithm::Sha3_384, crate::RSA_SHA3_384) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha3_384)
+        }
+        (DigestAlgorithm::Sha3_512, crate::RSA_SHA3_512) if rsa_params_ok => {
+            VerifierAlgorithm::RsaPkcs1(DigestAlgorithm::Sha3_512)
+        }
+        (_, RSASSA_PSS) => {
+            let (hash, mgf1, salt_len) = decode_rsassa_pss_params(
+                digest_alg,
+                signer.signature_algorithm.parameters.as_ref(),
+            )?;
+            VerifierAlgorithm::RsaPss {
+                hash,
+                mgf1,
+                salt_len,
+            }
+        }
+        (DigestAlgorithm::Sha1, crate::ECDSA_SHA1) if params_absent => VerifierAlgorithm::Ecdsa {
+            digest: DigestAlgorithm::Sha1,
+            fixed: false,
+        },
+        (DigestAlgorithm::Sha224, crate::ECDSA_SHA224) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha224,
+                fixed: false,
+            }
+        }
+        (DigestAlgorithm::Sha256, ECDSA_SHA256) if params_absent => VerifierAlgorithm::Ecdsa {
+            digest: DigestAlgorithm::Sha256,
+            fixed: false,
+        },
+        (DigestAlgorithm::Sha384, ECDSA_SHA384) if params_absent => VerifierAlgorithm::Ecdsa {
+            digest: DigestAlgorithm::Sha384,
+            fixed: false,
+        },
+        (DigestAlgorithm::Sha512, ECDSA_SHA512) if params_absent => VerifierAlgorithm::Ecdsa {
+            digest: DigestAlgorithm::Sha512,
+            fixed: false,
+        },
+        (DigestAlgorithm::Sha3_256, crate::ECDSA_SHA3_256) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha3_256,
+                fixed: false,
+            }
+        }
+        (DigestAlgorithm::Sha3_384, crate::ECDSA_SHA3_384) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha3_384,
+                fixed: false,
+            }
+        }
+        (DigestAlgorithm::Sha3_512, crate::ECDSA_SHA3_512) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha3_512,
+                fixed: false,
+            }
+        }
+        (DigestAlgorithm::Sha1, crate::PLAIN_ECDSA_SHA1) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha1,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Sha224, crate::PLAIN_ECDSA_SHA224) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha224,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Sha256, crate::PLAIN_ECDSA_SHA256) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha256,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Sha384, crate::PLAIN_ECDSA_SHA384) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha384,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Sha512, crate::PLAIN_ECDSA_SHA512) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Sha512,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Ripemd160, crate::PLAIN_ECDSA_RIPEMD160) if params_absent => {
+            VerifierAlgorithm::Ecdsa {
+                digest: DigestAlgorithm::Ripemd160,
+                fixed: true,
+            }
+        }
+        (DigestAlgorithm::Sha512, ED25519) if params_absent => {
             VerifierAlgorithm::Standard(SignatureAlgorithm::Ed25519)
+        }
+        (DigestAlgorithm::Sha512 | DigestAlgorithm::Sha3_512, crate::ED448) if params_absent => {
+            VerifierAlgorithm::Standard(SignatureAlgorithm::Ed448)
+        }
+        (d, crate::DSA_ENCRYPTION) => VerifierAlgorithm::Dsa(d),
+        (DigestAlgorithm::Sha1, crate::DSA_SHA1) => VerifierAlgorithm::Dsa(DigestAlgorithm::Sha1),
+        (DigestAlgorithm::Sha256, crate::DSA_SHA256) => {
+            VerifierAlgorithm::Dsa(DigestAlgorithm::Sha256)
         }
         _ => return Err(Integrity::Unsupported),
     };
@@ -407,12 +506,38 @@ pub(crate) fn check_signed_data_signer(
             signer.signature.as_bytes(),
             false,
         ),
-        VerifierAlgorithm::Ecdsa(digest) => check_ecdsa_with_digest(
+        VerifierAlgorithm::RsaPkcs1(digest) => {
+            firmica_signing::verification::check_rsa_pkcs1_with_digest(
+                certificate,
+                digest,
+                &signed,
+                signer.signature.as_bytes(),
+            )
+        }
+        VerifierAlgorithm::RsaPss {
+            hash,
+            mgf1,
+            salt_len,
+        } => firmica_signing::verification::check_rsa_pss_with_params(
+            certificate,
+            hash,
+            mgf1,
+            salt_len,
+            &signed,
+            signer.signature.as_bytes(),
+        ),
+        VerifierAlgorithm::Ecdsa { digest, fixed } => check_ecdsa_with_digest(
             certificate,
             digest,
             &signed,
             signer.signature.as_bytes(),
-            false,
+            fixed,
+        ),
+        VerifierAlgorithm::Dsa(digest) => firmica_signing::verification::check_dsa_with_digest(
+            certificate,
+            digest,
+            &signed,
+            signer.signature.as_bytes(),
         ),
     };
     if check.status == Integrity::Valid {
@@ -746,43 +871,46 @@ struct RsaSsaPssParamsRef {
     trailer_field: Option<u8>,
 }
 
-fn decode_rsassa_pss_algorithm(
+fn decode_rsassa_pss_params(
     signer_digest: DigestAlgorithm,
     parameters: Option<&der::Any>,
-) -> Result<SignatureAlgorithm, Integrity> {
+) -> Result<(DigestAlgorithm, DigestAlgorithm, usize), Integrity> {
     let params = parameters
         .ok_or(Integrity::Unsupported)?
         .decode_as::<RsaSsaPssParamsRef>()
         .map_err(|_| Integrity::Unsupported)?;
-    let hash_alg = params.hash_algorithm.ok_or(Integrity::Unsupported)?;
-    if hash_alg.parameters.as_ref().is_some_and(|p| !p.is_null())
-        || digest_algorithm(hash_alg.oid) != Some(signer_digest)
-    {
+    let hash_alg = match params.hash_algorithm {
+        Some(h) => {
+            if h.parameters.as_ref().is_some_and(|p| !p.is_null()) {
+                return Err(Integrity::Unsupported);
+            }
+            digest_algorithm(h.oid).ok_or(Integrity::Unsupported)?
+        }
+        None => DigestAlgorithm::Sha1, // RFC 4055 §3.1 default
+    };
+    if hash_alg != signer_digest {
         return Err(Integrity::Unsupported);
     }
-    let mgf = params.mask_gen_algorithm.ok_or(Integrity::Unsupported)?;
-    if mgf.oid != MGF1 {
-        return Err(Integrity::Unsupported);
-    }
-    let mgf_hash = mgf
-        .parameters
-        .ok_or(Integrity::Unsupported)?
-        .decode_as::<AlgorithmIdentifierOwned>()
-        .map_err(|_| Integrity::Unsupported)?;
-    if mgf_hash.parameters.as_ref().is_some_and(|p| !p.is_null())
-        || digest_algorithm(mgf_hash.oid) != Some(signer_digest)
-    {
-        return Err(Integrity::Unsupported);
-    }
-    if params.salt_length != Some(signer_digest.digest_len() as u32) {
-        return Err(Integrity::Unsupported);
-    }
+    let mgf1_alg = match params.mask_gen_algorithm {
+        Some(mgf) => {
+            if mgf.oid != MGF1 {
+                return Err(Integrity::Unsupported);
+            }
+            let mgf_hash = mgf
+                .parameters
+                .ok_or(Integrity::Unsupported)?
+                .decode_as::<AlgorithmIdentifierOwned>()
+                .map_err(|_| Integrity::Unsupported)?;
+            if mgf_hash.parameters.as_ref().is_some_and(|p| !p.is_null()) {
+                return Err(Integrity::Unsupported);
+            }
+            digest_algorithm(mgf_hash.oid).ok_or(Integrity::Unsupported)?
+        }
+        None => DigestAlgorithm::Sha1, // RFC 4055 §3.1 default
+    };
+    let salt_len = params.salt_length.unwrap_or(20) as usize;
     if !matches!(params.trailer_field, None | Some(1)) {
         return Err(Integrity::Unsupported);
     }
-    Ok(match signer_digest {
-        DigestAlgorithm::Sha256 => SignatureAlgorithm::RsaPssSha256,
-        DigestAlgorithm::Sha384 => SignatureAlgorithm::RsaPssSha384,
-        DigestAlgorithm::Sha512 => SignatureAlgorithm::RsaPssSha512,
-    })
+    Ok((hash_alg, mgf1_alg, salt_len))
 }

@@ -41,7 +41,17 @@ fn make_key(algorithm: SignatureAlgorithm, cn: &str) -> SoftwareKey {
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP521R1).unwrap()).unwrap(),
         )
         .unwrap(),
+        SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::BRAINPOOL_P256R1).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::BRAINPOOL_P384R1).unwrap()).unwrap(),
+        )
+        .unwrap(),
         SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
+        SignatureAlgorithm::Ed448 => PKey::generate_ed448().unwrap(),
+        other => panic!("unexpected algorithm in default JAdES fixture: {other:?}"),
     };
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
@@ -57,7 +67,7 @@ fn make_key(algorithm: SignatureAlgorithm, cn: &str) -> SoftwareKey {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(30).unwrap())
         .unwrap();
-    let cert_md = if algorithm == SignatureAlgorithm::Ed25519 {
+    let cert_md = if algorithm.is_eddsa() {
         MessageDigest::null()
     } else {
         MessageDigest::sha256()
@@ -99,6 +109,22 @@ fn jades_compact_and_json_round_trip_all_algorithms() {
     };
 
     for &alg in SignatureAlgorithm::ALL {
+        // JWA (RFC 7518 / RFC 8037) defines no SHA-3 `alg` identifiers; Brainpool P-512r1 is verify-only in pure-Rust SoftwareKey.
+        if matches!(
+            alg,
+            SignatureAlgorithm::RsaPkcs1v15Sha3_256
+                | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+                | SignatureAlgorithm::RsaPkcs1v15Sha3_512
+                | SignatureAlgorithm::RsaPssSha3_256
+                | SignatureAlgorithm::RsaPssSha3_384
+                | SignatureAlgorithm::RsaPssSha3_512
+                | SignatureAlgorithm::EcdsaP256Sha3_256
+                | SignatureAlgorithm::EcdsaP384Sha3_384
+                | SignatureAlgorithm::EcdsaP521Sha3_512
+                | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512
+        ) {
+            continue;
+        }
         let mut signer = make_key(alg, "JAdES All-Alg Signer");
 
         let compact = sign_compact(&mut signer, payload, alg, &opts, fixed_time()).unwrap();

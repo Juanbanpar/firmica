@@ -6,9 +6,16 @@ use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+const SHA1_URI: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
+const SHA224_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#sha224";
 const SHA256_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 const SHA512_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha512";
+const SHA3_224_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-224";
+const SHA3_256_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-256";
+const SHA3_384_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-384";
+const SHA3_512_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-512";
+const RIPEMD160_URI: &str = "http://www.w3.org/2001/04/xmlenc#ripemd160";
 
 /// RFC 3986 path segment character set kept unencoded in ASiC ZIP URIs.
 const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -49,17 +56,31 @@ pub(crate) fn decode_zip_uri(uri: &str) -> Result<String, AsicError> {
 
 pub(crate) fn digest_method_uri(digest: DigestAlgorithm) -> &'static str {
     match digest {
+        DigestAlgorithm::Sha1 => SHA1_URI,
+        DigestAlgorithm::Sha224 => SHA224_URI,
         DigestAlgorithm::Sha256 => SHA256_URI,
         DigestAlgorithm::Sha384 => SHA384_URI,
         DigestAlgorithm::Sha512 => SHA512_URI,
+        DigestAlgorithm::Sha3_224 => SHA3_224_URI,
+        DigestAlgorithm::Sha3_256 => SHA3_256_URI,
+        DigestAlgorithm::Sha3_384 => SHA3_384_URI,
+        DigestAlgorithm::Sha3_512 => SHA3_512_URI,
+        DigestAlgorithm::Ripemd160 => RIPEMD160_URI,
     }
 }
 
 pub(crate) fn parse_digest_method_uri(uri: &str) -> Option<DigestAlgorithm> {
     match uri {
+        SHA1_URI => Some(DigestAlgorithm::Sha1),
+        SHA224_URI => Some(DigestAlgorithm::Sha224),
         SHA256_URI => Some(DigestAlgorithm::Sha256),
         SHA384_URI => Some(DigestAlgorithm::Sha384),
         SHA512_URI => Some(DigestAlgorithm::Sha512),
+        SHA3_224_URI => Some(DigestAlgorithm::Sha3_224),
+        SHA3_256_URI => Some(DigestAlgorithm::Sha3_256),
+        SHA3_384_URI => Some(DigestAlgorithm::Sha3_384),
+        SHA3_512_URI => Some(DigestAlgorithm::Sha3_512),
+        RIPEMD160_URI => Some(DigestAlgorithm::Ripemd160),
         _ => None,
     }
 }

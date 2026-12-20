@@ -102,6 +102,7 @@ mod native {
             )
             .unwrap(),
             SignatureAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
+            other => panic!("unexpected algorithm in default worker fixture: {other:?}"),
         };
         let mut name = X509Name::builder().unwrap();
         name.append_entry_by_nid(Nid::COMMONNAME, "Firmica synthetic worker")
@@ -190,7 +191,7 @@ mod native {
             );
             assert_eq!(
                 worker.capabilities().len(),
-                if algorithm.is_rsa() { 12 } else { 2 }
+                algorithm.supported_for_key().len() * 2
             );
             assert!(worker.identity().additional_certificates.is_empty());
             let other = if algorithm.is_rsa() { EC } else { RSA };
@@ -251,6 +252,13 @@ mod native {
                 DigestAlgorithm::Sha256 => "-sha256",
                 DigestAlgorithm::Sha384 => "-sha384",
                 DigestAlgorithm::Sha512 => "-sha512",
+                DigestAlgorithm::Sha3_256 => "-sha3-256",
+                DigestAlgorithm::Sha3_384 => "-sha3-384",
+                DigestAlgorithm::Sha3_512 => "-sha3-512",
+                DigestAlgorithm::Sha1 => "-sha1",
+                DigestAlgorithm::Sha224 => "-sha224",
+                DigestAlgorithm::Sha3_224 => "-sha3-224",
+                DigestAlgorithm::Ripemd160 => "-ripemd160",
             };
             let mut verify_cmd = Command::new("openssl");
             verify_cmd.current_dir(temp.path()).args([
@@ -264,6 +272,13 @@ mod native {
                     DigestAlgorithm::Sha256 => "sha256",
                     DigestAlgorithm::Sha384 => "sha384",
                     DigestAlgorithm::Sha512 => "sha512",
+                    DigestAlgorithm::Sha3_256 => "sha3-256",
+                    DigestAlgorithm::Sha3_384 => "sha3-384",
+                    DigestAlgorithm::Sha3_512 => "sha3-512",
+                    DigestAlgorithm::Sha1 => "sha1",
+                    DigestAlgorithm::Sha224 => "sha224",
+                    DigestAlgorithm::Sha3_224 => "sha3-224",
+                    DigestAlgorithm::Ripemd160 => "ripemd160",
                 };
                 verify_cmd.args([
                     "-sigopt",

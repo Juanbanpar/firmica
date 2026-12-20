@@ -745,18 +745,26 @@ pub fn validate_signature_etsi(
         }
     }
 
+    let enforce_rev_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
+
     let (mut final_indication, mut final_sub_indication, matched_anchor) = match &chain.status {
         ChainStatus::Trusted { .. } => {
             // Check leaf revocation.
-            let leaf_rev = chain.issuer_der.as_deref().and_then(|issuer_der| {
-                evaluate_cert_revocation(
-                    leaf_der,
-                    issuer_der,
-                    &all_ocsps,
-                    &all_crls,
-                    &rev_probe_times,
-                )
-            });
+            let (leaf_rev, leaf_rev_crypto_fail) = chain
+                .issuer_der
+                .as_deref()
+                .map(|issuer_der| {
+                    evaluate_cert_revocation(
+                        leaf_der,
+                        issuer_der,
+                        &all_ocsps,
+                        &all_crls,
+                        &rev_probe_times,
+                        &policy.crypto_policy,
+                        enforce_rev_crypto,
+                    )
+                })
+                .unwrap_or((None, None));
             result.leaf_revocation = leaf_rev.clone();
 
             let effective_rev_level = if policy.require_revocation_check {
@@ -766,6 +774,7 @@ pub fn validate_signature_etsi(
             };
             let xcv_outcome = evaluate_revocation_outcome(
                 leaf_rev.as_ref(),
+                leaf_rev_crypto_fail.as_ref(),
                 best_signature_time,
                 has_trusted_poe,
                 effective_rev_level,
@@ -781,6 +790,8 @@ pub fn validate_signature_etsi(
                     &all_ocsps,
                     &all_crls,
                     &rev_probe_times,
+                    &policy.crypto_policy,
+                    enforce_rev_crypto,
                     best_signature_time,
                     has_trusted_poe,
                     &mut warnings,
@@ -834,7 +845,10 @@ pub fn validate_signature_etsi(
                         &all_ocsps,
                         &all_crls,
                         &expired_probe_times,
+                        &policy.crypto_policy,
+                        enforce_rev_crypto,
                     )
+                    .0
                 });
                 result.leaf_revocation = leaf_rev.clone();
                 match leaf_rev {
@@ -1107,10 +1121,22 @@ fn validate_timestamp(
     // reject the timestamp as a trusted POE.
     if let Some(issuer_der) = tsa_chain.issuer_der.as_deref() {
         let probe = [policy.validation_time, gen_t];
-        if let Some(RevocationStatus::Revoked {
-            revocation_time, ..
-        }) = evaluate_cert_revocation(tsa_cert_der, issuer_der, all_ocsps, all_crls, &probe)
-        {
+        let enforce_rev_crypto =
+            policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
+        if let (
+            Some(RevocationStatus::Revoked {
+                revocation_time, ..
+            }),
+            _,
+        ) = evaluate_cert_revocation(
+            tsa_cert_der,
+            issuer_der,
+            all_ocsps,
+            all_crls,
+            &probe,
+            &policy.crypto_policy,
+            enforce_rev_crypto,
+        ) {
             if parse_iso8601_time(&revocation_time).is_none_or(|rev_t| rev_t <= gen_t) {
                 return TimestampValidationResult {
                     kind: ts.kind,
@@ -1198,17 +1224,32 @@ fn evaluate_cert_revocation(
     ocsps: &[Vec<u8>],
     crls: &[Vec<u8>],
     probe_times: &[SystemTime],
-) -> Option<RevocationStatus> {
+    crypto_policy: &CryptoValidationPolicy,
+    enforce_crypto: bool,
+) -> (Option<RevocationStatus>, Option<CryptoAlgorithmStatus>) {
     if ocsps.is_empty() && crls.is_empty() {
-        return None;
+        return (None, None);
     }
     let mut best: Option<RevocationStatus> = None;
+    let mut crypto_failure: Option<CryptoAlgorithmStatus> = None;
 
     for &t in probe_times {
         for ocsp in ocsps {
+            if enforce_crypto {
+                let status = crypto_policy.check_ocsp_crypto(ocsp, t);
+                if status != CryptoAlgorithmStatus::Accepted {
+                    if crypto_failure.is_none() {
+                        crypto_failure = Some(status);
+                    }
+                    if best.is_none() {
+                        best = Some(RevocationStatus::Invalid);
+                    }
+                    continue;
+                }
+            }
             let st = verify_ocsp_response(ocsp, cert_der, issuer_der, t);
             match &st {
-                RevocationStatus::Revoked { .. } => return Some(st),
+                RevocationStatus::Revoked { .. } => return (Some(st), None),
                 RevocationStatus::Good { .. } => {
                     best = Some(st);
                 }
@@ -1220,15 +1261,27 @@ fn evaluate_cert_revocation(
             }
         }
         if matches!(best, Some(RevocationStatus::Good { .. })) {
-            return best;
+            return (best, None);
         }
     }
 
     for &t in probe_times {
         for crl in crls {
+            if enforce_crypto {
+                let status = crypto_policy.check_crl_crypto(crl, t);
+                if status != CryptoAlgorithmStatus::Accepted {
+                    if crypto_failure.is_none() {
+                        crypto_failure = Some(status);
+                    }
+                    if best.is_none() {
+                        best = Some(RevocationStatus::Invalid);
+                    }
+                    continue;
+                }
+            }
             let st = verify_crl(crl, cert_der, issuer_der, t);
             match &st {
-                RevocationStatus::Revoked { .. } => return Some(st),
+                RevocationStatus::Revoked { .. } => return (Some(st), None),
                 RevocationStatus::Good { .. } => {
                     best = Some(st);
                 }
@@ -1240,15 +1293,17 @@ fn evaluate_cert_revocation(
             }
         }
         if matches!(best, Some(RevocationStatus::Good { .. })) {
-            return best;
+            return (best, None);
         }
     }
 
-    best
+    (best, crypto_failure)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_revocation_outcome(
     status: Option<&RevocationStatus>,
+    rev_crypto_failure: Option<&CryptoAlgorithmStatus>,
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
     missing_revocation_level: ConstraintLevel,
@@ -1295,6 +1350,31 @@ fn evaluate_revocation_outcome(
         Some(RevocationStatus::Unknown | RevocationStatus::Invalid) | None => {
             match missing_revocation_level {
                 ConstraintLevel::Fail => {
+                    if let Some(crypto_fail) = rev_crypto_failure {
+                        match crypto_fail {
+                            CryptoAlgorithmStatus::ExpiredAt { expired_at, reason } => {
+                                errors.push(reason.clone());
+                                if has_trusted_poe && best_signature_time >= *expired_at {
+                                    return (
+                                        ValidationIndication::TotalFailed,
+                                        Some(ValidationSubIndication::SigConstraintsFailure),
+                                    );
+                                }
+                                return (
+                                    ValidationIndication::Indeterminate,
+                                    Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+                                );
+                            }
+                            CryptoAlgorithmStatus::Rejected(reason) => {
+                                errors.push(reason.clone());
+                                return (
+                                    ValidationIndication::TotalFailed,
+                                    Some(ValidationSubIndication::SigConstraintsFailure),
+                                );
+                            }
+                            CryptoAlgorithmStatus::Accepted => {}
+                        }
+                    }
                     errors.push(
                         "no valid revocation evidence available for signing certificate".into(),
                     );
@@ -1321,6 +1401,8 @@ fn check_intermediate_revocation(
     ocsps: &[Vec<u8>],
     crls: &[Vec<u8>],
     probe_times: &[SystemTime],
+    crypto_policy: &CryptoValidationPolicy,
+    enforce_crypto: bool,
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
     warnings: &mut Vec<String>,
@@ -1332,12 +1414,19 @@ fn check_intermediate_revocation(
     for idx in 1..verified_chain_der.len() - 1 {
         let cert_der = &verified_chain_der[idx];
         let issuer_der = &verified_chain_der[idx + 1];
-        if let Some(status) =
-            evaluate_cert_revocation(cert_der, issuer_der, ocsps, crls, probe_times)
-        {
+        if let (Some(status), crypto_fail) = evaluate_cert_revocation(
+            cert_der,
+            issuer_der,
+            ocsps,
+            crls,
+            probe_times,
+            crypto_policy,
+            enforce_crypto,
+        ) {
             if matches!(status, RevocationStatus::Revoked { .. }) {
                 return evaluate_revocation_outcome(
                     Some(&status),
+                    crypto_fail.as_ref(),
                     best_signature_time,
                     has_trusted_poe,
                     ConstraintLevel::Ignore,

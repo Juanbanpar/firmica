@@ -42,9 +42,15 @@ const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
 const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
 const XADES_COUNTERSIGNED_TYPE: &str = "http://uri.etsi.org/01903#CountersignedSignature";
 const SHA1: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
+const SHA224: &str = "http://www.w3.org/2001/04/xmldsig-more#sha224";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 const SHA512: &str = "http://www.w3.org/2001/04/xmlenc#sha512";
+const SHA3_224: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-224";
+const SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-256";
+const SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-384";
+const SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-512";
+const RIPEMD160: &str = "http://www.w3.org/2001/04/xmlenc#ripemd160";
 const C14N_10: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 const C14N_11: &str = "http://www.w3.org/2006/12/xml-c14n11";
 const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
@@ -52,16 +58,67 @@ const XPATH_FILTER2: &str = "http://www.w3.org/2002/06/xmldsig-filter2";
 const XPATH_10: &str = "http://www.w3.org/TR/1999/REC-xpath-19991116";
 const BASE64: &str = "http://www.w3.org/2000/09/xmldsig#base64";
 const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+const RSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
+const RSA_SHA224: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha224";
 const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const RSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
 const RSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
+const RSA_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-256";
+const RSA_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-384";
+const RSA_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-sha3-512";
+const RSA_RIPEMD160: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-ripemd160";
 const RSA_PSS_SHA256: &str = "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1";
 const RSA_PSS_SHA384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1";
 const RSA_PSS_SHA512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1";
+const RSA_PSS_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-256-rsa-MGF1";
+const RSA_PSS_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-384-rsa-MGF1";
+const RSA_PSS_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-512-rsa-MGF1";
+const ECDSA_SHA1: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1";
+const ECDSA_SHA224: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
 const ECDSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512";
+const ECDSA_SHA3_256: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-256";
+const ECDSA_SHA3_384: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-384";
+const ECDSA_SHA3_512: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-512";
+const ECDSA_RIPEMD160: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-ripemd160";
 const EDDSA_ED25519: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed25519";
+const EDDSA_ED448: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448";
+const DSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
+const DSA_SHA256: &str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
+
+pub(crate) fn digest_to_uri(alg: firmica_signing::DigestAlgorithm) -> &'static str {
+    use firmica_signing::DigestAlgorithm;
+    match alg {
+        DigestAlgorithm::Sha1 => SHA1,
+        DigestAlgorithm::Sha224 => SHA224,
+        DigestAlgorithm::Sha256 => SHA256,
+        DigestAlgorithm::Sha384 => SHA384,
+        DigestAlgorithm::Sha512 => SHA512,
+        DigestAlgorithm::Sha3_224 => SHA3_224,
+        DigestAlgorithm::Sha3_256 => SHA3_256,
+        DigestAlgorithm::Sha3_384 => SHA3_384,
+        DigestAlgorithm::Sha3_512 => SHA3_512,
+        DigestAlgorithm::Ripemd160 => RIPEMD160,
+    }
+}
+
+pub(crate) fn uri_to_digest(uri: &str) -> Option<firmica_signing::DigestAlgorithm> {
+    use firmica_signing::DigestAlgorithm;
+    match uri {
+        SHA1 => Some(DigestAlgorithm::Sha1),
+        SHA224 => Some(DigestAlgorithm::Sha224),
+        SHA256 => Some(DigestAlgorithm::Sha256),
+        SHA384 => Some(DigestAlgorithm::Sha384),
+        SHA512 => Some(DigestAlgorithm::Sha512),
+        SHA3_224 => Some(DigestAlgorithm::Sha3_224),
+        SHA3_256 => Some(DigestAlgorithm::Sha3_256),
+        SHA3_384 => Some(DigestAlgorithm::Sha3_384),
+        SHA3_512 => Some(DigestAlgorithm::Sha3_512),
+        RIPEMD160 => Some(DigestAlgorithm::Ripemd160),
+        _ => None,
+    }
+}
 
 /// Maximum signed XML output size, including base64 content, certificates, and markup.
 pub const MAX_SIGNATURE_BYTES: usize = 26 * 1024 * 1024;

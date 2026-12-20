@@ -141,9 +141,10 @@ impl<'a, 'module> TokenKey<'a, 'module> {
             _ => return Err(WorkerError::TokenUnsupported),
         };
         let to_pkcs11_digest = |digest: FirmicaDigest| match digest {
-            FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
-            FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
-            FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+            FirmicaDigest::Sha256 => Some(DigestAlgorithm::Sha256),
+            FirmicaDigest::Sha384 => Some(DigestAlgorithm::Sha384),
+            FirmicaDigest::Sha512 => Some(DigestAlgorithm::Sha512),
+            _ => None,
         };
         let mechanism_for = |alg: SignatureAlgorithm| -> Mechanism {
             if alg.is_rsa_pss() {
@@ -156,9 +157,10 @@ impl<'a, 'module> TokenKey<'a, 'module> {
         };
         let mut digests = Vec::new();
         for alg in default_algorithm.supported_for_key() {
-            let d = to_pkcs11_digest(alg.digest());
-            if !digests.contains(&d) {
-                digests.push(d);
+            if let Some(d) = to_pkcs11_digest(alg.digest()) {
+                if !digests.contains(&d) {
+                    digests.push(d);
+                }
             }
         }
         let mut policy = SigningPolicy {
@@ -181,6 +183,9 @@ impl<'a, 'module> TokenKey<'a, 'module> {
         let context = context.filter(|_| options.always_authenticate);
         let mut capabilities = Vec::new();
         for &algorithm in default_algorithm.supported_for_key() {
+            let Some(p11_digest) = to_pkcs11_digest(algorithm.digest()) else {
+                continue;
+            };
             let mut single = SigningPolicy {
                 hashing: if options.always_authenticate {
                     // The client interleaves context login with its multipart signing API.
@@ -191,7 +196,7 @@ impl<'a, 'module> TokenKey<'a, 'module> {
                 },
                 algorithms: vec![mechanism_for(algorithm)],
                 curves: policy.curves.clone(),
-                digests: vec![to_pkcs11_digest(algorithm.digest())],
+                digests: vec![p11_digest],
                 ..SigningPolicy::default()
             };
             if session
@@ -277,6 +282,7 @@ impl SigningKey for TokenKey<'_, '_> {
             FirmicaDigest::Sha256 => DigestAlgorithm::Sha256,
             FirmicaDigest::Sha384 => DigestAlgorithm::Sha384,
             FirmicaDigest::Sha512 => DigestAlgorithm::Sha512,
+            _ => return Err(SigningError::UnsupportedOperation),
         };
         let request = SignRequest {
             algorithm: if algorithm.is_rsa_pss() {
@@ -292,6 +298,7 @@ impl SigningKey for TokenKey<'_, '_> {
                 SigningInput::Sha256Digest(bytes) => SignInput::Digest(bytes),
                 SigningInput::Sha384Digest(bytes) => SignInput::Digest(bytes),
                 SigningInput::Sha512Digest(bytes) => SignInput::Digest(bytes),
+                _ => return Err(SigningError::UnsupportedOperation),
             },
             pss: algorithm.is_rsa_pss().then_some(PssParameters {
                 mgf_digest: pkcs11_digest,

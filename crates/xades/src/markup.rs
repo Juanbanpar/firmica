@@ -14,11 +14,7 @@ use firmica_signing::{
 use std::time::SystemTime;
 
 pub(super) fn digest_uri(algorithm: DigestAlgorithm) -> &'static str {
-    match algorithm {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    }
+    crate::digest_to_uri(algorithm)
 }
 
 fn policy_digest_uri(algorithm: PolicyDigestAlgorithm) -> &'static str {

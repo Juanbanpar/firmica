@@ -87,7 +87,7 @@ impl Key {
             SignatureAlgorithm::EcdsaP256Sha256
             | SignatureAlgorithm::EcdsaP384Sha384
             | SignatureAlgorithm::EcdsaP521Sha512 => ptr::null(),
-            SignatureAlgorithm::Ed25519 => return Err(Error::Backend),
+            _ => return Err(Error::Backend),
         };
         let pkcs1_padding = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: hash_id };
         let pss_padding = BCRYPT_PSS_PADDING_INFO {

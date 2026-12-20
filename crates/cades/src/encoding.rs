@@ -1,8 +1,7 @@
 use crate::{
     attributes::{countersignature_attribute, signed_attributes},
     CadesError, ContentMode, COUNTERSIGNATURE, DATA, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512,
-    ED25519, MAX_CONTENT_BYTES, MGF1, RSASSA_PSS, RSA_ENCRYPTION, SHA256, SHA384, SHA512,
-    SIGNED_DATA,
+    ED25519, MAX_CONTENT_BYTES, MGF1, RSASSA_PSS, RSA_ENCRYPTION, SIGNED_DATA,
 };
 use cms::{
     cert::{CertificateChoices, IssuerAndSerialNumber},
@@ -18,7 +17,7 @@ use der::{
 };
 use firmica_signing::{
     format::{CountersignTarget, SignaturePolicy, SignatureProductionPlace},
-    DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
+    SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
 use std::time::SystemTime;
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
@@ -483,53 +482,88 @@ fn build_signer_info(
         return Err(SigningError::InvalidSignature.into());
     }
     let digest_algorithm = AlgorithmIdentifierOwned {
-        oid: match algorithm.digest() {
-            DigestAlgorithm::Sha256 => SHA256,
-            DigestAlgorithm::Sha384 => SHA384,
-            DigestAlgorithm::Sha512 => SHA512,
-        },
+        oid: crate::digest_to_oid(algorithm.digest()),
         parameters: None,
     };
-    let signature_algorithm = match algorithm {
-        SignatureAlgorithm::RsaPkcs1v15Sha256
-        | SignatureAlgorithm::RsaPkcs1v15Sha384
-        | SignatureAlgorithm::RsaPkcs1v15Sha512 => AlgorithmIdentifierOwned {
-            oid: RSA_ENCRYPTION,
-            parameters: Some(Any::null()),
-        },
-        SignatureAlgorithm::RsaPssSha256
-        | SignatureAlgorithm::RsaPssSha384
-        | SignatureAlgorithm::RsaPssSha512 => {
-            let pss_params = RsaSsaPssParams {
-                hash_algorithm: Some(digest_algorithm.clone()),
-                mask_gen_algorithm: Some(AlgorithmIdentifierOwned {
-                    oid: MGF1,
-                    parameters: Some(Any::encode_from(&digest_algorithm)?),
-                }),
-                salt_length: Some(algorithm.digest().digest_len() as u32),
-            };
-            AlgorithmIdentifierOwned {
-                oid: RSASSA_PSS,
-                parameters: Some(Any::encode_from(&pss_params)?),
+    let signature_algorithm =
+        match algorithm {
+            SignatureAlgorithm::RsaPkcs1v15Sha1
+            | SignatureAlgorithm::RsaPkcs1v15Sha256
+            | SignatureAlgorithm::RsaPkcs1v15Sha384
+            | SignatureAlgorithm::RsaPkcs1v15Sha512
+            | SignatureAlgorithm::RsaPkcs1v15Sha3_256
+            | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+            | SignatureAlgorithm::RsaPkcs1v15Sha3_512 => AlgorithmIdentifierOwned {
+                oid: RSA_ENCRYPTION,
+                parameters: Some(Any::null()),
+            },
+            SignatureAlgorithm::RsaPssSha256
+            | SignatureAlgorithm::RsaPssSha384
+            | SignatureAlgorithm::RsaPssSha512
+            | SignatureAlgorithm::RsaPssSha3_256
+            | SignatureAlgorithm::RsaPssSha3_384
+            | SignatureAlgorithm::RsaPssSha3_512 => {
+                let pss_params = RsaSsaPssParams {
+                    hash_algorithm: Some(digest_algorithm.clone()),
+                    mask_gen_algorithm: Some(AlgorithmIdentifierOwned {
+                        oid: MGF1,
+                        parameters: Some(Any::encode_from(&digest_algorithm)?),
+                    }),
+                    salt_length: Some(algorithm.digest().digest_len() as u32),
+                };
+                AlgorithmIdentifierOwned {
+                    oid: RSASSA_PSS,
+                    parameters: Some(Any::encode_from(&pss_params)?),
+                }
             }
-        }
-        SignatureAlgorithm::EcdsaP256Sha256 => AlgorithmIdentifierOwned {
-            oid: ECDSA_SHA256,
-            parameters: None,
-        },
-        SignatureAlgorithm::EcdsaP384Sha384 => AlgorithmIdentifierOwned {
-            oid: ECDSA_SHA384,
-            parameters: None,
-        },
-        SignatureAlgorithm::EcdsaP521Sha512 => AlgorithmIdentifierOwned {
-            oid: ECDSA_SHA512,
-            parameters: None,
-        },
-        SignatureAlgorithm::Ed25519 => AlgorithmIdentifierOwned {
-            oid: ED25519,
-            parameters: None,
-        },
-    };
+            SignatureAlgorithm::EcdsaP256Sha1 => AlgorithmIdentifierOwned {
+                oid: crate::ECDSA_SHA1,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP256Sha256
+            | SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256 => AlgorithmIdentifierOwned {
+                oid: ECDSA_SHA256,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP384Sha384
+            | SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384 => AlgorithmIdentifierOwned {
+                oid: ECDSA_SHA384,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP521Sha512
+            | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 => AlgorithmIdentifierOwned {
+                oid: ECDSA_SHA512,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP256Sha3_256 => AlgorithmIdentifierOwned {
+                oid: crate::ECDSA_SHA3_256,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP384Sha3_384 => AlgorithmIdentifierOwned {
+                oid: crate::ECDSA_SHA3_384,
+                parameters: None,
+            },
+            SignatureAlgorithm::EcdsaP521Sha3_512 => AlgorithmIdentifierOwned {
+                oid: crate::ECDSA_SHA3_512,
+                parameters: None,
+            },
+            SignatureAlgorithm::Ed25519 => AlgorithmIdentifierOwned {
+                oid: ED25519,
+                parameters: None,
+            },
+            SignatureAlgorithm::Ed448 => AlgorithmIdentifierOwned {
+                oid: crate::ED448,
+                parameters: None,
+            },
+            SignatureAlgorithm::DsaSha1 => AlgorithmIdentifierOwned {
+                oid: crate::DSA_SHA1,
+                parameters: None,
+            },
+            SignatureAlgorithm::DsaSha256 => AlgorithmIdentifierOwned {
+                oid: crate::DSA_SHA256,
+                parameters: None,
+            },
+        };
     let signer_info = SignerInfo {
         version: CmsVersion::V1,
         sid,

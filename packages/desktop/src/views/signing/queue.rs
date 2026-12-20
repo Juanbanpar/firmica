@@ -182,9 +182,16 @@ pub(super) fn QueueSignatureWorkspace(
             .crypto_agility_policy()
             .tsa_digest;
         match digest {
+            firmica_signing::DigestAlgorithm::Sha1 => "SHA-1",
+            firmica_signing::DigestAlgorithm::Sha224 => "SHA-224",
             firmica_signing::DigestAlgorithm::Sha256 => "SHA-256",
             firmica_signing::DigestAlgorithm::Sha384 => "SHA-384",
             firmica_signing::DigestAlgorithm::Sha512 => "SHA-512",
+            firmica_signing::DigestAlgorithm::Sha3_224 => "SHA3-224",
+            firmica_signing::DigestAlgorithm::Sha3_256 => "SHA3-256",
+            firmica_signing::DigestAlgorithm::Sha3_384 => "SHA3-384",
+            firmica_signing::DigestAlgorithm::Sha3_512 => "SHA3-512",
+            firmica_signing::DigestAlgorithm::Ripemd160 => "RIPEMD-160",
         }
     });
     let mut apply_notice = use_signal(|| None::<String>);
