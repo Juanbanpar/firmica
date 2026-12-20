@@ -15,6 +15,15 @@ use firmica_engine::{
     },
     DigestAlgorithm, Integrity,
 };
+#[cfg(feature = "asic")]
+use firmica_engine::{
+    ers::{embed_evidence_record, verify_embedded_evidence_records},
+    format::{AsicContainerKind, AsicSignatureFormat, ContentMode, Format, XmlMode},
+    signing::sign,
+    CertificateIdentity, SignatureAlgorithm,
+};
+#[cfg(feature = "asic")]
+use firmica_signing::software_key::SoftwareKey;
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
     bn::BigNum,
@@ -415,4 +424,193 @@ fn xml_ers_create_renew_and_tamper_detection() {
         verify_evidence_record(xxe, &[doc1]),
         Err(ErsError::Unsupported)
     );
+}
+
+#[cfg(feature = "asic")]
+#[test]
+fn embedded_ers_in_cades_xades_and_asice_round_trip_and_detect_tampering() {
+    let tsa = LocalTsa::new();
+    let t1 = ts_at(1_770_020_000);
+
+    // Build an in-process ECDSA P-256 SoftwareKey for signing CAdES, XAdES, and ASiC-E.
+    let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+    let pkey = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "Embedded ERS Signer")
+        .unwrap();
+    let name = name.build();
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder
+        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(88).unwrap()).unwrap())
+        .unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&pkey).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().critical().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .non_repudiation()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+    let cert_der = builder.build().to_der().unwrap();
+    let pkcs8_der = pkey.private_key_to_pkcs8().unwrap();
+    let mut key = SoftwareKey::from_pkcs8_der(
+        &pkcs8_der,
+        CertificateIdentity {
+            certificate_der: cert_der,
+            additional_certificates: Vec::new(),
+        },
+    )
+    .unwrap();
+    let alg = SignatureAlgorithm::EcdsaP256Sha256;
+
+    // 1. CAdES attached & detached id-aa-er-internal
+    let cades_att = sign(
+        "doc.bin",
+        b"embedded cades payload".to_vec(),
+        &mut key,
+        alg,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    let cades_er = embed_evidence_record(
+        &cades_att,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        501,
+        |req| tsa.reply(req, t1, 21),
+    )
+    .unwrap();
+    let cades_checks = verify_embedded_evidence_records(&cades_er, None).unwrap();
+    assert_eq!(cades_checks.len(), 1);
+    assert_eq!(cades_checks[0].format, EvidenceRecordFormat::Asn1Ers);
+    assert_eq!(cades_checks[0].status, Integrity::Valid);
+
+    let cades_det = sign(
+        "doc.bin",
+        b"embedded detached cades".to_vec(),
+        &mut key,
+        alg,
+        Format::cades(ContentMode::Detached),
+    )
+    .unwrap();
+    let cades_det_er = embed_evidence_record(
+        &cades_det,
+        Some(b"embedded detached cades"),
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        502,
+        |req| tsa.reply(req, t1, 22),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_embedded_evidence_records(&cades_det_er, Some(b"embedded detached cades")).unwrap()
+            [0]
+        .status,
+        Integrity::Valid
+    );
+    assert_eq!(
+        verify_embedded_evidence_records(&cades_det_er, Some(b"wrong detached bytes")).unwrap()[0]
+            .status,
+        Integrity::Invalid
+    );
+
+    // 2. XAdES SealingEvidenceRecords (both XMLERS and ASN.1 ERS)
+    let xades_env = sign(
+        "doc.xml",
+        b"<doc><value>original</value></doc>".to_vec(),
+        &mut key,
+        alg,
+        Format::xades(XmlMode::Enveloped),
+    )
+    .unwrap();
+    let xades_xml_er = embed_evidence_record(
+        &xades_env,
+        None,
+        EvidenceRecordFormat::XmlErs,
+        DigestAlgorithm::Sha256,
+        503,
+        |req| tsa.reply(req, t1, 23),
+    )
+    .unwrap();
+    let x_xml_checks = verify_embedded_evidence_records(&xades_xml_er, None).unwrap();
+    assert_eq!(x_xml_checks.len(), 1);
+    assert_eq!(x_xml_checks[0].format, EvidenceRecordFormat::XmlErs);
+    assert_eq!(x_xml_checks[0].status, Integrity::Valid);
+
+    // Tampering with signed XML content invalidates embedded XMLERS
+    let tampered_xades = String::from_utf8(xades_xml_er)
+        .unwrap()
+        .replace("original", "tampered");
+    assert_eq!(
+        verify_embedded_evidence_records(tampered_xades.as_bytes(), None).unwrap()[0].status,
+        Integrity::Invalid
+    );
+
+    let xades_asn1_er = embed_evidence_record(
+        &xades_env,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        504,
+        |req| tsa.reply(req, t1, 24),
+    )
+    .unwrap();
+    let x_asn1_checks = verify_embedded_evidence_records(&xades_asn1_er, None).unwrap();
+    assert_eq!(x_asn1_checks.len(), 1);
+    assert_eq!(x_asn1_checks[0].format, EvidenceRecordFormat::Asn1Ers);
+    assert_eq!(x_asn1_checks[0].status, Integrity::Valid);
+
+    // 3. ASiC-E META-INF/evidencerecord001.ers and .xml
+    let asice = sign(
+        "doc.bin",
+        b"asice embedded ers payload".to_vec(),
+        &mut key,
+        alg,
+        Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+    )
+    .unwrap();
+    let asice_asn1_er = embed_evidence_record(
+        &asice,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        505,
+        |req| tsa.reply(req, t1, 25),
+    )
+    .unwrap();
+    let a_asn1_checks = verify_embedded_evidence_records(&asice_asn1_er, None).unwrap();
+    assert_eq!(a_asn1_checks.len(), 1);
+    assert_eq!(a_asn1_checks[0].format, EvidenceRecordFormat::Asn1Ers);
+    assert_eq!(a_asn1_checks[0].status, Integrity::Valid);
+
+    let asice_xml_er = embed_evidence_record(
+        &asice,
+        None,
+        EvidenceRecordFormat::XmlErs,
+        DigestAlgorithm::Sha256,
+        506,
+        |req| tsa.reply(req, t1, 26),
+    )
+    .unwrap();
+    let a_xml_checks = verify_embedded_evidence_records(&asice_xml_er, None).unwrap();
+    assert_eq!(a_xml_checks.len(), 1);
+    assert_eq!(a_xml_checks[0].format, EvidenceRecordFormat::XmlErs);
+    assert_eq!(a_xml_checks[0].status, Integrity::Valid);
 }

@@ -16,10 +16,10 @@
 
 use firmica_engine::{
     ers::{
-        create_asn1_evidence_record, create_xml_evidence_record,
+        create_asn1_evidence_record, create_xml_evidence_record, embed_evidence_record,
         renew_asn1_evidence_record_hash_tree, renew_asn1_evidence_record_timestamp,
         renew_xml_evidence_record_hash_tree, renew_xml_evidence_record_timestamp,
-        verify_evidence_record,
+        verify_embedded_evidence_records, verify_evidence_record, EvidenceRecordFormat,
     },
     format::{
         AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
@@ -1242,6 +1242,117 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         "ers-xml-renewed-hashtree\tXML_EVIDENCE_RECORD\t3\tfalse\t{}\t{}\t\t",
         ers_xml_ht_path.display(),
         ers_both_paths,
+    ));
+
+    // ── 8. Embedded Evidence Records in CAdES, XAdES, and ASiC-E ──
+    let cades_with_er = embed_evidence_record(
+        &cades_blt_att,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        7001,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    let cades_er_checks = verify_embedded_evidence_records(&cades_with_er, None).unwrap();
+    assert_eq!(cades_er_checks.len(), 1);
+    assert_eq!(cades_er_checks[0].status, Integrity::Valid);
+    let cades_with_er_path = run_dir.join("embedded-ers-cades.p7m");
+    fs::write(&cades_with_er_path, &cades_with_er).unwrap();
+    manifest_lines.push(format!(
+        "embedded-ers-cades-attached\tCAdES_ERS\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
+        cades_with_er_path.display(),
+    ));
+
+    let xades_with_xml_er = embed_evidence_record(
+        &xades_blt_env,
+        None,
+        EvidenceRecordFormat::XmlErs,
+        DigestAlgorithm::Sha256,
+        7002,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    let xades_xml_er_checks = verify_embedded_evidence_records(&xades_with_xml_er, None).unwrap();
+    assert_eq!(xades_xml_er_checks.len(), 1);
+    assert_eq!(xades_xml_er_checks[0].status, Integrity::Valid);
+    let xades_with_xml_er_path = run_dir.join("embedded-ers-xades-xml.xml");
+    fs::write(&xades_with_xml_er_path, &xades_with_xml_er).unwrap();
+    manifest_lines.push(format!(
+        "embedded-ers-xades-xml\tXAdES_ERS\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
+        xades_with_xml_er_path.display(),
+    ));
+
+    let xades_with_asn1_er = embed_evidence_record(
+        &xades_blt_env,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        7003,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    let xades_asn1_er_checks = verify_embedded_evidence_records(&xades_with_asn1_er, None).unwrap();
+    assert_eq!(xades_asn1_er_checks.len(), 1);
+    assert_eq!(xades_asn1_er_checks[0].status, Integrity::Valid);
+    let xades_with_asn1_er_path = run_dir.join("embedded-ers-xades-asn1.xml");
+    fs::write(&xades_with_asn1_er_path, &xades_with_asn1_er).unwrap();
+    manifest_lines.push(format!(
+        "embedded-ers-xades-asn1\tXAdES_ERS\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
+        xades_with_asn1_er_path.display(),
+    ));
+
+    let asice_bt_for_er = sign_with_timestamp(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+        7004,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    let asice_blt_for_er = embed_validation_data(&asice_bt_for_er, None, &material).unwrap();
+
+    let asice_with_asn1_er = embed_evidence_record(
+        &asice_blt_for_er,
+        None,
+        EvidenceRecordFormat::Asn1Ers,
+        DigestAlgorithm::Sha256,
+        7005,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    let asice_asn1_checks = verify_embedded_evidence_records(&asice_with_asn1_er, None).unwrap();
+    assert_eq!(asice_asn1_checks.len(), 1);
+    assert_eq!(asice_asn1_checks[0].status, Integrity::Valid);
+    let asice_with_asn1_er_path = run_dir.join("embedded-ers-asice-asn1.asice");
+    fs::write(&asice_with_asn1_er_path, &asice_with_asn1_er).unwrap();
+    manifest_lines.push(format!(
+        "embedded-ers-asice-asn1\tCAdES_BASELINE_LT\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
+        asice_with_asn1_er_path.display(),
+    ));
+
+    let asice_with_xml_er = embed_evidence_record(
+        &asice_blt_for_er,
+        None,
+        EvidenceRecordFormat::XmlErs,
+        DigestAlgorithm::Sha256,
+        7006,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    let asice_xml_checks = verify_embedded_evidence_records(&asice_with_xml_er, None).unwrap();
+    assert_eq!(asice_xml_checks.len(), 1);
+    assert_eq!(asice_xml_checks[0].status, Integrity::Valid);
+    let asice_with_xml_er_path = run_dir.join("embedded-ers-asice-xml.asice");
+    fs::write(&asice_with_xml_er_path, &asice_with_xml_er).unwrap();
+    manifest_lines.push(format!(
+        "embedded-ers-asice-xml\tCAdES_BASELINE_LT\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
+        asice_with_xml_er_path.display(),
     ));
 
     let manifest_path = run_dir.join("manifest.tsv");

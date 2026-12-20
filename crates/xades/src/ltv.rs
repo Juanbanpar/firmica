@@ -293,6 +293,26 @@ fn compute_archive_input_for_sig(
     c14n_mode: C14nMode,
     stop_before_archive_id: Option<roxmltree::NodeId>,
 ) -> Result<Vec<u8>, ()> {
+    let parts =
+        collect_signature_components_for_sig(text, doc, sig, c14n_mode, stop_before_archive_id)?;
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
+/// Collect the individual ordered component octet streams of a `<ds:Signature>` used by both
+/// ETSI EN 319 132-1 §5.5.2.2 (`ArchiveTimeStamp`) and ETSI TS 119 132-3 §5.2.3.1
+/// (`SealingEvidenceRecords`).
+pub(crate) fn collect_signature_components_for_sig(
+    text: &str,
+    doc: &Document<'_>,
+    sig: Node<'_, '_>,
+    c14n_mode: C14nMode,
+    stop_before_unsigned_prop_id: Option<roxmltree::NodeId>,
+) -> Result<Vec<Vec<u8>>, ()> {
     let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
     let mut top_level_sig_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for node in doc.descendants().filter(Node::is_element) {
@@ -313,7 +333,7 @@ fn compute_archive_input_for_sig(
     }
     top_level_sig_ranges.sort_by_key(|r| r.start);
 
-    let mut out = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
     let append_element =
         |out: &mut Vec<u8>, target: Node<'_, '_>, mode: C14nMode| -> Result<(), ()> {
             let ns = target.tag_name().namespace().unwrap_or("");
@@ -333,7 +353,7 @@ fn compute_archive_input_for_sig(
         };
 
     // 1. All <ds:Reference> elements in order of appearance within <ds:SignedInfo>
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 2).
+    //    (ETSI EN 319 132-1 §5.5.2.2 step 2 / TS 119 132-3 §5.2.3.1 step 1).
     let signed_info = sig
         .children()
         .find(|n| n.has_tag_name((DS, "SignedInfo")))
@@ -342,8 +362,9 @@ fn compute_archive_input_for_sig(
         .children()
         .filter(|n| n.has_tag_name((DS, "Reference")))
     {
+        let mut buf = Vec::new();
         append_reference_bytes(
-            &mut out,
+            &mut buf,
             text,
             sig,
             reference,
@@ -352,23 +373,32 @@ fn compute_archive_input_for_sig(
             c14n_mode,
             &append_element,
         )?;
+        parts.push(buf);
     }
 
     // 2. <ds:SignedInfo>, <ds:SignatureValue>, and <ds:KeyInfo> if present
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 3).
-    append_element(&mut out, signed_info, c14n_mode)?;
+    //    (ETSI EN 319 132-1 §5.5.2.2 step 3 / TS 119 132-3 §5.2.3.1 step 2).
+    let mut si_buf = Vec::new();
+    append_element(&mut si_buf, signed_info, c14n_mode)?;
+    parts.push(si_buf);
+
     let sig_val = sig
         .children()
         .find(|n| n.has_tag_name((DS, "SignatureValue")))
         .ok_or(())?;
-    append_element(&mut out, sig_val, c14n_mode)?;
+    let mut sv_buf = Vec::new();
+    append_element(&mut sv_buf, sig_val, c14n_mode)?;
+    parts.push(sv_buf);
+
     if let Some(key_info) = sig.children().find(|n| n.has_tag_name((DS, "KeyInfo"))) {
-        append_element(&mut out, key_info, c14n_mode)?;
+        let mut ki_buf = Vec::new();
+        append_element(&mut ki_buf, key_info, c14n_mode)?;
+        parts.push(ki_buf);
     }
 
-    // 3. All unsigned signature properties appearing before this <xades141:ArchiveTimeStamp>
+    // 3. All unsigned signature properties appearing before this target element
     //    in order of appearance within <xades:UnsignedSignatureProperties>
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 4).
+    //    (ETSI EN 319 132-1 §5.5.2.2 step 4 / TS 119 132-3 §5.2.3.1 step 3).
     if let Some(usp) = sig
         .children()
         .filter(|n| n.has_tag_name((DS, "Object")))
@@ -386,15 +416,17 @@ fn compute_archive_input_for_sig(
         })
     {
         for child in usp.children().filter(Node::is_element) {
-            if Some(child.id()) == stop_before_archive_id {
+            if Some(child.id()) == stop_before_unsigned_prop_id {
                 break;
             }
-            append_element(&mut out, child, c14n_mode)?;
+            let mut prop_buf = Vec::new();
+            append_element(&mut prop_buf, child, c14n_mode)?;
+            parts.push(prop_buf);
         }
     }
 
     // 4. All <ds:Object> children of <ds:Signature> except the one containing
-    //    <xades:QualifyingProperties> (ETSI EN 319 132-1 §5.5.2.2 step 5).
+    //    <xades:QualifyingProperties> (ETSI EN 319 132-1 §5.5.2.2 step 5 / TS 119 132-3 step 5).
     for obj in sig.children().filter(|n| n.has_tag_name((DS, "Object"))) {
         if obj
             .children()
@@ -402,10 +434,12 @@ fn compute_archive_input_for_sig(
         {
             continue;
         }
-        append_element(&mut out, obj, c14n_mode)?;
+        let mut obj_buf = Vec::new();
+        append_element(&mut obj_buf, obj, c14n_mode)?;
+        parts.push(obj_buf);
     }
 
-    Ok(out)
+    Ok(parts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,7 +527,10 @@ fn parse_c14n_mode(alg: &str) -> Option<C14nMode> {
     }
 }
 
-fn insert_into_unsigned_sig_props(signed_xml: &[u8], inner: &str) -> Result<Vec<u8>, XadesError> {
+pub(crate) fn insert_into_unsigned_sig_props(
+    signed_xml: &[u8],
+    inner: &str,
+) -> Result<Vec<u8>, XadesError> {
     if signed_xml.len() + inner.len() + 512 > MAX_SIGNATURE_BYTES {
         return Err(XadesError::InputTooLarge);
     }
@@ -548,7 +585,7 @@ fn insert_into_unsigned_sig_props(signed_xml: &[u8], inner: &str) -> Result<Vec<
     Ok(out.into_bytes())
 }
 
-fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {
+pub(crate) fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {
@@ -558,7 +595,7 @@ fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     )
 }
 
-fn last_top_level_signature<'a, 'i>(doc: &'a Document<'i>) -> Option<Node<'a, 'i>> {
+pub(crate) fn last_top_level_signature<'a, 'i>(doc: &'a Document<'i>) -> Option<Node<'a, 'i>> {
     doc.descendants().rfind(|n| {
         n.has_tag_name((DS, "Signature"))
             && !n

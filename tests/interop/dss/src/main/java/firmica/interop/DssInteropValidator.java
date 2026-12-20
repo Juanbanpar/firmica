@@ -186,6 +186,46 @@ public final class DssInteropValidator {
                     "Expected valid CAdES ATSHashIndexV3 archive timestamp, but none passed isAtsHashIndexValid()");
         }
 
+        int embeddedErCount = 0;
+        if (label.startsWith("embedded-ers-")) {
+            List<EvidenceRecordWrapper> embeddedErs = diag.getEvidenceRecords();
+            if (embeddedErs.isEmpty()) {
+                throw new AssertionError("Expected embedded Evidence Record in " + label + " but EU DSS found none");
+            }
+            embeddedErCount = embeddedErs.size();
+            for (EvidenceRecordWrapper er : embeddedErs) {
+                if (!er.isStructuralValidationValid()) {
+                    throw new AssertionError(
+                            "Embedded ERS structural validation failed: " + er.getStructuralValidationMessages());
+                }
+                List<XmlDigestMatcher> matchers = er.getDigestMatchers();
+                if (matchers.isEmpty()) {
+                    throw new AssertionError("Embedded ERS had no DigestMatchers");
+                }
+                for (XmlDigestMatcher m : matchers) {
+                    if (!m.isDataFound() || !m.isDataIntact()) {
+                        throw new AssertionError(
+                                "Embedded ERS digest matcher failed: type=" + m.getType()
+                                        + " doc=" + m.getDocumentName()
+                                        + " found=" + m.isDataFound()
+                                        + " intact=" + m.isDataIntact());
+                    }
+                }
+                List<TimestampWrapper> erTsts = er.getTimestampList();
+                if (erTsts.isEmpty()) {
+                    throw new AssertionError("Embedded ERS had no timestamps");
+                }
+                for (TimestampWrapper ts : erTsts) {
+                    if (!ts.isMessageImprintDataFound() || !ts.isMessageImprintDataIntact()) {
+                        throw new AssertionError("Embedded ERS timestamp imprint invalid");
+                    }
+                    if (!ts.isSignatureIntact() || !ts.isSignatureValid()) {
+                        throw new AssertionError("Embedded ERS timestamp signature invalid");
+                    }
+                }
+            }
+        }
+
         SimpleReport simple = reports.getSimpleReport();
         String sigId = simple.getFirstSignatureId();
         Indication ind = simple.getIndication(sigId);
@@ -223,6 +263,7 @@ public final class DssInteropValidator {
                         + " sigs=" + sigs.size()
                         + " timestamps=" + timestamps.size()
                         + " dss=" + actualCombined
+                        + (embeddedErCount > 0 ? " embeddedErs=" + embeddedErCount + "(VALID)" : "")
                         + (!etsiReportXmlPath.isEmpty() ? " etsiReportXsd=VALID" : "")
                         + (requireAtsHashIndex ? " atsHashIndexV3=VALID" : ""));
     }

@@ -48,7 +48,10 @@ pub mod signing;
 pub mod verification;
 
 pub use detect::detect_format;
-pub use ers::{verify_evidence_record, ErsError, EvidenceRecordFormat, EvidenceRecordVerification};
+pub use ers::{
+    verify_embedded_evidence_records, verify_evidence_record, ErsError, EvidenceRecordFormat,
+    EvidenceRecordVerification,
+};
 pub use etsi_validation::{validate_document, DocumentValidationReport, SignedReportError};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};

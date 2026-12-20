@@ -9,8 +9,12 @@
 //! free of a CMS dependency.
 
 use crate::{
-    canonical::{parse_c14n_mode, subtree_at_with_mode},
-    XadesError, EXC, MAX_SIGNATURE_BYTES, SHA256, SHA384, SHA512,
+    canonical::{document_with_mode, parse_c14n_mode, subtree_at_with_mode},
+    ltv::{
+        collect_signature_components_for_sig, insert_into_unsigned_sig_props,
+        last_top_level_signature, parse_xml,
+    },
+    XadesError, DS, EXC, MAX_SIGNATURE_BYTES, SHA256, SHA384, SHA512,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::C14nMode;
@@ -19,6 +23,24 @@ use roxmltree::{Document, Node};
 
 /// RFC 6283 XML Evidence Record namespace URI.
 pub const XMLERS_NS: &str = "urn:ietf:params:xml:ns:ers";
+
+/// ETSI TS 119 132-3 XAdES embedded Evidence Record namespace URI.
+pub const XADESEN_NS: &str = "http://uri.etsi.org/19132/v1.1.1#";
+
+/// One Evidence Record extracted from `<xadesen:SealingEvidenceRecords>` in a XAdES signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EmbeddedXadesEvidenceRecord {
+    /// Embedded RFC 6283 XMLERS (`<ers:EvidenceRecord>`), with hash trees verified against the signature.
+    Xml(ExtractedXmlErs),
+    /// Embedded RFC 4998 ASN.1 ERS (`<xadesen:ASN1EvidenceRecord>`) paired with the ordered
+    /// signature component byte chunks needed to compute the ETSI TS 119 132-3 digest group.
+    Asn1 {
+        /// DER-encoded RFC 4998 `EvidenceRecord`.
+        er_der: Vec<u8>,
+        /// Ordered component octet streams of the covered `<ds:Signature>` per ETSI TS 119 132-3 §5.2.3.1.
+        signature_components: Vec<Vec<u8>>,
+    },
+}
 
 const MAX_CHAINS: usize = 64;
 const MAX_ATS_PER_CHAIN: usize = 64;
@@ -95,6 +117,19 @@ pub fn compute_reduced_hash_tree_root(
     Ok(current)
 }
 
+/// Canonicalizes an XML data object using Exclusive C14N (without comments) per
+/// RFC 6283 §3.2.1 when hashing XML artifacts for an `XMLERS` evidence record.
+///
+/// Returns `None` if `bytes` is not well-formed UTF-8 XML.
+pub fn canonicalize_xml_data_object(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') || text.contains("<!DOCTYPE") || text.contains("<!ENTITY") {
+        return None;
+    }
+    document_with_mode(text, C14nMode::Exclusive).ok()
+}
+
 /// Computes the RFC 6283 Merkle root digest over `data_objects` for initial TSA timestamping.
 pub fn xml_evidence_record_root_digest(
     data_objects: &[&[u8]],
@@ -153,6 +188,267 @@ pub fn build_xml_evidence_record_with_token(
         return Err(XadesError::InputTooLarge);
     }
     Ok(bytes)
+}
+
+/// Builds an initial RFC 6283 XML Evidence Record from one or more pre-computed
+/// leaf digests (such as a XAdES ETSI TS 119 132-3 signature data group digest).
+pub fn build_xml_evidence_record_from_digests_with_token(
+    digests: &[Vec<u8>],
+    digest_alg: DigestAlgorithm,
+    token_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
+    if digests.is_empty() || digests.len() > MAX_DIGESTS_PER_LEVEL || token_der.is_empty() {
+        return Err(XadesError::Encoding);
+    }
+    let expected_len = digest_alg.digest(&[]).len();
+    if digests.iter().any(|d| d.len() != expected_len) {
+        return Err(XadesError::Encoding);
+    }
+    let mut leaves = digests.to_vec();
+    leaves.sort();
+    leaves.dedup();
+
+    let digest_uri = digest_uri(digest_alg);
+    let mut xml = String::with_capacity(1024 + token_der.len() * 2);
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    xml.push_str(&format!(
+        r#"<EvidenceRecord xmlns="{XMLERS_NS}" Version="1.0">"#
+    ));
+    xml.push_str("<ArchiveTimeStampSequence>");
+    xml.push_str(r#"<ArchiveTimeStampChain Order="1">"#);
+    xml.push_str(&format!(r#"<DigestMethod Algorithm="{digest_uri}"/>"#));
+    xml.push_str(&format!(r#"<CanonicalizationMethod Algorithm="{EXC}"/>"#));
+    xml.push_str(r#"<ArchiveTimeStamp Order="1">"#);
+    write_hash_tree(&mut xml, &[leaves]);
+    write_timestamp(&mut xml, token_der);
+    xml.push_str("</ArchiveTimeStamp>");
+    xml.push_str("</ArchiveTimeStampChain>");
+    xml.push_str("</ArchiveTimeStampSequence>");
+    xml.push_str("</EvidenceRecord>");
+
+    let bytes = xml.into_bytes();
+    if bytes.len() > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Compute the ETSI TS 119 132-3 §5.2.3.1 single signature data group digest from
+/// ordered signature component octet streams.
+pub fn compute_xades_digest_group(components: &[Vec<u8>], digest_alg: DigestAlgorithm) -> Vec<u8> {
+    let mut digests: Vec<Vec<u8>> = components.iter().map(|c| digest_alg.digest(c)).collect();
+    if digests.len() == 1 {
+        return digests.pop().unwrap_or_default();
+    }
+    hash_sorted_digests(digest_alg, &digests)
+}
+
+/// Compute the ETSI TS 119 132-3 §5.2.3.1 signature data group digest over the last
+/// top-level `<ds:Signature>` of `signed_xml` for embedding an Evidence Record in
+/// `<xadesen:SealingEvidenceRecords>`.
+pub fn xades_sealing_evidence_record_digest(
+    signed_xml: &[u8],
+    digest_alg: DigestAlgorithm,
+) -> Result<Vec<u8>, XadesError> {
+    let text = parse_utf8_xml(signed_xml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let sig = last_top_level_signature(&doc).ok_or(XadesError::InvalidXml)?;
+    let c14n_mode = signature_c14n_mode(sig).ok_or(XadesError::InvalidXml)?;
+    let components = collect_signature_components_for_sig(text, &doc, sig, c14n_mode, None)
+        .map_err(|_| XadesError::InvalidXml)?;
+    if components.is_empty() {
+        return Err(XadesError::InvalidXml);
+    }
+    Ok(compute_xades_digest_group(&components, digest_alg))
+}
+
+/// Embed an RFC 6283 XML Evidence Record inside `<xades:UnsignedSignatureProperties>`
+/// using `<xadesen:SealingEvidenceRecords>` (`http://uri.etsi.org/19132/v1.1.1#`).
+pub fn embed_xml_evidence_record(signed_xml: &[u8], xml_ers: &[u8]) -> Result<Vec<u8>, XadesError> {
+    let er_text = parse_utf8_xml(xml_ers)?;
+    let er_doc = parse_xml(er_text).map_err(|_| XadesError::InvalidXml)?;
+    let er_root = er_doc.root_element();
+    if !is_ers_element(er_root, "EvidenceRecord") {
+        return Err(XadesError::InvalidXml);
+    }
+    let er_fragment = &er_text[er_root.range()];
+    let wrapper = format!(
+        "<xadesen:SealingEvidenceRecords xmlns:xadesen=\"{XADESEN_NS}\">{er_fragment}</xadesen:SealingEvidenceRecords>"
+    );
+    insert_into_unsigned_sig_props(signed_xml, &wrapper)
+}
+
+/// Embed a DER-encoded RFC 4998 ASN.1 `EvidenceRecord` inside
+/// `<xades:UnsignedSignatureProperties>` using `<xadesen:SealingEvidenceRecords>`
+/// and `<xadesen:ASN1EvidenceRecord>` (`http://uri.etsi.org/19132/v1.1.1#`).
+pub fn embed_asn1_evidence_record(
+    signed_xml: &[u8],
+    ers_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
+    if ers_der.is_empty() || ers_der.len() > MAX_SIGNATURE_BYTES / 2 {
+        return Err(XadesError::InputTooLarge);
+    }
+    let wrapper = format!(
+        "<xadesen:SealingEvidenceRecords xmlns:xadesen=\"{XADESEN_NS}\"><xadesen:ASN1EvidenceRecord>{}</xadesen:ASN1EvidenceRecord></xadesen:SealingEvidenceRecords>",
+        B64.encode(ers_der)
+    );
+    insert_into_unsigned_sig_props(signed_xml, &wrapper)
+}
+
+/// Extract and verify embedded `<xadesen:SealingEvidenceRecords>` from all top-level
+/// `<ds:Signature>` elements in `signed_xml`.
+pub fn extract_embedded_evidence_records(
+    signed_xml: &[u8],
+) -> Result<Vec<EmbeddedXadesEvidenceRecord>, XmlErsError> {
+    let text = parse_utf8_xml(signed_xml).map_err(|_| XmlErsError::Invalid)?;
+    let doc = parse_xml(text).map_err(|_| XmlErsError::Invalid)?;
+    let mut results = Vec::new();
+
+    for sig in doc.descendants().filter(|n| {
+        n.has_tag_name((DS, "Signature"))
+            && !n
+                .ancestors()
+                .skip(1)
+                .any(|a| a.has_tag_name((DS, "Signature")))
+    }) {
+        let c14n_mode = signature_c14n_mode(sig).ok_or(XmlErsError::Unsupported)?;
+        for sealing in sig
+            .descendants()
+            .filter(|n| n.has_tag_name((XADESEN_NS, "SealingEvidenceRecords")))
+        {
+            let components = collect_signature_components_for_sig(
+                text,
+                &doc,
+                sig,
+                c14n_mode,
+                Some(sealing.id()),
+            )
+            .map_err(|_| XmlErsError::Invalid)?;
+            for child in sealing.children().filter(Node::is_element) {
+                if is_ers_element(child, "EvidenceRecord") {
+                    let er_slice = &text[child.range()];
+                    let extracted = extract_xml_evidence_record_with_digest_fn(er_slice, |alg| {
+                        vec![compute_xades_digest_group(&components, alg)]
+                    })?;
+                    results.push(EmbeddedXadesEvidenceRecord::Xml(extracted));
+                } else if child.has_tag_name((XADESEN_NS, "ASN1EvidenceRecord")) {
+                    let b64: String = child
+                        .text()
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    let er_der = B64.decode(b64).map_err(|_| XmlErsError::Invalid)?;
+                    if er_der.is_empty() {
+                        return Err(XmlErsError::Invalid);
+                    }
+                    results.push(EmbeddedXadesEvidenceRecord::Asn1 {
+                        er_der,
+                        signature_components: components.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn signature_c14n_mode(sig: Node<'_, '_>) -> Option<C14nMode> {
+    let signed_info = sig
+        .children()
+        .find(|n| n.has_tag_name((DS, "SignedInfo")))?;
+    let c14n_uri = signed_info
+        .children()
+        .find(|n| n.has_tag_name((DS, "CanonicalizationMethod")))
+        .and_then(|n| n.attribute("Algorithm"));
+    match c14n_uri {
+        Some(uri) => parse_c14n_mode(uri),
+        None => Some(C14nMode::Inclusive),
+    }
+}
+
+fn extract_xml_evidence_record_with_digest_fn<F>(
+    text: &str,
+    expected_digests_for: F,
+) -> Result<ExtractedXmlErs, XmlErsError>
+where
+    F: Fn(DigestAlgorithm) -> Vec<Vec<u8>>,
+{
+    let doc = Document::parse(text).map_err(|_| XmlErsError::Invalid)?;
+    let parsed = parse_xml_ers_doc(&doc)?;
+
+    let mut targets = Vec::new();
+    let mut global_ts_idx = 0usize;
+
+    for (chain_idx, chain) in parsed.chains.iter().enumerate() {
+        let expected_leaves = expected_digests_for(chain.digest_alg);
+        for (ats_idx, ats) in chain.timestamps.iter().enumerate() {
+            let expected_digest = if chain_idx == 0 && ats_idx == 0 {
+                let levels = ats.hash_tree.as_ref().ok_or(XmlErsError::Invalid)?;
+                let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
+                for expected in &expected_leaves {
+                    if !first_level.iter().any(|entry| entry == expected) {
+                        return Err(XmlErsError::DigestMismatch);
+                    }
+                }
+                compute_reduced_hash_tree_root(chain.digest_alg, levels)
+                    .map_err(|_| XmlErsError::Invalid)?
+            } else if ats_idx > 0 {
+                let prev_ts_idx = global_ts_idx.checked_sub(1).ok_or(XmlErsError::Invalid)?;
+                let prev_ts_c14n = subtree_at_with_mode(
+                    text,
+                    XMLERS_NS,
+                    "TimeStamp",
+                    prev_ts_idx,
+                    chain.c14n_mode,
+                )
+                .map_err(|_| XmlErsError::Invalid)?;
+                let prev_ts_digest = chain.digest_alg.digest(&prev_ts_c14n);
+                match &ats.hash_tree {
+                    None => prev_ts_digest,
+                    Some(levels) => {
+                        let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
+                        if !first_level.iter().any(|entry| entry == &prev_ts_digest) {
+                            return Err(XmlErsError::DigestMismatch);
+                        }
+                        compute_reduced_hash_tree_root(chain.digest_alg, levels)
+                            .map_err(|_| XmlErsError::Invalid)?
+                    }
+                }
+            } else {
+                let levels = ats.hash_tree.as_ref().ok_or(XmlErsError::Invalid)?;
+                let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
+                let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, chain.c14n_mode)
+                    .map_err(|_| XmlErsError::Invalid)?;
+                let prev_seq_digest = chain.digest_alg.digest(&prev_seq_c14n);
+                if !first_level.iter().any(|entry| entry == &prev_seq_digest) {
+                    return Err(XmlErsError::DigestMismatch);
+                }
+                for expected in &expected_leaves {
+                    if !first_level.iter().any(|entry| entry == expected) {
+                        return Err(XmlErsError::DigestMismatch);
+                    }
+                }
+                compute_reduced_hash_tree_root(chain.digest_alg, levels)
+                    .map_err(|_| XmlErsError::Invalid)?
+            };
+
+            targets.push(XmlErsTimestampTarget {
+                chain_index: chain_idx,
+                ats_index: ats_idx,
+                digest_algorithm: chain.digest_alg,
+                expected_digest,
+                token_der: ats.token_der.clone(),
+            });
+            global_ts_idx += 1;
+        }
+    }
+
+    Ok(ExtractedXmlErs {
+        chain_count: parsed.chains.len(),
+        timestamps: targets,
+    })
 }
 
 /// Computes the `(DigestAlgorithm, digest)` required to obtain a simple

@@ -16,17 +16,26 @@ use crate::{
         MAX_TIMESTAMP_TOKEN_BYTES,
     },
     verification::digest_algorithm,
-    CadesError, VerificationError, SHA256, SHA384, SHA512,
+    CadesError, VerificationError, SHA256, SHA384, SHA512, SIGNED_DATA,
+};
+use cms::{
+    content_info::ContentInfo,
+    signed_data::{SignedData, SignerInfo, SignerInfos},
 };
 use der::{
-    asn1::{ObjectIdentifier, OctetString},
+    asn1::{ObjectIdentifier, OctetString, SetOfVec},
     Any, Decode, Encode, Reader, SliceReader, Tag, TagNumber, Tagged,
 };
 use firmica_signing::{
     verification::{Integrity, TimestampCheck},
     DigestAlgorithm,
 };
-use x509_cert::spki::AlgorithmIdentifierOwned;
+use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned};
+
+/// RFC 4998 §6.2 / ETSI EN 319 122-3 `id-aa-er-internal` unsigned attribute OID
+/// (`1.2.840.113549.1.9.16.2.49`) for embedding an ASN.1 `EvidenceRecord` in CAdES.
+pub const ID_AA_ER_INTERNAL: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.49");
 
 /// Maximum accepted DER size of an RFC 4998 `EvidenceRecord` (16 MiB).
 pub const MAX_EVIDENCE_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -133,6 +142,298 @@ where
     let chain_der = wrap_tlv(0x30, &ats_der);
     let seq_der = wrap_tlv(0x30, &chain_der);
     encode_evidence_record(&[digest_alg], &seq_der)
+}
+
+/// Create a DER-encoded **RFC 4998** `EvidenceRecord` covering one or more pre-computed
+/// data-object digests (e.g. a XAdES ETSI TS 119 132-3 signature data group digest).
+pub fn create_evidence_record_from_digests<F, E>(
+    digests: &[Vec<u8>],
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, CadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    if digests.is_empty() || digests.len() > MAX_DATA_OBJECTS {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let expected_len = digest_alg.digest(&[]).len();
+    if digests.iter().any(|d| d.len() != expected_len) {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let mut leaf_hashes = digests.to_vec();
+    leaf_hashes.sort();
+    leaf_hashes.dedup();
+
+    let tree = vec![leaf_hashes];
+    let root =
+        compute_reduced_hash_tree_root(digest_alg, &tree).ok_or(CadesError::InvalidPolicy)?;
+    let tsq = build_timestamp_request_digest(digest_alg, &root, nonce)?;
+    let tsr = exchange_tsa(&tsq).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let tst_der = extract_verified_timestamp_token_digest(&tsr, digest_alg, &root, nonce)?;
+
+    let ats_der = encode_archive_timestamp(Some(digest_alg), Some(&tree), &tst_der)?;
+    let chain_der = wrap_tlv(0x30, &ats_der);
+    let seq_der = wrap_tlv(0x30, &chain_der);
+    encode_evidence_record(&[digest_alg], &seq_der)
+}
+
+/// Embed an RFC 4998 ASN.1 `EvidenceRecord` inside a CAdES `SignedData` signature as an
+/// `id-aa-er-internal` (`1.2.840.113549.1.9.16.2.49`) unsigned `SignerInfo` attribute
+/// per RFC 4998 §6.2 and ETSI EN 319 122-3.
+///
+/// The Evidence Record covers the canonical DER encoding of the CMS `ContentInfo` prior
+/// to inserting the attribute (plus `detached_content` when the CAdES signature is detached).
+pub fn add_embedded_evidence_record<F, E>(
+    cades_der: &[u8],
+    detached_content: Option<&[u8]>,
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, CadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    if cades_der.is_empty() || cades_der.len() > MAX_EVIDENCE_RECORD_BYTES {
+        return Err(CadesError::InputTooLarge);
+    }
+    let ci = ContentInfo::from_der(cades_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if ci.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut sd = ci
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    if sd.signer_infos.0.is_empty() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let is_detached = sd.encap_content_info.econtent.is_none();
+    if is_detached && detached_content.is_none() {
+        return Err(CadesError::InvalidPolicy);
+    }
+
+    let pre_er_der = encode_cms_content_info(&sd)?;
+    let mut data_objects: Vec<&[u8]> = vec![pre_er_der.as_slice()];
+    if is_detached {
+        if let Some(content) = detached_content {
+            data_objects.push(content);
+        }
+    }
+
+    let er_der = create_evidence_record(&data_objects, digest_alg, nonce, exchange_tsa)?;
+    let er_any = Any::from_der(&er_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut values = SetOfVec::new();
+    values
+        .insert(er_any)
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    let attr = Attribute {
+        oid: ID_AA_ER_INTERNAL,
+        values,
+    };
+
+    let mut signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let target = signers
+        .last_mut()
+        .ok_or(CadesError::InvalidExistingSignature)?;
+    let mut unsigned: Vec<Attribute> = target
+        .unsigned_attrs
+        .as_ref()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    unsigned.push(attr);
+    let mut new_set = SetOfVec::new();
+    for a in unsigned {
+        new_set
+            .insert(a)
+            .map_err(|_| CadesError::InvalidExistingSignature)?;
+    }
+    target.unsigned_attrs = Some(new_set);
+
+    let mut new_signers = SetOfVec::new();
+    for s in signers {
+        new_signers
+            .insert(s)
+            .map_err(|_| CadesError::InvalidExistingSignature)?;
+    }
+    sd.signer_infos = SignerInfos(new_signers);
+    encode_cms_content_info(&sd)
+}
+
+/// Extract and offline-verify all embedded `id-aa-er-internal` (`1.2.840.113549.1.9.16.2.49`)
+/// RFC 4998 ASN.1 Evidence Records present in a CAdES `SignedData` container.
+pub fn verify_embedded_evidence_records(
+    cades_der: &[u8],
+    detached_content: Option<&[u8]>,
+) -> Result<Vec<EvidenceRecordCheck>, VerificationError> {
+    if cades_der.is_empty() || cades_der.len() > MAX_EVIDENCE_RECORD_BYTES {
+        return Err(VerificationError::Unsupported);
+    }
+    let ci = ContentInfo::from_der(cades_der).map_err(|_| VerificationError::Invalid)?;
+    if ci.content_type != SIGNED_DATA {
+        return Err(VerificationError::Invalid);
+    }
+    let sd = ci
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| VerificationError::Invalid)?;
+    let is_detached = sd.encap_content_info.econtent.is_none();
+
+    let mut checks = Vec::new();
+    let all_signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    for (signer_idx, signer) in all_signers.iter().enumerate() {
+        let Some(unsigned) = &signer.unsigned_attrs else {
+            continue;
+        };
+        let attrs: Vec<Attribute> = unsigned.iter().cloned().collect();
+        for (attr_idx, attr) in attrs.iter().enumerate() {
+            if attr.oid != ID_AA_ER_INTERNAL {
+                continue;
+            }
+            // Reconstruct the CMS ContentInfo without this id-aa-er-internal attribute
+            // (and any subsequent unsigned attributes on this SignerInfo).
+            let mut prev_sd = sd.clone();
+            let mut prev_signers = all_signers.clone();
+            if attr_idx == 0 {
+                prev_signers[signer_idx].unsigned_attrs = None;
+            } else {
+                let mut kept = SetOfVec::new();
+                for kept_attr in attrs.iter().take(attr_idx) {
+                    kept.insert(kept_attr.clone())
+                        .map_err(|_| VerificationError::Invalid)?;
+                }
+                prev_signers[signer_idx].unsigned_attrs = Some(kept);
+            }
+            let mut prev_signer_set = SetOfVec::new();
+            for s in prev_signers {
+                prev_signer_set
+                    .insert(s)
+                    .map_err(|_| VerificationError::Invalid)?;
+            }
+            prev_sd.signer_infos = SignerInfos(prev_signer_set);
+            let pre_er_der =
+                encode_cms_content_info(&prev_sd).map_err(|_| VerificationError::Invalid)?;
+
+            let mut data_objects: Vec<&[u8]> = vec![pre_er_der.as_slice()];
+            if is_detached {
+                if let Some(content) = detached_content {
+                    data_objects.push(content);
+                }
+            }
+
+            for val in attr.values.iter() {
+                let er_der = val.to_der().map_err(|_| VerificationError::Invalid)?;
+                let check = verify_evidence_record(&er_der, &data_objects)?;
+                checks.push(check);
+            }
+        }
+    }
+    Ok(checks)
+}
+
+/// Offline-verify an RFC 4998 ASN.1 `EvidenceRecord` against pre-computed data-object
+/// digests (such as a XAdES ETSI TS 119 132-3 signature data group digest).
+pub fn verify_evidence_record_digests(
+    ers_der: &[u8],
+    expected_digests: &[Vec<u8>],
+) -> Result<EvidenceRecordCheck, VerificationError> {
+    if expected_digests.is_empty() {
+        return Err(VerificationError::Invalid);
+    }
+    let parsed = parse_evidence_record(ers_der)?;
+    if parsed.chains.is_empty() {
+        return Err(VerificationError::Invalid);
+    }
+
+    let mut timestamps = Vec::new();
+    let mut all_valid = true;
+    let mut prev_chain_raw: Option<&[u8]> = None;
+
+    for (chain_idx, (chain_raw, ats_list)) in parsed.chains.iter().enumerate() {
+        let mut prev_tst_der: Option<&[u8]> = None;
+
+        for (ats_idx, ats) in ats_list.iter().enumerate() {
+            let alg = ats
+                .digest_alg
+                .or_else(|| extract_tst_hash_algorithm(&ats.timestamp_der))
+                .or_else(|| parsed.digest_algs.first().copied())
+                .ok_or(VerificationError::Unsupported)?;
+
+            let expected_imprint = if chain_idx == 0 && ats_idx == 0 {
+                let levels = ats
+                    .reduced_hashtree
+                    .as_deref()
+                    .ok_or(VerificationError::Invalid)?;
+                let first_level = levels.first().ok_or(VerificationError::Invalid)?;
+                for d in expected_digests {
+                    if !first_level.contains(d) {
+                        all_valid = false;
+                    }
+                }
+                compute_reduced_hash_tree_root(alg, levels).ok_or(VerificationError::Invalid)?
+            } else if ats_idx > 0 {
+                let prev = prev_tst_der.ok_or(VerificationError::Invalid)?;
+                let prev_digest = alg.digest(prev);
+                match ats.reduced_hashtree.as_deref() {
+                    Some(levels) => {
+                        let first_level = levels.first().ok_or(VerificationError::Invalid)?;
+                        if !first_level.contains(&prev_digest) {
+                            all_valid = false;
+                        }
+                        compute_reduced_hash_tree_root(alg, levels)
+                            .ok_or(VerificationError::Invalid)?
+                    }
+                    None => prev_digest,
+                }
+            } else {
+                let levels = ats
+                    .reduced_hashtree
+                    .as_deref()
+                    .ok_or(VerificationError::Invalid)?;
+                let first_level = levels.first().ok_or(VerificationError::Invalid)?;
+                let prev_chain = prev_chain_raw.ok_or(VerificationError::Invalid)?;
+                let prev_chain_digest = alg.digest(prev_chain);
+                if !first_level.contains(&prev_chain_digest) {
+                    all_valid = false;
+                }
+                for d in expected_digests {
+                    if !first_level.contains(d) {
+                        all_valid = false;
+                    }
+                }
+                compute_reduced_hash_tree_root(alg, levels).ok_or(VerificationError::Invalid)?
+            };
+
+            let ts_check =
+                verify_timestamp_token_digest(&ats.timestamp_der, alg, &expected_imprint);
+            if ts_check.status != Integrity::Valid {
+                all_valid = false;
+            }
+            timestamps.push(ts_check);
+            prev_tst_der = Some(ats.timestamp_der.as_slice());
+        }
+        prev_chain_raw = Some(chain_raw.as_slice());
+    }
+
+    Ok(EvidenceRecordCheck {
+        status: if all_valid && !timestamps.is_empty() {
+            Integrity::Valid
+        } else {
+            Integrity::Invalid
+        },
+        chain_count: parsed.chains.len(),
+        timestamps,
+    })
+}
+
+fn encode_cms_content_info(sd: &SignedData) -> Result<Vec<u8>, CadesError> {
+    let sd_der = sd.to_der()?;
+    let ci = ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::from_der(&sd_der)?,
+    };
+    Ok(ci.to_der()?)
 }
 
 /// Perform **RFC 4998 §5.2 Simple Archive Time-Stamp Renewal** on an existing DER

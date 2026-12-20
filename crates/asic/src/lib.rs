@@ -19,6 +19,7 @@
 
 mod encoding;
 mod error;
+pub mod ers;
 mod ltv;
 mod manifest;
 mod verification;
