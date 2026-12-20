@@ -237,10 +237,10 @@ fn check_single_signature(
     );
 
     if check.status == Integrity::Valid {
-        check.claimed_signing_time = header
-            .get("sigT")
-            .and_then(Value::as_str)
-            .and_then(|s| clean_text(s, 64));
+        if header.contains_key("iat") && header.contains_key("sigT") {
+            return Err(Integrity::Invalid);
+        }
+        check.claimed_signing_time = extract_signing_time(&header)?;
         check.policy = extract_sig_pid(&header)?;
         check.production_place = extract_sig_pl(&header);
         if let Some(unprot) = unprotected {
@@ -269,6 +269,29 @@ fn parse_jades_header_map(bytes: &[u8]) -> Result<Map<String, Value>, Verificati
     value.as_object().cloned().ok_or(VerificationError::Invalid)
 }
 
+fn extract_signing_time(header: &Map<String, Value>) -> Result<Option<String>, Integrity> {
+    if let Some(iat_val) = header.get("iat") {
+        let secs = iat_val.as_u64().ok_or(Integrity::Invalid)?;
+        let st = std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(secs))
+            .ok_or(Integrity::Invalid)?;
+        let dt = der::DateTime::from_system_time(st).map_err(|_| Integrity::Invalid)?;
+        return Ok(Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minutes(),
+            dt.seconds()
+        )));
+    }
+    Ok(header
+        .get("sigT")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_text(s, 64)))
+}
+
 fn extract_sig_pid(header: &Map<String, Value>) -> Result<Option<String>, Integrity> {
     let Some(sig_pid) = header.get("sigPId") else {
         return Ok(None);
@@ -290,7 +313,10 @@ fn extract_sig_pid(header: &Map<String, Value>) -> Result<Option<String>, Integr
             .get("digVal")
             .and_then(Value::as_str)
             .ok_or(Integrity::Invalid)?;
-        let raw_hash = B64_STD.decode(dig_val).map_err(|_| Integrity::Invalid)?;
+        let raw_hash = B64_URL
+            .decode(dig_val)
+            .or_else(|_| B64_STD.decode(dig_val))
+            .map_err(|_| Integrity::Invalid)?;
         let expected_len = match dig_alg {
             "S1" => 20,
             "S256" => 32,

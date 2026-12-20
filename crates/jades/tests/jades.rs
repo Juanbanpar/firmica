@@ -379,7 +379,7 @@ fn jades_general_json_and_security_rejections() {
         serde_json::from_slice(&B64_URL.decode(j1["protected"].as_str().unwrap()).unwrap())
             .unwrap();
     hdr_obj["x-custom"] = serde_json::json!(true);
-    hdr_obj["crit"] = serde_json::json!(["sigT", "x-custom"]);
+    hdr_obj["crit"] = serde_json::json!(["iat", "x-custom"]);
     let bad_crit_jws = serde_json::json!({
         "payload": j1["payload"],
         "protected": B64_URL.encode(serde_json::to_vec(&hdr_obj).unwrap()),
@@ -395,7 +395,7 @@ fn jades_general_json_and_security_rejections() {
     let mut std_crit_obj: serde_json::Value =
         serde_json::from_slice(&B64_URL.decode(j1["protected"].as_str().unwrap()).unwrap())
             .unwrap();
-    std_crit_obj["crit"] = serde_json::json!(["alg", "sigT"]);
+    std_crit_obj["crit"] = serde_json::json!(["alg", "iat"]);
     let std_crit_jws = serde_json::json!({
         "payload": j1["payload"],
         "protected": B64_URL.encode(serde_json::to_vec(&std_crit_obj).unwrap()),

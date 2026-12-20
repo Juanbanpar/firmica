@@ -2,9 +2,10 @@
 //!
 //! Encodes and verifies RFC 7515 JWS Compact Serialization and JWS JSON
 //! Serialization (Flattened and General) carrying mandatory JAdES protected
-//! header claims (`alg`, `x5t#S256`, `x5c`, `sigT`, `crit`), optional `sigPId`,
+//! header claims (`alg`, `x5t#S256`, `x5c`, `iat`, `crit`), optional `sigPId`,
 //! `sigPl`, and `cty`, and optional `etsiU` `sigTst` RFC 3161 signature
-//! timestamps (JAdES-B-T).
+//! timestamps (JAdES-B-T). Offline verification also accepts historical `sigT`
+//! headers from pre-2025-07-15 JAdES signatures.
 //!
 //! Offline verification checks JWS structure, strict Base64URL encoding,
 //! certificate thumbprint binding, public-key signature integrity, and any

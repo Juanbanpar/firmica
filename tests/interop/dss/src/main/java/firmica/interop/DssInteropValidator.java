@@ -1,0 +1,168 @@
+package firmica.interop;
+
+import eu.europa.esig.dss.diagnostic.DiagnosticData;
+import eu.europa.esig.dss.diagnostic.SignatureWrapper;
+import eu.europa.esig.dss.diagnostic.TimestampWrapper;
+import eu.europa.esig.dss.enumerations.TimestampType;
+import eu.europa.esig.dss.model.DSSDocument;
+import eu.europa.esig.dss.model.FileDocument;
+import eu.europa.esig.dss.model.x509.CertificateToken;
+import eu.europa.esig.dss.spi.DSSUtils;
+import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
+import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
+import eu.europa.esig.dss.validation.SignedDocumentValidator;
+import eu.europa.esig.dss.validation.reports.Reports;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * Offline cross-validation harness using official EU eSignature DSS 6.5.2.
+ *
+ * Runs strictly offline against disposable synthetic keys, certificates, CRLs,
+ * and RFC 3161 timestamps produced by Firmica tests. Never makes network calls.
+ */
+public final class DssInteropValidator {
+    private DssInteropValidator() {}
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 2) {
+            System.err.println("Usage: DssInteropValidator <ca-cert.der> <manifest.tsv>");
+            System.exit(2);
+        }
+
+        CertificateToken caCert = DSSUtils.loadCertificate(Files.readAllBytes(Path.of(args[0])));
+        CommonTrustedCertificateSource trustedSource = new CommonTrustedCertificateSource();
+        trustedSource.addCertificate(caCert);
+
+        CommonCertificateVerifier verifier = new CommonCertificateVerifier(true);
+        verifier.setTrustedCertSources(trustedSource);
+        verifier.setOcspSource(null);
+        verifier.setCrlSource(null);
+        verifier.setAIASource(null);
+
+        List<String> lines = Files.readAllLines(Path.of(args[1]), StandardCharsets.UTF_8);
+        int failures = 0;
+        int passed = 0;
+
+        for (String line : lines) {
+            if (line.isBlank() || line.startsWith("#")) {
+                continue;
+            }
+            String[] parts = line.split("\t", -1);
+            if (parts.length != 6) {
+                throw new IllegalArgumentException("Malformed manifest line: " + line);
+            }
+            String label = parts[0];
+            String expectedFormat = parts[1];
+            int minTimestamps = Integer.parseInt(parts[2]);
+            boolean requireAtsHashIndex = Boolean.parseBoolean(parts[3]);
+            Path signedPath = Path.of(parts[4]);
+            String detachedPath = parts[5];
+
+            try {
+                validateOne(
+                        verifier,
+                        label,
+                        expectedFormat,
+                        minTimestamps,
+                        requireAtsHashIndex,
+                        signedPath,
+                        detachedPath);
+                passed++;
+            } catch (Throwable t) {
+                failures++;
+                System.err.println("FAIL [" + label + "]: " + t.getMessage());
+                t.printStackTrace(System.err);
+            }
+        }
+
+        System.out.println("EU DSS 6.5.2 interop summary: " + passed + " passed, " + failures + " failed");
+        if (failures > 0 || passed == 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void validateOne(
+            CommonCertificateVerifier verifier,
+            String label,
+            String expectedFormat,
+            int minTimestamps,
+            boolean requireAtsHashIndex,
+            Path signedPath,
+            String detachedPath) {
+        DSSDocument signedDoc = new FileDocument(signedPath.toFile());
+        SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(signedDoc);
+        validator.setCertificateVerifier(verifier);
+        if (!detachedPath.isEmpty()) {
+            validator.setDetachedContents(
+                    Collections.singletonList(new FileDocument(Path.of(detachedPath).toFile())));
+        }
+
+        Reports reports = validator.validateDocument();
+        DiagnosticData diag = reports.getDiagnosticData();
+        List<SignatureWrapper> sigs = diag.getSignatures();
+        if (sigs.isEmpty()) {
+            throw new AssertionError("No signatures detected by EU DSS");
+        }
+
+        for (SignatureWrapper sig : sigs) {
+            String detectedFormat = sig.getSignatureFormat() != null
+                    ? sig.getSignatureFormat().name()
+                    : "NULL";
+            if (!detectedFormat.equals(expectedFormat)) {
+                throw new AssertionError(
+                        "Expected signature format " + expectedFormat + " but EU DSS detected " + detectedFormat);
+            }
+            if (!sig.isSignatureIntact()) {
+                throw new AssertionError("EU DSS reports signature cryptographic value NOT intact");
+            }
+            if (!sig.isSignatureValid()) {
+                throw new AssertionError(
+                        "EU DSS reports signature NOT valid (digest/reference mismatch): "
+                                + sig.getDigestMatchers());
+            }
+        }
+
+        List<TimestampWrapper> timestamps = diag.getTimestampList();
+        if (timestamps.size() < minTimestamps) {
+            throw new AssertionError(
+                    "Expected at least " + minTimestamps + " timestamp(s), EU DSS found " + timestamps.size());
+        }
+
+        boolean foundValidAtsHashIndex = false;
+        for (TimestampWrapper ts : timestamps) {
+            if (!ts.isMessageImprintDataFound() || !ts.isMessageImprintDataIntact()) {
+                throw new AssertionError(
+                        "EU DSS timestamp [" + ts.getType() + "] imprint invalid: found="
+                                + ts.isMessageImprintDataFound()
+                                + " intact="
+                                + ts.isMessageImprintDataIntact());
+            }
+            if (!ts.isSignatureIntact() || !ts.isSignatureValid()) {
+                throw new AssertionError(
+                        "EU DSS timestamp [" + ts.getType() + "] signature invalid: intact="
+                                + ts.isSignatureIntact()
+                                + " valid="
+                                + ts.isSignatureValid());
+            }
+            if (ts.getType() == TimestampType.ARCHIVE_TIMESTAMP && ts.isAtsHashIndexValid()) {
+                foundValidAtsHashIndex = true;
+            }
+        }
+
+        if (requireAtsHashIndex && !foundValidAtsHashIndex) {
+            throw new AssertionError(
+                    "Expected valid CAdES ATSHashIndexV3 archive timestamp, but none passed isAtsHashIndexValid()");
+        }
+
+        System.out.println(
+                "PASS [" + label + "] format=" + sigs.get(0).getSignatureFormat().name()
+                        + " sigs=" + sigs.size()
+                        + " timestamps=" + timestamps.size()
+                        + (requireAtsHashIndex ? " atsHashIndexV3=VALID" : ""));
+    }
+}

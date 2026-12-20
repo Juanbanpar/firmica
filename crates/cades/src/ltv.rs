@@ -1,22 +1,30 @@
 //! CAdES-B-LT / B-LTA validation data (`SignedData.certificates` / `SignedData.crls`)
-//! and `id-aa-ets-archiveTimestampV3` (`0.4.0.1733.2.4`) per ETSI EN 319 122-1 §5.4–§5.5.
+//! and `id-aa-ets-archiveTimestampV3` (`0.4.0.1733.2.4`) with `id-aa-ATSHashIndex-v3`
+//! (`0.4.0.19122.1.5`) per ETSI EN 319 122-1 §5.4–§5.5.
 
 use crate::{
-    timestamp::verify_timestamp_token, CadesError, VerificationError, DATA,
-    ID_AA_ETS_ARCHIVE_TIMESTAMP_V3, ID_RI_OCSP_RESPONSE, MAX_CONTENT_BYTES, SHA256, SHA384, SHA512,
-    SIGNED_DATA,
+    timestamp::{extract_tst_hash_algorithm, verify_timestamp_token},
+    CadesError, VerificationError, DATA, ID_AA_ATS_HASH_INDEX_V1, ID_AA_ATS_HASH_INDEX_V2,
+    ID_AA_ATS_HASH_INDEX_V3, ID_AA_ETS_ARCHIVE_TIMESTAMP_V3, ID_CT_TST_INFO, ID_RI_OCSP_RESPONSE,
+    MAX_CONTENT_BYTES, SHA256, SHA384, SHA512, SIGNED_DATA,
 };
 use cms::{
     cert::CertificateChoices,
     content_info::{CmsVersion, ContentInfo},
     revocation::{OtherRevocationInfoFormat, RevocationInfoChoice, RevocationInfoChoices},
-    signed_data::{CertificateSet, SignedData, SignerInfo, SignerInfos, UnsignedAttributes},
+    signed_data::{
+        CertificateSet, DigestAlgorithmIdentifiers, SignedData, SignerInfo, SignerInfos,
+        UnsignedAttributes,
+    },
 };
 use der::{
-    asn1::{OctetString, OctetStringRef, SetOfVec},
-    Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
+    asn1::{ContextSpecificRef, ObjectIdentifier, OctetString, OctetStringRef, SetOfVec},
+    Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, TagMode, TagNumber, Tagged,
 };
-use firmica_signing::{verification::TimestampCheck, DigestAlgorithm};
+use firmica_signing::{
+    verification::{Integrity, TimestampCheck},
+    DigestAlgorithm,
+};
 use x509_cert::{
     attr::Attribute, crl::CertificateList, spki::AlgorithmIdentifierOwned, Certificate,
 };
@@ -56,6 +64,22 @@ struct AtsHashIndexV3 {
     certificates_hash_index: Vec<OctetString>,
     crls_hash_index: Vec<OctetString>,
     unsigned_attrs_hash_index: Vec<OctetString>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AtsHashIndexVersion {
+    V1,
+    V2,
+    V3,
+}
+
+struct ParsedAtsHashIndex {
+    version: AtsHashIndexVersion,
+    digest_alg: DigestAlgorithm,
+    cert_hashes: Vec<Vec<u8>>,
+    crl_hashes: Vec<Vec<u8>>,
+    unsigned_attr_hashes: Vec<Vec<u8>>,
+    raw_value_der: Vec<u8>,
 }
 
 /// Merge DER certificates, CRLs, and OCSP responses into `SignedData.certificates` and
@@ -150,9 +174,15 @@ pub fn add_validation_data(
     .to_der()?)
 }
 
-/// Build the deterministic ETSI EN 319 122-1 §5.5.2.2 archive timestamp imprint input
-/// covering encapsulated content, the last `SignerInfo`, and `ATSHashIndexV3` over
-/// `certificates`, `crls`, and existing `unsignedAttrs`.
+/// Build the deterministic ETSI EN 319 122-1 §5.5.3 `archive-time-stamp-v3` message
+/// imprint input covering:
+/// 1. `DER(SignedData.encapContentInfo.eContentType)`
+/// 2. `H(eContent)` using `digest_alg`
+/// 3. Individual DER fields of the last `SignerInfo` (`version`, `sid`, `digestAlgorithm`,
+///    `signedAttrs` `[0] IMPLICIT`, `signatureAlgorithm`, `signature`) without outer
+///    `SEQUENCE` tag or `unsignedAttrs`
+/// 4. `DER(ATSHashIndexV3)` covering `SignedData.certificates`, `SignedData.crls`, and
+///    existing `SignerInfo.unsignedAttrs` (`DER(attrType) || DER(attrValue)` per §5.5.2.2)
 ///
 /// Pass `original` for detached CAdES containers; for attached containers pass `None`.
 pub fn build_archive_timestamp_v3_input(
@@ -167,22 +197,36 @@ pub fn build_archive_timestamp_v3_input(
         .iter()
         .last()
         .ok_or(CadesError::InvalidExistingSignature)?;
-    archive_imprint_bytes(&sd, last, original, digest_alg, None)
+    let ats_hash_index_der = build_ats_hash_index_v3_der(&sd, last, digest_alg)?;
+    archive_imprint_bytes(&sd, last, original, digest_alg, &ats_hash_index_der)
 }
 
-/// Attach a verified RFC 3161 `TimeStampToken` as an ETSI EN 319 122-1 §5.5.2
+/// Attach a verified RFC 3161 `TimeStampToken` as an ETSI EN 319 122-1 §5.5.3
 /// `id-aa-ets-archiveTimestampV3` (`0.4.0.1733.2.4`) unsigned attribute to upgrade
 /// CAdES-B-LT to **CAdES-B-LTA**.
+///
+/// When `token_der` does not already carry an `ats-hash-index*` attribute inside its
+/// own `SignerInfo.unsignedAttrs`, embeds the deterministic `id-aa-ATSHashIndex-v3`
+/// (`0.4.0.19122.1.5`) attribute inside the `TimeStampToken`'s `SignerInfo.unsignedAttrs`
+/// per ETSI EN 319 122-1 §5.5.2, and ensures the archive timestamp's digest algorithm
+/// appears in `SignedData.digestAlgorithms` per §5.5.3.
 pub fn add_archive_timestamp_v3(cades_der: &[u8], token_der: &[u8]) -> Result<Vec<u8>, CadesError> {
     if token_der.is_empty() || token_der.len() > crate::MAX_TIMESTAMP_TOKEN_BYTES {
         return Err(CadesError::InputTooLarge);
     }
-    let token_any = Any::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut sd = decode_signed_data(cades_der)?;
     let mut infos: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
     let target = infos
         .last_mut()
         .ok_or(CadesError::InvalidExistingSignature)?;
+
+    let tst_digest_alg =
+        extract_tst_hash_algorithm(token_der).ok_or(CadesError::InvalidExistingSignature)?;
+    let enriched_token_der =
+        ensure_token_carries_ats_hash_index_v3(token_der, &sd, target, tst_digest_alg)?;
+    let token_any =
+        Any::from_der(&enriched_token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+
     let mut unsigned: Vec<Attribute> = target
         .unsigned_attrs
         .as_ref()
@@ -194,6 +238,22 @@ pub fn add_archive_timestamp_v3(cades_der: &[u8], token_der: &[u8]) -> Result<Ve
     });
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
+
+    // ETSI EN 319 122-1 §5.5.3: include the archive timestamp digest algorithm in SignedData.digestAlgorithms.
+    let alg_id = AlgorithmIdentifierOwned {
+        oid: digest_oid(tst_digest_alg),
+        parameters: None,
+    };
+    let mut digest_algs: Vec<AlgorithmIdentifierOwned> =
+        sd.digest_algorithms.iter().cloned().collect();
+    if !digest_algs
+        .iter()
+        .any(|existing| existing.oid == alg_id.oid)
+    {
+        digest_algs.push(alg_id);
+        sd.digest_algorithms = DigestAlgorithmIdentifiers::try_from(digest_algs)?;
+    }
+
     Ok(ContentInfo {
         content_type: SIGNED_DATA,
         content: Any::encode_from(&sd)?,
@@ -202,7 +262,7 @@ pub fn add_archive_timestamp_v3(cades_der: &[u8], token_der: &[u8]) -> Result<Ve
 }
 
 /// Inspect a CAdES container's embedded LTV validation data (`certificates`, `crls`, OCSP)
-/// and offline-verify any `id-aa-ets-archiveTimestampV3` tokens.
+/// and offline-verify any `id-aa-ets-archiveTimestampV3` tokens per ETSI EN 319 122-1 §5.5.
 pub fn inspect_ltv(
     cades_der: &[u8],
     original: Option<&[u8]>,
@@ -236,35 +296,12 @@ pub fn inspect_ltv(
             }
             for val in attr.values.iter() {
                 let Ok(token_der) = val.to_der() else {
-                    archive_timestamps
-                        .push(firmica_signing::verification::Integrity::Invalid.into());
+                    archive_timestamps.push(Integrity::Invalid.into());
                     continue;
                 };
-                // Try verifying against SHA-256, SHA-384, and SHA-512 archive imprints (excluding this attr).
-                let mut best = None;
-                for alg in [
-                    DigestAlgorithm::Sha256,
-                    DigestAlgorithm::Sha384,
-                    DigestAlgorithm::Sha512,
-                ] {
-                    if let Ok(imprint) =
-                        archive_imprint_bytes(&sd, signer, original, alg, Some(attr_idx))
-                    {
-                        let checked = verify_timestamp_token(&token_der, &[&imprint]);
-                        if checked.status == firmica_signing::verification::Integrity::Valid {
-                            best = Some(checked);
-                            break;
-                        }
-                        if best.is_none() {
-                            best = Some(checked);
-                        }
-                    }
-                }
-                archive_timestamps.push(
-                    best.unwrap_or_else(|| {
-                        firmica_signing::verification::Integrity::Invalid.into()
-                    }),
-                );
+                archive_timestamps.push(verify_archive_timestamp_v3(
+                    &sd, signer, original, attr_idx, &token_der,
+                ));
             }
         }
     }
@@ -277,25 +314,88 @@ pub fn inspect_ltv(
     })
 }
 
-fn archive_imprint_bytes(
+fn verify_archive_timestamp_v3(
     sd: &SignedData,
     signer: &SignerInfo,
     original: Option<&[u8]>,
-    digest_alg: DigestAlgorithm,
-    exclude_unsigned_attr_idx: Option<usize>,
-) -> Result<Vec<u8>, CadesError> {
-    let content_bytes: Vec<u8> = match &sd.encap_content_info.econtent {
-        Some(econtent) => econtent
-            .decode_as::<OctetStringRef<'_>>()
-            .map_err(|_| CadesError::InvalidExistingSignature)?
-            .as_bytes()
-            .to_vec(),
-        None => original
-            .ok_or(CadesError::InvalidExistingSignature)?
-            .to_vec(),
+    this_attr_idx: usize,
+    token_der: &[u8],
+) -> TimestampCheck {
+    let Some(parsed) = extract_ats_hash_index_from_token(token_der) else {
+        return Integrity::Invalid.into();
     };
-    let content_digest = digest_alg.digest(&content_bytes);
+    if !verify_ats_hash_index_members(sd, signer, this_attr_idx, &parsed) {
+        return Integrity::Invalid.into();
+    }
+    let Ok(imprint) = archive_imprint_bytes(
+        sd,
+        signer,
+        original,
+        parsed.digest_alg,
+        &parsed.raw_value_der,
+    ) else {
+        return Integrity::Invalid.into();
+    };
+    verify_timestamp_token(token_der, &[&imprint])
+}
 
+fn ensure_token_carries_ats_hash_index_v3(
+    token_der: &[u8],
+    sd: &SignedData,
+    target_signer: &SignerInfo,
+    digest_alg: DigestAlgorithm,
+) -> Result<Vec<u8>, CadesError> {
+    let content =
+        ContentInfo::from_der(token_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    if content.content_type != SIGNED_DATA {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut tst_sd: SignedData = content
+        .content
+        .decode_as()
+        .map_err(|_| CadesError::InvalidExistingSignature)?;
+    if tst_sd.encap_content_info.econtent_type != ID_CT_TST_INFO || tst_sd.signer_infos.0.len() != 1
+    {
+        return Err(CadesError::InvalidExistingSignature);
+    }
+    let mut tst_infos: Vec<SignerInfo> = tst_sd.signer_infos.0.iter().cloned().collect();
+    let tst_signer = &mut tst_infos[0];
+    let already_present = tst_signer.unsigned_attrs.as_ref().is_some_and(|attrs| {
+        attrs.iter().any(|a| {
+            a.oid == ID_AA_ATS_HASH_INDEX_V3
+                || a.oid == ID_AA_ATS_HASH_INDEX_V2
+                || a.oid == ID_AA_ATS_HASH_INDEX_V1
+        })
+    });
+    if already_present {
+        return Ok(token_der.to_vec());
+    }
+    let ats_index_der = build_ats_hash_index_v3_der(sd, target_signer, digest_alg)?;
+    let ats_index_any =
+        Any::from_der(&ats_index_der).map_err(|_| CadesError::InvalidExistingSignature)?;
+    let mut tst_unsigned: Vec<Attribute> = tst_signer
+        .unsigned_attrs
+        .as_ref()
+        .map(|attrs| attrs.iter().cloned().collect())
+        .unwrap_or_default();
+    tst_unsigned.push(Attribute {
+        oid: ID_AA_ATS_HASH_INDEX_V3,
+        values: SetOfVec::try_from(vec![ats_index_any])?,
+    });
+    tst_signer.unsigned_attrs = Some(UnsignedAttributes::try_from(tst_unsigned)?);
+    tst_sd.signer_infos = SignerInfos::try_from(tst_infos)?;
+    Ok(ContentInfo {
+        content_type: SIGNED_DATA,
+        content: Any::encode_from(&tst_sd)?,
+    }
+    .to_der()?)
+}
+
+fn build_ats_hash_index_v3_der(
+    sd: &SignedData,
+    signer: &SignerInfo,
+    digest_alg: DigestAlgorithm,
+) -> Result<Vec<u8>, CadesError> {
     let mut certs_hashes = Vec::new();
     if let Some(certs) = &sd.certificates {
         for c in certs.0.iter() {
@@ -310,41 +410,291 @@ fn archive_imprint_bytes(
     }
     let mut unsigned_hashes = Vec::new();
     if let Some(unsigned) = &signer.unsigned_attrs {
-        for (idx, attr) in unsigned.iter().enumerate() {
-            if Some(idx) == exclude_unsigned_attr_idx {
-                continue;
+        // ETSI EN 319 122-1 §5.5.2.2: each entry in unsignedAttrValuesHashIndex is the
+        // hash of `DER(Attribute.attrType) || DER(attrValue)` for every existing unsigned
+        // attribute value in SignerInfo.unsignedAttrs.
+        for attr in unsigned.iter() {
+            let oid_der = attr.oid.to_der()?;
+            for val in attr.values.iter() {
+                let val_der = val.to_der()?;
+                let digest = digest_alg.digest_slices(&[&oid_der, &val_der]);
+                unsigned_hashes.push(OctetString::new(digest)?);
             }
-            if attr.oid == ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 && exclude_unsigned_attr_idx.is_none() {
-                continue;
-            }
-            unsigned_hashes.push(OctetString::new(digest_alg.digest(&attr.to_der()?))?);
         }
     }
-    let oid = match digest_alg {
-        DigestAlgorithm::Sha256 => SHA256,
-        DigestAlgorithm::Sha384 => SHA384,
-        DigestAlgorithm::Sha512 => SHA512,
-    };
-    let index_der = AtsHashIndexV3 {
+    Ok(AtsHashIndexV3 {
         hash_ind_algorithm: AlgorithmIdentifierOwned {
-            oid,
+            oid: digest_oid(digest_alg),
             parameters: None,
         },
         certificates_hash_index: certs_hashes,
         crls_hash_index: crls_hashes,
         unsigned_attrs_hash_index: unsigned_hashes,
     }
-    .to_der()?;
+    .to_der()?)
+}
 
-    let mut stripped_signer = signer.clone();
-    stripped_signer.unsigned_attrs = None;
-    let signer_der = stripped_signer.to_der()?;
+fn extract_ats_hash_index_from_token(token_der: &[u8]) -> Option<ParsedAtsHashIndex> {
+    let content = ContentInfo::from_der(token_der).ok()?;
+    if content.content_type != SIGNED_DATA {
+        return None;
+    }
+    let tst_sd: SignedData = content.content.decode_as().ok()?;
+    if tst_sd.encap_content_info.econtent_type != ID_CT_TST_INFO || tst_sd.signer_infos.0.len() != 1
+    {
+        return None;
+    }
+    let unsigned = tst_sd.signer_infos.0.get(0)?.unsigned_attrs.as_ref()?;
+    let (version, attr) = unsigned.iter().find_map(|a| {
+        if a.oid == ID_AA_ATS_HASH_INDEX_V3 {
+            Some((AtsHashIndexVersion::V3, a))
+        } else if a.oid == ID_AA_ATS_HASH_INDEX_V2 {
+            Some((AtsHashIndexVersion::V2, a))
+        } else if a.oid == ID_AA_ATS_HASH_INDEX_V1 {
+            Some((AtsHashIndexVersion::V1, a))
+        } else {
+            None
+        }
+    })?;
+    if attr.values.len() != 1 {
+        return None;
+    }
+    let raw_value_der = attr.values.get(0)?.to_der().ok()?;
+    let mut reader = SliceReader::new(&raw_value_der).ok()?;
+    let parsed = reader
+        .sequence(|seq| {
+            // hashIndAlgorithm is DEFAULT SHA-256 in v1 (optional) and required in v2/v3.
+            let next_tag = seq.peek_tag()?;
+            if next_tag != Tag::Sequence {
+                return Err(der::ErrorKind::TagUnexpected {
+                    expected: Some(Tag::Sequence),
+                    actual: next_tag,
+                }
+                .into());
+            }
+            // Distinguish AlgorithmIdentifier SEQUENCE { OID, ... } from
+            // certificatesHashIndex SEQUENCE OF OCTET STRING.
+            let first_elem = Any::decode(seq)?;
+            if let Ok(alg_id) = first_elem.decode_as::<AlgorithmIdentifierOwned>() {
+                let alg = oid_to_digest(alg_id.oid).ok_or(der::ErrorKind::Value {
+                    tag: Tag::ObjectIdentifier,
+                })?;
+                let cert_hashes = decode_octet_string_seq(seq)?;
+                let crl_hashes = decode_octet_string_seq(seq)?;
+                let unsigned_attr_hashes = decode_octet_string_seq(seq)?;
+                return Ok((alg, cert_hashes, crl_hashes, unsigned_attr_hashes));
+            }
+            if version != AtsHashIndexVersion::V1 {
+                return Err(der::ErrorKind::Value { tag: Tag::Sequence }.into());
+            }
+            let cert_hashes = decode_octet_string_seq_from_any(&first_elem)?;
+            let crl_hashes = decode_octet_string_seq(seq)?;
+            let unsigned_attr_hashes = decode_octet_string_seq(seq)?;
+            Ok((
+                DigestAlgorithm::Sha256,
+                cert_hashes,
+                crl_hashes,
+                unsigned_attr_hashes,
+            ))
+        })
+        .ok()?;
+    if !reader.is_finished() {
+        return None;
+    }
+    Some(ParsedAtsHashIndex {
+        version,
+        digest_alg: parsed.0,
+        cert_hashes: parsed.1,
+        crl_hashes: parsed.2,
+        unsigned_attr_hashes: parsed.3,
+        raw_value_der,
+    })
+}
 
-    let mut out = Vec::with_capacity(content_digest.len() + signer_der.len() + index_der.len());
+fn decode_octet_string_seq<'a, R: Reader<'a>>(reader: &mut R) -> der::Result<Vec<Vec<u8>>> {
+    reader.sequence(|seq| {
+        let mut out = Vec::new();
+        while !seq.is_finished() {
+            let item = OctetString::decode(seq)?;
+            out.push(item.as_bytes().to_vec());
+        }
+        Ok(out)
+    })
+}
+
+fn decode_octet_string_seq_from_any(any: &Any) -> der::Result<Vec<Vec<u8>>> {
+    let der = any.to_der()?;
+    let mut reader = SliceReader::new(&der)?;
+    let res = decode_octet_string_seq(&mut reader)?;
+    if !reader.is_finished() {
+        return Err(der::ErrorKind::TrailingData {
+            decoded: reader.position(),
+            remaining: reader.remaining_len(),
+        }
+        .into());
+    }
+    Ok(res)
+}
+
+fn verify_ats_hash_index_members(
+    sd: &SignedData,
+    signer: &SignerInfo,
+    this_attr_idx: usize,
+    parsed: &ParsedAtsHashIndex,
+) -> bool {
+    // 1. Every hash in certificatesHashIndex must match a CertificateChoices in SignedData.certificates.
+    let available_cert_hashes: Vec<Vec<u8>> = sd
+        .certificates
+        .as_ref()
+        .map(|certs| {
+            certs
+                .0
+                .iter()
+                .filter_map(|c| c.to_der().ok().map(|b| parsed.digest_alg.digest(&b)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in &parsed.cert_hashes {
+        if !available_cert_hashes.contains(expected) {
+            return false;
+        }
+    }
+
+    // 2. Every hash in crlsHashIndex must match a RevocationInfoChoice in SignedData.crls.
+    let available_crl_hashes: Vec<Vec<u8>> = sd
+        .crls
+        .as_ref()
+        .map(|crls| {
+            crls.0
+                .iter()
+                .filter_map(|r| r.to_der().ok().map(|b| parsed.digest_alg.digest(&b)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in &parsed.crl_hashes {
+        if !available_crl_hashes.contains(expected) {
+            return false;
+        }
+    }
+
+    // 3. Every hash in unsignedAttrsHashIndex must match an unsigned attribute in SignerInfo
+    //    (excluding this archive-time-stamp-v3 attribute itself).
+    let mut available_unsigned_hashes = Vec::new();
+    if let Some(unsigned) = &signer.unsigned_attrs {
+        for (idx, attr) in unsigned.iter().enumerate() {
+            if idx == this_attr_idx {
+                continue;
+            }
+            match parsed.version {
+                AtsHashIndexVersion::V3 => {
+                    let Ok(oid_der) = attr.oid.to_der() else {
+                        continue;
+                    };
+                    for val in attr.values.iter() {
+                        if let Ok(val_der) = val.to_der() {
+                            available_unsigned_hashes
+                                .push(parsed.digest_alg.digest_slices(&[&oid_der, &val_der]));
+                        }
+                    }
+                }
+                AtsHashIndexVersion::V1 | AtsHashIndexVersion::V2 => {
+                    if let Ok(attr_der) = attr.to_der() {
+                        available_unsigned_hashes.push(parsed.digest_alg.digest(&attr_der));
+                    }
+                }
+            }
+        }
+    }
+    for expected in &parsed.unsigned_attr_hashes {
+        if !available_unsigned_hashes.contains(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+/// ETSI EN 319 122-1 §5.5.3 `archive-time-stamp-v3` message imprint input:
+/// 1. `DER(SignedData.encapContentInfo.eContentType)`
+/// 2. `H(eContent)` (raw digest octets using `digest_alg`)
+/// 3. Individual DER encodings of `SignerInfo` fields `version`, `sid`, `digestAlgorithm`,
+///    `signedAttrs` (`[0] IMPLICIT`), `signatureAlgorithm`, `signature`
+/// 4. `DER(ATSHashIndex)` value
+fn archive_imprint_bytes(
+    sd: &SignedData,
+    signer: &SignerInfo,
+    original: Option<&[u8]>,
+    digest_alg: DigestAlgorithm,
+    ats_hash_index_der: &[u8],
+) -> Result<Vec<u8>, CadesError> {
+    let content_bytes: Vec<u8> = match &sd.encap_content_info.econtent {
+        Some(econtent) => econtent
+            .decode_as::<OctetStringRef<'_>>()
+            .map_err(|_| CadesError::InvalidExistingSignature)?
+            .as_bytes()
+            .to_vec(),
+        None => original
+            .ok_or(CadesError::InvalidExistingSignature)?
+            .to_vec(),
+    };
+
+    let econtent_type_der = sd.encap_content_info.econtent_type.to_der()?;
+    let content_digest = digest_alg.digest(&content_bytes);
+    let version_der = signer.version.to_der()?;
+    let sid_der = signer.sid.to_der()?;
+    let digest_alg_der = signer.digest_alg.to_der()?;
+    let signed_attrs_der = match &signer.signed_attrs {
+        Some(attrs) => ContextSpecificRef {
+            tag_number: TagNumber::N0,
+            tag_mode: TagMode::Implicit,
+            value: attrs,
+        }
+        .to_der()?,
+        None => Vec::new(),
+    };
+    let sig_alg_der = signer.signature_algorithm.to_der()?;
+    let sig_der = signer.signature.to_der()?;
+
+    let mut out = Vec::with_capacity(
+        econtent_type_der.len()
+            + content_digest.len()
+            + version_der.len()
+            + sid_der.len()
+            + digest_alg_der.len()
+            + signed_attrs_der.len()
+            + sig_alg_der.len()
+            + sig_der.len()
+            + ats_hash_index_der.len(),
+    );
+    out.extend_from_slice(&econtent_type_der);
     out.extend_from_slice(&content_digest);
-    out.extend_from_slice(&signer_der);
-    out.extend_from_slice(&index_der);
+    out.extend_from_slice(&version_der);
+    out.extend_from_slice(&sid_der);
+    out.extend_from_slice(&digest_alg_der);
+    out.extend_from_slice(&signed_attrs_der);
+    out.extend_from_slice(&sig_alg_der);
+    out.extend_from_slice(&sig_der);
+    out.extend_from_slice(ats_hash_index_der);
     Ok(out)
+}
+
+fn digest_oid(alg: DigestAlgorithm) -> ObjectIdentifier {
+    match alg {
+        DigestAlgorithm::Sha256 => SHA256,
+        DigestAlgorithm::Sha384 => SHA384,
+        DigestAlgorithm::Sha512 => SHA512,
+    }
+}
+
+fn oid_to_digest(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
+    if oid == SHA256 {
+        Some(DigestAlgorithm::Sha256)
+    } else if oid == SHA384 {
+        Some(DigestAlgorithm::Sha384)
+    } else if oid == SHA512 {
+        Some(DigestAlgorithm::Sha512)
+    } else {
+        None
+    }
 }
 
 fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError> {

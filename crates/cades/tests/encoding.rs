@@ -1691,3 +1691,292 @@ fn verifies_rfc5753_decoupled_ecdsa_curve_and_digest_pairs() {
         assert_eq!(checks[0].algorithm, None);
     }
 }
+
+#[test]
+fn cades_b_lta_embeds_ats_hash_index_v3_and_verifies_chain_and_tamper() {
+    use cms::{
+        cert::{CertificateChoices, IssuerAndSerialNumber},
+        content_info::CmsVersion,
+        signed_data::{
+            EncapsulatedContentInfo, SignedAttributes, SignedData, SignerIdentifier, SignerInfo,
+            SignerInfos,
+        },
+    };
+    use der::asn1::{SetOfVec, UintRef};
+    use firmica_cades::{
+        add_archive_timestamp_v3, add_timestamp_token, add_validation_data,
+        build_archive_timestamp_v3_input, inspect_ltv, latest_signature_value, CadesValidationData,
+    };
+    use firmica_signing::verification::Integrity;
+    use openssl::x509::extension::ExtendedKeyUsage;
+    use x509_cert::{attr::Attribute, spki::AlgorithmIdentifierOwned, Certificate};
+
+    let build_tsa = || -> Fixture {
+        let private = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509Name::builder().unwrap();
+        name.append_entry_by_nid(Nid::COMMONNAME, "Firmica LTA Test TSA")
+            .unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(701).unwrap()).unwrap())
+            .unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        cert.set_pubkey(&private).unwrap();
+        cert.append_extension(KeyUsage::new().digital_signature().build().unwrap())
+            .unwrap();
+        cert.append_extension(
+            ExtendedKeyUsage::new()
+                .critical()
+                .time_stamping()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        cert.sign(&private, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        let pkcs8 = private.private_key_to_pkcs8().unwrap();
+        let provider = SoftwareKey::from_pkcs8_der(
+            &pkcs8,
+            CertificateIdentity {
+                certificate_der: cert.to_der().unwrap(),
+                additional_certificates: Vec::new(),
+            },
+        )
+        .unwrap();
+        Fixture {
+            provider,
+            certificate: cert,
+            private_pem: private.private_key_to_pem_pkcs8().unwrap(),
+            pkcs12: Vec::new(),
+        }
+    };
+
+    let der_wrap = |tag: u8, body: &[u8]| -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            let len_bytes = body.len().to_be_bytes();
+            let first = len_bytes.iter().position(|&b| b != 0).unwrap();
+            let slice = &len_bytes[first..];
+            out.push(0x80 | slice.len() as u8);
+            out.extend_from_slice(slice);
+        }
+        out.extend_from_slice(body);
+        out
+    };
+
+    let mut tsa = build_tsa();
+    let issue_tst = |tsa_key: &mut dyn SigningKey, target: &[u8], gen_time: &[u8]| -> Vec<u8> {
+        let sha256_oid = oid("2.16.840.1.101.3.4.2.1");
+        let tst_info_oid = oid("1.2.840.113549.1.9.16.1.4");
+        let signed_data_oid = oid("1.2.840.113549.1.7.2");
+        let content_type_oid = oid("1.2.840.113549.1.9.3");
+        let message_digest_oid = oid("1.2.840.113549.1.9.4");
+        let ess_v2_oid = oid("1.2.840.113549.1.9.16.2.47");
+        let rsa_sha256_oid = oid("1.2.840.113549.1.1.11");
+
+        let digest = DigestAlgorithm::Sha256.digest(target);
+        let mut msg_imprint = Vec::new();
+        msg_imprint.extend_from_slice(
+            &AlgorithmIdentifierOwned {
+                oid: sha256_oid,
+                parameters: None,
+            }
+            .to_der()
+            .unwrap(),
+        );
+        msg_imprint.extend_from_slice(&OctetString::new(digest).unwrap().to_der().unwrap());
+        let msg_imprint_seq = der_wrap(0x30, &msg_imprint);
+        let mut tst_body = Vec::new();
+        tst_body.extend_from_slice(&1u8.to_der().unwrap());
+        tst_body.extend_from_slice(&oid("1.2.3.4.5.99").to_der().unwrap());
+        tst_body.extend_from_slice(&msg_imprint_seq);
+        tst_body.extend_from_slice(&UintRef::new(&[1]).unwrap().to_der().unwrap());
+        tst_body.extend_from_slice(&der_wrap(0x18, gen_time));
+        let tst_der = der_wrap(0x30, &tst_body);
+
+        let cert_der = tsa_key.identity().certificate_der.clone();
+        let cert = Certificate::from_der(&cert_der).unwrap();
+        let ess_cert_id = der_wrap(
+            0x30,
+            &OctetString::new(DigestAlgorithm::Sha256.digest(&cert_der))
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        );
+        let signing_cert_v2 = der_wrap(0x30, &der_wrap(0x30, &ess_cert_id));
+        let signed_attrs = SignedAttributes::try_from(vec![
+            Attribute {
+                oid: content_type_oid,
+                values: SetOfVec::try_from(vec![Any::encode_from(&tst_info_oid).unwrap()]).unwrap(),
+            },
+            Attribute {
+                oid: message_digest_oid,
+                values: SetOfVec::try_from(vec![Any::encode_from(
+                    &OctetString::new(DigestAlgorithm::Sha256.digest(&tst_der)).unwrap(),
+                )
+                .unwrap()])
+                .unwrap(),
+            },
+            Attribute {
+                oid: ess_v2_oid,
+                values: SetOfVec::try_from(vec![Any::from_der(&signing_cert_v2).unwrap()]).unwrap(),
+            },
+        ])
+        .unwrap();
+        let signed_attrs_der = signed_attrs.to_der().unwrap();
+        let sig = tsa_key
+            .sign(RSA, SigningInput::Message(&signed_attrs_der))
+            .unwrap();
+        let signer_info = SignerInfo {
+            version: CmsVersion::V1,
+            sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                issuer: cert.tbs_certificate.issuer.clone(),
+                serial_number: cert.tbs_certificate.serial_number.clone(),
+            }),
+            digest_alg: AlgorithmIdentifierOwned {
+                oid: sha256_oid,
+                parameters: None,
+            },
+            signed_attrs: Some(signed_attrs),
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: rsa_sha256_oid,
+                parameters: None,
+            },
+            signature: OctetString::new(sig.value).unwrap(),
+            unsigned_attrs: None,
+        };
+        let sd = SignedData {
+            version: CmsVersion::V3,
+            digest_algorithms: SetOfVec::try_from(vec![AlgorithmIdentifierOwned {
+                oid: sha256_oid,
+                parameters: None,
+            }])
+            .unwrap(),
+            encap_content_info: EncapsulatedContentInfo {
+                econtent_type: tst_info_oid,
+                econtent: Some(Any::encode_from(&OctetString::new(tst_der).unwrap()).unwrap()),
+            },
+            certificates: Some(cms::signed_data::CertificateSet(
+                SetOfVec::try_from(vec![CertificateChoices::Certificate(cert)]).unwrap(),
+            )),
+            crls: None,
+            signer_infos: SignerInfos(SetOfVec::try_from(vec![signer_info]).unwrap()),
+        };
+        ContentInfo {
+            content_type: signed_data_oid,
+            content: Any::encode_from(&sd).unwrap(),
+        }
+        .to_der()
+        .unwrap()
+    };
+
+    for mode in [ContentMode::Attached, ContentMode::Detached] {
+        let original = (mode == ContentMode::Detached).then_some(MESSAGE);
+        let mut signer = fixture_with_identity(EC, "CAdES B-LTA Signer", 702);
+        let extra = fixture_with_identity(RSA, "CAdES B-LTA Extra CA", 703);
+
+        // B-B -> B-T -> B-LT -> B-LTA -> B-LTA (chained second archive timestamp)
+        let bb = sign(&mut signer.provider, MESSAGE, options(EC, mode)).unwrap();
+        let sig_val = latest_signature_value(&bb).unwrap();
+        let sig_tst = issue_tst(&mut tsa.provider, &sig_val, b"20261220080000Z");
+        let bt = add_timestamp_token(&bb, &sig_tst).unwrap();
+        let blt = add_validation_data(
+            &bt,
+            &CadesValidationData {
+                certificates: vec![
+                    extra.certificate.to_der().unwrap(),
+                    tsa.certificate.to_der().unwrap(),
+                ],
+                crls: Vec::new(),
+                ocsps: vec![vec![0x30, 0x03, 0x0A, 0x01, 0x00]],
+            },
+        )
+        .unwrap();
+
+        let imprint1 =
+            build_archive_timestamp_v3_input(&blt, original, DigestAlgorithm::Sha256).unwrap();
+        // Verify ETSI EN 319 122-1 §5.5.3 starts with DER(id-data OID) and raw H(eContent).
+        let id_data_der = oid("1.2.840.113549.1.7.1").to_der().unwrap();
+        assert!(imprint1.starts_with(&id_data_der));
+        assert_eq!(
+            &imprint1[id_data_der.len()..id_data_der.len() + 32],
+            DigestAlgorithm::Sha256.digest(MESSAGE).as_slice()
+        );
+
+        let ats1_token = issue_tst(&mut tsa.provider, &imprint1, b"20261220080100Z");
+        let blta1 = add_archive_timestamp_v3(&blt, &ats1_token).unwrap();
+
+        // Confirm `id-aa-ATSHashIndex-v3` (0.4.0.19122.1.5) was embedded inside the
+        // TimeStampToken's own SignerInfo.unsignedAttrs per ETSI EN 319 122-1 §5.5.2.
+        let sd = parse(&blta1);
+        let ats_attr = sd.signer_infos.0.as_slice()[0]
+            .unsigned_attrs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|a| a.oid == oid("0.4.0.1733.2.4"))
+            .expect("archive-time-stamp-v3 attribute present");
+        let embedded_tst_der = ats_attr.values.get(0).unwrap().to_der().unwrap();
+        let embedded_tst_sd = parse(&embedded_tst_der);
+        let has_ats_hash_index_v3 = embedded_tst_sd.signer_infos.0.as_slice()[0]
+            .unsigned_attrs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|a| a.oid == oid("0.4.0.19122.1.5"));
+        assert!(
+            has_ats_hash_index_v3,
+            "ATSHashIndexV3 must be in TST unsignedAttrs"
+        );
+
+        let summary1 = inspect_ltv(&blta1, original).unwrap();
+        assert_eq!(summary1.certificate_count, 3);
+        assert_eq!(summary1.ocsp_count, 1);
+        assert_eq!(summary1.archive_timestamps.len(), 1);
+        assert_eq!(summary1.archive_timestamps[0].status, Integrity::Valid);
+
+        // Chained second archive-time-stamp-v3 (covers the first archive-time-stamp-v3).
+        let imprint2 =
+            build_archive_timestamp_v3_input(&blta1, original, DigestAlgorithm::Sha256).unwrap();
+        let ats2_token = issue_tst(&mut tsa.provider, &imprint2, b"20261220080200Z");
+        let blta2 = add_archive_timestamp_v3(&blta1, &ats2_token).unwrap();
+        let summary2 = inspect_ltv(&blta2, original).unwrap();
+        assert_eq!(summary2.archive_timestamps.len(), 2);
+        assert!(summary2
+            .archive_timestamps
+            .iter()
+            .all(|ts| ts.status == Integrity::Valid));
+
+        // Tampering with SignedData.certificates must invalidate ATSHashIndexV3 verification.
+        let mut tampered_sd = parse(&blta1);
+        let mut certs: Vec<CertificateChoices> = tampered_sd
+            .certificates
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .cloned()
+            .collect();
+        certs.pop();
+        tampered_sd.certificates = Some(cms::signed_data::CertificateSet::try_from(certs).unwrap());
+        let tampered_cms = ContentInfo {
+            content_type: oid("1.2.840.113549.1.7.2"),
+            content: Any::encode_from(&tampered_sd).unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        let tampered_summary = inspect_ltv(&tampered_cms, original).unwrap();
+        assert_eq!(
+            tampered_summary.archive_timestamps[0].status,
+            Integrity::Invalid
+        );
+    }
+}

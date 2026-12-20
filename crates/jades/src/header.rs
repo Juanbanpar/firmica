@@ -19,7 +19,7 @@ pub(crate) const RFC7515_STANDARD_HEADERS: &[&str] = &[
 ];
 
 /// Supported JAdES protected extension header names allowed in `crit`.
-pub(crate) const SUPPORTED_CRIT_HEADERS: &[&str] = &["sigT", "sigPId", "sigPl"];
+pub(crate) const SUPPORTED_CRIT_HEADERS: &[&str] = &["iat", "sigT", "sigPId", "sigPl"];
 
 /// Optional metadata embedded into a JAdES-B-B / JAdES-B-T protected header.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -73,16 +73,10 @@ pub(crate) fn build_protected_header_b64(
     options: &JadesOptions,
     signing_time: SystemTime,
 ) -> Result<String, JadesError> {
-    let dt = der::DateTime::from_system_time(signing_time).map_err(|_| JadesError::InvalidTime)?;
-    let sig_t = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minutes(),
-        dt.seconds()
-    );
+    let iat_secs = signing_time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| JadesError::InvalidTime)?
+        .as_secs();
 
     let x5t_s256 = B64_URL.encode(DigestAlgorithm::Sha256.digest(leaf_cert_der));
     let mut x5c = Vec::with_capacity(1 + chain_der.len());
@@ -102,9 +96,11 @@ pub(crate) fn build_protected_header_b64(
     }
     header.insert("x5t#S256".into(), Value::String(x5t_s256));
     header.insert("x5c".into(), Value::Array(x5c));
-    header.insert("sigT".into(), Value::String(sig_t));
+    // ETSI TS 119 182-1 V1.2.1 §5.2.1: `iat` (NumericDate) is mandatory for JAdES
+    // signatures produced on or after 2025-07-15T00:00:00Z (`sigT` is deprecated).
+    header.insert("iat".into(), Value::Number(iat_secs.into()));
 
-    let mut crit = vec![Value::String("sigT".into())];
+    let mut crit = vec![Value::String("iat".into())];
 
     if let Some(policy) = &options.policy {
         let id = policy.identifier.trim();
@@ -123,7 +119,7 @@ pub(crate) fn build_protected_header_b64(
         };
         let mut hash_av = Map::new();
         hash_av.insert("digAlg".into(), Value::String(dig_alg.into()));
-        hash_av.insert("digVal".into(), Value::String(B64_STD.encode(&policy.hash)));
+        hash_av.insert("digVal".into(), Value::String(B64_URL.encode(&policy.hash)));
 
         let mut sig_pid = Map::new();
         sig_pid.insert("id".into(), Value::String(id.into()));

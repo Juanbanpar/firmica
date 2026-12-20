@@ -249,6 +249,29 @@ pub fn verify_pdf_timestamp_slices(token_der: &[u8], slices: &[&[u8]]) -> Timest
     verify_token_inner(token_der, slices, true)
 }
 
+/// Extract the message-imprint [`DigestAlgorithm`] from a DER RFC 3161 `TimeStampToken`.
+pub(crate) fn extract_tst_hash_algorithm(token_der: &[u8]) -> Option<DigestAlgorithm> {
+    if token_der.is_empty() || token_der.len() > MAX_TIMESTAMP_TOKEN_BYTES {
+        return None;
+    }
+    let content = ContentInfo::from_der(token_der).ok()?;
+    if content.content_type != SIGNED_DATA {
+        return None;
+    }
+    let sd: SignedData = content.content.decode_as().ok()?;
+    if sd.encap_content_info.econtent_type != ID_CT_TST_INFO {
+        return None;
+    }
+    let tst_bytes = sd
+        .encap_content_info
+        .econtent
+        .as_ref()?
+        .decode_as::<der::asn1::OctetStringRef<'_>>()
+        .ok()?
+        .as_bytes();
+    parse_tst_info(tst_bytes).ok().map(|tst| tst.hash_algorithm)
+}
+
 /// Inspect a CMS `SignerInfo`'s unsigned attributes for `id-aa-signatureTimeStampToken`
 /// (`1.2.840.113549.1.9.16.2.14`) and verify it against `signer.signature` bytes.
 pub(crate) fn verify_cades_timestamp(signer: &SignerInfo) -> Option<TimestampCheck> {

@@ -165,6 +165,9 @@ cargo test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
 # AutoFirma 1.9.1 reference CAdES comparison (Java 17+):
 cargo test --locked -p firmica-cades --test encoding autofirma_reference -- --ignored --test-threads=1
 
+# Official EU eSignature DSS 6.5.2 cross-validation (CAdES/PAdES/XAdES/ASiC/JAdES B-B through B-LTA; Java 17+ & Maven):
+cargo test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture
+
 # Desktop companion-worker signing, batch export, NSS, and SoftHSM2 PKCS#11:
 cargo build --locked -p firmica-key-worker --bin firmica-key-worker
 FIRMICA_TEST_WORKER="$PWD/target/debug/firmica-key-worker" \

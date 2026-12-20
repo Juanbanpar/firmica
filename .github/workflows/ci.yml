@@ -71,6 +71,8 @@ jobs:
           cargo +stable test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
       - name: Compare CAdES with AutoFirma and verify with SpongyCastle
         run: cargo +stable test --locked -p firmica-cades --test encoding autofirma_reference -- --ignored --test-threads=1
+      - name: Cross-validate all AdES formats and B-LTA profiles with official EU DSS 6.5.2
+        run: cargo +stable test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture
 
   protocol-interop:
     runs-on: ubuntu-latest

@@ -823,6 +823,35 @@ fn xades_b_lt_and_b_lta_validation_values_and_archive_timestamp_round_trip() {
     assert_eq!(summary.archive_timestamps.len(), 1);
     assert_eq!(summary.archive_timestamps[0].token_der, synthetic_der);
     assert_eq!(summary.archive_timestamps[0].target_bytes, archive_input);
+
+    // ETSI EN 319 132-1 §5.5.2.2 step 2: Enveloped ArchiveTimeStamp input must begin with
+    // the dereferenced document reference (without <ds:Signature>) followed by SignedProperties.
+    assert!(archive_input.starts_with(b"<doc><id>1</id></doc>"));
+
+    // Chained second ArchiveTimeStamp covers the first ArchiveTimeStamp too.
+    let archive_input_2 = archive_timestamp_input(&lta_xml).unwrap();
+    assert!(archive_input_2.len() > archive_input.len());
+    let lta2_xml = add_archive_timestamp(&lta_xml, &synthetic_der).unwrap();
+    let summary2 = inspect_ltv(&lta2_xml).unwrap();
+    assert_eq!(summary2.archive_timestamps.len(), 2);
+    assert_eq!(summary2.archive_timestamps[0].target_bytes, archive_input);
+    assert_eq!(summary2.archive_timestamps[1].target_bytes, archive_input_2);
+
+    // Enveloping XAdES ArchiveTimeStamp input begins with raw decoded payload bytes
+    // (BASE64 transform -> OCTET_STREAM) and ends with the canonicalized <ds:Object> payload element.
+    let raw_payload = b"raw-binary-enveloping-payload";
+    let env_signed = sign(
+        &mut signer,
+        raw_payload,
+        SignatureAlgorithm::RsaPssSha256,
+        XmlMode::Enveloping,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let env_archive = archive_timestamp_input(&env_signed).unwrap();
+    assert!(env_archive.starts_with(raw_payload));
+    let env_archive_str = String::from_utf8_lossy(&env_archive);
+    assert!(env_archive_str.contains("Id=\"Firmica-Content\""));
 }
 
 #[test]

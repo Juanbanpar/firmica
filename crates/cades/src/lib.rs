@@ -91,6 +91,9 @@ const SIGNER_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1135
 const SIGNER_ATTR_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.1");
 const ID_AA_ETS_ARCHIVE_TIMESTAMP_V3: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("0.4.0.1733.2.4");
+const ID_AA_ATS_HASH_INDEX_V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.1733.2.5");
+const ID_AA_ATS_HASH_INDEX_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.4");
+const ID_AA_ATS_HASH_INDEX_V3: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19122.1.5");
 const ID_RI_OCSP_RESPONSE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.16.2");
 const SPQ_ETS_URI: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.5.1");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =

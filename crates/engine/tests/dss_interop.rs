@@ -1,0 +1,881 @@
+//! Cross-validation interoperability test harness running official EU eSignature DSS 6.5.2
+//! against Firmica-produced CAdES, PAdES, XAdES/FacturaE, ASiC-S/E, and JAdES signatures
+//! (including B-B, B-T, B-LT, and B-LTA profiles).
+//!
+//! Run explicitly with:
+//! `cargo test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture`
+
+#![cfg(all(
+    feature = "cades",
+    feature = "pades",
+    feature = "xades",
+    feature = "asic",
+    feature = "jades",
+    feature = "software-key"
+))]
+
+use firmica_engine::{
+    format::{
+        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesFormatOptions,
+        JadesSerialization, PdfOptions, XadesOptions, XmlMode,
+    },
+    ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
+    signing::{sign, sign_with_timestamp, ApprovalError},
+    verification::{verify, Verification},
+    CertificateIdentity, DigestAlgorithm, Integrity, SignatureAlgorithm, SoftwareKey,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const PDF: &[u8] = include_bytes!("fixtures/document.pdf");
+const XML_DOC: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><id>42</id><title>EU DSS Interop</title></document>";
+const FACTURAE_DOC: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><fe:Facturae xmlns:fe=\"http://www.facturae.gob.es/formato/Versiones/Facturaev3_2_2.xml\"><FileHeader><SchemaVersion>3.2.2</SchemaVersion><Modality>I</Modality><InvoiceIssuerType>EM</InvoiceIssuerType></FileHeader></fe:Facturae>";
+const BINARY_DOC: &[u8] = b"Firmica EU DSS 6.5.2 binary interop payload\x00\xff\r\n";
+const JSON_DOC: &[u8] = b"{\"invoice\":\"INV-2026-001\",\"amount\":1250,\"currency\":\"EUR\"}";
+
+struct SyntheticPki {
+    dir: PathBuf,
+    ca_cert_der: Vec<u8>,
+    ca_cert_pem: PathBuf,
+    tsa_cert_pem: PathBuf,
+    tsa_key_pem: PathBuf,
+    tsa_conf: PathBuf,
+    crl_der: Vec<u8>,
+    serial_counter: AtomicU64,
+}
+
+impl SyntheticPki {
+    fn create(dir: &Path) -> (Self, SoftwareKey) {
+        fs::create_dir_all(dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_cert = dir.join("ca.pem");
+        let ca_conf = dir.join("ca.cnf");
+        let index_txt = dir.join("index.txt");
+        let crlnumber = dir.join("crlnumber");
+        let crl_der_path = dir.join("ca.crl");
+        fs::write(&index_txt, "").unwrap();
+        fs::write(&crlnumber, "01\n").unwrap();
+
+        fs::write(
+            &ca_conf,
+            format!(
+                "[ ca ]\n\
+                 default_ca = CA_default\n\
+                 [ CA_default ]\n\
+                 database = {}\n\
+                 crlnumber = {}\n\
+                 default_md = sha256\n\
+                 default_crl_days = 30\n\
+                 [ tsa ]\n\
+                 default_tsa = tsa_config1\n\
+                 [ tsa_config1 ]\n\
+                 serial = {}\n\
+                 crypto_device = builtin\n\
+                 signer_cert = {}\n\
+                 certs = {}\n\
+                 signer_key = {}\n\
+                 signer_digest = sha256\n\
+                 default_policy = 1.2.3.4.1\n\
+                 digests = sha256, sha384, sha512\n\
+                 ess_cert_id_alg = sha256\n\
+                 ess_cert_id_chain = yes\n",
+                index_txt.display(),
+                crlnumber.display(),
+                dir.join("tsaserial").display(),
+                dir.join("tsa.pem").display(),
+                ca_cert.display(),
+                dir.join("tsa.key").display(),
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("tsaserial"), "01\n").unwrap();
+
+        // 1. Root CA (RSA 2048, basicConstraints CA:TRUE, keyCertSign + cRLSign)
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "365",
+            "-subj",
+            "/CN=Firmica Synthetic Interop Root CA/O=Firmica/C=ES",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+        ]);
+
+        // 2. Signer leaf cert (ECDSA P-256) signed by Root CA
+        let signer_key = dir.join("signer.key");
+        let signer_csr = dir.join("signer.csr");
+        let signer_ext = dir.join("signer.ext");
+        let signer_cert = dir.join("signer.pem");
+        fs::write(
+            &signer_ext,
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature,nonRepudiation\n\
+             extendedKeyUsage=1.3.6.1.5.5.7.3.36\n\
+             subjectKeyIdentifier=hash\n\
+             authorityKeyIdentifier=keyid:always,issuer\n",
+        )
+        .unwrap();
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            signer_key.to_str().unwrap(),
+        ]);
+        let signer_pkcs8 = dir.join("signer.pkcs8.pem");
+        run_openssl(&[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            signer_key.to_str().unwrap(),
+            "-out",
+            signer_pkcs8.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "req",
+            "-new",
+            "-key",
+            signer_pkcs8.to_str().unwrap(),
+            "-subj",
+            "/CN=Firmica Synthetic Signer/O=Firmica/C=ES",
+            "-out",
+            signer_csr.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            signer_csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-sha256",
+            "-extfile",
+            signer_ext.to_str().unwrap(),
+            "-out",
+            signer_cert.to_str().unwrap(),
+        ]);
+
+        // 3. TSA leaf cert (RSA 2048, critical EKU timeStamping) signed by Root CA
+        let tsa_key = dir.join("tsa.key");
+        let tsa_csr = dir.join("tsa.csr");
+        let tsa_ext = dir.join("tsa.ext");
+        let tsa_cert = dir.join("tsa.pem");
+        fs::write(
+            &tsa_ext,
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature\n\
+             extendedKeyUsage=critical,timeStamping\n\
+             subjectKeyIdentifier=hash\n\
+             authorityKeyIdentifier=keyid:always,issuer\n",
+        )
+        .unwrap();
+        run_openssl(&[
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            tsa_key.to_str().unwrap(),
+            "-subj",
+            "/CN=Firmica Synthetic TSA/O=Firmica/C=ES",
+            "-out",
+            tsa_csr.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            tsa_csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-sha256",
+            "-extfile",
+            tsa_ext.to_str().unwrap(),
+            "-out",
+            tsa_cert.to_str().unwrap(),
+        ]);
+
+        // 4. Signed DER CRL issued by Root CA
+        let crl_pem_path = dir.join("ca.crl.pem");
+        run_openssl(&[
+            "ca",
+            "-config",
+            ca_conf.to_str().unwrap(),
+            "-gencrl",
+            "-keyfile",
+            ca_key.to_str().unwrap(),
+            "-cert",
+            ca_cert.to_str().unwrap(),
+            "-out",
+            crl_pem_path.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "crl",
+            "-in",
+            crl_pem_path.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            crl_der_path.to_str().unwrap(),
+        ]);
+
+        let ca_cert_der = pem_to_der(&ca_cert);
+        let signer_cert_der = pem_to_der(&signer_cert);
+        let crl_der = fs::read(&crl_der_path).unwrap();
+        let pkcs8_pem = fs::read_to_string(&signer_pkcs8).unwrap();
+
+        let signer = SoftwareKey::from_pkcs8_der(
+            &openssl::pkey::PKey::private_key_from_pem(pkcs8_pem.as_bytes())
+                .unwrap()
+                .private_key_to_pkcs8()
+                .unwrap(),
+            CertificateIdentity {
+                certificate_der: signer_cert_der,
+                additional_certificates: vec![ca_cert_der.clone()],
+            },
+        )
+        .unwrap();
+
+        (
+            Self {
+                dir: dir.to_path_buf(),
+                ca_cert_der,
+                ca_cert_pem: ca_cert,
+                tsa_cert_pem: tsa_cert,
+                tsa_key_pem: tsa_key,
+                tsa_conf: ca_conf,
+                crl_der,
+                serial_counter: AtomicU64::new(10),
+            },
+            signer,
+        )
+    }
+
+    fn issue_rfc3161_reply(&self, req_der: &[u8]) -> Result<Vec<u8>, ()> {
+        let id = self.serial_counter.fetch_add(1, Ordering::Relaxed);
+        let req_path = self.dir.join(format!("tsq_{id}.der"));
+        let resp_path = self.dir.join(format!("tsr_{id}.der"));
+        fs::write(&req_path, req_der).map_err(|_| ())?;
+        run_openssl(&[
+            "ts",
+            "-reply",
+            "-config",
+            self.tsa_conf.to_str().unwrap(),
+            "-queryfile",
+            req_path.to_str().unwrap(),
+            "-signer",
+            self.tsa_cert_pem.to_str().unwrap(),
+            "-inkey",
+            self.tsa_key_pem.to_str().unwrap(),
+            "-chain",
+            self.ca_cert_pem.to_str().unwrap(),
+            "-out",
+            resp_path.to_str().unwrap(),
+        ]);
+        fs::read(&resp_path).map_err(|_| ())
+    }
+
+    fn validation_material(&self) -> ValidationMaterial {
+        ValidationMaterial {
+            certificates: vec![self.ca_cert_der.clone(), pem_to_der(&self.tsa_cert_pem)],
+            crls: vec![self.crl_der.clone()],
+            ocsps: Vec::new(),
+        }
+    }
+}
+
+fn pem_to_der(path: &Path) -> Vec<u8> {
+    openssl::x509::X509::from_pem(&fs::read(path).unwrap())
+        .unwrap()
+        .to_der()
+        .unwrap()
+}
+
+fn run_openssl(args: &[&str]) {
+    let output = Command::new("openssl")
+        .args(args)
+        .output()
+        .expect("OpenSSL CLI is required for EU DSS interop test");
+    assert!(
+        output.status.success(),
+        "openssl {:?} failed:\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn prepare_dss_classpath(workspace_root: &Path) -> std::ffi::OsString {
+    let dss_project = workspace_root.join("tests/interop/dss");
+    let staging = workspace_root.join(".test-artifacts/dss-interop");
+    let classes_dir = staging.join("classes");
+    let deps_dir = staging.join("lib");
+    fs::create_dir_all(&classes_dir).unwrap();
+    fs::create_dir_all(&deps_dir).unwrap();
+
+    let mvn = std::env::var("FIRMICA_MVN").unwrap_or_else(|_| "mvn".to_owned());
+    let output = Command::new(&mvn)
+        .current_dir(&dss_project)
+        .args([
+            "-B",
+            "-q",
+            "compile",
+            "dependency:copy-dependencies",
+            &format!("-Ddss.build.dir={}", staging.display()),
+            &format!("-DoutputDirectory={}", deps_dir.display()),
+            "-DincludeScope=runtime",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run Maven ({mvn}): {e}"));
+    assert!(
+        output.status.success(),
+        "Maven build for EU DSS interop harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut entries = vec![classes_dir];
+    for entry in fs::read_dir(&deps_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "jar") {
+            entries.push(path);
+        }
+    }
+    std::env::join_paths(entries).unwrap()
+}
+
+fn assert_firmica_valid(bytes: &[u8], original: Option<&[u8]>, label: &str) {
+    match verify(bytes, original) {
+        Verification::Signatures(sigs) => {
+            assert!(
+                !sigs.is_empty(),
+                "{label}: no signatures verified by Firmica"
+            );
+            assert!(
+                sigs.iter().all(|s| s.check.status == Integrity::Valid),
+                "{label}: Firmica verification failed: {sigs:?}"
+            );
+        }
+        other => panic!("{label}: unexpected Firmica verification: {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires Java 17+, Maven (mvn), and OpenSSL CLI; validates Firmica signatures with official EU DSS 6.5.2"]
+fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run_dir = workspace_root.join(".test-artifacts/dss-interop/run");
+    if run_dir.exists() {
+        fs::remove_dir_all(&run_dir).unwrap();
+    }
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let (pki, mut signer) = SyntheticPki::create(&run_dir.join("pki"));
+    let ca_der_path = run_dir.join("ca.der");
+    fs::write(&ca_der_path, &pki.ca_cert_der).unwrap();
+    let detached_bin_path = run_dir.join("original.bin");
+    fs::write(&detached_bin_path, BINARY_DOC).unwrap();
+
+    let alg = SignatureAlgorithm::EcdsaP256Sha256;
+    let material = pki.validation_material();
+    let mut manifest_lines: Vec<String> = Vec::new();
+    let mut record = |label: &str,
+                      filename: &str,
+                      bytes: &[u8],
+                      expected_dss_format: &str,
+                      min_ts: usize,
+                      require_ats_idx: bool,
+                      detached: Option<&Path>| {
+        let original = detached.map(|_| BINARY_DOC);
+        assert_firmica_valid(bytes, original, label);
+        let out_path = run_dir.join(filename);
+        fs::write(&out_path, bytes).unwrap();
+        manifest_lines.push(format!(
+            "{label}\t{expected_dss_format}\t{min_ts}\t{require_ats_idx}\t{}\t{}",
+            out_path.display(),
+            detached.map_or(String::new(), |p| p.display().to_string()),
+        ));
+    };
+
+    // ── 1. CAdES (B-B attached/detached, B-T, B-LT, B-LTA attached & detached) ──
+    let cades_bb_att = sign(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    record(
+        "cades-b-attached",
+        "cades-b-att.p7m",
+        &cades_bb_att,
+        "CAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    let cades_bb_det = sign(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::cades(ContentMode::Detached),
+    )
+    .unwrap();
+    record(
+        "cades-b-detached",
+        "cades-b-det.p7s",
+        &cades_bb_det,
+        "CAdES_BASELINE_B",
+        0,
+        false,
+        Some(&detached_bin_path),
+    );
+
+    let cades_bt_att = sign_with_timestamp(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::cades(ContentMode::Attached),
+        100,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "cades-t-attached",
+        "cades-t-att.p7m",
+        &cades_bt_att,
+        "CAdES_BASELINE_T",
+        1,
+        false,
+        None,
+    );
+
+    let cades_blt_att = embed_validation_data(&cades_bt_att, None, &material).unwrap();
+    record(
+        "cades-lt-attached",
+        "cades-lt-att.p7m",
+        &cades_blt_att,
+        "CAdES_BASELINE_LT",
+        1,
+        false,
+        None,
+    );
+
+    let cades_blta_att =
+        upgrade_archive_timestamp(&cades_blt_att, None, DigestAlgorithm::Sha256, 1001, |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        })
+        .unwrap();
+    record(
+        "cades-lta-attached",
+        "cades-lta-att.p7m",
+        &cades_blta_att,
+        "CAdES_BASELINE_LTA",
+        2,
+        true,
+        None,
+    );
+
+    let cades_bt_det = sign_with_timestamp(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::cades(ContentMode::Detached),
+        101,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    let cades_blt_det = embed_validation_data(&cades_bt_det, Some(BINARY_DOC), &material).unwrap();
+    let cades_blta_det = upgrade_archive_timestamp(
+        &cades_blt_det,
+        Some(BINARY_DOC),
+        DigestAlgorithm::Sha256,
+        1002,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "cades-lta-detached",
+        "cades-lta-det.p7s",
+        &cades_blta_det,
+        "CAdES_BASELINE_LTA",
+        2,
+        true,
+        Some(&detached_bin_path),
+    );
+
+    // ── 2. PAdES (B-B, B-T, B-LT /DSS, B-LTA /DocTimeStamp) ──
+    let pades_bb = sign(
+        "document.pdf",
+        PDF.to_vec(),
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions::default()),
+    )
+    .unwrap();
+    record(
+        "pades-b",
+        "pades-b.pdf",
+        &pades_bb,
+        "PAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    let pades_bt = sign_with_timestamp(
+        "document.pdf",
+        PDF.to_vec(),
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions::default()),
+        200,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "pades-t",
+        "pades-t.pdf",
+        &pades_bt,
+        "PAdES_BASELINE_T",
+        1,
+        false,
+        None,
+    );
+
+    let pades_blt = embed_validation_data(&pades_bt, None, &material).unwrap();
+    record(
+        "pades-lt",
+        "pades-lt.pdf",
+        &pades_blt,
+        "PAdES_BASELINE_LT",
+        1,
+        false,
+        None,
+    );
+
+    let pades_blta =
+        upgrade_archive_timestamp(&pades_blt, None, DigestAlgorithm::Sha256, 2001, |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        })
+        .unwrap();
+    record(
+        "pades-lta",
+        "pades-lta.pdf",
+        &pades_blta,
+        "PAdES_BASELINE_LTA",
+        2,
+        false,
+        None,
+    );
+
+    // ── 3. XAdES (Enveloped B/T/LT/LTA, Enveloping LTA, FacturaE 3.1) ──
+    let xades_bb_env = sign(
+        "doc.xml",
+        XML_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::xades(XmlMode::Enveloped),
+    )
+    .unwrap();
+    record(
+        "xades-b-enveloped",
+        "xades-b-env.xml",
+        &xades_bb_env,
+        "XAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    let xades_bt_env = sign_with_timestamp(
+        "doc.xml",
+        XML_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::xades(XmlMode::Enveloped),
+        300,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "xades-t-enveloped",
+        "xades-t-env.xml",
+        &xades_bt_env,
+        "XAdES_BASELINE_T",
+        1,
+        false,
+        None,
+    );
+
+    let xades_blt_env = embed_validation_data(&xades_bt_env, None, &material).unwrap();
+    record(
+        "xades-lt-enveloped",
+        "xades-lt-env.xml",
+        &xades_blt_env,
+        "XAdES_BASELINE_LT",
+        1,
+        false,
+        None,
+    );
+
+    let xades_blta_env =
+        upgrade_archive_timestamp(&xades_blt_env, None, DigestAlgorithm::Sha256, 3001, |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        })
+        .unwrap();
+    record(
+        "xades-lta-enveloped",
+        "xades-lta-env.xml",
+        &xades_blta_env,
+        "XAdES_BASELINE_LTA",
+        2,
+        false,
+        None,
+    );
+
+    let xades_bt_enveloping = sign_with_timestamp(
+        "doc.bin",
+        BINARY_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::xades(XmlMode::Enveloping),
+        301,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    let xades_blt_enveloping =
+        embed_validation_data(&xades_bt_enveloping, None, &material).unwrap();
+    let xades_blta_enveloping = upgrade_archive_timestamp(
+        &xades_blt_enveloping,
+        None,
+        DigestAlgorithm::Sha256,
+        3002,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "xades-lta-enveloping",
+        "xades-lta-enveloping.xml",
+        &xades_blta_enveloping,
+        "XAdES_BASELINE_LTA",
+        2,
+        false,
+        None,
+    );
+
+    let facturae_signed = sign(
+        "invoice.xml",
+        FACTURAE_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::Xades(XadesOptions::facturae()),
+    )
+    .unwrap();
+    record(
+        "xades-b-facturae",
+        "facturae-31.xsig",
+        &facturae_signed,
+        "XAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    // ── 4. ASiC-S & ASiC-E (CAdES + XAdES) ──
+    for (label, file, kind, sig_kind, expected) in [
+        (
+            "asic-s-cades",
+            "container.asics",
+            AsicContainerKind::Simple,
+            AsicSignatureFormat::Cades,
+            "CAdES_BASELINE_B",
+        ),
+        (
+            "asic-s-xades",
+            "container-x.asics",
+            AsicContainerKind::Simple,
+            AsicSignatureFormat::Xades,
+            "XAdES_BASELINE_B",
+        ),
+        (
+            "asic-e-cades",
+            "container.asice",
+            AsicContainerKind::Extended,
+            AsicSignatureFormat::Cades,
+            "CAdES_BASELINE_B",
+        ),
+        (
+            "asic-e-xades",
+            "container-x.asice",
+            AsicContainerKind::Extended,
+            AsicSignatureFormat::Xades,
+            "XAdES_BASELINE_B",
+        ),
+    ] {
+        let asic = sign(
+            "payload.bin",
+            BINARY_DOC.to_vec(),
+            &mut signer,
+            alg,
+            Format::asic(kind, sig_kind),
+        )
+        .unwrap();
+        record(label, file, &asic, expected, 0, false, None);
+    }
+
+    // ── 5. JAdES (Compact B-B, Flattened JSON B-B, Flattened JSON B-T) ──
+    let jades_compact = sign(
+        "payload.json",
+        JSON_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::Jades(JadesFormatOptions {
+            serialization: JadesSerialization::Compact,
+            content_type: Some("application/json".into()),
+            policy: None,
+            production_place: None,
+        }),
+    )
+    .unwrap();
+    record(
+        "jades-b-compact",
+        "jades-b.jws",
+        &jades_compact,
+        "JAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    let jades_json = sign(
+        "payload.json",
+        JSON_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::Jades(JadesFormatOptions {
+            serialization: JadesSerialization::FlattenedJson,
+            content_type: Some("application/json".into()),
+            policy: None,
+            production_place: None,
+        }),
+    )
+    .unwrap();
+    record(
+        "jades-b-json",
+        "jades-b.json",
+        &jades_json,
+        "JAdES_BASELINE_B",
+        0,
+        false,
+        None,
+    );
+
+    let jades_bt = sign_with_timestamp(
+        "payload.json",
+        JSON_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::Jades(JadesFormatOptions {
+            serialization: JadesSerialization::FlattenedJson,
+            content_type: Some("application/json".into()),
+            policy: None,
+            production_place: None,
+        }),
+        400,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    record(
+        "jades-t-json",
+        "jades-t.json",
+        &jades_bt,
+        "JAdES_BASELINE_T",
+        1,
+        false,
+        None,
+    );
+
+    let manifest_path = run_dir.join("manifest.tsv");
+    fs::write(&manifest_path, manifest_lines.join("\n") + "\n").unwrap();
+
+    let classpath = prepare_dss_classpath(&workspace_root);
+    let output = Command::new("java")
+        .arg("-cp")
+        .arg(classpath)
+        .arg("firmica.interop.DssInteropValidator")
+        .arg(&ca_der_path)
+        .arg(&manifest_path)
+        .output()
+        .expect("failed to execute Java for EU DSS interop validation");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    println!("{stdout}");
+    assert!(
+        output.status.success(),
+        "EU DSS 6.5.2 cross-validation failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
