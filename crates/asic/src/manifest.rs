@@ -182,3 +182,115 @@ pub(crate) fn parse_and_verify_manifest(
         covered_files,
     })
 }
+
+/// One entry referenced inside an ETSI EN 319 162-1 §5.4 `META-INF/ASiCArchiveManifest.xml`.
+pub(crate) struct ArchiveEntryRef<'a> {
+    pub(crate) uri: &'a str,
+    pub(crate) mime_type: &'a str,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) rootfile: bool,
+}
+
+/// Build an ETSI EN 319 162-1 §5.4 `META-INF/ASiCArchiveManifest.xml` referencing a
+/// detached RFC 3161 timestamp (`META-INF/timestamp*.tst`) and all container objects.
+pub(crate) fn build_archive_manifest(
+    tst_uri: &str,
+    entries: &[ArchiveEntryRef<'_>],
+    digest: DigestAlgorithm,
+) -> Vec<u8> {
+    let digest_uri = digest_method_uri(digest);
+    let mut xml = String::with_capacity(512 + entries.len() * 192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    xml.push_str(&format!(
+        "<asic:ASiCManifest xmlns:asic=\"{ASIC_NS}\" xmlns:ds=\"{DS}\">"
+    ));
+    xml.push_str(&format!(
+        "<asic:SigReference URI=\"{}\" MimeType=\"application/vnd.etsi.timestamp-token\"/>",
+        escape_xml_attr(&encode_zip_uri(tst_uri))
+    ));
+    for item in entries {
+        let hash = B64.encode(digest.digest(item.bytes));
+        let root_attr = if item.rootfile {
+            " Rootfile=\"true\""
+        } else {
+            ""
+        };
+        xml.push_str(&format!(
+            "<asic:DataObjectReference URI=\"{}\" MimeType=\"{}\"{root_attr}><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{hash}</ds:DigestValue></asic:DataObjectReference>",
+            escape_xml_attr(&encode_zip_uri(item.uri)),
+            escape_xml_attr(item.mime_type),
+        ));
+    }
+    xml.push_str("</asic:ASiCManifest>");
+    xml.into_bytes()
+}
+
+/// Parse and verify every `<asic:DataObjectReference>` in an `ASiCArchiveManifest*.xml`
+/// (which covers both payload files and `META-INF/*` artifacts) and return its
+/// `<asic:SigReference>` timestamp URI.
+pub(crate) fn parse_and_verify_archive_manifest(
+    manifest_bytes: &[u8],
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, AsicError> {
+    let xml = std::str::from_utf8(manifest_bytes).map_err(|_| AsicError::InvalidContainer)?;
+    let doc = Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 10_000,
+        },
+    )
+    .map_err(|_| AsicError::InvalidContainer)?;
+    let root = doc.root_element();
+    if !root.has_tag_name((ASIC_NS, "ASiCManifest")) {
+        return Err(AsicError::InvalidContainer);
+    }
+
+    let mut sig_uri = None;
+    let mut ref_count = 0usize;
+
+    for child in root.children().filter(Node::is_element) {
+        if child.has_tag_name((ASIC_NS, "SigReference")) {
+            let raw_uri = child.attribute("URI").ok_or(AsicError::InvalidContainer)?;
+            let decoded = decode_zip_uri(raw_uri)?;
+            if !decoded.starts_with("META-INF/") || sig_uri.replace(decoded).is_some() {
+                return Err(AsicError::InvalidContainer);
+            }
+        } else if child.has_tag_name((ASIC_NS, "DataObjectReference")) {
+            let raw_uri = child.attribute("URI").ok_or(AsicError::InvalidContainer)?;
+            let decoded = decode_zip_uri(raw_uri)?;
+            if decoded == "mimetype" {
+                return Err(AsicError::InvalidContainer);
+            }
+            let digest_method = child
+                .children()
+                .find(|n| n.has_tag_name((DS, "DigestMethod")))
+                .and_then(|n| n.attribute("Algorithm"))
+                .ok_or(AsicError::InvalidContainer)?;
+            let digest_alg =
+                parse_digest_method_uri(digest_method).ok_or(AsicError::UnsupportedContainer)?;
+            let digest_value = child
+                .children()
+                .find(|n| n.has_tag_name((DS, "DigestValue")))
+                .and_then(|n| n.text())
+                .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .ok_or(AsicError::InvalidContainer)?;
+            let expected = B64
+                .decode(digest_value)
+                .map_err(|_| AsicError::InvalidContainer)?;
+            let Some(entry_bytes) = entries.get(&decoded) else {
+                return Err(AsicError::InvalidContainer);
+            };
+            if expected.as_slice() != digest_alg.digest(entry_bytes).as_slice() {
+                return Err(AsicError::InvalidContainer);
+            }
+            ref_count += 1;
+        }
+    }
+
+    let sig_uri = sig_uri.ok_or(AsicError::InvalidContainer)?;
+    if ref_count == 0 {
+        return Err(AsicError::InvalidContainer);
+    }
+    Ok(sig_uri)
+}

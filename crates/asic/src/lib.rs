@@ -19,6 +19,7 @@
 
 mod encoding;
 mod error;
+mod ltv;
 mod manifest;
 mod verification;
 mod xades_container;
@@ -28,6 +29,10 @@ pub use encoding::{
     sign_asic_e, sign_asic_s, AsicKind, AsicPayload, AsicSignatureKind, AsicSigningOptions,
 };
 pub use error::AsicError;
+pub use ltv::{
+    add_archive_timestamp, add_signature_timestamp, add_validation_data, inspect_ltv,
+    signature_timestamp_input, AsicLtvSummary, AsicValidationData,
+};
 pub use verification::{verify, AsicSignatureCheck, AsicVerification};
 
 /// ETSI EN 319 162-1 ASiC-S MIME type (`application/vnd.etsi.asic-s+zip`).

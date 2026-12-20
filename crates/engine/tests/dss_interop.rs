@@ -742,38 +742,46 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         None,
     );
 
-    // ── 4. ASiC-S & ASiC-E (CAdES + XAdES) ──
-    for (label, file, kind, sig_kind, expected) in [
+    // ── 4. ASiC-S & ASiC-E (CAdES + XAdES across B-B, B-T, B-LT, B-LTA) ──
+    for (idx, (prefix, ext, kind, sig_kind, base_fmt, require_ats_idx)) in [
         (
             "asic-s-cades",
-            "container.asics",
+            "asics",
             AsicContainerKind::Simple,
             AsicSignatureFormat::Cades,
-            "CAdES_BASELINE_B",
+            "CAdES_BASELINE",
+            true,
         ),
         (
             "asic-s-xades",
-            "container-x.asics",
+            "asics",
             AsicContainerKind::Simple,
             AsicSignatureFormat::Xades,
-            "XAdES_BASELINE_B",
+            "XAdES_BASELINE",
+            false,
         ),
         (
             "asic-e-cades",
-            "container.asice",
+            "asice",
             AsicContainerKind::Extended,
             AsicSignatureFormat::Cades,
-            "CAdES_BASELINE_B",
+            "CAdES_BASELINE",
+            false,
         ),
         (
             "asic-e-xades",
-            "container-x.asice",
+            "asice",
             AsicContainerKind::Extended,
             AsicSignatureFormat::Xades,
-            "XAdES_BASELINE_B",
+            "XAdES_BASELINE",
+            false,
         ),
-    ] {
-        let asic = sign(
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let nonce_base = 500 + (idx as u64) * 10;
+        let asic_bb = sign(
             "payload.bin",
             BINARY_DOC.to_vec(),
             &mut signer,
@@ -781,7 +789,70 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
             Format::asic(kind, sig_kind),
         )
         .unwrap();
-        record(label, file, &asic, expected, 0, false, None);
+        record(
+            &format!("{prefix}-b"),
+            &format!("{prefix}-b.{ext}"),
+            &asic_bb,
+            &format!("{base_fmt}_B"),
+            0,
+            false,
+            None,
+        );
+
+        let asic_bt = sign_with_timestamp(
+            "payload.bin",
+            BINARY_DOC.to_vec(),
+            &mut signer,
+            alg,
+            Format::asic(kind, sig_kind),
+            nonce_base,
+            |req| {
+                pki.issue_rfc3161_reply(req)
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            },
+        )
+        .unwrap();
+        record(
+            &format!("{prefix}-t"),
+            &format!("{prefix}-t.{ext}"),
+            &asic_bt,
+            &format!("{base_fmt}_T"),
+            1,
+            false,
+            None,
+        );
+
+        let asic_blt = embed_validation_data(&asic_bt, None, &material).unwrap();
+        record(
+            &format!("{prefix}-lt"),
+            &format!("{prefix}-lt.{ext}"),
+            &asic_blt,
+            &format!("{base_fmt}_LT"),
+            1,
+            false,
+            None,
+        );
+
+        let asic_blta = upgrade_archive_timestamp(
+            &asic_blt,
+            None,
+            DigestAlgorithm::Sha256,
+            nonce_base + 1,
+            |req| {
+                pki.issue_rfc3161_reply(req)
+                    .map_err(|_| LtvError::TimestampFailed)
+            },
+        )
+        .unwrap();
+        record(
+            &format!("{prefix}-lta"),
+            &format!("{prefix}-lta.{ext}"),
+            &asic_blta,
+            &format!("{base_fmt}_LTA"),
+            2,
+            require_ats_idx,
+            None,
+        );
     }
 
     // ── 5. JAdES (Compact B-B, Flattened JSON B-B, Flattened JSON B-T) ──

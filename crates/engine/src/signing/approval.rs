@@ -334,6 +334,8 @@ impl ApprovedSignature {
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
         #[cfg(not(feature = "cades"))]
         let _ = (assessment, tsa_digest, exchange_tsa);
+        #[cfg(all(feature = "asic", feature = "cades"))]
+        let document_name = review.document_name().to_owned();
         match review.format {
             #[cfg(feature = "cades")]
             Format::Cades(options) => {
@@ -416,8 +418,38 @@ impl ApprovedSignature {
                 firmica_xades::add_timestamp_token(&xml, &token)
                     .map_err(|_| ApprovalError::TimestampFailed)
             }
-            #[cfg(feature = "asic")]
-            Format::Asic(_) => Err(ApprovalError::TimestampFailed),
+            #[cfg(all(feature = "asic", feature = "cades"))]
+            Format::Asic(options) => {
+                let entry_name = sanitize_asic_entry_name(&document_name);
+                let payload = AsicPayload {
+                    name: &entry_name,
+                    mime_type: None,
+                    bytes: &review.document,
+                };
+                let asic_opts = AsicSigningOptions {
+                    signature_kind: match options.signature_format {
+                        AsicSignatureFormat::Cades => AsicSignatureKind::Cades,
+                        AsicSignatureFormat::Xades => AsicSignatureKind::Xades,
+                    },
+                    algorithm: review.algorithm,
+                    signing_time: assessment.assessed_at(),
+                    policy: options.policy,
+                    claimed_roles: options.claimed_roles,
+                };
+                let container = match options.kind {
+                    AsicContainerKind::Simple => {
+                        firmica_asic::sign_asic_s(key, payload, asic_opts)?
+                    }
+                    AsicContainerKind::Extended => {
+                        firmica_asic::sign_asic_e(key, &[payload], asic_opts)?
+                    }
+                };
+                let target = firmica_asic::signature_timestamp_input(&container)
+                    .map_err(|_| ApprovalError::TimestampFailed)?;
+                let token = fetch_verified_token(tsa_digest, &target, nonce, exchange_tsa)?;
+                firmica_asic::add_signature_timestamp(&container, &token)
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            }
             #[cfg(all(feature = "jades", feature = "cades"))]
             Format::Jades(options) => {
                 if options.serialization != JadesSerialization::FlattenedJson {

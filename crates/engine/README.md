@@ -14,7 +14,7 @@ Supports **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`), **PAdES** (`-B`/`-EPES`/`-T
 | `cades` | yes | CAdES CMS signing/verification and RFC 3161 timestamps |
 | `pades` | yes | PAdES PDF signing/verification, visible marks, `/DSS` LTV (implies `cades`) |
 | `xades` | yes | XAdES XML signing/verification and Spanish FacturaE 3.0–3.2.2 |
-| `asic` | yes | ETSI ASiC-S and ASiC-E ZIP containers (implies `cades`, `xades`) |
+| `asic` | yes | ETSI ASiC-S and ASiC-E ZIP containers across B-B/T/LT/LTA (implies `cades`, `xades`) |
 | `jades` | yes | ETSI JAdES-B/T/LT/LTA JSON signatures (implies `cades`) |
 | `software-key` | no | Pure-Rust PKCS#8 PEM/DER `SoftwareKey` (RSA, ECDSA P-256/384/521, Ed25519) |
 

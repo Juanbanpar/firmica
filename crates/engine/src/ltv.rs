@@ -18,7 +18,9 @@ pub enum LtvError {
     #[error("no valid signature eligible for LTV upgrade")]
     NoEligibleSignature,
     /// Format does not support LTV embedding or its Cargo feature is disabled.
-    #[error("LTV upgrade is supported for enabled PAdES, CAdES, XAdES, and JAdES formats only")]
+    #[error(
+        "LTV upgrade is supported for enabled PAdES, CAdES, XAdES, ASiC, and JAdES formats only"
+    )]
     UnsupportedFormat,
     /// Outbound TSA exchange callback failed or returned an unverified token.
     #[error("timestamp request or token verification failed")]
@@ -90,7 +92,8 @@ pub fn collect_revocation_urls(signatures: &[DocumentSignature]) -> (Vec<String>
 
 /// Embed offline [`ValidationMaterial`] (certificates, CRLs, OCSP responses) into
 /// a valid PAdES (`/DSS`), CAdES (`SignedData`), XAdES (`CertificateValues` /
-/// `RevocationValues`), or JAdES (`xVals` / `rVals`) signature to produce a **B-LT** document.
+/// `RevocationValues`), ASiC-S/E, or JAdES (`xVals` / `rVals`) signature to produce
+/// a **B-LT** document.
 pub fn embed_validation_data(
     document_bytes: &[u8],
     original_bytes: Option<&[u8]>,
@@ -128,6 +131,16 @@ pub fn embed_validation_data(
             },
         )
         .map_err(|_| LtvError::EncodingFailed),
+        #[cfg(feature = "asic")]
+        SignatureFormat::AsicS | SignatureFormat::AsicE => firmica_asic::add_validation_data(
+            document_bytes,
+            &firmica_asic::AsicValidationData {
+                certificates: material.certificates.clone(),
+                crls: material.crls.clone(),
+                ocsps: material.ocsps.clone(),
+            },
+        )
+        .map_err(|_| LtvError::EncodingFailed),
         #[cfg(feature = "jades")]
         SignatureFormat::Jades => firmica_jades::add_validation_data(
             document_bytes,
@@ -138,13 +151,14 @@ pub fn embed_validation_data(
             },
         )
         .map_err(|_| LtvError::EncodingFailed),
+        #[allow(unreachable_patterns)]
         _ => Err(LtvError::UnsupportedFormat),
     }
 }
 
 /// Append a cryptographically verified RFC 3161 archive or document timestamp
-/// (**B-LTA**) to a valid PAdES, CAdES, XAdES, or JAdES document using a caller-supplied
-/// sans-IO TSA exchange callback.
+/// (**B-LTA**) to a valid PAdES, CAdES, XAdES, ASiC-S/E, or JAdES document using
+/// a caller-supplied sans-IO TSA exchange callback.
 ///
 /// `exchange_tsa` receives only the DER-encoded RFC 3161 `TimeStampReq` containing
 /// the hash imprint (never raw document bytes) and returns the DER `TimeStampResp`.
@@ -213,6 +227,27 @@ where
             firmica_xades::add_archive_timestamp(document_bytes, &token)
                 .map_err(|_| LtvError::EncodingFailed)
         }
+        #[cfg(all(feature = "asic", feature = "cades"))]
+        SignatureFormat::AsicS | SignatureFormat::AsicE => {
+            let mut tsa_err: Option<LtvError> = None;
+            let res = firmica_asic::add_archive_timestamp(document_bytes, tsa_digest, |imprint| {
+                let req = firmica_cades::build_timestamp_request(tsa_digest, imprint, nonce)
+                    .map_err(|_| LtvError::EncodingFailed)?;
+                let resp = match exchange_tsa(&req) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tsa_err = Some(e);
+                        return Err(e);
+                    }
+                };
+                firmica_cades::extract_verified_timestamp_token(&resp, imprint, nonce)
+                    .map_err(|_| LtvError::TimestampFailed)
+            });
+            if let Some(e) = tsa_err {
+                return Err(e);
+            }
+            res.map_err(|_| LtvError::EncodingFailed)
+        }
         #[cfg(all(feature = "jades", feature = "cades"))]
         SignatureFormat::Jades => {
             let imprint = firmica_jades::archive_timestamp_input(document_bytes)
@@ -225,6 +260,7 @@ where
             firmica_jades::add_archive_timestamp(document_bytes, &token)
                 .map_err(|_| LtvError::EncodingFailed)
         }
+        #[allow(unreachable_patterns)]
         _ => Err(LtvError::UnsupportedFormat),
     }
 }
@@ -239,11 +275,5 @@ fn eligible_ltv_format(
     let Some(first_valid) = sigs.iter().find(|s| s.check.status == Integrity::Valid) else {
         return Err(LtvError::NoEligibleSignature);
     };
-    match first_valid.format {
-        SignatureFormat::Pades
-        | SignatureFormat::Cades
-        | SignatureFormat::Xades
-        | SignatureFormat::Jades => Ok(first_valid.format),
-        _ => Err(LtvError::UnsupportedFormat),
-    }
+    Ok(first_valid.format)
 }
