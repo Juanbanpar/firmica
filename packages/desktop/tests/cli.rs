@@ -190,6 +190,27 @@ impl SigningKey for TestIdentity {
     }
 }
 
+fn base_verify_args(input: PathBuf) -> VerifyArgs {
+    VerifyArgs {
+        input,
+        original: None,
+        trust_anchors: Vec::new(),
+        tsl: Vec::new(),
+        tsl_signers: Vec::new(),
+        check_revocation: false,
+        json: false,
+        report_xml: None,
+        report_json: None,
+        policy: None,
+        lotl_cache: None,
+        lotl_signers: Vec::new(),
+        lotl_pivots: Vec::new(),
+        lotl_url: None,
+        tsl_territory: None,
+        sync_lotl: false,
+    }
+}
+
 fn minimal_tsl_xml(ca_der: &[u8], provider_name: &str) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(ca_der);
     format!(
@@ -232,19 +253,7 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
     // 1. Unsigned PDF -> Unsigned
     let unsigned_pdf = dir.path().join("unsigned.pdf");
     fs::write(&unsigned_pdf, PDF).unwrap();
-    let (status, _) = verify_document(&VerifyArgs {
-        input: unsigned_pdf,
-        original: None,
-        trust_anchors: Vec::new(),
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
-    })
-    .unwrap();
+    let (status, _) = verify_document(&base_verify_args(unsigned_pdf)).unwrap();
     assert_eq!(status, CliVerifyStatus::Unsigned);
 
     // 2. Signed PAdES, ASiC-S, ASiC-E, JAdES -> Valid
@@ -286,16 +295,8 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         let p = dir.path().join(name);
         fs::write(&p, bytes).unwrap();
         let (st, json_text) = verify_document(&VerifyArgs {
-            input: p,
-            original: None,
-            trust_anchors: Vec::new(),
-            tsl: Vec::new(),
-            tsl_signers: Vec::new(),
-            check_revocation: false,
             json: true,
-            report_xml: None,
-            report_json: None,
-            policy: None,
+            ..base_verify_args(p)
         })
         .unwrap();
         assert_eq!(st, CliVerifyStatus::Valid, "format fixture {name}");
@@ -317,32 +318,12 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
     let detached_path = dir.path().join("payload.csig");
     fs::write(&detached_path, &detached).unwrap();
 
-    let (st_missing, _) = verify_document(&VerifyArgs {
-        input: detached_path.clone(),
-        original: None,
-        trust_anchors: Vec::new(),
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
-    })
-    .unwrap();
+    let (st_missing, _) = verify_document(&base_verify_args(detached_path.clone())).unwrap();
     assert_eq!(st_missing, CliVerifyStatus::NeedsOriginal);
 
     let (st_paired, _) = verify_document(&VerifyArgs {
-        input: detached_path,
         original: Some(orig_path),
-        trust_anchors: Vec::new(),
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(detached_path)
     })
     .unwrap();
     assert_eq!(st_paired, CliVerifyStatus::Valid);
@@ -360,16 +341,9 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
     .unwrap();
 
     let (st_trusted, json_tsl) = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
-        trust_anchors: Vec::new(),
         tsl: vec![tsl_path],
-        tsl_signers: Vec::new(),
-        check_revocation: false,
         json: true,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap();
     assert_eq!(st_trusted, CliVerifyStatus::Valid);
@@ -381,32 +355,16 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         .starts_with("trusted"));
 
     let (st_untrusted, _) = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
         trust_anchors: vec![other_pem_path],
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap();
     assert_eq!(st_untrusted, CliVerifyStatus::Untrusted);
 
     // 5. --check-revocation without anchors fails closed.
     let err = verify_document(&VerifyArgs {
-        input: pades_path,
-        original: None,
-        trust_anchors: Vec::new(),
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
         check_revocation: true,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pades_path)
     })
     .unwrap_err();
     assert!(matches!(err, CliError::RevocationRequiresAnchors));
@@ -442,16 +400,11 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
 
     // Valid TSL signature + ETSI XML/JSON report export succeeds.
     let (status, text) = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
-        trust_anchors: Vec::new(),
         tsl: vec![signed_tsl_path.clone()],
         tsl_signers: vec![tsl_signer_pem.clone()],
-        check_revocation: false,
-        json: false,
         report_xml: Some(report_xml_path.clone()),
         report_json: Some(report_json_path.clone()),
-        policy: None,
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Valid);
@@ -468,32 +421,19 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
 
     // Refuses to overwrite existing report file.
     let err = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
-        trust_anchors: Vec::new(),
         tsl: vec![signed_tsl_path.clone()],
         tsl_signers: vec![tsl_signer_pem],
-        check_revocation: false,
-        json: false,
         report_xml: Some(report_xml_path),
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap_err();
     assert!(matches!(err, CliError::ReportSave(_)));
 
     // Wrong --tsl-signer fails closed.
     let err = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
-        trust_anchors: Vec::new(),
         tsl: vec![signed_tsl_path],
         tsl_signers: vec![wrong_signer_pem],
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap_err();
     assert!(matches!(err, CliError::InvalidTrustAnchor));
@@ -516,16 +456,10 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
     )
     .unwrap();
     let (st_relaxed, json_relaxed) = verify_document(&VerifyArgs {
-        input: pades_path.clone(),
-        original: None,
         trust_anchors: vec![ca_pem.clone()],
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
         json: true,
-        report_xml: None,
-        report_json: None,
         policy: Some(relaxed_policy_path),
+        ..base_verify_args(pades_path.clone())
     })
     .unwrap();
     assert_eq!(st_relaxed, CliVerifyStatus::Valid);
@@ -554,16 +488,10 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
     )
     .unwrap();
     let (_, json_strict) = verify_document(&VerifyArgs {
-        input: pades_path,
-        original: None,
         trust_anchors: vec![ca_pem],
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
         json: true,
-        report_xml: None,
-        report_json: None,
         policy: Some(strict_policy_path),
+        ..base_verify_args(pades_path)
     })
     .unwrap();
     let parsed_strict: serde_json::Value = serde_json::from_str(&json_strict).unwrap();
@@ -571,6 +499,169 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
         parsed_strict["signatures"][0]["etsi_sub_indication"],
         "POLICY_PROCESSING_ERROR"
     );
+}
+
+#[test]
+fn cli_verify_resolves_lotl_cache_with_oj_pivot_rotation() {
+    use firmica_transport::tsl::{validate_tsl_url, TslDiskCache, EU_LOTL_URL};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut id = TestIdentity::generate("LOTL QTSP Root CA", "LOTL Signer");
+    let mut oj_1 = TestIdentity::generate("OJ Root 1", "EU LOTL Signer 1");
+    let mut oj_2 = TestIdentity::generate("OJ Root 2", "EU LOTL Signer 2");
+    let mut es_op = TestIdentity::generate("ES TSL Root", "ES TSL Operator");
+
+    let signed_pades = id.sign_bytes("doc.pdf", PDF, Format::Pades(PdfOptions::default()));
+    let pades_path = dir.path().join("signed.pdf");
+    fs::write(&pades_path, &signed_pades).unwrap();
+
+    let oj_2_b64 = base64::engine::general_purpose::STANDARD.encode(oj_2.leaf.to_der().unwrap());
+    let es_op_b64 = base64::engine::general_purpose::STANDARD.encode(es_op.leaf.to_der().unwrap());
+    let ms_url = "https://sede.example.es/tsl-es.xml";
+
+    // Pivot LOTL (expired NextUpdate OK for historical pivot) signed by oj_1, rotating EU LOTL signer to oj_2.
+    let pivot_unsigned = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLVersionIdentifier>5</TSLVersionIdentifier>
+    <TSLSequenceNumber>10</TSLSequenceNumber>
+    <TSLType>http://uri.etsi.org/TrstSvc/TrustedList/TSLType/EUlistofthelists</TSLType>
+    <SchemeTerritory>EU</SchemeTerritory>
+    <NextUpdate><dateTime>2020-01-01T00:00:00Z</dateTime></NextUpdate>
+    <PointersToOtherTSL>
+      <OtherTSLPointer>
+        <ServiceDigitalIdentities>
+          <ServiceDigitalIdentity>
+            <DigitalId><X509Certificate>{oj_2_b64}</X509Certificate></DigitalId>
+          </ServiceDigitalIdentity>
+        </ServiceDigitalIdentities>
+        <TSLLocation>{EU_LOTL_URL}</TSLLocation>
+        <AdditionalInformation>
+          <OtherInformation>
+            <TSLType>http://uri.etsi.org/TrstSvc/TrustedList/TSLType/EUlistofthelists</TSLType>
+          </OtherInformation>
+          <OtherInformation>
+            <SchemeTerritory>EU</SchemeTerritory>
+          </OtherInformation>
+        </AdditionalInformation>
+      </OtherTSLPointer>
+    </PointersToOtherTSL>
+  </SchemeInformation>
+</TrustServiceStatusList>"#
+    );
+    let pivot_signed = oj_1.sign_bytes(
+        "pivot.xml",
+        pivot_unsigned.as_bytes(),
+        Format::xades(XmlMode::Enveloped),
+    );
+    let pivot_path = dir.path().join("pivot-1.xml");
+    fs::write(&pivot_path, &pivot_signed).unwrap();
+
+    // Current EU LOTL signed by rotated oj_2, pointing ES -> ms_url with signer es_op.
+    let lotl_unsigned = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLVersionIdentifier>5</TSLVersionIdentifier>
+    <TSLSequenceNumber>11</TSLSequenceNumber>
+    <TSLType>http://uri.etsi.org/TrstSvc/TrustedList/TSLType/EUlistofthelists</TSLType>
+    <SchemeTerritory>EU</SchemeTerritory>
+    <NextUpdate><dateTime>2099-01-01T00:00:00Z</dateTime></NextUpdate>
+    <PointersToOtherTSL>
+      <OtherTSLPointer>
+        <ServiceDigitalIdentities>
+          <ServiceDigitalIdentity>
+            <DigitalId><X509Certificate>{es_op_b64}</X509Certificate></DigitalId>
+          </ServiceDigitalIdentity>
+        </ServiceDigitalIdentities>
+        <TSLLocation>{ms_url}</TSLLocation>
+        <AdditionalInformation>
+          <OtherInformation>
+            <TSLType>http://uri.etsi.org/TrstSvc/TrustedList/TSLType/EUgeneric</TSLType>
+          </OtherInformation>
+          <OtherInformation>
+            <SchemeTerritory>ES</SchemeTerritory>
+          </OtherInformation>
+        </AdditionalInformation>
+      </OtherTSLPointer>
+    </PointersToOtherTSL>
+  </SchemeInformation>
+</TrustServiceStatusList>"#
+    );
+    let lotl_signed = oj_2.sign_bytes(
+        "eu-lotl.xml",
+        lotl_unsigned.as_bytes(),
+        Format::xades(XmlMode::Enveloped),
+    );
+
+    // Spanish Member State TSL signed by es_op, granting CA/QC to id.ca.
+    let ms_unsigned = minimal_tsl_xml(&id.ca.to_der().unwrap(), "Spanish LOTL QTSP");
+    let ms_signed = es_op.sign_bytes(
+        "es-tsl.xml",
+        ms_unsigned.as_bytes(),
+        Format::xades(XmlMode::Enveloped),
+    );
+
+    let cache_dir = dir.path().join("tsl-cache");
+    let cache = TslDiskCache::new(&cache_dir);
+    cache
+        .store(&validate_tsl_url(EU_LOTL_URL, false).unwrap(), &lotl_signed)
+        .unwrap();
+    cache
+        .store(&validate_tsl_url(ms_url, false).unwrap(), &ms_signed)
+        .unwrap();
+
+    let oj_1_pem = dir.path().join("oj1.pem");
+    fs::write(&oj_1_pem, oj_1.leaf.to_pem().unwrap()).unwrap();
+
+    // Strictly offline (sync_lotl = false) resolution through OJ pivot + LOTL + ES TSL cache.
+    let (status, json_out) = verify_document(&VerifyArgs {
+        json: true,
+        lotl_cache: Some(cache_dir.clone()),
+        lotl_signers: vec![oj_1_pem.clone()],
+        lotl_pivots: vec![pivot_path],
+        tsl_territory: Some("ES".into()),
+        sync_lotl: false,
+        ..base_verify_args(pades_path.clone())
+    })
+    .unwrap();
+    assert_eq!(status, CliVerifyStatus::Valid);
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["signatures"][0]["qualified_trust"], "granted_ca_qc");
+    assert!(parsed["signatures"][0]["chain_status"]
+        .as_str()
+        .unwrap()
+        .starts_with("trusted"));
+
+    // Without --lotl-pivot, oj_1 cannot verify the rotated LOTL signed by oj_2 -> fails closed.
+    let err = verify_document(&VerifyArgs {
+        lotl_cache: Some(cache_dir.clone()),
+        lotl_signers: vec![oj_1_pem.clone()],
+        tsl_territory: Some("ES".into()),
+        ..base_verify_args(pades_path.clone())
+    })
+    .unwrap_err();
+    assert!(matches!(err, CliError::LotlFailed(_)));
+
+    // Missing --lotl-signer fails closed.
+    let err = verify_document(&VerifyArgs {
+        lotl_cache: Some(cache_dir.clone()),
+        tsl_territory: Some("ES".into()),
+        ..base_verify_args(pades_path.clone())
+    })
+    .unwrap_err();
+    assert!(matches!(err, CliError::LotlFailed(_)));
+
+    // Invalid territory code fails closed.
+    let err = verify_document(&VerifyArgs {
+        lotl_cache: Some(cache_dir),
+        lotl_signers: vec![oj_1_pem],
+        tsl_territory: Some("SPAIN".into()),
+        ..base_verify_args(pades_path)
+    })
+    .unwrap_err();
+    assert!(matches!(err, CliError::LotlFailed(_)));
 }
 
 #[test]
@@ -666,16 +757,8 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
     let ca_pem = dir.path().join("ca.pem");
     fs::write(&ca_pem, id.ca.to_pem().unwrap()).unwrap();
     let (status, _) = verify_document(&VerifyArgs {
-        input: pdf_out.clone(),
-        original: None,
         trust_anchors: vec![ca_pem],
-        tsl: Vec::new(),
-        tsl_signers: Vec::new(),
-        check_revocation: false,
-        json: false,
-        report_xml: None,
-        report_json: None,
-        policy: None,
+        ..base_verify_args(pdf_out.clone())
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Valid);
@@ -725,19 +808,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             &worker,
         )
         .unwrap();
-        let (st, _) = verify_document(&VerifyArgs {
-            input: out_path,
-            original: None,
-            trust_anchors: Vec::new(),
-            tsl: Vec::new(),
-            tsl_signers: Vec::new(),
-            check_revocation: false,
-            json: false,
-            report_xml: None,
-            report_json: None,
-            policy: None,
-        })
-        .unwrap();
+        let (st, _) = verify_document(&base_verify_args(out_path)).unwrap();
         assert_eq!(st, CliVerifyStatus::Valid);
     }
 

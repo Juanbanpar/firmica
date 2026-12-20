@@ -18,7 +18,7 @@
 use crate::{proxy::ProxyConfig, public_ip::is_public};
 use firmica_validation::{
     parse_verified_trusted_list_with_policy, TrustAnchor, TrustedListSummary, TslError,
-    TslVerificationPolicy,
+    TslVerificationPolicy, TSL_TYPE_EU_LOTL,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,9 @@ pub const MAX_TSL_URL_LEN: usize = 1024;
 
 /// Maximum accepted byte length of a downloaded Trusted List XML document (16 MiB).
 pub const MAX_TSL_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of ETSI TS 119 612 pivot-LOTL hops followed during OJ certificate rotation.
+pub const MAX_PIVOT_HOPS: usize = 32;
 
 const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -332,6 +335,128 @@ impl TslDiskCache {
             .await?;
         Ok((lotl, ms_tsl))
     }
+
+    /// Strictly offline **EU LOTL → Member State TSL** lookup from disk cache only.
+    ///
+    /// Never performs network I/O. Re-verifies XMLDSig and `NextUpdate` (per `policy`) on
+    /// both the cached LOTL and the cached Member State TSL.
+    pub fn get_member_state_via_lotl_cached(
+        &self,
+        lotl_url: &Url,
+        lotl_signers: &[TrustAnchor],
+        territory: &str,
+        at_time: SystemTime,
+        allow_http_ms: bool,
+        policy: &TslVerificationPolicy,
+    ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
+        let lotl = self
+            .get_verified(lotl_url, lotl_signers, at_time, policy)
+            .ok_or(TslFetchError::CacheIo)?;
+        let ptr = lotl
+            .pointer_for_territory(territory)
+            .ok_or(TslFetchError::TerritoryNotFound)?;
+        if ptr.signing_certificates.is_empty() {
+            return Err(TslFetchError::Verification(TslError::UntrustedSigner));
+        }
+        let ms_url = validate_tsl_url(&ptr.tsl_location, allow_http_ms)?;
+        let ms_tsl = self
+            .get_verified(&ms_url, &ptr.signing_certificates, at_time, policy)
+            .ok_or(TslFetchError::CacheIo)?;
+        Ok((lotl, ms_tsl))
+    }
+
+    /// Cached **OJ Pivot Chain → EU LOTL → Member State TSL** loader per ETSI TS 119 612.
+    ///
+    /// Starting from `initial_signers` (pinned Official Journal LOTL signing certificates),
+    /// verifies and caches each ordered `pivot_urls` snapshot (without `NextUpdate` expiry
+    /// failure, as historical pivots are archived snapshots), rolls over the active LOTL
+    /// signing certificates from each pivot's self-referencing EU LOTL `OtherTSLPointer`,
+    /// and then verifies and caches the live `lotl_url` and `territory` Member State TSL.
+    pub async fn load_or_fetch_member_state_via_lotl_with_pivots(
+        &self,
+        lotl_url: &Url,
+        initial_signers: &[TrustAnchor],
+        pivot_urls: &[Url],
+        territory: &str,
+        at_time: SystemTime,
+        options: &TslFetchOptions,
+    ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
+        if pivot_urls.len() > MAX_PIVOT_HOPS || initial_signers.is_empty() {
+            return Err(TslFetchError::Verification(TslError::UntrustedSigner));
+        }
+        let mut active_signers: Vec<TrustAnchor> = initial_signers.to_vec();
+        let mut pivot_opts = options.clone();
+        pivot_opts.verification_policy.enforce_next_update = false;
+
+        for pivot_url in pivot_urls {
+            let pivot_summary = self
+                .load_or_fetch_verified(pivot_url, &active_signers, at_time, &pivot_opts)
+                .await?;
+            active_signers = extract_next_lotl_signers(&pivot_summary)?;
+        }
+
+        self.load_or_fetch_member_state_via_lotl(
+            lotl_url,
+            &active_signers,
+            territory,
+            at_time,
+            options,
+        )
+        .await
+    }
+}
+
+/// Offline ETSI TS 119 612 Official Journal (OJ) pivot-LOTL certificate rotation.
+///
+/// Given a pinned `initial_signers` set (e.g. from the EU Official Journal) and an ordered
+/// sequence of historical pivot LOTL XML documents (`pivot_xmls`), cryptographically verifies
+/// each pivot's enveloped XMLDSig signature against the previous signer set and extracts the
+/// rotated LOTL signing certificates published in its EU LOTL `OtherTSLPointer`.
+///
+/// Fails closed if any pivot signature is invalid, signed by an untrusted key, exceeds
+/// [`MAX_PIVOT_HOPS`], or omits rotated LOTL signing certificates.
+pub fn resolve_lotl_pivot_chain(
+    initial_signers: &[TrustAnchor],
+    pivot_xmls: &[&[u8]],
+    at_time: SystemTime,
+) -> Result<Vec<TrustAnchor>, TslFetchError> {
+    if initial_signers.is_empty() || pivot_xmls.len() > MAX_PIVOT_HOPS {
+        return Err(TslFetchError::Verification(TslError::UntrustedSigner));
+    }
+    let pivot_policy = TslVerificationPolicy {
+        enforce_next_update: false,
+        allow_sha1_reference_digest: false,
+    };
+    let mut active_signers: Vec<TrustAnchor> = initial_signers.to_vec();
+    for pivot_xml in pivot_xmls {
+        let summary = parse_verified_trusted_list_with_policy(
+            pivot_xml,
+            &active_signers,
+            at_time,
+            &pivot_policy,
+        )?;
+        active_signers = extract_next_lotl_signers(&summary)?;
+    }
+    Ok(active_signers)
+}
+
+fn extract_next_lotl_signers(
+    pivot: &TrustedListSummary,
+) -> Result<Vec<TrustAnchor>, TslFetchError> {
+    let next_ptr = pivot
+        .pointers
+        .iter()
+        .find(|p| {
+            p.tsl_type.as_deref() == Some(TSL_TYPE_EU_LOTL)
+                || p.scheme_territory
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("EU"))
+        })
+        .ok_or(TslFetchError::Verification(TslError::UntrustedSigner))?;
+    if next_ptr.signing_certificates.is_empty() {
+        return Err(TslFetchError::Verification(TslError::UntrustedSigner));
+    }
+    Ok(next_ptr.signing_certificates.clone())
 }
 
 async fn build_tsl_client(
@@ -750,5 +875,188 @@ mod tests {
         assert!(lotl_sum.signature_verified);
         assert!(es_sum.signature_verified);
         assert_eq!(es_sum.anchors.len(), 1);
+
+        // Strictly offline cache-only lookup works identically.
+        let (cached_lotl, cached_es) = cache
+            .get_member_state_via_lotl_cached(
+                &lotl_url,
+                std::slice::from_ref(&signer_anchor),
+                "ES",
+                now,
+                false,
+                &TslVerificationPolicy::default(),
+            )
+            .unwrap();
+        assert!(cached_lotl.signature_verified);
+        assert_eq!(cached_es.anchors.len(), 1);
+    }
+
+    fn make_self_signed_cert(cn: &str) -> (PKey<Private>, TrustAnchor) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let der = build_self_signed(cn, 1, &key);
+        let anchor = TrustAnchor::from_der(der).unwrap();
+        (key, anchor)
+    }
+
+    #[tokio::test]
+    async fn resolves_two_hop_oj_lotl_pivot_rotation_and_rejects_tampered_or_rogue_pivots() {
+        let (key1, anchor1) = make_self_signed_cert("EU OJ LOTL Signer 1");
+        let (key2, anchor2) = make_self_signed_cert("EU OJ LOTL Signer 2");
+        let (key3, anchor3) = make_self_signed_cert("EU OJ LOTL Signer 3");
+        let (rogue_key, rogue_anchor) = make_self_signed_cert("Rogue Signer");
+        let (_, es_ca_anchor) = make_self_signed_cert("ES Qualified CA");
+        let now = SystemTime::now();
+        let past = format_iso8601_time(now - Duration::from_secs(86_400 * 30));
+        let future = format_iso8601_time(now + Duration::from_secs(86_400 * 7));
+
+        let build_pivot = |seq: u32, next_signer_der: &[u8]| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>{seq}</TSLSequenceNumber>
+    <TSLType>{TSL_TYPE_EU_LOTL}</TSLType>
+    <SchemeTerritory>EU</SchemeTerritory>
+    <NextUpdate><dateTime>{past}</dateTime></NextUpdate>
+    <PointersToOtherTSL><OtherTSLPointer>
+      <ServiceDigitalIdentities><ServiceDigitalIdentity><DigitalId>
+        <X509Certificate>{next}</X509Certificate>
+      </DigitalId></ServiceDigitalIdentity></ServiceDigitalIdentities>
+      <TSLLocation>{EU_LOTL_URL}</TSLLocation>
+      <AdditionalInformation>
+        <OtherInformation><TSLType>{TSL_TYPE_EU_LOTL}</TSLType></OtherInformation>
+        <OtherInformation><SchemeTerritory>EU</SchemeTerritory></OtherInformation>
+      </AdditionalInformation>
+    </OtherTSLPointer></PointersToOtherTSL>
+  </SchemeInformation>
+</TrustServiceStatusList>"#,
+                next = B64.encode(next_signer_der)
+            )
+        };
+
+        // Pivot 1 (signed by OJ key 1, rotates to key 2) & Pivot 2 (signed by key 2, rotates to key 3)
+        let pivot1 = sign_tsl_xml(
+            &build_pivot(301, &anchor2.certificate_der),
+            &anchor1.certificate_der,
+            &key1,
+        );
+        let pivot2 = sign_tsl_xml(
+            &build_pivot(302, &anchor3.certificate_der),
+            &anchor2.certificate_der,
+            &key2,
+        );
+
+        let rotated = resolve_lotl_pivot_chain(
+            std::slice::from_ref(&anchor1),
+            &[pivot1.as_slice(), pivot2.as_slice()],
+            now,
+        )
+        .unwrap();
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(rotated[0].certificate_der, anchor3.certificate_der);
+
+        // Rogue pivot signed by unauthorized key fails closed.
+        let rogue_pivot = sign_tsl_xml(
+            &build_pivot(302, &rogue_anchor.certificate_der),
+            &rogue_anchor.certificate_der,
+            &rogue_key,
+        );
+        assert_eq!(
+            resolve_lotl_pivot_chain(
+                std::slice::from_ref(&anchor1),
+                &[pivot1.as_slice(), rogue_pivot.as_slice()],
+                now,
+            ),
+            Err(TslFetchError::Verification(TslError::UntrustedSigner))
+        );
+
+        // Tampered pivot XML fails closed.
+        let tampered_pivot = String::from_utf8(pivot1.clone())
+            .unwrap()
+            .replace("301", "999");
+        assert_eq!(
+            resolve_lotl_pivot_chain(
+                std::slice::from_ref(&anchor1),
+                &[tampered_pivot.as_bytes()],
+                now,
+            ),
+            Err(TslFetchError::Verification(TslError::InvalidSignature))
+        );
+
+        // End-to-end cached pivot -> LOTL -> ES TSL lookup via TslDiskCache.
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = TslDiskCache::new(tmp.path().join("pivot-cache"));
+        let p1_url = Url::parse("https://ec.europa.eu/tools/lotl/pivot-301.xml").unwrap();
+        let p2_url = Url::parse("https://ec.europa.eu/tools/lotl/pivot-302.xml").unwrap();
+        let lotl_url = Url::parse(EU_LOTL_URL).unwrap();
+        let es_url = Url::parse("https://sede.example.es/tsl-es.xml").unwrap();
+
+        let unsigned_lotl = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>360</TSLSequenceNumber>
+    <TSLType>{TSL_TYPE_EU_LOTL}</TSLType>
+    <SchemeTerritory>EU</SchemeTerritory>
+    <NextUpdate><dateTime>{future}</dateTime></NextUpdate>
+    <PointersToOtherTSL><OtherTSLPointer>
+      <ServiceDigitalIdentities><ServiceDigitalIdentity><DigitalId>
+        <X509Certificate>{es_signer}</X509Certificate>
+      </DigitalId></ServiceDigitalIdentity></ServiceDigitalIdentities>
+      <TSLLocation>{es_url}</TSLLocation>
+      <AdditionalInformation><OtherInformation><SchemeTerritory>ES</SchemeTerritory></OtherInformation></AdditionalInformation>
+    </OtherTSLPointer></PointersToOtherTSL>
+  </SchemeInformation>
+</TrustServiceStatusList>"#,
+            es_signer = B64.encode(&anchor3.certificate_der)
+        );
+        let signed_lotl = sign_tsl_xml(&unsigned_lotl, &anchor3.certificate_der, &key3);
+
+        let unsigned_es = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>42</TSLSequenceNumber>
+    <SchemeTerritory>ES</SchemeTerritory>
+    <NextUpdate><dateTime>{future}</dateTime></NextUpdate>
+  </SchemeInformation>
+  <TrustServiceProviderList><TrustServiceProvider>
+    <TSPInformation><TSPName><Name xml:lang="es">ES QTSP</Name></TSPName></TSPInformation>
+    <TSPServices><TSPService><ServiceInformation>
+      <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+      <ServiceName><Name xml:lang="es">ES Qualified CA</Name></ServiceName>
+      <ServiceDigitalIdentity><DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId></ServiceDigitalIdentity>
+      <ServiceStatus>{SERVICE_STATUS_GRANTED}</ServiceStatus>
+      <StatusStartingTime>2024-01-01T00:00:00Z</StatusStartingTime>
+    </ServiceInformation></TSPService></TSPServices>
+  </TrustServiceProvider></TrustServiceProviderList>
+</TrustServiceStatusList>"#,
+            ca = B64.encode(&es_ca_anchor.certificate_der)
+        );
+        let signed_es = sign_tsl_xml(&unsigned_es, &anchor3.certificate_der, &key3);
+
+        cache.store(&p1_url, &pivot1).unwrap();
+        cache.store(&p2_url, &pivot2).unwrap();
+        cache.store(&lotl_url, &signed_lotl).unwrap();
+        cache.store(&es_url, &signed_es).unwrap();
+
+        let (lotl_sum, es_sum) = cache
+            .load_or_fetch_member_state_via_lotl_with_pivots(
+                &lotl_url,
+                std::slice::from_ref(&anchor1),
+                &[p1_url, p2_url],
+                "ES",
+                now,
+                &TslFetchOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(lotl_sum.signature_verified);
+        assert!(es_sum.signature_verified);
+        assert_eq!(es_sum.anchors.len(), 1);
+        assert_eq!(
+            es_sum.anchors[0].certificate_der,
+            es_ca_anchor.certificate_der
+        );
     }
 }

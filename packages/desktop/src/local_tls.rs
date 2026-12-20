@@ -51,6 +51,11 @@ use windows as storage;
 
 pub(crate) mod app_config;
 
+/// Default private per-user directory for verified EU LOTL / Member State TSL cache files.
+pub fn default_tsl_cache_dir() -> Result<PathBuf, Error> {
+    app_config::path("tsl-cache")
+}
+
 #[cfg(target_os = "linux")]
 const PROFILE_PARENT: &str = "firmica";
 #[cfg(target_os = "macos")]

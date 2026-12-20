@@ -4,8 +4,9 @@
 //!   explicit origin allowlisting, session verification, and request deadlines.
 //! - `mobile` feature: HTTPS retrieval and delivery against user-approved
 //!   intermediate storage/retrieval servlets.
-//! - `tsa` feature: re-exports [`firmica_net::tsa`], [`firmica_net::revocation`], and
-//!   [`firmica_net::proxy`] for explicit-consent RFC 3161 timestamping and OCSP/CRL fetches.
+//! - `tsa` feature: re-exports `firmica_net::tsa`, `firmica_net::revocation`,
+//!   `firmica_net::tsl`, and `firmica_net::proxy` for explicit-consent RFC 3161 timestamping,
+//!   OCSP/CRL fetches, and EU LOTL/TSL synchronization.
 
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -27,4 +28,4 @@ pub use desktop::{
 #[cfg(any(feature = "mobile", feature = "tsa"))]
 pub use firmica_net::{proxy, ProxyConfig, ProxyError};
 #[cfg(feature = "tsa")]
-pub use firmica_net::{revocation, tsa};
+pub use firmica_net::{revocation, tsa, tsl};

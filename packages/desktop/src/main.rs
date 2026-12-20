@@ -220,6 +220,7 @@ fn Verify() -> Element {
             native_drop,
             on_save_report: verification_save_report,
             on_check_trust: verification_check_trust,
+            on_sync_lotl: verification_sync_lotl,
             on_upgrade_ltv: verification_upgrade_ltv,
         }
     }
@@ -364,6 +365,85 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                 req.original_bytes,
                 anchors,
                 trusted_lists,
+                req.fetch_online_revocation,
+                proxy,
+            )
+            .await;
+            ui::TrustCheckOutcome::Updated {
+                verification,
+                etsi_report,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = req;
+            ui::TrustCheckOutcome::Failed
+        }
+    })
+}
+
+fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use firmica_transport::tsl::{
+                validate_tsl_url, TslDiskCache, TslFetchOptions, EU_LOTL_URL,
+            };
+            use secrecy::ExposeSecretMut;
+            let Some(file) = views::file_dialog()
+                .add_filter(
+                    "EU OJ LOTL Signer Certificate",
+                    &["pem", "crt", "cer", "der"],
+                )
+                .pick_file()
+                .await
+            else {
+                return ui::TrustCheckOutcome::Cancelled;
+            };
+            let path = file.path().to_owned();
+            let raw = match tokio::task::spawn_blocking(move || {
+                let mut secret = signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                _ => return ui::TrustCheckOutcome::Failed,
+            };
+            let Ok(oj_signers) = ltv::load_trust_anchors(&raw) else {
+                return ui::TrustCheckOutcome::Failed;
+            };
+            let Ok(lotl_url) = validate_tsl_url(EU_LOTL_URL, false) else {
+                return ui::TrustCheckOutcome::Failed;
+            };
+            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let fetch_opts = TslFetchOptions {
+                allow_http: true,
+                proxy: proxy.clone(),
+                verification_policy: firmica_core::verification::TslVerificationPolicy::default(),
+            };
+            let Ok(cache_dir) = local_tls::default_tsl_cache_dir() else {
+                return ui::TrustCheckOutcome::Failed;
+            };
+            let cache = TslDiskCache::new(cache_dir);
+            let Ok((_, ms_tsl)) = cache
+                .load_or_fetch_member_state_via_lotl(
+                    &lotl_url,
+                    &oj_signers,
+                    &req.territory,
+                    std::time::SystemTime::now(),
+                    &fetch_opts,
+                )
+                .await
+            else {
+                return ui::TrustCheckOutcome::Failed;
+            };
+            let anchors = ms_tsl.anchors.clone();
+            let (verification, etsi_report) = ltv::check_document_trust_with_etsi(
+                req.document_bytes,
+                req.original_bytes,
+                anchors,
+                vec![ms_tsl],
                 req.fetch_online_revocation,
                 proxy,
             )

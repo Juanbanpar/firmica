@@ -67,6 +67,19 @@ pub struct VerificationReportFile {
 /// Async result returned by the host's private report-save callback.
 pub type ReportSaveResult = std::pin::Pin<Box<dyn std::future::Future<Output = ReportSaveOutcome>>>;
 
+/// Parameters passed to the host's opt-in EU LOTL → Member State TSL sync callback.
+#[derive(Clone, Debug)]
+pub struct LotlSyncRequest {
+    /// Signed document bytes being inspected.
+    pub document_bytes: Vec<u8>,
+    /// Detached original bytes when present.
+    pub original_bytes: Option<Vec<u8>>,
+    /// 2-letter EU/EEA Member State territory code (e.g. `"ES"`, `"FR"`, `"DE"`).
+    pub territory: String,
+    /// True only when the user explicitly opted in to online OCSP/CRL lookup.
+    pub fetch_online_revocation: bool,
+}
+
 /// Parameters passed to the host's opt-in trust/revocation check callback.
 #[derive(Clone, Debug)]
 pub struct TrustCheckRequest {
@@ -217,6 +230,7 @@ pub fn VerificationPage(
     #[props(default)] native_drop: Option<Signal<Option<Vec<PathBuf>>>>,
     #[props(default)] on_save_report: Option<Callback<VerificationReportFile, ReportSaveResult>>,
     #[props(default)] on_check_trust: Option<Callback<TrustCheckRequest, TrustCheckResult>>,
+    #[props(default)] on_sync_lotl: Option<Callback<LotlSyncRequest, TrustCheckResult>>,
     #[props(default)] on_upgrade_ltv: Option<Callback<LtvUpgradeRequest, LtvUpgradeResult>>,
 ) -> Element {
     let es = use_spanish();
@@ -232,6 +246,7 @@ pub fn VerificationPage(
     let mut save_notice = use_signal(|| None::<ReportSaveOutcome>);
     let mut allow_online_revocation = use_signal(|| false);
     let mut include_ltv_timestamp = use_signal(|| false);
+    let mut lotl_territory = use_signal(|| "ES".to_owned());
     let mut trust_notice = use_signal(|| None::<&'static str>);
     let mut ltv_notice = use_signal(|| None::<LtvUpgradeOutcome>);
 
@@ -1009,7 +1024,10 @@ pub fn VerificationPage(
                                             .cloned(),
                                     }
                                 }
-                                if on_check_trust.is_some() || on_upgrade_ltv.is_some() {
+                                if on_check_trust.is_some()
+                                    || on_sync_lotl.is_some()
+                                    || on_upgrade_ltv.is_some()
+                                {
                                     {
                                         let entry_id_for_actions = entry.id;
                                         let doc_name_for_actions = entry.document.name().to_owned();
@@ -1116,6 +1134,73 @@ pub fn VerificationPage(
                                                                         });
                                                                     },
                                                                     {tr(es, "Comprobar confianza (CA / TSL)…", "Verify trust (CA / TSL)…")}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(sync_lotl) = on_sync_lotl {
+                                                        {
+                                                            let doc_b = doc_bytes_for_actions.clone();
+                                                            let orig_b = orig_bytes_for_actions.clone();
+                                                            rsx! {
+                                                                input {
+                                                                    id: "verify-lotl-territory",
+                                                                    r#type: "text",
+                                                                    maxlength: 2,
+                                                                    style: "width: 3.5rem; text-transform: uppercase;",
+                                                                    aria_label: tr(es, "Territorio UE (ej. ES)", "EU territory (e.g. ES)"),
+                                                                    value: "{lotl_territory}",
+                                                                    disabled: busy(),
+                                                                    oninput: move |e| {
+                                                                        let cleaned: String = e
+                                                                            .value()
+                                                                            .chars()
+                                                                            .filter(char::is_ascii_alphabetic)
+                                                                            .take(2)
+                                                                            .collect::<String>()
+                                                                            .to_ascii_uppercase();
+                                                                        lotl_territory.set(cleaned);
+                                                                    },
+                                                                }
+                                                                Button {
+                                                                    variant: ButtonVariant::Outline,
+                                                                    size: ButtonSize::Small,
+                                                                    id: "verify-sync-lotl",
+                                                                    disabled: busy() || lotl_territory.read().len() != 2,
+                                                                    onclick: move |_| {
+                                                                        busy.set(true);
+                                                                        trust_notice.set(None);
+                                                                        let fut = sync_lotl.call(LotlSyncRequest {
+                                                                            document_bytes: doc_b.clone(),
+                                                                            original_bytes: orig_b.clone(),
+                                                                            territory: lotl_territory.read().clone(),
+                                                                            fetch_online_revocation: allow_online_revocation(),
+                                                                        });
+                                                                        spawn(async move {
+                                                                            match fut.await {
+                                                                                TrustCheckOutcome::Updated {
+                                                                                    verification: updated,
+                                                                                    etsi_report,
+                                                                                } => {
+                                                                                    let mut list = entries.write();
+                                                                                    if let Some(e) = list.iter_mut().find(|e| e.id == entry_id_for_actions) {
+                                                                                        e.result = Some(updated);
+                                                                                        e.etsi_report = Some(etsi_report);
+                                                                                    }
+                                                                                }
+                                                                                TrustCheckOutcome::Cancelled => {}
+                                                                                TrustCheckOutcome::Failed => {
+                                                                                    trust_notice.set(Some(tr(
+                                                                                        es,
+                                                                                        "No se pudo sincronizar o verificar la TSL de la UE mediante LOTL (comprueba el certificado del Diario Oficial y la red).",
+                                                                                        "Could not sync or verify the EU TSL via LOTL (check the Official Journal signing certificate and network).",
+                                                                                    )));
+                                                                                }
+                                                                            }
+                                                                            busy.set(false);
+                                                                        });
+                                                                    },
+                                                                    {tr(es, "Sincronizar TSL UE (LOTL)…", "Sync EU TSL (LOTL)…")}
                                                                 }
                                                             }
                                                         }

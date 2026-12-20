@@ -62,6 +62,7 @@ pub use tsa::{
 };
 pub use tsl::{
     fetch_member_state_tsl_via_lotl, fetch_tsl_xml, fetch_verified_trusted_list,
-    fetch_verified_trusted_list_blocking, validate_tsl_url, TslDiskCache, TslFetchError,
-    TslFetchOptions, EU_LOTL_URL, MAX_TSL_DOWNLOAD_BYTES, MAX_TSL_URL_LEN,
+    fetch_verified_trusted_list_blocking, resolve_lotl_pivot_chain, validate_tsl_url, TslDiskCache,
+    TslFetchError, TslFetchOptions, EU_LOTL_URL, MAX_PIVOT_HOPS, MAX_TSL_DOWNLOAD_BYTES,
+    MAX_TSL_URL_LEN,
 };

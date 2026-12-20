@@ -36,7 +36,10 @@ use firmica_signing::{
     verification::Integrity,
     SignatureAlgorithm,
 };
-use firmica_transport::tsa::validate_tsa_url;
+use firmica_transport::{
+    tsa::validate_tsa_url,
+    tsl::{resolve_lotl_pivot_chain, validate_tsl_url, TslDiskCache, TslFetchOptions, EU_LOTL_URL},
+};
 use secrecy::{ExposeSecretMut, SecretString};
 use serde::Serialize;
 use std::{
@@ -231,6 +234,24 @@ pub struct VerifyArgs {
     /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`) overriding constraint levels and crypto rules.
     #[arg(long = "policy")]
     pub policy: Option<PathBuf>,
+    /// Optional private disk cache directory for verified EU LOTL / Member State TSLs.
+    #[arg(long = "lotl-cache")]
+    pub lotl_cache: Option<PathBuf>,
+    /// Optional PEM/DER pinned EU Official Journal LOTL signing certificate(s) (repeatable).
+    #[arg(long = "lotl-signer")]
+    pub lotl_signers: Vec<PathBuf>,
+    /// Optional ordered historical pivot LOTL XML file(s) used to rotate `--lotl-signer` per ETSI TS 119 612 (repeatable).
+    #[arg(long = "lotl-pivot")]
+    pub lotl_pivots: Vec<PathBuf>,
+    /// Optional custom LOTL XML URL (defaults to official European Commission EU LOTL).
+    #[arg(long = "lotl-url")]
+    pub lotl_url: Option<String>,
+    /// Optional 2-letter EU/EEA Member State territory code (e.g. `ES`, `FR`, `DE`) to resolve via LOTL.
+    #[arg(long = "tsl-territory")]
+    pub tsl_territory: Option<String>,
+    /// Explicitly authorize HTTPS download/refresh of the EU LOTL and `--tsl-territory` Member State TSL into `--lotl-cache`.
+    #[arg(long = "sync-lotl")]
+    pub sync_lotl: bool,
 }
 
 /// Static error outcomes for headless CLI subcommands (never logs secrets or document bytes).
@@ -262,6 +283,9 @@ pub enum CliError {
     /// XML validation policy file could not be read or parsed.
     #[error("failed to load or parse XML validation policy file")]
     InvalidValidationPolicy,
+    /// EU LOTL / Member State TSL resolution or sync failed.
+    #[error("{0}")]
+    LotlFailed(&'static str),
     /// Input signed document or original file could not be read within bounds.
     #[error("failed to read input file or file exceeds size limit")]
     ReadInput,
@@ -439,7 +463,11 @@ pub fn execute_verify(args: VerifyArgs) -> Result<(), CliError> {
 /// Inspect a document according to [`VerifyArgs`] and return both its
 /// machine-checkable [`CliVerifyStatus`] and rendered text/JSON report.
 pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), CliError> {
-    if args.check_revocation && args.trust_anchors.is_empty() && args.tsl.is_empty() {
+    if args.check_revocation
+        && args.trust_anchors.is_empty()
+        && args.tsl.is_empty()
+        && args.tsl_territory.is_none()
+    {
         return Err(CliError::RevocationRequiresAnchors);
     }
 
@@ -481,6 +509,92 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         }
         anchors.extend(summary.anchors.clone());
         trusted_lists.push(summary);
+    }
+
+    if let Some(territory) = &args.tsl_territory {
+        if args.lotl_signers.is_empty() {
+            return Err(CliError::LotlFailed(
+                "--tsl-territory requires at least one pinned --lotl-signer certificate",
+            ));
+        }
+        let mut initial_signers = Vec::new();
+        for path in &args.lotl_signers {
+            let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+                .map_err(|_| CliError::InvalidTrustAnchor)?;
+            let parsed = ltv::load_trust_anchors(&raw).map_err(|_| CliError::InvalidTrustAnchor)?;
+            initial_signers.extend(parsed);
+        }
+        let mut pivot_blobs = Vec::with_capacity(args.lotl_pivots.len());
+        for path in &args.lotl_pivots {
+            let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+                .map_err(|_| CliError::InvalidTrustAnchor)?;
+            pivot_blobs.push(raw);
+        }
+        let now = SystemTime::now();
+        let active_lotl_signers = if pivot_blobs.is_empty() {
+            initial_signers
+        } else {
+            let pivot_slices: Vec<&[u8]> = pivot_blobs.iter().map(Vec::as_slice).collect();
+            resolve_lotl_pivot_chain(&initial_signers, &pivot_slices, now).map_err(|_| {
+                CliError::LotlFailed("EU LOTL pivot certificate rotation failed verification")
+            })?
+        };
+        let lotl_url_str = args.lotl_url.as_deref().unwrap_or(EU_LOTL_URL);
+        let lotl_url = validate_tsl_url(lotl_url_str, false).map_err(|_| {
+            CliError::LotlFailed("LOTL URL must be a valid public https:// endpoint")
+        })?;
+        let cache_dir = match &args.lotl_cache {
+            Some(dir) => dir.clone(),
+            None => crate::local_tls::default_tsl_cache_dir().map_err(|_| {
+                CliError::LotlFailed("unable to resolve default TSL cache directory")
+            })?,
+        };
+        let cache = TslDiskCache::new(cache_dir);
+        let ms_tsl = if args.sync_lotl {
+            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let fetch_opts = TslFetchOptions {
+                allow_http: true,
+                proxy,
+                verification_policy: firmica_core::verification::TslVerificationPolicy::default(),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| CliError::Runtime)?;
+            let (_, ms_summary) = rt
+                .block_on(cache.load_or_fetch_member_state_via_lotl(
+                    &lotl_url,
+                    &active_lotl_signers,
+                    territory,
+                    now,
+                    &fetch_opts,
+                ))
+                .map_err(|_| {
+                    CliError::LotlFailed("failed to sync or verify EU LOTL / Member State TSL")
+                })?;
+            ms_summary
+        } else {
+            let (_, ms_summary) = cache
+                .get_member_state_via_lotl_cached(
+                    &lotl_url,
+                    &active_lotl_signers,
+                    territory,
+                    now,
+                    true,
+                    &firmica_core::verification::TslVerificationPolicy::default(),
+                )
+                .map_err(|_| {
+                    CliError::LotlFailed(
+                        "cached EU LOTL / Member State TSL missing, stale, or invalid (pass --sync-lotl to fetch online)",
+                    )
+                })?;
+            ms_summary
+        };
+        if ms_tsl.anchors.is_empty() {
+            return Err(CliError::InvalidTrustAnchor);
+        }
+        anchors.extend(ms_tsl.anchors.clone());
+        trusted_lists.push(ms_tsl);
     }
 
     let mut base_etsi_policy = match &args.policy {
