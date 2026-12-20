@@ -41,12 +41,14 @@
 #![deny(missing_docs)]
 
 pub mod detect;
+pub mod ers;
 pub mod etsi_validation;
 pub mod ltv;
 pub mod signing;
 pub mod verification;
 
 pub use detect::detect_format;
+pub use ers::{verify_evidence_record, ErsError, EvidenceRecordFormat, EvidenceRecordVerification};
 pub use etsi_validation::{validate_document, DocumentValidationReport, SignedReportError};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};

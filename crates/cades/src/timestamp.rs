@@ -63,14 +63,15 @@ pub fn build_timestamp_request(
     build_timestamp_request_slices(digest_alg, &[data], nonce)
 }
 
-/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over the hash of disjoint byte `slices`
-/// (such as a PDF `/ByteRange`), avoiding contiguous copies of large files.
-pub fn build_timestamp_request_slices(
+/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over an already-computed `digest`
+/// (used for RFC 4998 / RFC 6283 Evidence Record Merkle roots), with a caller-supplied
+/// 64-bit `nonce` and `certReq = true`.
+pub fn build_timestamp_request_digest(
     digest_alg: DigestAlgorithm,
-    slices: &[&[u8]],
+    digest: &[u8],
     nonce: u64,
 ) -> Result<Vec<u8>, CadesError> {
-    if nonce == 0 {
+    if nonce == 0 || digest.len() != digest_alg.digest_len() {
         return Err(CadesError::InvalidPolicy);
     }
     let oid = match digest_alg {
@@ -85,12 +86,23 @@ pub fn build_timestamp_request_slices(
                 oid,
                 parameters: None,
             },
-            hashed_message: OctetString::new(digest_alg.digest_slices(slices))?,
+            hashed_message: OctetString::new(digest)?,
         },
         nonce,
         cert_req: true,
     };
     Ok(req.to_der()?)
+}
+
+/// Build an RFC 3161 §2.4.1 DER `TimeStampReq` over the hash of disjoint byte `slices`
+/// (such as a PDF `/ByteRange`), avoiding contiguous copies of large files.
+pub fn build_timestamp_request_slices(
+    digest_alg: DigestAlgorithm,
+    slices: &[&[u8]],
+    nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    let digest = digest_alg.digest_slices(slices);
+    build_timestamp_request_digest(digest_alg, &digest, nonce)
 }
 
 /// Parse an RFC 3161 §2.4.2 DER `TimeStampResp`, verify `PKIStatus` (`granted` or
@@ -111,6 +123,34 @@ pub fn extract_verified_timestamp_token(
 pub fn extract_verified_timestamp_token_slices(
     response_der: &[u8],
     expected_slices: &[&[u8]],
+    expected_nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    extract_verified_timestamp_token_inner(
+        response_der,
+        ExpectedImprint::Slices(expected_slices),
+        expected_nonce,
+    )
+}
+
+/// Digest-based variant of [`extract_verified_timestamp_token`] verifying an RFC 3161
+/// `TimeStampResp` directly against an expected `(DigestAlgorithm, digest)` pair
+/// (used for RFC 4998 / RFC 6283 Evidence Record Merkle roots).
+pub fn extract_verified_timestamp_token_digest(
+    response_der: &[u8],
+    expected_alg: DigestAlgorithm,
+    expected_digest: &[u8],
+    expected_nonce: u64,
+) -> Result<Vec<u8>, CadesError> {
+    extract_verified_timestamp_token_inner(
+        response_der,
+        ExpectedImprint::Digest(expected_alg, expected_digest),
+        expected_nonce,
+    )
+}
+
+fn extract_verified_timestamp_token_inner(
+    response_der: &[u8],
+    expected: ExpectedImprint<'_>,
     expected_nonce: u64,
 ) -> Result<Vec<u8>, CadesError> {
     if response_der.is_empty() || response_der.len() > MAX_TIMESTAMP_TOKEN_BYTES + 4096 {
@@ -140,7 +180,7 @@ pub fn extract_verified_timestamp_token_slices(
         return Err(CadesError::InvalidExistingSignature);
     }
     let token_der = token_der.ok_or(CadesError::InvalidExistingSignature)?;
-    let (_, tst) = verify_token_with_tst(&token_der, expected_slices, false)
+    let (_, tst) = verify_token_with_tst(&token_der, expected, false)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let expected_nonce_bytes = minimal_u64_be(expected_nonce);
     if tst.nonce.as_deref() != Some(expected_nonce_bytes.as_slice()) {
@@ -234,6 +274,24 @@ fn minimal_u64_be(value: u64) -> Vec<u8> {
     be[first_nonzero..].to_vec()
 }
 
+/// Verify an RFC 3161 `TimeStampToken` (DER-encoded CMS `ContentInfo`) directly against
+/// an expected `(DigestAlgorithm, digest)` pair (for RFC 4998 / RFC 6283 Evidence Record
+/// Merkle roots).
+pub fn verify_timestamp_token_digest(
+    token_der: &[u8],
+    expected_alg: DigestAlgorithm,
+    expected_digest: &[u8],
+) -> TimestampCheck {
+    match verify_token_with_tst(
+        token_der,
+        ExpectedImprint::Digest(expected_alg, expected_digest),
+        false,
+    ) {
+        Ok((check, _)) => check,
+        Err(status) => TimestampCheck::from(status),
+    }
+}
+
 /// Verify an RFC 3161 `TimeStampToken` (DER-encoded CMS `ContentInfo`) against
 /// the exact byte slices covered by its `TSTInfo.messageImprint`.
 ///
@@ -290,6 +348,12 @@ pub(crate) fn verify_cades_timestamp(signer: &SignerInfo) -> Option<TimestampChe
     ))
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedImprint<'a> {
+    Slices(&'a [&'a [u8]]),
+    Digest(DigestAlgorithm, &'a [u8]),
+}
+
 fn verify_token_inner(token_der: &[u8], slices: &[&[u8]], padded: bool) -> TimestampCheck {
     match verify_token_result(token_der, slices, padded) {
         Ok(check) => check,
@@ -302,12 +366,13 @@ fn verify_token_result(
     slices: &[&[u8]],
     padded: bool,
 ) -> Result<TimestampCheck, Integrity> {
-    verify_token_with_tst(token_der, slices, padded).map(|(check, _)| check)
+    verify_token_with_tst(token_der, ExpectedImprint::Slices(slices), padded)
+        .map(|(check, _)| check)
 }
 
 fn verify_token_with_tst(
     token_der: &[u8],
-    slices: &[&[u8]],
+    expected_imprint: ExpectedImprint<'_>,
     padded: bool,
 ) -> Result<(TimestampCheck, ParsedTstInfo), Integrity> {
     if token_der.is_empty() || token_der.len() > MAX_TIMESTAMP_TOKEN_BYTES {
@@ -364,8 +429,15 @@ fn verify_token_with_tst(
         .ok_or(Integrity::Invalid)?;
     verify_tsa_certificate_eku(tsa_cert_der)?;
     let tst = parse_tst_info(tst_info_bytes)?;
-    let expected = tst.hash_algorithm.digest_slices(slices);
-    if tst.hashed_message.as_slice() != expected.as_slice() {
+    let matches_imprint = match expected_imprint {
+        ExpectedImprint::Slices(slices) => {
+            tst.hashed_message.as_slice() == tst.hash_algorithm.digest_slices(slices).as_slice()
+        }
+        ExpectedImprint::Digest(alg, digest) => {
+            tst.hash_algorithm == alg && tst.hashed_message.as_slice() == digest
+        }
+    };
+    if !matches_imprint {
         return Err(Integrity::Invalid);
     }
     Ok((

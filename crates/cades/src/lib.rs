@@ -39,6 +39,7 @@
 mod attributes;
 mod encoding;
 mod error;
+pub mod ers;
 mod ltv;
 mod timestamp;
 mod verification;
@@ -61,9 +62,10 @@ pub use ltv::{
 };
 pub use timestamp::{
     add_timestamp_token, add_timestamp_token_for_signature, build_timestamp_request,
-    build_timestamp_request_slices, extract_verified_timestamp_token,
+    build_timestamp_request_digest, build_timestamp_request_slices,
+    extract_verified_timestamp_token, extract_verified_timestamp_token_digest,
     extract_verified_timestamp_token_slices, latest_signature_value, verify_pdf_timestamp_slices,
-    verify_timestamp_token, MAX_TIMESTAMP_TOKEN_BYTES,
+    verify_timestamp_token, verify_timestamp_token_digest, MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
     verify, verify_pdf_digest, verify_pdf_slices, Verification, VerificationError,

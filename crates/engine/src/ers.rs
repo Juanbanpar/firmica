@@ -1,0 +1,307 @@
+//! Unified **RFC 4998 ASN.1** (`ERS`) and **RFC 6283 XML** (`XMLERS`) Evidence Records.
+//!
+//! Evidence Records provide long-term, format-independent proof of existence and
+//! integrity for one or more archived data objects via reduced Merkle hash trees
+//! and renewable RFC 3161 archive timestamps:
+//! - **RFC 4998 ASN.1 ERS**: DER-encoded `EvidenceRecord` (`feature = "cades"`).
+//! - **RFC 6283 XMLERS**: XML `EvidenceRecord` in `urn:ietf:params:xml:ns:ers`
+//!   (`all(feature = "cades", feature = "xades")`).
+//!
+//! All creation and renewal functions are sans-IO: callers supply a closure
+//! receiving a DER-encoded RFC 3161 `TimeStampReq` (over the Merkle root digest,
+//! never raw document bytes) and returning a DER-encoded RFC 3161 `TimeStampResp`.
+
+use firmica_signing::verification::{Integrity, TimestampCheck};
+#[cfg(feature = "cades")]
+use firmica_signing::DigestAlgorithm;
+
+/// Wire format of an Evidence Record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceRecordFormat {
+    /// RFC 4998 DER-encoded ASN.1 Evidence Record (`ERS`).
+    Asn1Ers,
+    /// RFC 6283 XML Evidence Record (`XMLERS`, `urn:ietf:params:xml:ns:ers`).
+    XmlErs,
+}
+
+/// Offline cryptographic verification result of an Evidence Record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceRecordVerification {
+    /// Detected wire format (`Asn1Ers` or `XmlErs`).
+    pub format: EvidenceRecordFormat,
+    /// Overall integrity of the Merkle hash trees, renewal chain, and RFC 3161 timestamps.
+    pub status: Integrity,
+    /// Number of `ArchiveTimeStampChain` entries verified.
+    pub chain_count: usize,
+    /// Chronological RFC 3161 `TimeStampToken` verification results.
+    pub timestamps: Vec<TimestampCheck>,
+}
+
+/// Failure to create, renew, or parse an Evidence Record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ErsError {
+    /// The supplied data objects, nonce, or TSA response were rejected.
+    #[error("invalid evidence record input or TSA response")]
+    InvalidInput,
+    /// Evidence record or data exceeds a safety limit.
+    #[error("evidence record exceeds a resource limit")]
+    InputTooLarge,
+    /// Malformed or unsupported Evidence Record syntax.
+    #[error("malformed or unsupported evidence record")]
+    Unsupported,
+    /// The required Cargo feature (`cades` or `xades`) is disabled.
+    #[error("evidence record format is disabled by Cargo features")]
+    FeatureDisabled,
+    /// The caller's TSA transport closure returned an error.
+    #[error("TSA exchange failed")]
+    TsaExchange,
+}
+
+/// Create a DER-encoded **RFC 4998 ASN.1** `EvidenceRecord` covering `data_objects`.
+#[cfg(feature = "cades")]
+pub fn create_asn1_evidence_record<F, E>(
+    data_objects: &[&[u8]],
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    firmica_cades::ers::create_evidence_record(data_objects, digest_alg, nonce, exchange_tsa)
+        .map_err(map_cades_err)
+}
+
+/// Perform **RFC 4998 §5.2 simple timestamp renewal** on a DER ASN.1 `EvidenceRecord`.
+#[cfg(feature = "cades")]
+pub fn renew_asn1_evidence_record_timestamp<F, E>(
+    ers_der: &[u8],
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    firmica_cades::ers::renew_evidence_record_timestamp(ers_der, nonce, exchange_tsa)
+        .map_err(map_cades_err)
+}
+
+/// Perform **RFC 4998 §5.3 hash-tree renewal** on a DER ASN.1 `EvidenceRecord`,
+/// starting a new `ArchiveTimeStampChain` with `new_digest_alg`.
+#[cfg(feature = "cades")]
+pub fn renew_asn1_evidence_record_hash_tree<F, E>(
+    ers_der: &[u8],
+    data_objects: &[&[u8]],
+    new_digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    firmica_cades::ers::renew_evidence_record_hash_tree(
+        ers_der,
+        data_objects,
+        new_digest_alg,
+        nonce,
+        exchange_tsa,
+    )
+    .map_err(map_cades_err)
+}
+
+/// Create an **RFC 6283 XML** `EvidenceRecord` (`XMLERS`) covering `data_objects`.
+#[cfg(all(feature = "cades", feature = "xades"))]
+pub fn create_xml_evidence_record<F, E>(
+    data_objects: &[&[u8]],
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let root = firmica_xades::ers::xml_evidence_record_root_digest(data_objects, digest_alg)
+        .map_err(map_xades_err)?;
+    let tsq = firmica_cades::build_timestamp_request_digest(digest_alg, &root, nonce)
+        .map_err(map_cades_err)?;
+    let tsr = exchange_tsa(&tsq).map_err(|_| ErsError::TsaExchange)?;
+    let tst_der =
+        firmica_cades::extract_verified_timestamp_token_digest(&tsr, digest_alg, &root, nonce)
+            .map_err(map_cades_err)?;
+    firmica_xades::ers::build_xml_evidence_record_with_token(data_objects, digest_alg, &tst_der)
+        .map_err(map_xades_err)
+}
+
+/// Perform **RFC 6283 §4.2 simple timestamp renewal** on an XML Evidence Record.
+#[cfg(all(feature = "cades", feature = "xades"))]
+pub fn renew_xml_evidence_record_timestamp<F, E>(
+    xml_ers: &[u8],
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let (digest_alg, digest) =
+        firmica_xades::ers::xml_evidence_record_renewal_digest(xml_ers).map_err(map_xades_err)?;
+    let tsq = firmica_cades::build_timestamp_request_digest(digest_alg, &digest, nonce)
+        .map_err(map_cades_err)?;
+    let tsr = exchange_tsa(&tsq).map_err(|_| ErsError::TsaExchange)?;
+    let tst_der =
+        firmica_cades::extract_verified_timestamp_token_digest(&tsr, digest_alg, &digest, nonce)
+            .map_err(map_cades_err)?;
+    firmica_xades::ers::renew_xml_evidence_record_timestamp(xml_ers, &tst_der)
+        .map_err(map_xades_err)
+}
+
+/// Perform **RFC 6283 §4.3 hash-tree renewal** on an XML Evidence Record,
+/// starting a new `<ArchiveTimeStampChain>` with `new_digest_alg`.
+#[cfg(all(feature = "cades", feature = "xades"))]
+pub fn renew_xml_evidence_record_hash_tree<F, E>(
+    xml_ers: &[u8],
+    data_objects: &[&[u8]],
+    new_digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let root = firmica_xades::ers::xml_evidence_record_hash_tree_renewal_digest(
+        xml_ers,
+        data_objects,
+        new_digest_alg,
+    )
+    .map_err(map_xades_err)?;
+    let tsq = firmica_cades::build_timestamp_request_digest(new_digest_alg, &root, nonce)
+        .map_err(map_cades_err)?;
+    let tsr = exchange_tsa(&tsq).map_err(|_| ErsError::TsaExchange)?;
+    let tst_der =
+        firmica_cades::extract_verified_timestamp_token_digest(&tsr, new_digest_alg, &root, nonce)
+            .map_err(map_cades_err)?;
+    firmica_xades::ers::renew_xml_evidence_record_hash_tree(
+        xml_ers,
+        data_objects,
+        new_digest_alg,
+        &tst_der,
+    )
+    .map_err(map_xades_err)
+}
+
+/// Auto-detect and offline-verify an RFC 4998 ASN.1 `ERS` or RFC 6283 `XMLERS`
+/// evidence record against `data_objects`.
+///
+/// Checks the reduced Merkle hash tree(s), renewal chaining digests across
+/// timestamps and chains, and the cryptographic signature + `MessageImprint` of
+/// every embedded RFC 3161 `TimeStampToken`. Does not validate TSA certificate
+/// trust chains or revocation.
+pub fn verify_evidence_record(
+    evidence_record: &[u8],
+    data_objects: &[&[u8]],
+) -> Result<EvidenceRecordVerification, ErsError> {
+    let trimmed = evidence_record
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &evidence_record[i..])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return Err(ErsError::Unsupported);
+    }
+
+    if trimmed[0] == b'<' {
+        verify_xml_ers(evidence_record, data_objects)
+    } else if evidence_record[0] == 0x30 {
+        verify_asn1_ers(evidence_record, data_objects)
+    } else {
+        Err(ErsError::Unsupported)
+    }
+}
+
+#[cfg(feature = "cades")]
+fn verify_asn1_ers(
+    ers_der: &[u8],
+    data_objects: &[&[u8]],
+) -> Result<EvidenceRecordVerification, ErsError> {
+    let check = firmica_cades::ers::verify_evidence_record(ers_der, data_objects)
+        .map_err(|_| ErsError::Unsupported)?;
+    Ok(EvidenceRecordVerification {
+        format: EvidenceRecordFormat::Asn1Ers,
+        status: check.status,
+        chain_count: check.chain_count,
+        timestamps: check.timestamps,
+    })
+}
+
+#[cfg(not(feature = "cades"))]
+fn verify_asn1_ers(
+    _ers_der: &[u8],
+    _data_objects: &[&[u8]],
+) -> Result<EvidenceRecordVerification, ErsError> {
+    Err(ErsError::FeatureDisabled)
+}
+
+#[cfg(all(feature = "cades", feature = "xades"))]
+fn verify_xml_ers(
+    xml_ers: &[u8],
+    data_objects: &[&[u8]],
+) -> Result<EvidenceRecordVerification, ErsError> {
+    match firmica_xades::ers::extract_xml_evidence_record(xml_ers, data_objects) {
+        Ok(extracted) => {
+            let mut timestamps = Vec::with_capacity(extracted.timestamps.len());
+            let mut all_valid = !extracted.timestamps.is_empty();
+            for target in &extracted.timestamps {
+                let ts_check = firmica_cades::verify_timestamp_token_digest(
+                    &target.token_der,
+                    target.digest_algorithm,
+                    &target.expected_digest,
+                );
+                if ts_check.status != Integrity::Valid {
+                    all_valid = false;
+                }
+                timestamps.push(ts_check);
+            }
+            Ok(EvidenceRecordVerification {
+                format: EvidenceRecordFormat::XmlErs,
+                status: if all_valid {
+                    Integrity::Valid
+                } else {
+                    Integrity::Invalid
+                },
+                chain_count: extracted.chain_count,
+                timestamps,
+            })
+        }
+        Err(firmica_xades::ers::XmlErsError::DigestMismatch) => Ok(EvidenceRecordVerification {
+            format: EvidenceRecordFormat::XmlErs,
+            status: Integrity::Invalid,
+            chain_count: 0,
+            timestamps: Vec::new(),
+        }),
+        Err(firmica_xades::ers::XmlErsError::Invalid)
+        | Err(firmica_xades::ers::XmlErsError::Unsupported) => Err(ErsError::Unsupported),
+    }
+}
+
+#[cfg(not(all(feature = "cades", feature = "xades")))]
+fn verify_xml_ers(
+    _xml_ers: &[u8],
+    _data_objects: &[&[u8]],
+) -> Result<EvidenceRecordVerification, ErsError> {
+    Err(ErsError::FeatureDisabled)
+}
+
+#[cfg(feature = "cades")]
+fn map_cades_err(err: firmica_cades::CadesError) -> ErsError {
+    match err {
+        firmica_cades::CadesError::InputTooLarge => ErsError::InputTooLarge,
+        _ => ErsError::InvalidInput,
+    }
+}
+
+#[cfg(all(feature = "cades", feature = "xades"))]
+fn map_xades_err(err: firmica_xades::XadesError) -> ErsError {
+    match err {
+        firmica_xades::XadesError::InputTooLarge => ErsError::InputTooLarge,
+        _ => ErsError::InvalidInput,
+    }
+}

@@ -1,11 +1,14 @@
 package firmica.interop;
 
 import eu.europa.esig.dss.diagnostic.DiagnosticData;
+import eu.europa.esig.dss.diagnostic.EvidenceRecordWrapper;
 import eu.europa.esig.dss.diagnostic.SignatureWrapper;
 import eu.europa.esig.dss.diagnostic.TimestampWrapper;
+import eu.europa.esig.dss.diagnostic.jaxb.XmlDigestMatcher;
 import eu.europa.esig.dss.enumerations.Indication;
 import eu.europa.esig.dss.enumerations.SubIndication;
 import eu.europa.esig.dss.enumerations.TimestampType;
+import eu.europa.esig.dss.evidencerecord.common.validation.DefaultEvidenceRecordValidator;
 import eu.europa.esig.dss.model.DSSDocument;
 import eu.europa.esig.dss.model.FileDocument;
 import eu.europa.esig.dss.model.x509.CertificateToken;
@@ -22,6 +25,7 @@ import eu.europa.esig.validationreport.jaxb.ValidationReportType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -72,16 +76,27 @@ public final class DssInteropValidator {
             String etsiReportXmlPath = parts.length == 8 ? parts[7] : "";
 
             try {
-                validateOne(
-                        verifier,
-                        label,
-                        expectedFormat,
-                        minTimestamps,
-                        requireAtsHashIndex,
-                        signedPath,
-                        detachedPath,
-                        expectedIndication,
-                        etsiReportXmlPath);
+                if (expectedFormat.equals("ASN1_EVIDENCE_RECORD")
+                        || expectedFormat.equals("XML_EVIDENCE_RECORD")) {
+                    validateEvidenceRecord(
+                            verifier,
+                            label,
+                            expectedFormat,
+                            minTimestamps,
+                            signedPath,
+                            detachedPath);
+                } else {
+                    validateOne(
+                            verifier,
+                            label,
+                            expectedFormat,
+                            minTimestamps,
+                            requireAtsHashIndex,
+                            signedPath,
+                            detachedPath,
+                            expectedIndication,
+                            etsiReportXmlPath);
+                }
                 passed++;
             } catch (Throwable t) {
                 failures++;
@@ -210,5 +225,87 @@ public final class DssInteropValidator {
                         + " dss=" + actualCombined
                         + (!etsiReportXmlPath.isEmpty() ? " etsiReportXsd=VALID" : "")
                         + (requireAtsHashIndex ? " atsHashIndexV3=VALID" : ""));
+    }
+
+    private static void validateEvidenceRecord(
+            CommonCertificateVerifier verifier,
+            String label,
+            String expectedType,
+            int minTimestamps,
+            Path erPath,
+            String detachedPaths) {
+        DSSDocument erDoc = new FileDocument(erPath.toFile());
+        DefaultEvidenceRecordValidator validator = DefaultEvidenceRecordValidator.fromDocument(erDoc);
+        validator.setCertificateVerifier(verifier);
+        if (!detachedPaths.isEmpty()) {
+            List<DSSDocument> docs = new ArrayList<>();
+            for (String p : detachedPaths.split(";")) {
+                if (!p.isEmpty()) {
+                    docs.add(new FileDocument(Path.of(p).toFile()));
+                }
+            }
+            validator.setDetachedContents(docs);
+        }
+
+        Reports reports = validator.validateDocument();
+        DiagnosticData diag = reports.getDiagnosticData();
+        List<EvidenceRecordWrapper> ers = diag.getEvidenceRecords();
+        if (ers.isEmpty()) {
+            throw new AssertionError("No evidence records detected by EU DSS");
+        }
+        EvidenceRecordWrapper er = ers.get(0);
+        String actualType = er.getEvidenceRecordType() != null
+                ? er.getEvidenceRecordType().name()
+                : "NULL";
+        if (!actualType.equals(expectedType)) {
+            throw new AssertionError(
+                    "Expected evidence record type " + expectedType + " but EU DSS detected " + actualType);
+        }
+        if (!er.isStructuralValidationValid()) {
+            throw new AssertionError(
+                    "EU DSS evidence record structural validation failed: "
+                            + er.getStructuralValidationMessages());
+        }
+        List<XmlDigestMatcher> matchers = er.getDigestMatchers();
+        if (matchers.isEmpty()) {
+            throw new AssertionError("EU DSS found no DigestMatchers for evidence record");
+        }
+        for (XmlDigestMatcher m : matchers) {
+            if (!m.isDataFound() || !m.isDataIntact()) {
+                throw new AssertionError(
+                        "EU DSS evidence record digest matcher failed: type=" + m.getType()
+                                + " doc=" + m.getDocumentName()
+                                + " found=" + m.isDataFound()
+                                + " intact=" + m.isDataIntact());
+            }
+        }
+        List<TimestampWrapper> timestamps = er.getTimestampList();
+        if (timestamps.size() < minTimestamps) {
+            throw new AssertionError(
+                    "Expected at least " + minTimestamps + " ERS timestamp(s), EU DSS found "
+                            + timestamps.size());
+        }
+        for (TimestampWrapper ts : timestamps) {
+            if (!ts.isMessageImprintDataFound() || !ts.isMessageImprintDataIntact()) {
+                throw new AssertionError(
+                        "EU DSS ERS timestamp [" + ts.getId() + "] imprint invalid: found="
+                                + ts.isMessageImprintDataFound()
+                                + " intact="
+                                + ts.isMessageImprintDataIntact());
+            }
+            if (!ts.isSignatureIntact() || !ts.isSignatureValid()) {
+                throw new AssertionError(
+                        "EU DSS ERS timestamp [" + ts.getId() + "] signature invalid: intact="
+                                + ts.isSignatureIntact()
+                                + " valid="
+                                + ts.isSignatureValid());
+            }
+        }
+
+        System.out.println(
+                "PASS [" + label + "] type=" + actualType
+                        + " structural=VALID"
+                        + " matchers=" + matchers.size()
+                        + " timestamps=" + timestamps.size());
     }
 }

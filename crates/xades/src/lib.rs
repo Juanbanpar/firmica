@@ -15,6 +15,7 @@
 mod canonical;
 mod encoding;
 mod error;
+pub mod ers;
 mod ltv;
 mod markup;
 mod preflight;

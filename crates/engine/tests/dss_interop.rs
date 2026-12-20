@@ -15,6 +15,12 @@
 ))]
 
 use firmica_engine::{
+    ers::{
+        create_asn1_evidence_record, create_xml_evidence_record,
+        renew_asn1_evidence_record_hash_tree, renew_asn1_evidence_record_timestamp,
+        renew_xml_evidence_record_hash_tree, renew_xml_evidence_record_timestamp,
+        verify_evidence_record,
+    },
     format::{
         AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
         JadesFormatOptions, JadesSerialization, PdfOptions, XadesOptions, XmlMode,
@@ -1069,6 +1075,173 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     manifest_lines.push(format!(
         "signed-etsi-validation-report\tXAdES_BASELINE_B\t0\tfalse\t{}\t\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
         signed_vr_path.display(),
+    ));
+
+    // ── 7. RFC 4998 ASN.1 ERS & RFC 6283 XMLERS (single, multi, TS renewal, hash-tree renewal) ──
+    let ers_doc1_path = run_dir.join("ers-doc1.bin");
+    let ers_doc2_path = run_dir.join("ers-doc2.bin");
+    fs::write(&ers_doc1_path, BINARY_DOC).unwrap();
+    fs::write(&ers_doc2_path, JSON_DOC).unwrap();
+    let ers_both_paths = format!("{};{}", ers_doc1_path.display(), ers_doc2_path.display());
+
+    let ers_asn1_single =
+        create_asn1_evidence_record(&[BINARY_DOC], DigestAlgorithm::Sha256, 5001, |req| {
+            pki.issue_rfc3161_reply(req)
+        })
+        .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_asn1_single, &[BINARY_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_asn1_single_path = run_dir.join("ers-single.ers");
+    fs::write(&ers_asn1_single_path, &ers_asn1_single).unwrap();
+    manifest_lines.push(format!(
+        "ers-asn1-single\tASN1_EVIDENCE_RECORD\t1\tfalse\t{}\t{}\t\t",
+        ers_asn1_single_path.display(),
+        ers_doc1_path.display(),
+    ));
+
+    let ers_asn1_multi = create_asn1_evidence_record(
+        &[BINARY_DOC, JSON_DOC],
+        DigestAlgorithm::Sha256,
+        5002,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_asn1_multi, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_asn1_multi_path = run_dir.join("ers-multi.ers");
+    fs::write(&ers_asn1_multi_path, &ers_asn1_multi).unwrap();
+    manifest_lines.push(format!(
+        "ers-asn1-multi\tASN1_EVIDENCE_RECORD\t1\tfalse\t{}\t{}\t\t",
+        ers_asn1_multi_path.display(),
+        ers_both_paths,
+    ));
+
+    let ers_asn1_ts = renew_asn1_evidence_record_timestamp(&ers_asn1_multi, 5003, |req| {
+        pki.issue_rfc3161_reply(req)
+    })
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_asn1_ts, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_asn1_ts_path = run_dir.join("ers-renewed-ts.ers");
+    fs::write(&ers_asn1_ts_path, &ers_asn1_ts).unwrap();
+    manifest_lines.push(format!(
+        "ers-asn1-renewed-ts\tASN1_EVIDENCE_RECORD\t2\tfalse\t{}\t{}\t\t",
+        ers_asn1_ts_path.display(),
+        ers_both_paths,
+    ));
+
+    let ers_asn1_ht = renew_asn1_evidence_record_hash_tree(
+        &ers_asn1_ts,
+        &[BINARY_DOC, JSON_DOC],
+        DigestAlgorithm::Sha384,
+        5004,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_asn1_ht, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_asn1_ht_path = run_dir.join("ers-renewed-ht.ers");
+    fs::write(&ers_asn1_ht_path, &ers_asn1_ht).unwrap();
+    manifest_lines.push(format!(
+        "ers-asn1-renewed-hashtree\tASN1_EVIDENCE_RECORD\t3\tfalse\t{}\t{}\t\t",
+        ers_asn1_ht_path.display(),
+        ers_both_paths,
+    ));
+
+    let ers_xml_single =
+        create_xml_evidence_record(&[BINARY_DOC], DigestAlgorithm::Sha256, 6001, |req| {
+            pki.issue_rfc3161_reply(req)
+        })
+        .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_xml_single, &[BINARY_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_xml_single_path = run_dir.join("ers-single.xml");
+    fs::write(&ers_xml_single_path, &ers_xml_single).unwrap();
+    manifest_lines.push(format!(
+        "ers-xml-single\tXML_EVIDENCE_RECORD\t1\tfalse\t{}\t{}\t\t",
+        ers_xml_single_path.display(),
+        ers_doc1_path.display(),
+    ));
+
+    let ers_xml_multi = create_xml_evidence_record(
+        &[BINARY_DOC, JSON_DOC],
+        DigestAlgorithm::Sha256,
+        6002,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_xml_multi, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_xml_multi_path = run_dir.join("ers-multi.xml");
+    fs::write(&ers_xml_multi_path, &ers_xml_multi).unwrap();
+    manifest_lines.push(format!(
+        "ers-xml-multi\tXML_EVIDENCE_RECORD\t1\tfalse\t{}\t{}\t\t",
+        ers_xml_multi_path.display(),
+        ers_both_paths,
+    ));
+
+    let ers_xml_ts = renew_xml_evidence_record_timestamp(&ers_xml_multi, 6003, |req| {
+        pki.issue_rfc3161_reply(req)
+    })
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_xml_ts, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_xml_ts_path = run_dir.join("ers-renewed-ts.xml");
+    fs::write(&ers_xml_ts_path, &ers_xml_ts).unwrap();
+    manifest_lines.push(format!(
+        "ers-xml-renewed-ts\tXML_EVIDENCE_RECORD\t2\tfalse\t{}\t{}\t\t",
+        ers_xml_ts_path.display(),
+        ers_both_paths,
+    ));
+
+    let ers_xml_ht = renew_xml_evidence_record_hash_tree(
+        &ers_xml_ts,
+        &[BINARY_DOC, JSON_DOC],
+        DigestAlgorithm::Sha384,
+        6004,
+        |req| pki.issue_rfc3161_reply(req),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence_record(&ers_xml_ht, &[BINARY_DOC, JSON_DOC])
+            .unwrap()
+            .status,
+        Integrity::Valid
+    );
+    let ers_xml_ht_path = run_dir.join("ers-renewed-ht.xml");
+    fs::write(&ers_xml_ht_path, &ers_xml_ht).unwrap();
+    manifest_lines.push(format!(
+        "ers-xml-renewed-hashtree\tXML_EVIDENCE_RECORD\t3\tfalse\t{}\t{}\t\t",
+        ers_xml_ht_path.display(),
+        ers_both_paths,
     ));
 
     let manifest_path = run_dir.join("manifest.tsv");
