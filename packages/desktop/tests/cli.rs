@@ -487,13 +487,14 @@ fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
 </ConstraintsParameters>"#,
     )
     .unwrap();
-    let (_, json_strict) = verify_document(&VerifyArgs {
+    let (st_strict, json_strict) = verify_document(&VerifyArgs {
         trust_anchors: vec![ca_pem],
         json: true,
         policy: Some(strict_policy_path),
         ..base_verify_args(pades_path)
     })
     .unwrap();
+    assert_eq!(st_strict, CliVerifyStatus::Invalid);
     let parsed_strict: serde_json::Value = serde_json::from_str(&json_strict).unwrap();
     assert_eq!(
         parsed_strict["signatures"][0]["etsi_sub_indication"],

@@ -5,7 +5,9 @@
 //! timestamps, PDF `/DocTimeStamp` revisions, and archive timestamps from the signed
 //! container before running the ETSI EN 319 102-1 building blocks.
 
-use crate::verification::{verify, PdfLaterRevisionKind, SignatureFormat, Verification};
+use crate::verification::{
+    verify, DocumentSignature, PdfLaterRevisionKind, SignatureFormat, Verification,
+};
 use firmica_signing::verification::TimestampCheck;
 use firmica_validation::{
     export_etsi_validation_report_json, export_etsi_validation_report_xml, validate_signature_etsi,
@@ -32,6 +34,25 @@ pub struct DocumentValidationReport {
 }
 
 impl DocumentValidationReport {
+    /// Look up the [`EtsiSignatureValidation`] corresponding to raw index `raw_idx`
+    /// in a [`Verification::Signatures`] slice, correctly accounting for skipped
+    /// PDF `/DocTimeStamp` entries (which return `None`).
+    pub fn signature_for_verification_index(
+        &self,
+        checks: &[DocumentSignature],
+        raw_idx: usize,
+    ) -> Option<&EtsiSignatureValidation> {
+        let target = checks.get(raw_idx)?;
+        if target.check.is_document_timestamp {
+            return None;
+        }
+        let non_ts_ordinal = checks[..raw_idx]
+            .iter()
+            .filter(|s| !s.check.is_document_timestamp)
+            .count();
+        self.signatures.get(non_ts_ordinal)
+    }
+
     /// Export this report as an **ETSI TS 119 102-2 V1.4.1** schema-conformant XML document.
     pub fn to_etsi_xml(&self, options: &ReportExportOptions) -> Result<String, ReportError> {
         export_etsi_validation_report_xml(&self.signatures, options)
@@ -84,7 +105,36 @@ struct ExtractedContainerEvidence {
     certificates: Vec<Vec<u8>>,
     crls: Vec<Vec<u8>>,
     ocsps: Vec<Vec<u8>>,
-    archive_timestamps: Vec<TimestampCheck>,
+    /// Container-wide archive timestamps (e.g., ASiC-E `ASiCArchiveManifest`).
+    container_archive_timestamps: Vec<TimestampCheck>,
+    /// Optional per-signature archive timestamps aligned with non-DocTimeStamp signatures.
+    per_signature_archive_timestamps: Option<Vec<Vec<TimestampCheck>>>,
+}
+
+/// Extract all embedded DER X.509 certificates (signer chains, intermediates, DSS `/Certs`,
+/// XAdES `CertificateValues`, JAdES `x5c`/`xVals`, ASiC entries) from a signed document
+/// offline without performing network I/O.
+pub fn extract_embedded_certificates(bytes: &[u8], original: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let Verification::Signatures(sigs) = verify(bytes, original) else {
+        return Vec::new();
+    };
+    let Some(format) = sigs.first().map(|s| s.format) else {
+        return Vec::new();
+    };
+    let mut certs = extract_container_evidence(format, bytes, original).certificates;
+    for sig in sigs {
+        if let Some(cert_der) = sig.check.certificate_der {
+            if !certs.contains(&cert_der) {
+                certs.push(cert_der);
+            }
+        }
+        if let Some(ts_cert) = sig.check.timestamp.and_then(|t| t.certificate_der) {
+            if !certs.contains(&ts_cert) {
+                certs.push(ts_cert);
+            }
+        }
+    }
+    certs
 }
 
 /// Validate a signed document offline according to **ETSI EN 319 102-1**,
@@ -135,8 +185,9 @@ pub fn validate_document(
         .map(|fmt| extract_container_evidence(fmt, bytes, original))
         .unwrap_or_default();
 
-    // For PAdES, collect `/DocTimeStamp` revisions (in order) so each preceding signature
-    // receives all later `/DocTimeStamp` revisions as `DocumentTimestamp` POEs.
+    // For PAdES, `firmica_pades::verify` returns revisions newest-first (descending `%%EOF`),
+    // so any `/DocTimeStamp` appended *after* a signature appears at a strictly smaller index
+    // (`*ts_idx < idx`) and provides a `DocumentTimestamp` POE for that preceding signature.
     let doc_timestamps: Vec<(usize, TimestampCheck)> = sigs
         .iter()
         .enumerate()
@@ -149,10 +200,13 @@ pub fn validate_document(
         })
         .collect();
 
+    let mut sig_ordinal = 0usize;
     for (idx, doc_sig) in sigs.into_iter().enumerate() {
         if doc_sig.check.is_document_timestamp {
             continue;
         }
+        let current_ordinal = sig_ordinal;
+        sig_ordinal += 1;
 
         let mut timestamps = Vec::new();
         if let Some(sig_ts) = doc_sig.check.timestamp.clone() {
@@ -162,14 +216,24 @@ pub fn validate_document(
             });
         }
         for (ts_idx, doc_ts) in &doc_timestamps {
-            if *ts_idx > idx {
+            if *ts_idx < idx {
                 timestamps.push(TimestampValidationInput {
                     kind: PoeKind::DocumentTimestamp,
                     check: doc_ts.clone(),
                 });
             }
         }
-        for arc_ts in &evidence.archive_timestamps {
+        if let Some(per_sig) = &evidence.per_signature_archive_timestamps {
+            if let Some(own_ats) = per_sig.get(current_ordinal) {
+                for arc_ts in own_ats {
+                    timestamps.push(TimestampValidationInput {
+                        kind: PoeKind::ArchiveTimestamp,
+                        check: arc_ts.clone(),
+                    });
+                }
+            }
+        }
+        for arc_ts in &evidence.container_archive_timestamps {
             timestamps.push(TimestampValidationInput {
                 kind: PoeKind::ArchiveTimestamp,
                 check: arc_ts.clone(),
@@ -207,21 +271,25 @@ fn extract_container_evidence(
     let _ = (bytes, original);
     match format {
         #[cfg(feature = "cades")]
-        SignatureFormat::Cades => firmica_cades::extract_validation_data(bytes, original)
-            .map(|(data, archive_timestamps)| ExtractedContainerEvidence {
-                certificates: data.certificates,
-                crls: data.crls,
-                ocsps: data.ocsps,
-                archive_timestamps,
-            })
-            .unwrap_or_default(),
+        SignatureFormat::Cades => {
+            firmica_cades::extract_validation_data_per_signer(bytes, original)
+                .map(|(data, per_signer_ats)| ExtractedContainerEvidence {
+                    certificates: data.certificates,
+                    crls: data.crls,
+                    ocsps: data.ocsps,
+                    container_archive_timestamps: Vec::new(),
+                    per_signature_archive_timestamps: Some(per_signer_ats),
+                })
+                .unwrap_or_default()
+        }
         #[cfg(feature = "pades")]
         SignatureFormat::Pades => firmica_pades::extract_dss(bytes)
             .map(|dss| ExtractedContainerEvidence {
                 certificates: dss.certificates,
                 crls: dss.crls,
                 ocsps: dss.ocsps,
-                archive_timestamps: Vec::new(),
+                container_archive_timestamps: Vec::new(),
+                per_signature_archive_timestamps: None,
             })
             .unwrap_or_default(),
         #[cfg(feature = "xades")]
@@ -243,7 +311,8 @@ fn extract_container_evidence(
                     certificates: data.certificates,
                     crls: data.crls,
                     ocsps: data.ocsps,
-                    archive_timestamps,
+                    container_archive_timestamps: archive_timestamps,
+                    per_signature_archive_timestamps: None,
                 }
             })
             .unwrap_or_default(),
@@ -254,7 +323,8 @@ fn extract_container_evidence(
                     certificates: data.certificates,
                     crls: data.crls,
                     ocsps: data.ocsps,
-                    archive_timestamps,
+                    container_archive_timestamps: archive_timestamps,
+                    per_signature_archive_timestamps: None,
                 })
                 .unwrap_or_default()
         }
@@ -264,7 +334,8 @@ fn extract_container_evidence(
                 certificates: data.certificates,
                 crls: data.crls,
                 ocsps: data.ocsps,
-                archive_timestamps,
+                container_archive_timestamps: archive_timestamps,
+                per_signature_archive_timestamps: None,
             })
             .unwrap_or_default(),
         #[allow(unreachable_patterns)]

@@ -212,10 +212,7 @@ pub fn inspect_ltv(jades_json: &[u8]) -> Result<JadesLtvSummary, VerificationErr
     let text = std::str::from_utf8(jades_json).map_err(|_| VerificationError::Invalid)?;
     let root: Value = serde_json::from_str(text).map_err(|_| VerificationError::Invalid)?;
     let obj = root.as_object().ok_or(VerificationError::Invalid)?;
-    let payload_b64 = obj
-        .get("payload")
-        .and_then(Value::as_str)
-        .ok_or(VerificationError::Invalid)?;
+    let payload_b64 = obj.get("payload").and_then(Value::as_str).unwrap_or("");
 
     let mut summary = JadesLtvSummary::default();
     if let Some(sigs) = obj.get("signatures").and_then(Value::as_array) {
@@ -249,10 +246,7 @@ pub fn extract_validation_data(
     }
     let root: Value = serde_json::from_str(trimmed).map_err(|_| VerificationError::Invalid)?;
     let obj = root.as_object().ok_or(VerificationError::Invalid)?;
-    let payload_b64 = obj
-        .get("payload")
-        .and_then(Value::as_str)
-        .ok_or(VerificationError::Invalid)?;
+    let payload_b64 = obj.get("payload").and_then(Value::as_str).unwrap_or("");
 
     let mut data = JadesValidationData::default();
     let mut archive_timestamps = Vec::new();

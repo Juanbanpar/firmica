@@ -3,7 +3,7 @@ use crate::{
     byte_range::{embed, embed_doc_timestamp},
     preflight::{
         appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
-        resolve_placements, resolve_rotate,
+        parse_for_timestamp, resolve_placements, resolve_rotate,
     },
     PadesError, PdfFieldLock, PdfOptions, MAX_SIGNATURE_BYTES,
 };
@@ -87,7 +87,7 @@ where
     if nonce == 0 {
         return Err(PadesError::Encoding);
     }
-    let mut doc = parse(pdf, &PdfOptions::default())?;
+    let mut doc = parse_for_timestamp(pdf)?;
     let reserve: usize = 64 * 1024;
     let root = doc.trailer.get(b"Root")?.as_reference()?;
     let mut catalog = doc.catalog()?.clone();

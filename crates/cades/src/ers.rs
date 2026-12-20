@@ -287,20 +287,25 @@ pub fn verify_embedded_evidence_records(
             continue;
         };
         let attrs: Vec<Attribute> = unsigned.iter().cloned().collect();
-        for (attr_idx, attr) in attrs.iter().enumerate() {
+        for attr in &attrs {
             if attr.oid != ID_AA_ER_INTERNAL {
                 continue;
             }
-            // Reconstruct the CMS ContentInfo without this id-aa-er-internal attribute
-            // (and any subsequent unsigned attributes on this SignerInfo).
+            // Reconstruct the CMS ContentInfo without `id-aa-er-internal`, independent
+            // of DER `SET OF` lexicographical attribute ordering (RFC 4998 §6 / ETSI TS 119 122-3).
             let mut prev_sd = sd.clone();
             let mut prev_signers = all_signers.clone();
-            if attr_idx == 0 {
+            let remaining: Vec<Attribute> = attrs
+                .iter()
+                .filter(|candidate| candidate.oid != ID_AA_ER_INTERNAL)
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
                 prev_signers[signer_idx].unsigned_attrs = None;
             } else {
                 let mut kept = SetOfVec::new();
-                for kept_attr in attrs.iter().take(attr_idx) {
-                    kept.insert(kept_attr.clone())
+                for kept_attr in remaining {
+                    kept.insert(kept_attr)
                         .map_err(|_| VerificationError::Invalid)?;
                 }
                 prev_signers[signer_idx].unsigned_attrs = Some(kept);
@@ -341,6 +346,19 @@ pub fn verify_evidence_record_digests(
     if expected_digests.is_empty() {
         return Err(VerificationError::Invalid);
     }
+    verify_evidence_record_with_digest_fn(ers_der, |_| expected_digests.to_vec())
+}
+
+/// Offline-verify an RFC 4998 ASN.1 `EvidenceRecord` using a caller-supplied per-chain
+/// digest function, supporting multi-chain RFC 4998 §5.3 hash-tree renewals that rotate
+/// digest algorithms across chains.
+pub fn verify_evidence_record_with_digest_fn<F>(
+    ers_der: &[u8],
+    compute_expected_digests: F,
+) -> Result<EvidenceRecordCheck, VerificationError>
+where
+    F: Fn(DigestAlgorithm) -> Vec<Vec<u8>>,
+{
     let parsed = parse_evidence_record(ers_der)?;
     if parsed.chains.is_empty() {
         return Err(VerificationError::Invalid);
@@ -348,7 +366,7 @@ pub fn verify_evidence_record_digests(
 
     let mut timestamps = Vec::new();
     let mut all_valid = true;
-    let mut prev_chain_raw: Option<&[u8]> = None;
+    let mut prior_chains_body = Vec::new();
 
     for (chain_idx, (chain_raw, ats_list)) in parsed.chains.iter().enumerate() {
         let mut prev_tst_der: Option<&[u8]> = None;
@@ -360,19 +378,30 @@ pub fn verify_evidence_record_digests(
                 .or_else(|| parsed.digest_algs.first().copied())
                 .ok_or(VerificationError::Unsupported)?;
 
-            let expected_imprint = if chain_idx == 0 && ats_idx == 0 {
+            let expected_imprint = if ats_idx == 0 {
+                let expected_digests = compute_expected_digests(alg);
+                if expected_digests.is_empty() {
+                    return Err(VerificationError::Invalid);
+                }
                 let levels = ats
                     .reduced_hashtree
                     .as_deref()
                     .ok_or(VerificationError::Invalid)?;
                 let first_level = levels.first().ok_or(VerificationError::Invalid)?;
-                for d in expected_digests {
+                for d in &expected_digests {
                     if !first_level.contains(d) {
                         all_valid = false;
                     }
                 }
+                if chain_idx > 0 {
+                    // RFC 4998 §5.3: renewed hash tree covers DER(ArchiveTimeStampSequence) of all prior chains.
+                    let prev_seq_digest = alg.digest(&wrap_tlv(0x30, &prior_chains_body));
+                    if !levels.iter().any(|lvl| lvl.contains(&prev_seq_digest)) {
+                        all_valid = false;
+                    }
+                }
                 compute_reduced_hash_tree_root(alg, levels).ok_or(VerificationError::Invalid)?
-            } else if ats_idx > 0 {
+            } else {
                 let prev = prev_tst_der.ok_or(VerificationError::Invalid)?;
                 let prev_digest = alg.digest(prev);
                 match ats.reduced_hashtree.as_deref() {
@@ -386,23 +415,6 @@ pub fn verify_evidence_record_digests(
                     }
                     None => prev_digest,
                 }
-            } else {
-                let levels = ats
-                    .reduced_hashtree
-                    .as_deref()
-                    .ok_or(VerificationError::Invalid)?;
-                let first_level = levels.first().ok_or(VerificationError::Invalid)?;
-                let prev_chain = prev_chain_raw.ok_or(VerificationError::Invalid)?;
-                let prev_chain_digest = alg.digest(prev_chain);
-                if !first_level.contains(&prev_chain_digest) {
-                    all_valid = false;
-                }
-                for d in expected_digests {
-                    if !first_level.contains(d) {
-                        all_valid = false;
-                    }
-                }
-                compute_reduced_hash_tree_root(alg, levels).ok_or(VerificationError::Invalid)?
             };
 
             let ts_check =
@@ -413,7 +425,7 @@ pub fn verify_evidence_record_digests(
             timestamps.push(ts_check);
             prev_tst_der = Some(ats.timestamp_der.as_slice());
         }
-        prev_chain_raw = Some(chain_raw.as_slice());
+        prior_chains_body.extend_from_slice(chain_raw);
     }
 
     Ok(EvidenceRecordCheck {
@@ -907,7 +919,7 @@ fn digest_oid(alg: DigestAlgorithm) -> ObjectIdentifier {
 }
 
 fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + body.len());
+    let mut out = Vec::with_capacity(6 + body.len());
     out.push(tag);
     let len = body.len();
     if len < 128 {
@@ -919,9 +931,15 @@ fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         out.push(0x82);
         out.push((len >> 8) as u8);
         out.push((len & 0xff) as u8);
-    } else {
+    } else if len < 16_777_216 {
         out.push(0x83);
         out.push((len >> 16) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    } else {
+        out.push(0x84);
+        out.push(((len >> 24) & 0xff) as u8);
+        out.push(((len >> 16) & 0xff) as u8);
         out.push(((len >> 8) & 0xff) as u8);
         out.push((len & 0xff) as u8);
     }

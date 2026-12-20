@@ -1020,7 +1020,9 @@ pub fn VerificationPage(
                                         etsi: entry
                                             .etsi_report
                                             .as_ref()
-                                            .and_then(|r| r.signatures.get(index))
+                                            .and_then(|r| {
+                                                r.signature_for_verification_index(checks, index)
+                                            })
                                             .cloned(),
                                     }
                                 }
@@ -1040,6 +1042,9 @@ pub fn VerificationPage(
                                                     firmica_core::verification::SignatureFormat::Pades
                                                         | firmica_core::verification::SignatureFormat::Cades
                                                         | firmica_core::verification::SignatureFormat::Xades
+                                                        | firmica_core::verification::SignatureFormat::AsicS
+                                                        | firmica_core::verification::SignatureFormat::AsicE
+                                                        | firmica_core::verification::SignatureFormat::Jades
                                                 )
                                         });
                                         let mut ocsp_urls = Vec::new();

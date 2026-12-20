@@ -132,27 +132,37 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
-            let (check_result, later_revision, later_revision_kind, reason, location, contact_info) =
-                match check {
-                    Ok((sig, later, kind, meta)) => (
-                        sig,
-                        later,
-                        kind,
-                        meta.reason,
-                        meta.location,
-                        meta.contact_info,
-                    ),
-                    Err(status) => (
-                        status.into(),
-                        false,
-                        LaterRevisionKind::None,
-                        None,
-                        None,
-                        None,
-                    ),
-                };
-            let doc_mdp_permission = extract_doc_mdp_permission(document, signature);
-            let field_lock = extract_field_lock(document, signature);
+            let (
+                check_result,
+                later_revision,
+                later_revision_kind,
+                reason,
+                location,
+                contact_info,
+                doc_mdp_permission,
+                field_lock,
+            ) = match check {
+                Ok((sig, later, kind, meta)) => (
+                    sig,
+                    later,
+                    kind,
+                    meta.reason,
+                    meta.location,
+                    meta.contact_info,
+                    meta.doc_mdp_permission,
+                    meta.field_lock,
+                ),
+                Err(status) => (
+                    status.into(),
+                    false,
+                    LaterRevisionKind::None,
+                    None,
+                    None,
+                    None,
+                    extract_doc_mdp_permission(document, signature),
+                    extract_field_lock(document, signature),
+                ),
+            };
             result.push(PdfSignatureCheck {
                 signature: check_result,
                 later_revision,
@@ -228,8 +238,9 @@ fn extract_field_lock(doc: &Document, signature: &Dictionary) -> Option<PdfField
                         .ok()?;
                     let mut names = Vec::with_capacity(fields_arr.len());
                     for item in fields_arr {
-                        let raw = doc.dereference(item).ok()?.1.as_str().ok()?;
-                        names.push(String::from_utf8_lossy(raw).into_owned());
+                        let obj = doc.dereference(item).ok()?.1;
+                        let name = lopdf::decode_text_string(obj).ok()?;
+                        names.push(name);
                     }
                     if action == b"Include" {
                         Some(PdfFieldLock::Include(names))
@@ -365,6 +376,8 @@ struct SignedPdfMetadata {
     reason: Option<String>,
     location: Option<String>,
     contact_info: Option<String>,
+    doc_mdp_permission: Option<DocMdpPermission>,
+    field_lock: Option<PdfFieldLock>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,9 +523,11 @@ fn check_pdf(
         }
         check
     };
+    let doc_mdp_permission = extract_doc_mdp_permission(&doc, dict);
+    let field_lock = extract_field_lock(&doc, dict);
     let metadata = if signature.status == Integrity::Valid {
-        // Read /M, /Reason, /Location, /ContactInfo exclusively from the signed revision's
-        // dictionary (`doc`, `dict`), never from an untrusted later incremental update.
+        // Read /M, /Reason, /Location, /ContactInfo, /DocMDP, and /FieldMDP exclusively
+        // from the verified signed revision (`doc`, `dict`), never from an untrusted later update.
         if !signature.is_document_timestamp && signature.claimed_signing_time.is_none() {
             signature.claimed_signing_time =
                 pdf_text_field(&doc, dict, b"M").and_then(parse_pdf_date);
@@ -521,17 +536,28 @@ fn check_pdf(
             reason: pdf_text_field(&doc, dict, b"Reason"),
             location: pdf_text_field(&doc, dict, b"Location"),
             contact_info: pdf_text_field(&doc, dict, b"ContactInfo"),
+            doc_mdp_permission,
+            field_lock: field_lock.clone(),
         }
     } else {
         SignedPdfMetadata {
             reason: None,
             location: None,
             contact_info: None,
+            doc_mdp_permission,
+            field_lock: field_lock.clone(),
         }
     };
     let later = signature.status == Integrity::Valid && !pdf[size..].trim_ascii().is_empty();
     let later_kind = if later {
-        classify_later_revisions(&doc, final_document, id, &raw_contents)
+        classify_later_revisions(
+            &doc,
+            final_document,
+            id,
+            &raw_contents,
+            doc_mdp_permission,
+            field_lock.as_ref(),
+        )
     } else {
         LaterRevisionKind::None
     };
@@ -539,13 +565,16 @@ fn check_pdf(
 }
 
 /// Classify incremental updates between the verified signed revision `signed_doc` and
-/// `final_doc` to flag potential PDF Shadow Attacks while recognizing legitimate
-/// PAdES-B-LT (`/DSS`), PAdES-B-LTA (`/DocTimeStamp`), and parallel co-signatures.
+/// `final_doc` to flag potential PDF Shadow Attacks and DocMDP/FieldMDP policy violations
+/// while recognizing legitimate PAdES-B-LT (`/DSS`), PAdES-B-LTA (`/DocTimeStamp`), and
+/// permitted parallel co-signatures.
 fn classify_later_revisions(
     signed_doc: &Document,
     final_doc: &Document,
     sig_id: ObjectId,
     sig_raw_contents: &[u8],
+    doc_mdp_permission: Option<DocMdpPermission>,
+    field_lock: Option<&PdfFieldLock>,
 ) -> LaterRevisionKind {
     let Ok(signed_root_id) = signed_doc
         .trailer
@@ -591,6 +620,48 @@ fn classify_later_revisions(
     }
 
     let mut saw_cosignature = false;
+    let mut filled_sig_field_names: Vec<String> = Vec::new();
+
+    // Always validate AcroForm transition across the signed revision -> final revision,
+    // even if Catalog /AcroForm was reassigned to a brand-new indirect object ID.
+    let signed_acroform_dict = signed_doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok())
+        .and_then(|o| signed_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_dict().ok());
+    let final_acroform_dict = final_doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok())
+        .and_then(|o| final_doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_dict().ok());
+    match (signed_acroform_dict, final_acroform_dict) {
+        (Some(old_af), Some(new_af)) => {
+            if new_af.has(b"XFA")
+                || !only_allowed_dict_changes(
+                    old_af,
+                    new_af,
+                    &[b"Fields", b"SigFlags", b"NeedAppearances", b"DR", b"DA"],
+                )
+                || !array_is_append_only(
+                    signed_doc,
+                    final_doc,
+                    old_af.get(b"Fields").ok(),
+                    new_af.get(b"Fields").ok(),
+                )
+            {
+                return LaterRevisionKind::SuspiciousContentChange;
+            }
+        }
+        (Some(_), None) => return LaterRevisionKind::SuspiciousContentChange,
+        (None, Some(new_af)) => {
+            if new_af.has(b"XFA") {
+                return LaterRevisionKind::SuspiciousContentChange;
+            }
+        }
+        (None, None) => {}
+    }
 
     for (&obj_id, final_obj) in &final_doc.objects {
         if let Some(old_obj) = signed_doc.objects.get(&obj_id) {
@@ -700,6 +771,13 @@ fn classify_later_revisions(
                                 != Some(b"ETSI.RFC3161")
                             {
                                 saw_cosignature = true;
+                                if let Ok(t_obj) = old_d.get(b"T") {
+                                    if let Ok((_, t_val)) = signed_doc.dereference(t_obj) {
+                                        if let Ok(name) = lopdf::decode_text_string(t_val) {
+                                            filled_sig_field_names.push(name);
+                                        }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -720,6 +798,26 @@ fn classify_later_revisions(
     }
 
     if saw_cosignature {
+        if doc_mdp_permission == Some(DocMdpPermission::NoChanges) {
+            return LaterRevisionKind::SuspiciousContentChange;
+        }
+        if let Some(lock) = field_lock {
+            let violates_lock = match lock {
+                PdfFieldLock::All => true,
+                PdfFieldLock::Include(locked) => filled_sig_field_names
+                    .iter()
+                    .any(|name| locked.iter().any(|l| l == name)),
+                PdfFieldLock::Exclude(unlocked) => {
+                    filled_sig_field_names.is_empty()
+                        || filled_sig_field_names
+                            .iter()
+                            .any(|name| !unlocked.iter().any(|u| u == name))
+                }
+            };
+            if violates_lock {
+                return LaterRevisionKind::SuspiciousContentChange;
+            }
+        }
         LaterRevisionKind::Cosignature
     } else {
         LaterRevisionKind::PermittedLtvOrTimestamp

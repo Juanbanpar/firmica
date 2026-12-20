@@ -169,6 +169,55 @@ pub(super) fn appended_page_media_box(
     Ok(DEFAULT_APPEND_MEDIA_BOX)
 }
 
+/// Parse a PDF strictly for appending an LTV `/DocTimeStamp` incremental revision.
+///
+/// Unlike [`parse`], this does not reject certified `/DocMDP /P 1` or `/Lock /All`
+/// PDFs, because ISO 32000-2 §12.8.5 and ETSI EN 319 142-1 explicitly permit
+/// appending document timestamps and `/DSS` updates without invalidating prior locks.
+pub(super) fn parse_for_timestamp(pdf: &[u8]) -> Result<Document, PadesError> {
+    if pdf.len() > MAX_CONTENT_BYTES {
+        return Err(PadesError::InputTooLarge);
+    }
+    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
+        return Err(PadesError::InvalidPdf);
+    }
+    let doc = Document::load_mem_with_options(
+        pdf,
+        LoadOptions {
+            strict: true,
+            max_decompressed_size: Some(MAX_CONTENT_BYTES),
+            ..Default::default()
+        },
+    )?;
+    if doc.objects.len() > 100_000 {
+        return Err(PadesError::InputTooLarge);
+    }
+    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    if let Some(state) = doc.encryption_state.as_ref() {
+        if state.encrypt_object_id().is_none()
+            || !state.permissions().contains(Permissions::FILLABLE)
+        {
+            return Err(PadesError::UnsupportedPdf);
+        }
+    }
+    if !matches!(
+        doc.version.as_str(),
+        "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "2.0"
+    ) {
+        return Err(PadesError::InvalidPdf);
+    }
+    let catalog = doc.catalog()?;
+    if dictionary_value(&doc, catalog, b"AcroForm")?.has(b"XFA") {
+        return Err(PadesError::UnsupportedPdf);
+    }
+    if doc.get_pages().is_empty() {
+        return Err(PadesError::InvalidPdf);
+    }
+    Ok(doc)
+}
+
 pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
     if pdf.len() > MAX_CONTENT_BYTES {
         return Err(PadesError::InputTooLarge);
@@ -764,7 +813,8 @@ fn inspect_objects(
             if let Ok(method) = dictionary.get(b"TransformMethod") {
                 let allowed_doc_mdp =
                     doc_mdp_level.is_some() && method.as_name().ok() == Some(b"DocMDP");
-                if !allowed_doc_mdp {
+                let allowed_field_mdp = method.as_name().ok() == Some(b"FieldMDP");
+                if !allowed_doc_mdp && !allowed_field_mdp {
                     return Err(PadesError::UnsupportedPdf);
                 }
             }

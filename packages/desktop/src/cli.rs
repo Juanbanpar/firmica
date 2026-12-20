@@ -26,7 +26,8 @@ use firmica_core::verification::{
     parse_verified_trusted_list, validate_document, ChainStatus, DocumentSignature,
     DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, PdfLaterRevisionKind,
     QualifiedTrustStatus, ReportExportOptions, RevocationStatus, TrustVerificationOptions,
-    ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+    ValidationIndication, ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES,
+    MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
@@ -659,7 +660,12 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         write_report_file(json_path, json_bytes.as_bytes())?;
     }
 
-    let status = classify_status(&result, anchors_loaded > 0);
+    let status = classify_status(
+        &result,
+        &etsi_report,
+        anchors_loaded > 0,
+        args.policy.is_some(),
+    );
     let rendered = if args.json {
         render_json(
             status,
@@ -692,7 +698,12 @@ fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     })
 }
 
-fn classify_status(result: &Verification, require_trust: bool) -> CliVerifyStatus {
+fn classify_status(
+    result: &Verification,
+    etsi_report: &DocumentValidationReport,
+    require_trust: bool,
+    has_explicit_policy: bool,
+) -> CliVerifyStatus {
     match result {
         Verification::Unsigned => CliVerifyStatus::Unsigned,
         Verification::NeedsOriginal => CliVerifyStatus::NeedsOriginal,
@@ -708,6 +719,16 @@ fn classify_status(result: &Verification, require_trust: bool) -> CliVerifyStatu
             if sigs
                 .iter()
                 .any(|s| matches!(s.trust.revocation, Some(RevocationStatus::Revoked { .. })))
+                || etsi_report.signatures.iter().any(|e| {
+                    matches!(
+                        e.sub_indication,
+                        Some(
+                            ValidationSubIndication::Revoked
+                                | ValidationSubIndication::RevokedNoPoe
+                                | ValidationSubIndication::RevokedCaNoPoe
+                        )
+                    )
+                })
             {
                 return CliVerifyStatus::Revoked;
             }
@@ -717,6 +738,29 @@ fn classify_status(result: &Verification, require_trust: bool) -> CliVerifyStatu
                     .any(|s| !matches!(s.trust.chain, Some(ChainStatus::Trusted { .. })))
             {
                 return CliVerifyStatus::Untrusted;
+            }
+            if has_explicit_policy {
+                if etsi_report
+                    .signatures
+                    .iter()
+                    .any(|e| e.indication == ValidationIndication::TotalFailed)
+                {
+                    return CliVerifyStatus::Invalid;
+                }
+                if etsi_report.signatures.iter().any(|e| {
+                    e.indication == ValidationIndication::Indeterminate
+                        && matches!(
+                            e.sub_indication,
+                            Some(
+                                ValidationSubIndication::PolicyProcessingError
+                                    | ValidationSubIndication::CryptoConstraintsFailureNoPoe
+                                    | ValidationSubIndication::SigConstraintsFailure
+                                    | ValidationSubIndication::ChainConstraintsFailure
+                            )
+                        )
+                }) {
+                    return CliVerifyStatus::Invalid;
+                }
             }
             CliVerifyStatus::Valid
         }
@@ -736,7 +780,9 @@ fn render_json(
         Verification::Signatures(sigs) => sigs
             .iter()
             .enumerate()
-            .map(|(idx, sig)| to_json_sig(sig, etsi_report.signatures.get(idx)))
+            .map(|(idx, sig)| {
+                to_json_sig(sig, etsi_report.signature_for_verification_index(sigs, idx))
+            })
             .collect(),
         _ => Vec::new(),
     };
@@ -847,7 +893,7 @@ fn render_text(
     }
     if let Verification::Signatures(sigs) = result {
         for (idx, sig) in sigs.iter().enumerate() {
-            let j = to_json_sig(sig, etsi_report.signatures.get(idx));
+            let j = to_json_sig(sig, etsi_report.signature_for_verification_index(sigs, idx));
             out.push_str(&format!(
                 "  Signature #{}: {} [{}]",
                 idx + 1,

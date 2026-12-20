@@ -1,14 +1,14 @@
-//! Incremental PAdES B-B signing, visible appearance preview, and offline verification.
+//! Incremental PAdES B-B/B-T/B-LT/B-LTA signing, visible appearance preview, and offline verification.
 //!
-//! Uses detached DER CMS (`ETSI.CAdES.detached`), SHA-256, `SigningCertificateV2`,
+//! Uses detached DER CMS (`ETSI.CAdES.detached`), SHA-256/384/512, `SigningCertificateV2`,
 //! and `/M` per ETSI EN 319 142-1 §6.3, plus optional multi-page visible
-//! appearance stamps, unsigned PDF preview generation ([`preview`]), and page
-//! geometry inspection ([`page_transforms`]).
+//! appearance stamps, DocMDP certification (`/P 1..3`), FieldMDP (`/SigFieldLock`),
+//! standalone RFC 3161 `/DocTimeStamp` revisions, `/DSS`+`/VRI` embedding, unsigned PDF
+//! preview generation ([`preview`]), and page geometry inspection ([`page_transforms`]).
 //!
-//! Scope limits: existing revisions remain byte-for-byte intact; encrypted PDFs,
-//! certification permissions, field locks, and XFA are rejected. No JavaScript,
-//! actions, or embedded files are executed. Does not establish certificate trust,
-//! revocation, or trusted timestamps.
+//! Scope limits: existing revisions remain byte-for-byte intact; user-password encrypted
+//! PDFs and XFA are rejected. No JavaScript, actions, or embedded files are executed.
+//! Does not establish certificate trust, revocation, or trusted timestamps.
 //!
 //! Parsing and signing may block; run them off the main thread and confirm
 //! provider cleanup succeeds before publishing output.
@@ -27,7 +27,9 @@ pub use appearance::{
     page_transforms, preview, supports_appearance_text, MAX_DRAWING_POINTS, MAX_PLACEMENTS,
 };
 
-pub use dss::{add_dss, extract_dss, inspect_dss, DssSummary, ValidationData};
+pub use dss::{
+    add_dss, add_dss_for_vri_keys, extract_dss, inspect_dss, DssSummary, ValidationData,
+};
 pub use error::PadesError;
 pub use firmica_signing::format::{
     Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DocMdpPermission,

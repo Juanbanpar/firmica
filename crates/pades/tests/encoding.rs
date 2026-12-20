@@ -1491,4 +1491,97 @@ fn pades_b_lt_dss_vri_and_shadow_attack_classification() {
         shadow_checks[0].later_revision_kind,
         LaterRevisionKind::SuspiciousContentChange
     );
+
+    // 4. Regression (Wave 0): AcroForm reassignment to a new indirect object that removes
+    //    existing /Fields (or injects /XFA) must be flagged as SuspiciousContentChange.
+    let doc_af = Document::load_mem(&signed1).unwrap();
+    let root_id = doc_af.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let mut catalog = doc_af.catalog().unwrap().clone();
+    let mut inc_af = IncrementalDocument::create_from(signed1.clone(), doc_af);
+    let rogue_af_id = inc_af
+        .new_document
+        .add_object(lopdf::dictionary! { "Fields" => Vec::<Object>::new() });
+    catalog.set("AcroForm", Object::Reference(rogue_af_id));
+    inc_af.new_document.set_object(root_id, catalog);
+    let mut rogue_af_pdf = Vec::new();
+    inc_af.save_to(&mut rogue_af_pdf).unwrap();
+    let rogue_checks = firmica_pades::verify(&rogue_af_pdf).unwrap();
+    assert_eq!(rogue_checks.len(), 1);
+    assert_eq!(
+        rogue_checks[0].later_revision_kind,
+        LaterRevisionKind::SuspiciousContentChange
+    );
+
+    // 5. Regression (Wave 0): FieldMDP /Lock allows co-signing unlocked fields, and
+    //    /DocMDP /P 1 certified PDFs still permit /DSS + /DocTimeStamp LTV updates,
+    //    while preserving prior /VRI entries across multi-DSS updates.
+    let lock_opts = PdfOptions {
+        field_lock: Some(firmica_pades::PdfFieldLock::Include(vec![
+            "LockedField".into()
+        ])),
+        ..Default::default()
+    };
+    let field_locked_pdf = sign(
+        &mut signer1,
+        &original,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        &lock_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    // Co-signing a non-locked field succeeds (previously rejected by inspect_objects).
+    let cosigned_locked = sign(
+        &mut signer2,
+        &field_locked_pdf,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        &PdfOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let cosigned_locked_checks = firmica_pades::verify(&cosigned_locked).unwrap();
+    assert_eq!(cosigned_locked_checks.len(), 2);
+    assert!(cosigned_locked_checks
+        .iter()
+        .all(|c| c.signature.status == Integrity::Valid));
+
+    // /DocMDP /P 1 certified PDF allows /DSS and preserves existing /VRI entries on 2nd /DSS.
+    let cert_opts = PdfOptions {
+        certification_level: Some(firmica_pades::DocMdpPermission::NoChanges),
+        ..Default::default()
+    };
+    let certified_p1 = sign(
+        &mut signer1,
+        &original,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        &cert_opts,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let dss1 = add_dss(
+        &certified_p1,
+        &ValidationData {
+            certificates: vec![cert_der.clone()],
+            crls: Vec::new(),
+            ocsps: Vec::new(),
+        },
+    )
+    .unwrap();
+    let dss2 = add_dss(
+        &dss1,
+        &ValidationData {
+            certificates: vec![signer2.identity().certificate_der.clone()],
+            crls: Vec::new(),
+            ocsps: Vec::new(),
+        },
+    )
+    .unwrap();
+    let dss2_info = inspect_dss(&dss2).unwrap().expect("expected /DSS");
+    assert_eq!(dss2_info.cert_count, 2);
+    assert_eq!(dss2_info.vri_keys.len(), 1);
+    let cert_checks = firmica_pades::verify(&dss2).unwrap();
+    assert_eq!(cert_checks.len(), 1);
+    assert_eq!(
+        cert_checks[0].later_revision_kind,
+        LaterRevisionKind::PermittedLtvOrTimestamp
+    );
 }

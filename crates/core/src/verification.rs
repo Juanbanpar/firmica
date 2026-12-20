@@ -10,9 +10,10 @@ pub use firmica_engine::verification::{
     SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
 };
 pub use firmica_engine::{
-    export_etsi_validation_report_json, export_etsi_validation_report_xml, format_iso8601_time,
-    parse_validation_policy_xml, parse_verified_trusted_list, validate_document,
-    DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy,
-    ParsedValidationPolicy, ReportExportOptions, SignatureQualification, TslVerificationPolicy,
-    ValidationIndication, ValidationPolicyXmlError, ValidationSubIndication,
+    export_etsi_validation_report_json, export_etsi_validation_report_xml,
+    extract_embedded_certificates, format_iso8601_time, parse_validation_policy_xml,
+    parse_verified_trusted_list, validate_document, DocumentValidationReport,
+    EtsiSignatureValidation, EtsiValidationPolicy, ParsedValidationPolicy, ReportExportOptions,
+    SignatureQualification, TslVerificationPolicy, ValidationIndication, ValidationPolicyXmlError,
+    ValidationSubIndication,
 };

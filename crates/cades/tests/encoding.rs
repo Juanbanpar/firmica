@@ -1943,6 +1943,14 @@ fn cades_b_lta_embeds_ats_hash_index_v3_and_verifies_chain_and_tamper() {
         assert_eq!(summary1.archive_timestamps.len(), 1);
         assert_eq!(summary1.archive_timestamps[0].status, Integrity::Valid);
 
+        // Regression check (Wave 0): extract_validation_data must recover exact embedded OCSP DER bytes.
+        let (extracted, extracted_ats) =
+            firmica_cades::extract_validation_data(&blta1, original).unwrap();
+        assert_eq!(extracted.ocsps.len(), 1);
+        assert_eq!(extracted.ocsps[0], vec![0x30, 0x03, 0x0A, 0x01, 0x00]);
+        assert_eq!(extracted_ats.len(), 1);
+        assert_eq!(extracted_ats[0].status, Integrity::Valid);
+
         // Chained second archive-time-stamp-v3 (covers the first archive-time-stamp-v3).
         let imprint2 =
             build_archive_timestamp_v3_input(&blta1, original, DigestAlgorithm::Sha256).unwrap();

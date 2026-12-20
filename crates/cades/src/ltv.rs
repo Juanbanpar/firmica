@@ -294,13 +294,13 @@ pub fn inspect_ltv(
             if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
                 continue;
             }
-            for val in attr.values.iter() {
+            for (val_idx, val) in attr.values.iter().enumerate() {
                 let Ok(token_der) = val.to_der() else {
                     archive_timestamps.push(Integrity::Invalid.into());
                     continue;
                 };
                 archive_timestamps.push(verify_archive_timestamp_v3(
-                    &sd, signer, original, attr_idx, &token_der,
+                    &sd, signer, original, attr_idx, val_idx, &token_der,
                 ));
             }
         }
@@ -320,6 +320,18 @@ pub fn extract_validation_data(
     cades_der: &[u8],
     original: Option<&[u8]>,
 ) -> Result<(CadesValidationData, Vec<TimestampCheck>), VerificationError> {
+    let (data, per_signer) = extract_validation_data_per_signer(cades_der, original)?;
+    let flat = per_signer.into_iter().flatten().collect();
+    Ok((data, flat))
+}
+
+/// Extract embedded validation data and per-`SignerInfo` verified
+/// `id-aa-ets-archiveTimestampV3` checks so multi-signer CAdES containers attribute
+/// each archive timestamp solely to the `SignerInfo` that carries it.
+pub fn extract_validation_data_per_signer(
+    cades_der: &[u8],
+    original: Option<&[u8]>,
+) -> Result<(CadesValidationData, Vec<Vec<TimestampCheck>>), VerificationError> {
     let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Invalid)?;
     let mut data = CadesValidationData::default();
     if let Some(certs) = &sd.certificates {
@@ -346,7 +358,7 @@ pub fn extract_validation_data(
                 RevocationInfoChoice::Other(other)
                     if other.other_format.oid == ID_RI_OCSP_RESPONSE =>
                 {
-                    if let Ok(der) = other.other_format.parameters.to_der() {
+                    if let Ok(der) = other.other.to_der() {
                         if !data.ocsps.contains(&der) {
                             data.ocsps.push(der);
                         }
@@ -357,28 +369,29 @@ pub fn extract_validation_data(
         }
     }
 
-    let mut archive_timestamps = Vec::new();
+    let mut per_signer_archive_timestamps = Vec::with_capacity(sd.signer_infos.0.len());
     for signer in sd.signer_infos.0.iter() {
-        let Some(unsigned) = &signer.unsigned_attrs else {
-            continue;
-        };
-        for (attr_idx, attr) in unsigned.iter().enumerate() {
-            if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
-                continue;
-            }
-            for val in attr.values.iter() {
-                let Ok(token_der) = val.to_der() else {
-                    archive_timestamps.push(Integrity::Invalid.into());
+        let mut signer_ats = Vec::new();
+        if let Some(unsigned) = &signer.unsigned_attrs {
+            for (attr_idx, attr) in unsigned.iter().enumerate() {
+                if attr.oid != ID_AA_ETS_ARCHIVE_TIMESTAMP_V3 {
                     continue;
-                };
-                archive_timestamps.push(verify_archive_timestamp_v3(
-                    &sd, signer, original, attr_idx, &token_der,
-                ));
+                }
+                for (val_idx, val) in attr.values.iter().enumerate() {
+                    let Ok(token_der) = val.to_der() else {
+                        signer_ats.push(Integrity::Invalid.into());
+                        continue;
+                    };
+                    signer_ats.push(verify_archive_timestamp_v3(
+                        &sd, signer, original, attr_idx, val_idx, &token_der,
+                    ));
+                }
             }
         }
+        per_signer_archive_timestamps.push(signer_ats);
     }
 
-    Ok((data, archive_timestamps))
+    Ok((data, per_signer_archive_timestamps))
 }
 
 fn verify_archive_timestamp_v3(
@@ -386,12 +399,13 @@ fn verify_archive_timestamp_v3(
     signer: &SignerInfo,
     original: Option<&[u8]>,
     this_attr_idx: usize,
+    this_val_idx: usize,
     token_der: &[u8],
 ) -> TimestampCheck {
     let Some(parsed) = extract_ats_hash_index_from_token(token_der) else {
         return Integrity::Invalid.into();
     };
-    if !verify_ats_hash_index_members(sd, signer, this_attr_idx, &parsed) {
+    if !verify_ats_hash_index_members(sd, signer, this_attr_idx, this_val_idx, &parsed) {
         return Integrity::Invalid.into();
     }
     let Ok(imprint) = archive_imprint_bytes(
@@ -607,6 +621,7 @@ fn verify_ats_hash_index_members(
     sd: &SignedData,
     signer: &SignerInfo,
     this_attr_idx: usize,
+    this_val_idx: usize,
     parsed: &ParsedAtsHashIndex,
 ) -> bool {
     // 1. Every hash in certificatesHashIndex must match a CertificateChoices in SignedData.certificates.
@@ -645,19 +660,19 @@ fn verify_ats_hash_index_members(
     }
 
     // 3. Every hash in unsignedAttrsHashIndex must match an unsigned attribute in SignerInfo
-    //    (excluding this archive-time-stamp-v3 attribute itself).
+    //    (excluding this archive-time-stamp-v3 token itself).
     let mut available_unsigned_hashes = Vec::new();
     if let Some(unsigned) = &signer.unsigned_attrs {
         for (idx, attr) in unsigned.iter().enumerate() {
-            if idx == this_attr_idx {
-                continue;
-            }
             match parsed.version {
                 AtsHashIndexVersion::V3 => {
                     let Ok(oid_der) = attr.oid.to_der() else {
                         continue;
                     };
-                    for val in attr.values.iter() {
+                    for (val_idx, val) in attr.values.iter().enumerate() {
+                        if idx == this_attr_idx && val_idx == this_val_idx {
+                            continue;
+                        }
                         if let Ok(val_der) = val.to_der() {
                             available_unsigned_hashes
                                 .push(parsed.digest_alg.digest_slices(&[&oid_der, &val_der]));
@@ -665,6 +680,9 @@ fn verify_ats_hash_index_members(
                     }
                 }
                 AtsHashIndexVersion::V1 | AtsHashIndexVersion::V2 => {
+                    if idx == this_attr_idx {
+                        continue;
+                    }
                     if let Ok(attr_der) = attr.to_der() {
                         available_unsigned_hashes.push(parsed.digest_alg.digest(&attr_der));
                     }
@@ -778,7 +796,10 @@ fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError> {
         .content
         .decode_as()
         .map_err(|_| CadesError::InvalidExistingSignature)?;
-    if sd.encap_content_info.econtent_type != DATA || sd.signer_infos.0.is_empty() {
+    if (sd.encap_content_info.econtent_type != DATA
+        && sd.encap_content_info.econtent_type != ID_CT_TST_INFO)
+        || sd.signer_infos.0.is_empty()
+    {
         return Err(CadesError::InvalidExistingSignature);
     }
     Ok(sd)

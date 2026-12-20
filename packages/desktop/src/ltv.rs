@@ -5,9 +5,9 @@
 //! exchanges run only when explicitly authorized by the caller.
 
 use firmica_core::verification::{
-    parse_trusted_list, validate_document, verify, verify_with_trust, DocumentSignature,
-    DocumentValidationReport, EtsiValidationPolicy, SignatureFormat, TrustAnchor,
-    TrustVerificationOptions, TrustedListSummary, Verification,
+    extract_embedded_certificates, parse_trusted_list, validate_document, verify,
+    verify_with_trust, DocumentSignature, DocumentValidationReport, EtsiValidationPolicy,
+    SignatureFormat, TrustAnchor, TrustVerificationOptions, TrustedListSummary, Verification,
 };
 use firmica_engine::ltv::{self as engine_ltv, ValidationMaterial};
 use firmica_signing::{verification::Integrity, DigestAlgorithm};
@@ -34,7 +34,7 @@ pub enum LtvError {
     #[error("no valid signature eligible for LTV upgrade")]
     NoEligibleSignature,
     /// Format does not support LTV embedding.
-    #[error("LTV upgrade is supported for PAdES, CAdES, and XAdES only")]
+    #[error("LTV upgrade is not supported for this signature format")]
     UnsupportedFormat,
     /// Outbound OCSP/CRL/TSA fetch failed.
     #[error("revocation or timestamp network request failed")]
@@ -137,6 +137,7 @@ pub async fn check_document_trust_with_policy(
 
     let mut ocsp_responses_der = Vec::new();
     let mut crls_der = Vec::new();
+    let embedded_certs = extract_embedded_certificates(&document_bytes, original_bytes.as_deref());
 
     if fetch_online_revocation {
         for sig in sigs {
@@ -146,57 +147,35 @@ pub async fn check_document_trust_with_policy(
             let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
                 continue;
             };
-            let chain = verify_certificate_chain(leaf_der, &[], &trust_anchors, now);
-            let Some(issuer_der) = chain.issuer_der.as_deref() else {
-                continue;
-            };
-            let Some(cert) = &sig.certificate else {
-                continue;
-            };
-            let mut fetched_valid_ocsp = false;
-            for url in &cert.ocsp_urls {
-                let Ok(parsed_url) = validate_revocation_url(url) else {
-                    continue;
-                };
-                // Try SHA-1 CertID first (widely required by Spanish/EU OCSP responders), then SHA-256.
-                for req in [
-                    build_ocsp_request_sha1(leaf_der, issuer_der).ok(),
-                    build_ocsp_request(leaf_der, issuer_der, DigestAlgorithm::Sha256).ok(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if let Ok(resp) = fetch_ocsp_with_proxy(&parsed_url, &req, proxy.as_ref()).await
-                    {
-                        if matches!(
-                            verify_ocsp_response(&resp, leaf_der, issuer_der, now),
-                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
-                        ) {
-                            ocsp_responses_der.push(resp);
-                            fetched_valid_ocsp = true;
-                            break;
-                        }
-                    }
-                }
-                if fetched_valid_ocsp {
-                    break;
-                }
-            }
-            if !fetched_valid_ocsp {
-                for url in &cert.crl_urls {
-                    let Ok(parsed_url) = validate_revocation_url(url) else {
-                        continue;
-                    };
-                    if let Ok(crl) = fetch_crl_with_proxy(&parsed_url, proxy.as_ref()).await {
-                        if matches!(
-                            verify_crl(&crl, leaf_der, issuer_der, now),
-                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
-                        ) {
-                            crls_der.push(crl);
-                            break;
-                        }
-                    }
-                }
+            let chain = verify_certificate_chain(leaf_der, &embedded_certs, &trust_anchors, now);
+            // Fetch OCSP/CRL for the leaf and every non-root intermediate CA in the verified chain.
+            fetch_chain_revocations(
+                &chain.verified_chain_der,
+                now,
+                proxy.as_ref(),
+                &mut ocsp_responses_der,
+                &mut crls_der,
+                false,
+            )
+            .await;
+            // Also fetch revocation for any embedded signature timestamp TSA certificate.
+            if let Some(tsa_der) = sig
+                .check
+                .timestamp
+                .as_ref()
+                .and_then(|ts| ts.certificate_der.as_deref())
+            {
+                let tsa_chain =
+                    verify_certificate_chain(tsa_der, &embedded_certs, &trust_anchors, now);
+                fetch_chain_revocations(
+                    &tsa_chain.verified_chain_der,
+                    now,
+                    proxy.as_ref(),
+                    &mut ocsp_responses_der,
+                    &mut crls_der,
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -207,13 +186,91 @@ pub async fn check_document_trust_with_policy(
 
     let opts = TrustVerificationOptions {
         trust_anchors,
-        extra_certificates_der: Vec::new(),
+        extra_certificates_der: embedded_certs,
         ocsp_responses_der,
         crls_der,
         reference_time: now,
     };
     let verification = verify_with_trust(&document_bytes, original_bytes.as_deref(), &opts);
     (verification, etsi)
+}
+
+async fn fetch_chain_revocations(
+    verified_chain_der: &[Vec<u8>],
+    now: SystemTime,
+    proxy: Option<&ProxyConfig>,
+    ocsp_out: &mut Vec<Vec<u8>>,
+    crl_out: &mut Vec<Vec<u8>>,
+    require_good_only: bool,
+) {
+    // `verified_chain_der` is ordered [leaf, intermediate_1, ..., root].
+    // Fetch revocation for every subject cert that has an issuer in the chain.
+    for pair in verified_chain_der.windows(2) {
+        let subject_der = &pair[0];
+        let issuer_der = &pair[1];
+        let Ok(assessment) = firmica_validation::assess_document_signing(subject_der, now) else {
+            continue;
+        };
+        let mut fetched_ocsp = false;
+        for url in assessment.ocsp_urls() {
+            let Ok(parsed_url) = validate_revocation_url(url) else {
+                continue;
+            };
+            for req in [
+                build_ocsp_request_sha1(subject_der, issuer_der).ok(),
+                build_ocsp_request(subject_der, issuer_der, DigestAlgorithm::Sha256).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Ok(resp) = fetch_ocsp_with_proxy(&parsed_url, &req, proxy).await {
+                    let status = verify_ocsp_response(&resp, subject_der, issuer_der, now);
+                    let accept = if require_good_only {
+                        matches!(status, RevocationStatus::Good { .. })
+                    } else {
+                        matches!(
+                            status,
+                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
+                        )
+                    };
+                    if accept {
+                        if !ocsp_out.contains(&resp) {
+                            ocsp_out.push(resp);
+                        }
+                        fetched_ocsp = true;
+                        break;
+                    }
+                }
+            }
+            if fetched_ocsp {
+                break;
+            }
+        }
+        if !fetched_ocsp {
+            for url in assessment.crl_urls() {
+                let Ok(parsed_url) = validate_revocation_url(url) else {
+                    continue;
+                };
+                if let Ok(crl) = fetch_crl_with_proxy(&parsed_url, proxy).await {
+                    let status = verify_crl(&crl, subject_der, issuer_der, now);
+                    let accept = if require_good_only {
+                        matches!(status, RevocationStatus::Good { .. })
+                    } else {
+                        matches!(
+                            status,
+                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
+                        )
+                    };
+                    if accept {
+                        if !crl_out.contains(&crl) {
+                            crl_out.push(crl);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Upgrade a signed PAdES, CAdES, or XAdES document to **B-LT** (and **B-LTA**
@@ -245,12 +302,18 @@ pub async fn upgrade_document_ltv(
     let format = valid_sigs[0].format;
     if !matches!(
         format,
-        SignatureFormat::Pades | SignatureFormat::Cades | SignatureFormat::Xades
+        SignatureFormat::Pades
+            | SignatureFormat::Cades
+            | SignatureFormat::Xades
+            | SignatureFormat::AsicS
+            | SignatureFormat::AsicE
+            | SignatureFormat::Jades
     ) {
         return Err(LtvError::UnsupportedFormat);
     }
 
-    let mut certificates: Vec<Vec<u8>> = Vec::new();
+    let embedded_certs = extract_embedded_certificates(&document_bytes, original_bytes.as_deref());
+    let mut certificates: Vec<Vec<u8>> = embedded_certs.clone();
     let mut ocsps: Vec<Vec<u8>> = Vec::new();
     let mut crls: Vec<Vec<u8>> = Vec::new();
 
@@ -261,53 +324,22 @@ pub async fn upgrade_document_ltv(
         if !certificates.iter().any(|c| c.as_slice() == leaf_der) {
             certificates.push(leaf_der.to_vec());
         }
-        let chain = verify_certificate_chain(leaf_der, &[], &trust_anchors, now);
+        let chain = verify_certificate_chain(leaf_der, &embedded_certs, &trust_anchors, now);
         for cert in &chain.verified_chain_der {
             if !certificates.contains(cert) {
                 certificates.push(cert.clone());
             }
         }
         if fetch_online_revocation {
-            if let (Some(issuer_der), Some(cert_summary)) =
-                (chain.issuer_der.as_deref(), sig.certificate.as_ref())
-            {
-                let mut got_ocsp = false;
-                for url in &cert_summary.ocsp_urls {
-                    let Ok(parsed_url) = validate_revocation_url(url) else {
-                        continue;
-                    };
-                    if let Ok(req) = build_ocsp_request_sha1(leaf_der, issuer_der) {
-                        if let Ok(resp) =
-                            fetch_ocsp_with_proxy(&parsed_url, &req, proxy.as_ref()).await
-                        {
-                            if matches!(
-                                verify_ocsp_response(&resp, leaf_der, issuer_der, now),
-                                RevocationStatus::Good { .. }
-                            ) {
-                                ocsps.push(resp);
-                                got_ocsp = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !got_ocsp {
-                    for url in &cert_summary.crl_urls {
-                        let Ok(parsed_url) = validate_revocation_url(url) else {
-                            continue;
-                        };
-                        if let Ok(crl) = fetch_crl_with_proxy(&parsed_url, proxy.as_ref()).await {
-                            if matches!(
-                                verify_crl(&crl, leaf_der, issuer_der, now),
-                                RevocationStatus::Good { .. }
-                            ) {
-                                crls.push(crl);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            fetch_chain_revocations(
+                &chain.verified_chain_der,
+                now,
+                proxy.as_ref(),
+                &mut ocsps,
+                &mut crls,
+                true,
+            )
+            .await;
         }
     }
 

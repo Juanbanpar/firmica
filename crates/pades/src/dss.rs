@@ -6,12 +6,13 @@ use crate::{PadesError, VerificationError, MAX_SIGNATURE_BYTES};
 use der::{Any, Decode, Reader, SliceReader, Tag, Tagged};
 use firmica_signing::{limits::MAX_CONTENT_BYTES, verification::legacy_sha1_digest};
 use lopdf::{
-    dictionary, Dictionary, Document, IncrementalDocument, LoadOptions, Object, ObjectId, Stream,
+    dictionary, encryption, Dictionary, Document, IncrementalDocument, LoadOptions, Object,
+    ObjectId, Stream,
 };
 use std::collections::BTreeSet;
 
-const MAX_DSS_ITEMS_PER_KIND: usize = 32;
-const MAX_DSS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DSS_ITEMS_PER_KIND: usize = 256;
+const MAX_DSS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Validation-related DER artifacts (certificates, CRLs, OCSP responses) to embed in
 /// a PDF catalog's Document Security Store (`/DSS`) and per-signature `/VRI` entries.
@@ -79,9 +80,29 @@ pub struct DssSummary {
 ///
 /// Embeds deduplicated `/Certs`, `/CRLs`, and `/OCSPs` stream objects into the catalog's
 /// `/DSS` dictionary and populates `/DSS /VRI /<UPPERCASE_SHA1_OF_CONTENTS>` for every
-/// existing signature in the PDF (per ETSI EN 319 142-1 §5.4.2.2 and ISO 32000-2 §12.8.4.3).
+/// signature that does not already have a `/VRI` entry (preserving prior signatures' `/VRI`
+/// dictionaries across multi-signature and LTA renewal updates per ETSI EN 319 142-1 §5.4.2.2
+/// and ISO 32000-2 §12.8.4.3).
 /// Composing this with [`crate::timestamp_pdf_with_digest`] produces a PAdES-B-LTA PDF.
 pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, PadesError> {
+    add_dss_inner(pdf, validation, None)
+}
+
+/// Append an incremental PAdES-B-LT `/DSS` update targeting explicit uppercase SHA-1 hex
+/// `/VRI` keys (or preserving existing `/VRI` entries for untargeted signatures).
+pub fn add_dss_for_vri_keys(
+    pdf: &[u8],
+    validation: &ValidationData,
+    target_vri_keys: &[String],
+) -> Result<Vec<u8>, PadesError> {
+    add_dss_inner(pdf, validation, Some(target_vri_keys))
+}
+
+fn add_dss_inner(
+    pdf: &[u8],
+    validation: &ValidationData,
+    explicit_vri_keys: Option<&[String]>,
+) -> Result<Vec<u8>, PadesError> {
     validation.validate()?;
     if pdf.len() > MAX_SIGNATURE_BYTES {
         return Err(PadesError::InputTooLarge);
@@ -89,7 +110,7 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
     if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
         return Err(PadesError::InvalidPdf);
     }
-    let doc = Document::load_mem_with_options(
+    let mut doc = Document::load_mem_with_options(
         pdf,
         LoadOptions {
             strict: true,
@@ -101,6 +122,11 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
     if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
         return Err(PadesError::UnsupportedPdf);
     }
+    if let Some(state) = doc.encryption_state.as_ref() {
+        if state.encrypt_object_id().is_none() {
+            return Err(PadesError::UnsupportedPdf);
+        }
+    }
 
     let root_id = doc
         .trailer
@@ -109,7 +135,10 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
         .map_err(|_| PadesError::InvalidPdf)?;
     let mut catalog = doc.catalog().map_err(|_| PadesError::InvalidPdf)?.clone();
 
-    let vri_keys = collect_signature_vri_keys(&doc)?;
+    let vri_keys: Vec<String> = match explicit_vri_keys {
+        Some(keys) => keys.to_vec(),
+        None => collect_signature_vri_keys(pdf, &doc)?,
+    };
 
     // Inspect any existing /DSS so repeated B-LT updates merge cleanly instead of clobbering.
     let mut existing_dss = match catalog.get(b"DSS") {
@@ -132,6 +161,7 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
         Err(_) => Dictionary::new(),
     };
 
+    let encryption_state = doc.encryption_state.take();
     let mut update = IncrementalDocument::create_from(pdf.to_vec(), doc);
 
     let new_cert_refs =
@@ -150,7 +180,14 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
     }
 
     if !vri_keys.is_empty() {
+        let mut modified_vri = false;
         for key_hex in &vri_keys {
+            // When updating automatically (`explicit_vri_keys.is_none()`), preserve existing
+            // per-signature /VRI dictionaries so earlier signatures' VRI snapshots are not
+            // overwritten during multi-signature or LTA renewal updates.
+            if explicit_vri_keys.is_none() && existing_vri.has(key_hex.as_bytes()) {
+                continue;
+            }
             let mut vri_entry = dictionary! { "Type" => "VRI" };
             if !new_cert_refs.is_empty() {
                 vri_entry.set("Cert", Object::Array(new_cert_refs.clone()));
@@ -163,9 +200,12 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
             }
             let vri_id = update.new_document.add_object(vri_entry);
             existing_vri.set(key_hex.as_bytes().to_vec(), Object::Reference(vri_id));
+            modified_vri = true;
         }
-        let vri_dict_id = update.new_document.add_object(existing_vri);
-        existing_dss.set("VRI", Object::Reference(vri_dict_id));
+        if modified_vri || existing_dss.has(b"VRI") {
+            let vri_dict_id = update.new_document.add_object(existing_vri);
+            existing_dss.set("VRI", Object::Reference(vri_dict_id));
+        }
     }
 
     let dss_id = update.new_document.add_object(existing_dss);
@@ -200,6 +240,19 @@ pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, Pades
     }
 
     update.new_document.set_object(root_id, catalog);
+
+    if let Some(state) = encryption_state {
+        let encrypt_id = state
+            .encrypt_object_id()
+            .ok_or(PadesError::UnsupportedPdf)?;
+        for (&obj_id, obj) in &mut update.new_document.objects {
+            encryption::encrypt_object(&state, obj_id, obj).map_err(|_| PadesError::Encoding)?;
+        }
+        update
+            .new_document
+            .trailer
+            .set(b"Encrypt", Object::Reference(encrypt_id));
+    }
 
     let mut out = Vec::with_capacity(pdf.len() + 4096);
     update.save_to(&mut out).map_err(|_| PadesError::Encoding)?;
@@ -420,7 +473,7 @@ fn append_dedup_streams(
     Ok(out_refs)
 }
 
-fn collect_signature_vri_keys(doc: &Document) -> Result<Vec<String>, PadesError> {
+fn collect_signature_vri_keys(pdf: &[u8], doc: &Document) -> Result<Vec<String>, PadesError> {
     let root = doc.catalog().map_err(|_| PadesError::InvalidPdf)?;
     let Ok(form_obj) = root.get(b"AcroForm") else {
         return Ok(Vec::new());
@@ -457,10 +510,14 @@ fn collect_signature_vri_keys(doc: &Document) -> Result<Vec<String>, PadesError>
         if is_sig {
             if let Ok(v) = dict.get(b"V") {
                 if let Ok((_, Object::Dictionary(sig_dict))) = doc.dereference(v) {
-                    if let Ok(contents) = sig_dict.get(b"Contents").and_then(Object::as_str) {
-                        // Trim trailing zero padding outside the DER object when computing VRI SHA-1?
-                        // ISO 32000-2 §12.8.4.3 specifies SHA-1 over the raw /Contents byte string
-                        // (after hex decoding, matching Adobe Acrobat / ETSI EN 319 142-1 §5.4.2.2).
+                    // ISO 32000-2 §12.8.4.3: VRI key is uppercase SHA-1 of raw /Contents bytes.
+                    // Prefer decoding the raw hex slice from `pdf` via /ByteRange so encrypted
+                    // PDFs are unaffected by lopdf's automatic string decryption.
+                    let raw_from_br = raw_contents_from_byte_range(pdf, sig_dict);
+                    let raw_slice: Option<&[u8]> = raw_from_br
+                        .as_deref()
+                        .or_else(|| sig_dict.get(b"Contents").and_then(Object::as_str).ok());
+                    if let Some(contents) = raw_slice {
                         let digest = legacy_sha1_digest(contents);
                         let key = upper_hex(&digest);
                         if !keys.contains(&key) {
@@ -479,6 +536,41 @@ fn collect_signature_vri_keys(doc: &Document) -> Result<Vec<String>, PadesError>
         }
     }
     Ok(keys)
+}
+
+fn raw_contents_from_byte_range(pdf: &[u8], sig_dict: &Dictionary) -> Option<Vec<u8>> {
+    let br = sig_dict.get(b"ByteRange").and_then(Object::as_array).ok()?;
+    if br.len() != 4 {
+        return None;
+    }
+    let a = usize::try_from(br[0].as_i64().ok()?).ok()?;
+    let b = usize::try_from(br[1].as_i64().ok()?).ok()?;
+    let c = usize::try_from(br[2].as_i64().ok()?).ok()?;
+    let start = a.checked_add(b)?;
+    let gap = pdf.get(start..c)?;
+    let inner = gap.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let mut out = Vec::with_capacity(inner.len() / 2);
+    let mut hi: Option<u8> = None;
+    for &byte in inner {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let nibble = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        if let Some(h) = hi.take() {
+            out.push((h << 4) | nibble);
+        } else {
+            hi = Some(nibble);
+        }
+    }
+    if let Some(h) = hi {
+        out.push(h << 4);
+    }
+    Some(out)
 }
 
 fn upper_hex(bytes: &[u8]) -> String {

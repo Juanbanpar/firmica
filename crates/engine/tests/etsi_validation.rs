@@ -570,6 +570,52 @@ fn validates_all_five_formats_lta_with_embedded_evidence_only() {
             "{label} should establish historical Best Signature Time from POE"
         );
     }
+
+    // Regression (Wave 0): PAdES B-B + /DSS + /DocTimeStamp (NO CMS signature timestamp!)
+    // must still attach the later /DocTimeStamp revision as a DocumentTimestamp POE and align
+    // `signature_for_verification_index` cleanly when `/DocTimeStamp` precedes the signature
+    // in reverse `%%EOF` order.
+    let pades_bb = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions::default()),
+    )
+    .unwrap();
+    let pades_lt = embed_validation_data(&pades_bb, None, &material).unwrap();
+    let pades_docts_only =
+        upgrade_archive_timestamp(&pades_lt, None, DigestAlgorithm::Sha256, 777, |req| {
+            Ok::<_, LtvError>(pki.reply_rfc3161(req, now + Duration::from_secs(15), 77))
+        })
+        .unwrap();
+    let raw_ver = firmica_engine::verification::verify(&pades_docts_only, None);
+    let firmica_engine::verification::Verification::Signatures(raw_sigs) = raw_ver else {
+        panic!("expected PAdES signatures + DocTimeStamp");
+    };
+    assert_eq!(raw_sigs.len(), 2);
+    assert!(raw_sigs[0].check.is_document_timestamp);
+    assert!(!raw_sigs[1].check.is_document_timestamp);
+
+    let rep_docts_after_expiry = validate_document(&pades_docts_only, None, &policy_after_expiry);
+    assert_eq!(rep_docts_after_expiry.signatures.len(), 1);
+    assert_eq!(
+        rep_docts_after_expiry.signatures[0].indication,
+        ValidationIndication::TotalPassed,
+        "PAdES DocTimeStamp-only POE failed after expiry: {:?} ({:?})",
+        rep_docts_after_expiry.signatures[0].sub_indication,
+        rep_docts_after_expiry.signatures[0].errors
+    );
+    assert!(rep_docts_after_expiry.signatures[0]
+        .poes
+        .iter()
+        .any(|p| p.kind == firmica_engine::PoeKind::DocumentTimestamp));
+    assert!(rep_docts_after_expiry
+        .signature_for_verification_index(&raw_sigs, 0)
+        .is_none());
+    assert!(rep_docts_after_expiry
+        .signature_for_verification_index(&raw_sigs, 1)
+        .is_some());
 }
 
 #[test]

@@ -500,14 +500,14 @@ pub fn renew_xml_evidence_record_timestamp(
     }
     let next_order = last_chain.timestamps.len() + 1;
 
-    let close_chain = text
-        .rfind("</ArchiveTimeStampChain>")
-        .ok_or(XadesError::InvalidXml)?;
+    let (close_chain, prefix) =
+        find_last_closing_tag(text, "ArchiveTimeStampChain").ok_or(XadesError::InvalidXml)?;
+    let pfx = prefix.map(|p| format!("{p}:")).unwrap_or_default();
 
     let mut fragment = String::with_capacity(256 + token_der.len() * 2);
-    fragment.push_str(&format!(r#"<ArchiveTimeStamp Order="{next_order}">"#));
-    write_timestamp(&mut fragment, token_der);
-    fragment.push_str("</ArchiveTimeStamp>");
+    fragment.push_str(&format!(r#"<{pfx}ArchiveTimeStamp Order="{next_order}">"#));
+    write_timestamp_prefixed(&mut fragment, &pfx, token_der);
+    fragment.push_str(&format!("</{pfx}ArchiveTimeStamp>"));
 
     let mut out = String::with_capacity(text.len() + fragment.len());
     out.push_str(&text[..close_chain]);
@@ -581,21 +581,23 @@ pub fn renew_xml_evidence_record_hash_tree(
     let next_chain_order = parsed.chains.len() + 1;
     let digest_uri = digest_uri(new_digest_alg);
 
-    let close_seq = text
-        .rfind("</ArchiveTimeStampSequence>")
-        .ok_or(XadesError::InvalidXml)?;
+    let (close_seq, prefix) =
+        find_last_closing_tag(text, "ArchiveTimeStampSequence").ok_or(XadesError::InvalidXml)?;
+    let pfx = prefix.map(|p| format!("{p}:")).unwrap_or_default();
 
     let mut fragment = String::with_capacity(512 + token_der.len() * 2);
     fragment.push_str(&format!(
-        r#"<ArchiveTimeStampChain Order="{next_chain_order}">"#
+        r#"<{pfx}ArchiveTimeStampChain Order="{next_chain_order}">"#
     ));
-    fragment.push_str(&format!(r#"<DigestMethod Algorithm="{digest_uri}"/>"#));
-    fragment.push_str(&format!(r#"<CanonicalizationMethod Algorithm="{EXC}"/>"#));
-    fragment.push_str(r#"<ArchiveTimeStamp Order="1">"#);
-    write_hash_tree(&mut fragment, &[leaves]);
-    write_timestamp(&mut fragment, token_der);
-    fragment.push_str("</ArchiveTimeStamp>");
-    fragment.push_str("</ArchiveTimeStampChain>");
+    fragment.push_str(&format!(r#"<{pfx}DigestMethod Algorithm="{digest_uri}"/>"#));
+    fragment.push_str(&format!(
+        r#"<{pfx}CanonicalizationMethod Algorithm="{EXC}"/>"#
+    ));
+    fragment.push_str(&format!(r#"<{pfx}ArchiveTimeStamp Order="1">"#));
+    write_hash_tree_prefixed(&mut fragment, &pfx, &[leaves]);
+    write_timestamp_prefixed(&mut fragment, &pfx, token_der);
+    fragment.push_str(&format!("</{pfx}ArchiveTimeStamp>"));
+    fragment.push_str(&format!("</{pfx}ArchiveTimeStampChain>"));
 
     let mut out = String::with_capacity(text.len() + fragment.len());
     out.push_str(&text[..close_seq]);
@@ -669,7 +671,10 @@ pub fn extract_xml_evidence_record(
                 let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, chain.c14n_mode)
                     .map_err(|_| XmlErsError::Invalid)?;
                 let prev_seq_digest = chain.digest_alg.digest(&prev_seq_c14n);
-                if !first_level.iter().any(|entry| entry == &prev_seq_digest) {
+                if !levels
+                    .iter()
+                    .any(|lvl| lvl.iter().any(|entry| entry == &prev_seq_digest))
+                {
                     return Err(XmlErsError::DigestMismatch);
                 }
                 for obj in data_objects {
@@ -974,22 +979,57 @@ fn parse_digest_uri(uri: &str) -> Option<DigestAlgorithm> {
     }
 }
 
-fn write_hash_tree(out: &mut String, levels: &[Vec<Vec<u8>>]) {
-    out.push_str("<HashTree>");
-    for (idx, level) in levels.iter().enumerate() {
-        out.push_str(&format!(r#"<Sequence Order="{}">"#, idx + 1));
-        for digest in level {
-            out.push_str("<DigestValue>");
-            out.push_str(&B64.encode(digest));
-            out.push_str("</DigestValue>");
+fn find_last_closing_tag<'a>(xml: &'a str, local_name: &str) -> Option<(usize, Option<&'a str>)> {
+    let suffix = format!("{local_name}>");
+    let mut search_end = xml.len();
+    while let Some(pos) = xml[..search_end].rfind(&suffix) {
+        let before = &xml[..pos];
+        if let Some(open_slash) = before.rfind("</") {
+            let between = &xml[open_slash + 2..pos];
+            if between.is_empty() {
+                return Some((open_slash, None));
+            }
+            if let Some(prefix) = between.strip_suffix(':') {
+                if !prefix.is_empty()
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Some((open_slash, Some(prefix)));
+                }
+            }
         }
-        out.push_str("</Sequence>");
+        search_end = pos;
     }
-    out.push_str("</HashTree>");
+    None
+}
+
+fn write_hash_tree(out: &mut String, levels: &[Vec<Vec<u8>>]) {
+    write_hash_tree_prefixed(out, "", levels);
+}
+
+fn write_hash_tree_prefixed(out: &mut String, pfx: &str, levels: &[Vec<Vec<u8>>]) {
+    out.push_str(&format!("<{pfx}HashTree>"));
+    for (idx, level) in levels.iter().enumerate() {
+        out.push_str(&format!(r#"<{pfx}Sequence Order="{}">"#, idx + 1));
+        for digest in level {
+            out.push_str(&format!("<{pfx}DigestValue>"));
+            out.push_str(&B64.encode(digest));
+            out.push_str(&format!("</{pfx}DigestValue>"));
+        }
+        out.push_str(&format!("</{pfx}Sequence>"));
+    }
+    out.push_str(&format!("</{pfx}HashTree>"));
 }
 
 fn write_timestamp(out: &mut String, token_der: &[u8]) {
-    out.push_str(r#"<TimeStamp><TimeStampToken Type="RFC3161">"#);
+    write_timestamp_prefixed(out, "", token_der);
+}
+
+fn write_timestamp_prefixed(out: &mut String, pfx: &str, token_der: &[u8]) {
+    out.push_str(&format!(
+        r#"<{pfx}TimeStamp><{pfx}TimeStampToken Type="RFC3161">"#
+    ));
     out.push_str(&B64.encode(token_der));
-    out.push_str("</TimeStampToken></TimeStamp>");
+    out.push_str(&format!("</{pfx}TimeStampToken></{pfx}TimeStamp>"));
 }

@@ -52,7 +52,9 @@ pub use ers::{
     verify_embedded_evidence_records, verify_evidence_record, ErsError, EvidenceRecordFormat,
     EvidenceRecordVerification,
 };
-pub use etsi_validation::{validate_document, DocumentValidationReport, SignedReportError};
+pub use etsi_validation::{
+    extract_embedded_certificates, validate_document, DocumentValidationReport, SignedReportError,
+};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
 pub use firmica_signing::{

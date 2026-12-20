@@ -463,29 +463,16 @@ fn verify_embedded_xades_ers(
                 er_der,
                 signature_components,
             } => {
-                // Compute ETSI TS 119 132-3 digest group for each supported digest algorithm
-                // and verify against the ASN.1 EvidenceRecord's hash tree.
-                let mut verified = None;
-                for alg in [
-                    DigestAlgorithm::Sha256,
-                    DigestAlgorithm::Sha384,
-                    DigestAlgorithm::Sha512,
-                ] {
-                    let group =
-                        firmica_xades::ers::compute_xades_digest_group(&signature_components, alg);
-                    if let Ok(check) =
-                        firmica_cades::ers::verify_evidence_record_digests(&er_der, &[group])
-                    {
-                        if check.status == Integrity::Valid {
-                            verified = Some(check);
-                            break;
-                        }
-                        if verified.is_none() {
-                            verified = Some(check);
-                        }
-                    }
-                }
-                let check = verified.ok_or(ErsError::Unsupported)?;
+                // Compute ETSI TS 119 132-3 digest group per chain digest algorithm so
+                // multi-chain RFC 4998 §5.3 hash-tree renewals validate cleanly.
+                let check =
+                    firmica_cades::ers::verify_evidence_record_with_digest_fn(&er_der, |alg| {
+                        vec![firmica_xades::ers::compute_xades_digest_group(
+                            &signature_components,
+                            alg,
+                        )]
+                    })
+                    .map_err(|_| ErsError::Unsupported)?;
                 results.push(EvidenceRecordVerification {
                     format: EvidenceRecordFormat::Asn1Ers,
                     status: check.status,

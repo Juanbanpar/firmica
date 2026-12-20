@@ -140,19 +140,35 @@ pub fn add_validation_data(
     let mut container = read_container(container_bytes)?;
     match find_latest_signature(&container)? {
         TargetSignature::Cades { sig_entry, .. } => {
-            let p7s = container
+            // ETSI EN 319 162-1 §5.4: if an ASiC-E CAdES container already carries an
+            // `ASiCArchiveManifest.xml`, never mutate an already-archived `.p7s` file
+            // (which would break the manifest digest). Embed renewal validation data into
+            // the unarchived latest archive timestamp CMS (`META-INF/timestampNNN.tst`) instead.
+            let target_cms_entry = if container.kind == AsicKind::Extended {
+                container
+                    .entries
+                    .get("META-INF/ASiCArchiveManifest.xml")
+                    .and_then(|manifest_bytes| {
+                        parse_and_verify_archive_manifest(manifest_bytes, &container.entries).ok()
+                    })
+                    .filter(|tst_uri| container.entries.contains_key(tst_uri))
+                    .unwrap_or(sig_entry)
+            } else {
+                sig_entry
+            };
+            let cms_bytes = container
                 .entries
-                .get(&sig_entry)
+                .get(&target_cms_entry)
                 .ok_or(AsicError::InvalidContainer)?;
             let updated = firmica_cades::add_validation_data(
-                p7s,
+                cms_bytes,
                 &CadesValidationData {
                     certificates: data.certificates.clone(),
                     crls: data.crls.clone(),
                     ocsps: data.ocsps.clone(),
                 },
             )?;
-            container.entries.insert(sig_entry, updated);
+            container.entries.insert(target_cms_entry, updated);
         }
         TargetSignature::Xades { sig_entry } => {
             let xml = container
@@ -443,6 +459,13 @@ pub fn extract_validation_data(
                             .entries
                             .get(&tst_uri)
                             .map(|tst| {
+                                if let Ok((tst_data, _)) =
+                                    firmica_cades::extract_validation_data(tst, None)
+                                {
+                                    push_unique(&mut data.certificates, tst_data.certificates);
+                                    push_unique(&mut data.crls, tst_data.crls);
+                                    push_unique(&mut data.ocsps, tst_data.ocsps);
+                                }
                                 firmica_cades::verify_timestamp_token(tst, &[manifest_bytes])
                             })
                             .unwrap_or_else(|| Integrity::Invalid.into());
@@ -617,16 +640,29 @@ fn compute_asic_xades_archive_input(
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;
-    let sig = doc
-        .descendants()
-        .rfind(|n| {
-            n.has_tag_name((DS, "Signature"))
-                && !n
-                    .ancestors()
-                    .skip(1)
-                    .any(|a| a.has_tag_name((DS, "Signature")))
-        })
-        .ok_or(AsicError::InvalidContainer)?;
+    let sig = if let Some(archive_id) = stop_before_archive_id {
+        doc.get_node(archive_id)
+            .and_then(|n| {
+                n.ancestors().find(|a| {
+                    a.has_tag_name((DS, "Signature"))
+                        && !a
+                            .ancestors()
+                            .skip(1)
+                            .any(|p| p.has_tag_name((DS, "Signature")))
+                })
+            })
+            .ok_or(AsicError::InvalidContainer)?
+    } else {
+        doc.descendants()
+            .rfind(|n| {
+                n.has_tag_name((DS, "Signature"))
+                    && !n
+                        .ancestors()
+                        .skip(1)
+                        .any(|a| a.has_tag_name((DS, "Signature")))
+            })
+            .ok_or(AsicError::InvalidContainer)?
+    };
 
     let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
     for node in doc.descendants().filter(Node::is_element) {
@@ -821,7 +857,7 @@ fn next_numbered_entry(entries: &BTreeMap<String, Vec<u8>>, prefix: &str, suffix
 
 fn infer_asic_entry_mime(name: &str) -> &'static str {
     if name.ends_with(".p7s") || name.ends_with(".p7m") {
-        "application/x-pkcs7-signature"
+        "application/pkcs7-signature"
     } else if name.ends_with(".tst") {
         "application/vnd.etsi.timestamp-token"
     } else if name.ends_with(".xml") {

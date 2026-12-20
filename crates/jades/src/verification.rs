@@ -25,7 +25,7 @@ use x509_cert::Certificate;
 
 const MAX_SIGNATURES: usize = 32;
 const MAX_PROTECTED_HEADER_BYTES: usize = 256 * 1024;
-const MAX_ETSI_U_ITEMS: usize = 32;
+const MAX_ETSI_U_ITEMS: usize = 64;
 const MAX_TST_TOKEN_BYTES: usize = 256 * 1024;
 
 enum DetachedVerificationInput<'a> {

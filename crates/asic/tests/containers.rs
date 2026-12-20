@@ -545,7 +545,14 @@ fn asic_s_and_asic_e_ltv_t_lt_lta_chaining_and_tamper_detection() {
         assert_eq!(summary1.archive_timestamps[0].status, Integrity::Valid);
 
         // Chained 2nd archive timestamp (for ASiC-E CAdES this tests ASiCArchiveManifest001.xml Rootfile="true" chaining!)
-        let blta2 = add_archive_timestamp(&blta1, DigestAlgorithm::Sha256, |imprint| {
+        // First add renewal validation data (for ASiC-E CAdES this must NOT mutate already-archived signature001.p7s).
+        let renewal_validation = AsicValidationData {
+            certificates: vec![tsa_cert_der.clone()],
+            crls: Vec::new(),
+            ocsps: vec![vec![0x30, 0x03, 0x0A, 0x01, 0x01]],
+        };
+        let blta1_lt = add_validation_data(&blta1, &renewal_validation).unwrap();
+        let blta2 = add_archive_timestamp(&blta1_lt, DigestAlgorithm::Sha256, |imprint| {
             Ok::<_, ()>(issue_tst(imprint, b"20261220090200Z"))
         })
         .unwrap();
@@ -555,6 +562,14 @@ fn asic_s_and_asic_e_ltv_t_lt_lta_chaining_and_tamper_detection() {
             .archive_timestamps
             .iter()
             .all(|ts| ts.status == Integrity::Valid));
+        let (extracted2, extracted_ats2) = firmica_asic::extract_validation_data(&blta2).unwrap();
+        assert_eq!(extracted_ats2.len(), 2);
+        assert!(extracted_ats2
+            .iter()
+            .all(|ts| ts.status == Integrity::Valid));
+        assert!(extracted2
+            .ocsps
+            .contains(&vec![0x30, 0x03, 0x0A, 0x01, 0x01]));
 
         // Tampering with payload invalidates archive verification.
         let tampered = rewrite_zip_entry(&blta1, "contract.bin", b"tampered!");

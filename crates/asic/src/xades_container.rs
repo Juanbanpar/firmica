@@ -416,11 +416,9 @@ fn verify_single_signature<'a, 'i>(
             }
         }
         // Check optional <xades:SignatureTimeStamp> against canonicalized <ds:SignatureValue>.
-        if let Some(ts_der) = extract_signature_timestamp(signature) {
+        if let Some((ts_der, c14n_mode)) = extract_signature_timestamp(signature) {
             if let Some(val_idx) = sig_values.iter().position(|&id| id == sig_val_node.id()) {
-                if let Ok(val_c14n) =
-                    subtree_c14n(xml, DS, "SignatureValue", val_idx, C14nMode::Exclusive)
-                {
+                if let Ok(val_c14n) = subtree_c14n(xml, DS, "SignatureValue", val_idx, c14n_mode) {
                     check.timestamp =
                         Some(firmica_cades::verify_timestamp_token(&ts_der, &[&val_c14n]));
                 }
@@ -462,15 +460,22 @@ fn match_signing_certificate<'a>(
     Err(Integrity::Invalid)
 }
 
-fn extract_signature_timestamp(signature: Node<'_, '_>) -> Option<Vec<u8>> {
+fn extract_signature_timestamp(signature: Node<'_, '_>) -> Option<(Vec<u8>, C14nMode)> {
     let ts = signature
         .descendants()
         .find(|n| n.has_tag_name((XADES, "SignatureTimeStamp")))?;
+    let c14n_mode = match ts
+        .children()
+        .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
+    {
+        Some(cm) => cm.attribute("Algorithm").and_then(parse_c14n_mode)?,
+        None => C14nMode::Inclusive,
+    };
     let enc = ts
         .children()
         .find(|n| n.has_tag_name((XADES, "EncapsulatedTimeStamp")))?;
     let b64 = clean_text(enc).ok()?;
-    B64.decode(b64).ok()
+    Some((B64.decode(b64).ok()?, c14n_mode))
 }
 
 fn verify_reference_digest(reference: Node<'_, '_>, data: &[u8]) -> Result<(), Integrity> {
