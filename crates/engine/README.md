@@ -2,7 +2,7 @@
 
 Pure-Rust, sans-IO multi-format ETSI electronic signature and verification engine.
 
-Supports **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`), **PAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`, visible marks, `/DSS` LTV, incremental-update Shadow-Attack classification), **XAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`, Spanish FacturaE 3.0–3.2.2), **ASiC-S / ASiC-E** (ETSI EN 319 162-1), and **JAdES** (`-B`/`-T`, ETSI TS 119 182-1), together with RFC 5280 certificate path validation, RFC 6960 OCSP / RFC 5280 CRL verification, ETSI TS 119 612 EU eIDAS Trusted List (TSL) parsing, and offline B-LT / B-LTA upgrades.
+Supports **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`), **PAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`, visible marks, `/DSS` LTV, incremental-update Shadow-Attack classification), **XAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`, Spanish FacturaE 3.0–3.2.2), **ASiC-S / ASiC-E** (ETSI EN 319 162-1), and **JAdES** (`-B`/`-T`/`-LT`/`-LTA`, ETSI TS 119 182-1), together with RFC 5280 certificate path validation, RFC 6960 OCSP / RFC 5280 CRL verification, ETSI TS 119 612 EU eIDAS Trusted List (TSL) parsing, and offline B-LT / B-LTA upgrades.
 
 - **Pure Rust & offline by default**: zero OpenSSL, zero HTTP/async runtime, zero GUI dependencies. For opt-in SSRF-hardened RFC 3161 TSA and OCSP/CRL networking, pair with [`firmica-net`](https://crates.io/crates/firmica-net).
 - **Pluggable key backends**: implement `SigningKey` for HSMs, PKCS#11, Cloud KMS, OS keychains, or enable the opt-in pure-Rust `software-key` feature for PKCS#8 PEM/DER keys.
@@ -15,7 +15,7 @@ Supports **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA`), **PAdES** (`-B`/`-EPES`/`-T
 | `pades` | yes | PAdES PDF signing/verification, visible marks, `/DSS` LTV (implies `cades`) |
 | `xades` | yes | XAdES XML signing/verification and Spanish FacturaE 3.0–3.2.2 |
 | `asic` | yes | ETSI ASiC-S and ASiC-E ZIP containers (implies `cades`, `xades`) |
-| `jades` | yes | ETSI JAdES-B and JAdES-T JSON signatures (implies `cades`) |
+| `jades` | yes | ETSI JAdES-B/T/LT/LTA JSON signatures (implies `cades`) |
 | `software-key` | no | Pure-Rust PKCS#8 PEM/DER `SoftwareKey` (RSA, ECDSA P-256/384/521, Ed25519) |
 
 Select only the formats you need:

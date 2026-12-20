@@ -310,6 +310,62 @@ fn jades_b_t_embeds_and_verifies_rfc3161_timestamp_token() {
         add_signature_timestamp(&jades_b, &wrong_token),
         Err(JadesError::InvalidTimestamp)
     ));
+
+    // Upgrade JAdES-B-T -> JAdES-B-LT (xVals + rVals) -> JAdES-B-LTA (arcTst) -> chained arcTst.
+    use firmica_signing::SigningKey;
+    let extra_cert = signer.identity().certificate_der.clone();
+    let synthetic_crl = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+    let synthetic_ocsp = vec![0x30, 0x03, 0x0A, 0x01, 0x00];
+    let jades_lt = firmica_jades::add_validation_data(
+        jades_t.as_bytes(),
+        &firmica_jades::JadesValidationData {
+            certificates: vec![extra_cert],
+            crls: vec![synthetic_crl],
+            ocsps: vec![synthetic_ocsp],
+        },
+    )
+    .unwrap();
+    assert_eq!(verify(&jades_lt).unwrap()[0].status, Integrity::Valid);
+
+    let arc_imprint1 = firmica_jades::archive_timestamp_input(&jades_lt).unwrap();
+    let arc_tok1 = make_tsa_token(&arc_imprint1);
+    let jades_lta1 = firmica_jades::add_archive_timestamp(&jades_lt, &arc_tok1).unwrap();
+    assert_eq!(verify(&jades_lta1).unwrap()[0].status, Integrity::Valid);
+
+    let summary1 = firmica_jades::inspect_ltv(&jades_lta1).unwrap();
+    assert_eq!(summary1.certificate_value_count, 1);
+    assert_eq!(summary1.crl_value_count, 1);
+    assert_eq!(summary1.ocsp_value_count, 1);
+    assert_eq!(summary1.archive_timestamps.len(), 1);
+    assert_eq!(summary1.archive_timestamps[0].status, Integrity::Valid);
+
+    // Chained second arcTst covers the first arcTst too.
+    let arc_imprint2 = firmica_jades::archive_timestamp_input(&jades_lta1).unwrap();
+    assert!(arc_imprint2.len() > arc_imprint1.len());
+    let arc_tok2 = make_tsa_token(&arc_imprint2);
+    let jades_lta2 = firmica_jades::add_archive_timestamp(&jades_lta1, &arc_tok2).unwrap();
+    let summary2 = firmica_jades::inspect_ltv(&jades_lta2).unwrap();
+    assert_eq!(summary2.archive_timestamps.len(), 2);
+    assert!(summary2
+        .archive_timestamps
+        .iter()
+        .all(|ts| ts.status == Integrity::Valid));
+
+    // Reject an archive timestamp over wrong imprint bytes.
+    assert!(matches!(
+        firmica_jades::add_archive_timestamp(&jades_lt, &wrong_token),
+        Err(JadesError::InvalidTimestamp)
+    ));
+
+    // Tampering with an earlier etsiU entry invalidates the arcTst check.
+    let mut tampered: serde_json::Value = serde_json::from_slice(&jades_lta1).unwrap();
+    tampered["header"]["etsiU"][1] = serde_json::Value::String(B64_URL.encode(br#"{"xVals":[]}"#));
+    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+    let tampered_summary = firmica_jades::inspect_ltv(&tampered_bytes).unwrap();
+    assert_eq!(
+        tampered_summary.archive_timestamps[0].status,
+        Integrity::Invalid
+    );
 }
 
 #[test]

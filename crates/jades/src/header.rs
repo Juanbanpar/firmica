@@ -175,9 +175,17 @@ fn insert_opt_clean(
     Ok(())
 }
 
-/// Build an ETSI TS 119 182-1 §5.3.1 `sigTst` entry for `header.etsiU`.
-pub(crate) fn build_sig_tst_entry(token_der: &[u8]) -> Value {
-    serde_json::json!({
+/// Encode an `etsiU` component object as a Base64URL-encoded JSON string per
+/// ETSI TS 119 182-1 §5.1.12 (uniform string representation enables deterministic
+/// JAdES-B-LTA `arcTst` hashing without JSON canonicalization ambiguity).
+pub(crate) fn encode_etsi_u_component(value: &Value) -> Result<Value, JadesError> {
+    let json = serde_json::to_vec(value).map_err(|_| JadesError::Encoding)?;
+    Ok(Value::String(B64_URL.encode(json)))
+}
+
+/// Build an ETSI TS 119 182-1 §5.3.1 `sigTst` Base64URL-encoded string entry for `header.etsiU`.
+pub(crate) fn build_sig_tst_entry(token_der: &[u8]) -> Result<Value, JadesError> {
+    encode_etsi_u_component(&serde_json::json!({
         "sigTst": {
             "tstTokens": [
                 {
@@ -185,7 +193,7 @@ pub(crate) fn build_sig_tst_entry(token_der: &[u8]) -> Value {
                 }
             ]
         }
-    })
+    }))
 }
 
 /// JWS Flattened JSON Serialization envelope (RFC 7515 §7.2.2).

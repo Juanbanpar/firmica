@@ -1,17 +1,17 @@
-//! ETSI TS 119 182-1 JAdES-B-B and JAdES-B-T signing and offline verification.
+//! ETSI TS 119 182-1 JAdES-B-B, JAdES-B-T, JAdES-B-LT, and JAdES-B-LTA signing
+//! and offline verification.
 //!
 //! Encodes and verifies RFC 7515 JWS Compact Serialization and JWS JSON
 //! Serialization (Flattened and General) carrying mandatory JAdES protected
 //! header claims (`alg`, `x5t#S256`, `x5c`, `iat`, `crit`), optional `sigPId`,
-//! `sigPl`, and `cty`, and optional `etsiU` `sigTst` RFC 3161 signature
-//! timestamps (JAdES-B-T). Offline verification also accepts historical `sigT`
-//! headers from pre-2025-07-15 JAdES signatures.
+//! `sigPl`, and `cty`, and Base64URL-encoded `etsiU` unsigned properties
+//! (`sigTst`, `xVals`, `rVals`, and `arcTst`). Offline verification also accepts
+//! historical `sigT` headers from pre-2025-07-15 JAdES signatures.
 //!
 //! Offline verification checks JWS structure, strict Base64URL encoding,
 //! certificate thumbprint binding, public-key signature integrity, and any
-//! embedded `sigTst` RFC 3161 token over the Base64URL JWS signature bytes.
-//! It does not establish certificate-chain trust, revocation, or legal
-//! qualification.
+//! embedded `sigTst` / `arcTst` RFC 3161 tokens. It does not establish
+//! certificate-chain trust, revocation, or legal qualification.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -19,11 +19,16 @@
 mod encoding;
 mod error;
 mod header;
+mod ltv;
 mod verification;
 
 pub use encoding::{add_signature_timestamp, sign_compact, sign_json, sign_json_with_timestamp};
 pub use error::{JadesError, VerificationError};
 pub use header::JadesOptions;
+pub use ltv::{
+    add_archive_timestamp, add_validation_data, archive_timestamp_input, inspect_ltv,
+    JadesLtvSummary, JadesValidationData,
+};
 pub use verification::verify;
 
 use firmica_signing::limits::MAX_CONTENT_BYTES;

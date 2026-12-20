@@ -82,7 +82,7 @@ where
     let mut header = Map::new();
     header.insert(
         "etsiU".into(),
-        Value::Array(vec![build_sig_tst_entry(&token_der)]),
+        Value::Array(vec![build_sig_tst_entry(&token_der)?]),
     );
 
     let jws = FlattenedJws {
@@ -115,7 +115,7 @@ pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<Str
     let arr = etsi_u
         .as_array_mut()
         .ok_or(JadesError::InvalidExistingSignature)?;
-    arr.push(build_sig_tst_entry(token_der));
+    arr.push(build_sig_tst_entry(token_der)?);
     jws.header = Some(header);
 
     let out = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;

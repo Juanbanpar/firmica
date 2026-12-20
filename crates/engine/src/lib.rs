@@ -13,7 +13,7 @@
 //! - `pades`: PAdES-B/EPES/T/LT/LTA PDF signatures, visible marks, `/DSS`, and shadow-attack classification (implies `cades`).
 //! - `xades`: XAdES-B/EPES/T/LT/LTA XML signatures and FacturaE 3.0–3.2.2.
 //! - `asic`: ETSI EN 319 162-1 ASiC-S and ASiC-E containers (implies `cades` and `xades`).
-//! - `jades`: ETSI TS 119 182-1 JAdES-B and JAdES-T signatures (implies `cades`).
+//! - `jades`: ETSI TS 119 182-1 JAdES-B/T/LT/LTA signatures (implies `cades`).
 //! - `software-key`: Opt-in pure-Rust PKCS#8 PEM/DER `SoftwareKey` implementation (off by default; zero OpenSSL).
 //!
 //! ## Security model

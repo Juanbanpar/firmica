@@ -859,6 +859,33 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         None,
     );
 
+    let jades_blt = embed_validation_data(&jades_bt, None, &material).unwrap();
+    record(
+        "jades-lt-json",
+        "jades-lt.json",
+        &jades_blt,
+        "JAdES_BASELINE_LT",
+        1,
+        false,
+        None,
+    );
+
+    let jades_blta =
+        upgrade_archive_timestamp(&jades_blt, None, DigestAlgorithm::Sha256, 4001, |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        })
+        .unwrap();
+    record(
+        "jades-lta-json",
+        "jades-lta.json",
+        &jades_blta,
+        "JAdES_BASELINE_LTA",
+        2,
+        false,
+        None,
+    );
+
     let manifest_path = run_dir.join("manifest.tsv");
     fs::write(&manifest_path, manifest_lines.join("\n") + "\n").unwrap();
 
