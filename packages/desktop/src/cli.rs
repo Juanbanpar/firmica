@@ -22,14 +22,16 @@ use crate::{
 };
 use clap::{Args, ValueEnum};
 use firmica_core::verification::{
-    self, parse_trusted_list, ChainStatus, DocumentSignature, PdfLaterRevisionKind,
-    QualifiedTrustStatus, RevocationStatus, TrustVerificationOptions, Verification,
+    self, format_iso8601_time, parse_trusted_list, parse_verified_trusted_list, validate_document,
+    ChainStatus, DocumentSignature, DocumentValidationReport, EtsiSignatureValidation,
+    EtsiValidationPolicy, PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions,
+    RevocationStatus, TrustVerificationOptions, ValidationSubIndication, Verification,
     MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
-        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesSerialization,
-        PdfOptions, XadesOptions, XmlMode,
+        AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
+        JadesSerialization, PdfOptions, XadesOptions, XmlMode,
     },
     verification::Integrity,
     SignatureAlgorithm,
@@ -130,6 +132,27 @@ fn is_facturae_xml(xml: &str) -> bool {
         || prefix.contains("http://www.facturae.gob.es/formato/Versiones/Facturae")
 }
 
+/// Optional PAdES DocMDP certification permission level (`ISO 32000-1 §12.8.2.2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CliCertificationLevel {
+    /// `/P 1`: no changes permitted.
+    NoChanges,
+    /// `/P 2`: filling in forms, instantiating page templates, and signing.
+    FormFill,
+    /// `/P 3`: `/P 2` plus annotation creation, deletion, and modification.
+    Annotations,
+}
+
+impl From<CliCertificationLevel> for DocMdpPermission {
+    fn from(value: CliCertificationLevel) -> Self {
+        match value {
+            CliCertificationLevel::NoChanges => DocMdpPermission::NoChanges,
+            CliCertificationLevel::FormFill => DocMdpPermission::FormFillAndSign,
+            CliCertificationLevel::Annotations => DocMdpPermission::FormFillSignAndAnnotate,
+        }
+    }
+}
+
 /// Arguments for `firmica sign`.
 #[derive(Args, Debug)]
 pub struct SignArgs {
@@ -168,6 +191,9 @@ pub struct SignArgs {
     /// Optional explicit-consent public `https://` RFC 3161 TSA URL for `-T` timestamping.
     #[arg(long)]
     pub tsa: Option<String>,
+    /// Optional PAdES DocMDP certification permission level (only applies to PDF/PAdES).
+    #[arg(long, value_enum)]
+    pub certification_level: Option<CliCertificationLevel>,
 }
 
 /// Arguments for `firmica verify`.
@@ -184,12 +210,21 @@ pub struct VerifyArgs {
     /// Optional ETSI TS 119 612 EU eIDAS Trusted List XML file (repeatable).
     #[arg(long = "tsl")]
     pub tsl: Vec<PathBuf>,
+    /// Optional PEM/DER signing certificate(s) to verify `--tsl` XMLDSig signatures (repeatable).
+    #[arg(long = "tsl-signer")]
+    pub tsl_signers: Vec<PathBuf>,
     /// Explicitly opt in to online OCSP/CRL revocation lookup (requires `--trust-anchor` or `--tsl`).
     #[arg(long)]
     pub check_revocation: bool,
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+    /// Write a standardized ETSI TS 119 102-2 XML validation report to this new file path.
+    #[arg(long = "report-xml")]
+    pub report_xml: Option<PathBuf>,
+    /// Write an ETSI TS 119 102-2 JSON validation report to this new file path.
+    #[arg(long = "report-json")]
+    pub report_json: Option<PathBuf>,
 }
 
 /// Static error outcomes for headless CLI subcommands (never logs secrets or document bytes).
@@ -227,6 +262,9 @@ pub enum CliError {
     /// Verification completed with an unsigned, invalid, untrusted, or revoked result.
     #[error("{0}")]
     VerificationFailed(&'static str),
+    /// Writing an ETSI TS 119 102-2 XML or JSON report failed or destination exists.
+    #[error("{0}")]
+    ReportSave(&'static str),
     /// Async runtime could not be initialized.
     #[error("failed to initialize async runtime")]
     Runtime,
@@ -280,6 +318,10 @@ struct JsonSignature {
     chain_status: Option<String>,
     revocation_status: Option<String>,
     qualified_trust: &'static str,
+    etsi_indication: Option<&'static str>,
+    etsi_sub_indication: Option<&'static str>,
+    best_signature_time_utc: Option<String>,
+    etsi_qualification: Option<&'static str>,
 }
 
 /// Execute `firmica sign` using the packaged companion `firmica-key-worker`.
@@ -306,7 +348,11 @@ pub fn execute_sign_with_worker(args: SignArgs, worker: &Path) -> Result<String,
     }
 
     let (doc_name, doc_bytes) = signing::read_document(&args.input).map_err(map_signing_error)?;
-    let format = args.format.resolve(&doc_bytes);
+    let mut format = args.format.resolve(&doc_bytes);
+    if let (Some(level), Format::Pades(ref mut pdf_opts)) = (args.certification_level, &mut format)
+    {
+        pdf_opts.certification_level = Some(level.into());
+    }
     let format_label = format.label();
 
     let selection = KeyStoreSelection::load(
@@ -394,49 +440,93 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         None => None,
     };
 
-    let mut anchors = Vec::new();
-    for path in &args.trust_anchors {
+    let mut tsl_signer_anchors = Vec::new();
+    for path in &args.tsl_signers {
         let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
             .map_err(|_| CliError::InvalidTrustAnchor)?;
         let parsed = ltv::load_trust_anchors(&raw).map_err(|_| CliError::InvalidTrustAnchor)?;
-        anchors.extend(parsed);
+        tsl_signer_anchors.extend(parsed);
+    }
+
+    let mut anchors = Vec::new();
+    let mut trusted_lists = Vec::new();
+    for path in &args.trust_anchors {
+        let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+            .map_err(|_| CliError::InvalidTrustAnchor)?;
+        let (parsed_anchors, parsed_tsls) =
+            ltv::load_trust_anchors_and_tsls(&raw).map_err(|_| CliError::InvalidTrustAnchor)?;
+        anchors.extend(parsed_anchors);
+        trusted_lists.extend(parsed_tsls);
     }
     for path in &args.tsl {
         let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
             .map_err(|_| CliError::InvalidTrustAnchor)?;
-        let summary = parse_trusted_list(&raw).map_err(|_| CliError::InvalidTrustAnchor)?;
+        let summary = if !tsl_signer_anchors.is_empty() {
+            parse_verified_trusted_list(&raw, &tsl_signer_anchors, SystemTime::now())
+                .map_err(|_| CliError::InvalidTrustAnchor)?
+        } else {
+            parse_trusted_list(&raw).map_err(|_| CliError::InvalidTrustAnchor)?
+        };
         if summary.anchors.is_empty() {
             return Err(CliError::InvalidTrustAnchor);
         }
-        anchors.extend(summary.anchors);
+        anchors.extend(summary.anchors.clone());
+        trusted_lists.push(summary);
     }
 
     let anchors_loaded = anchors.len();
-    let result = if args.check_revocation {
+    let (result, etsi_report) = if args.check_revocation {
         let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| CliError::Runtime)?;
-        rt.block_on(ltv::check_document_trust(
+        rt.block_on(ltv::check_document_trust_with_etsi(
             doc_bytes,
             original_bytes,
             anchors,
+            trusted_lists,
             true,
             proxy,
         ))
-    } else if !anchors.is_empty() {
-        let opts = TrustVerificationOptions {
-            trust_anchors: anchors,
-            extra_certificates_der: Vec::new(),
-            ocsp_responses_der: Vec::new(),
-            crls_der: Vec::new(),
-            reference_time: SystemTime::now(),
-        };
-        verification::verify_with_trust(&doc_bytes, original_bytes.as_deref(), &opts)
     } else {
-        verification::verify(&doc_bytes, original_bytes.as_deref())
+        let now = SystemTime::now();
+        let etsi_policy = EtsiValidationPolicy {
+            validation_time: now,
+            trust_anchors: anchors.clone(),
+            trusted_lists,
+            ..EtsiValidationPolicy::default()
+        };
+        let etsi = validate_document(&doc_bytes, original_bytes.as_deref(), &etsi_policy);
+        let verification = if !anchors.is_empty() {
+            let opts = TrustVerificationOptions {
+                trust_anchors: anchors,
+                extra_certificates_der: Vec::new(),
+                ocsp_responses_der: Vec::new(),
+                crls_der: Vec::new(),
+                reference_time: now,
+            };
+            verification::verify_with_trust(&doc_bytes, original_bytes.as_deref(), &opts)
+        } else {
+            verification::verify(&doc_bytes, original_bytes.as_deref())
+        };
+        (verification, etsi)
     };
+
+    if let Some(xml_path) = &args.report_xml {
+        let xml_bytes = etsi_report
+            .to_etsi_xml(&ReportExportOptions::default())
+            .map_err(|_| CliError::ReportSave("failed to generate ETSI TS 119 102-2 XML report"))?;
+        write_report_file(xml_path, xml_bytes.as_bytes())?;
+    }
+    if let Some(json_path) = &args.report_json {
+        let json_bytes = etsi_report
+            .to_etsi_json(&ReportExportOptions::default())
+            .map_err(|_| {
+                CliError::ReportSave("failed to generate ETSI TS 119 102-2 JSON report")
+            })?;
+        write_report_file(json_path, json_bytes.as_bytes())?;
+    }
 
     let status = classify_status(&result, anchors_loaded > 0);
     let rendered = if args.json {
@@ -446,6 +536,7 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             anchors_loaded,
             args.check_revocation,
             &result,
+            &etsi_report,
         )
     } else {
         render_text(
@@ -454,9 +545,20 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             anchors_loaded,
             args.check_revocation,
             &result,
+            &etsi_report,
         )
     };
     Ok((status, rendered))
+}
+
+fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let cancelled = AtomicBool::new(false);
+    signing::save_private_file(path, bytes, &cancelled).map_err(|err| match err {
+        signing::Error::DestinationExists => {
+            CliError::ReportSave("report destination file already exists (refusing to overwrite)")
+        }
+        _ => CliError::ReportSave("failed to write ETSI validation report privately"),
+    })
 }
 
 fn classify_status(result: &Verification, require_trust: bool) -> CliVerifyStatus {
@@ -497,9 +599,14 @@ fn render_json(
     trust_anchors_loaded: usize,
     online_revocation_checked: bool,
     result: &Verification,
+    etsi_report: &DocumentValidationReport,
 ) -> String {
     let signatures = match result {
-        Verification::Signatures(sigs) => sigs.iter().map(to_json_sig).collect(),
+        Verification::Signatures(sigs) => sigs
+            .iter()
+            .enumerate()
+            .map(|(idx, sig)| to_json_sig(sig, etsi_report.signatures.get(idx)))
+            .collect(),
         _ => Vec::new(),
     };
     let report = JsonReport {
@@ -512,7 +619,7 @@ fn render_json(
     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
+fn to_json_sig(sig: &DocumentSignature, etsi: Option<&EtsiSignatureValidation>) -> JsonSignature {
     let integrity = match sig.check.status {
         Integrity::Valid => "valid",
         Integrity::Invalid => "invalid",
@@ -580,6 +687,12 @@ fn to_json_sig(sig: &DocumentSignature) -> JsonSignature {
         chain_status,
         revocation_status,
         qualified_trust,
+        etsi_indication: etsi.map(|e| e.indication.dss_code()),
+        etsi_sub_indication: etsi
+            .and_then(|e| e.sub_indication)
+            .map(ValidationSubIndication::dss_code),
+        best_signature_time_utc: etsi.map(|e| format_iso8601_time(e.best_signature_time)),
+        etsi_qualification: etsi.map(|e| e.signature_qualification.short_code()),
     }
 }
 
@@ -589,6 +702,7 @@ fn render_text(
     trust_anchors_loaded: usize,
     online_revocation_checked: bool,
     result: &Verification,
+    etsi_report: &DocumentValidationReport,
 ) -> String {
     let mut out = format!("File: {}\nStatus: {:?}\n", input.display(), status);
     if trust_anchors_loaded > 0 {
@@ -602,7 +716,7 @@ fn render_text(
     }
     if let Verification::Signatures(sigs) = result {
         for (idx, sig) in sigs.iter().enumerate() {
-            let j = to_json_sig(sig);
+            let j = to_json_sig(sig, etsi_report.signatures.get(idx));
             out.push_str(&format!(
                 "  Signature #{}: {} [{}]",
                 idx + 1,
@@ -613,6 +727,19 @@ fn render_text(
                 out.push_str(&format!(" ({alg})"));
             }
             out.push('\n');
+            if let Some(ind) = j.etsi_indication {
+                if let Some(sub) = j.etsi_sub_indication {
+                    out.push_str(&format!("    ETSI EN 319 102-1: {ind} / {sub}\n"));
+                } else {
+                    out.push_str(&format!("    ETSI EN 319 102-1: {ind}\n"));
+                }
+            }
+            if let Some(qual) = j.etsi_qualification.filter(|q| *q != "N/A") {
+                out.push_str(&format!("    Qualification (TS 119 172-4): {qual}\n"));
+            }
+            if let Some(bst) = j.best_signature_time_utc {
+                out.push_str(&format!("    Best Signature Time: {bst}\n"));
+            }
             if let Some(holder) = j.holder {
                 out.push_str(&format!("    Signer: {holder}\n"));
             }

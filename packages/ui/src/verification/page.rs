@@ -1,8 +1,9 @@
 use super::report::{
-    find_matching_original_id, format_chain_status, format_json_report, format_markdown_report,
-    format_production_place, format_qualified_trust, format_revocation_status,
-    format_timestamp_details, format_verification_summary, js_string_literal,
-    pdf_coverage_description, policy_display, report_filename, status_label,
+    etsi_indication_badge, etsi_qualification_badge, etsi_report_filename,
+    etsi_sub_indication_label, find_matching_original_id, format_chain_status, format_json_report,
+    format_markdown_report, format_production_place, format_qualified_trust,
+    format_revocation_status, format_timestamp_details, format_verification_summary,
+    js_string_literal, pdf_coverage_description, policy_display, report_filename, status_label,
     VerifiedDocumentReport,
 };
 use crate::{
@@ -12,7 +13,9 @@ use crate::{
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
-    self, ChainStatus, DocumentSignature, QualifiedTrustStatus, RevocationStatus, Verification,
+    self, format_iso8601_time, validate_document, ChainStatus, DocumentSignature,
+    DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, QualifiedTrustStatus,
+    ReportExportOptions, RevocationStatus, Verification,
 };
 use firmica_signing::verification::Integrity;
 use std::path::PathBuf;
@@ -78,8 +81,13 @@ pub struct TrustCheckRequest {
 /// Outcome of an opt-in trust / revocation check.
 #[derive(Clone, Debug)]
 pub enum TrustCheckOutcome {
-    /// Updated verification result containing chain/revocation/TSL findings.
-    Updated(Verification),
+    /// Updated verification result and ETSI EN 319 102-1 report containing chain/revocation/TSL findings.
+    Updated {
+        /// Updated signature verification summary.
+        verification: Verification,
+        /// Updated ETSI EN 319 102-1 / TS 119 172-4 validation report.
+        etsi_report: DocumentValidationReport,
+    },
     /// User cancelled the trust-anchor / TSL picker.
     Cancelled,
     /// Trust file was unreadable or check failed.
@@ -127,6 +135,7 @@ struct VerifiedEntry {
     original_name: Option<String>,
     original_bytes: Option<Vec<u8>>,
     result: Option<Verification>,
+    etsi_report: Option<DocumentValidationReport>,
 }
 
 fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeVariant) {
@@ -267,6 +276,7 @@ pub fn VerificationPage(
                     original_name: None,
                     original_bytes: None,
                     result: None,
+                    etsi_report: None,
                 });
             }
             pool = list
@@ -279,6 +289,7 @@ pub fn VerificationPage(
         struct BatchOutcome {
             id: u64,
             verification: Verification,
+            etsi_report: DocumentValidationReport,
             paired_original: Option<(String, Vec<u8>)>,
         }
 
@@ -286,12 +297,18 @@ pub fn VerificationPage(
         let started = std::thread::Builder::new()
             .name("signature-verification".into())
             .spawn(move || {
+                let offline_policy = EtsiValidationPolicy::default();
                 let mut results: Vec<BatchOutcome> = work
                     .into_iter()
-                    .map(|(id, doc)| BatchOutcome {
-                        id,
-                        verification: verification::verify(doc.bytes(), None),
-                        paired_original: None,
+                    .map(|(id, doc)| {
+                        let verification = verification::verify(doc.bytes(), None);
+                        let etsi_report = validate_document(doc.bytes(), None, &offline_policy);
+                        BatchOutcome {
+                            id,
+                            verification,
+                            etsi_report,
+                            paired_original: None,
+                        }
                     })
                     .collect();
 
@@ -326,15 +343,22 @@ pub fn VerificationPage(
                         {
                             let rechecked =
                                 verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
+                            let rechecked_etsi = validate_document(
+                                sig_doc.bytes(),
+                                Some(orig_doc.bytes()),
+                                &offline_policy,
+                            );
                             let orig_pair =
                                 Some((orig_doc.name().to_owned(), orig_doc.bytes().to_vec()));
                             if let Some(slot) = results.iter_mut().find(|item| item.id == sig_id) {
                                 slot.verification = rechecked;
+                                slot.etsi_report = rechecked_etsi;
                                 slot.paired_original = orig_pair;
                             } else {
                                 results.push(BatchOutcome {
                                     id: sig_id,
                                     verification: rechecked,
+                                    etsi_report: rechecked_etsi,
                                     paired_original: orig_pair,
                                 });
                             }
@@ -359,6 +383,7 @@ pub fn VerificationPage(
                                 entry.original_bytes = Some(orig_bytes);
                             }
                             entry.result = Some(outcome.verification);
+                            entry.etsi_report = Some(outcome.etsi_report);
                         }
                     }
                 }
@@ -389,7 +414,12 @@ pub fn VerificationPage(
             .name("signature-verification".into())
             .spawn(move || {
                 let checked = verification::verify(doc.bytes(), Some(original.bytes()));
-                let _ = send.try_send(checked);
+                let etsi = validate_document(
+                    doc.bytes(),
+                    Some(original.bytes()),
+                    &EtsiValidationPolicy::default(),
+                );
+                let _ = send.try_send((checked, etsi));
             });
         if started.is_err() {
             busy.set(false);
@@ -398,12 +428,13 @@ pub fn VerificationPage(
         }
         spawn(async move {
             match receive.recv().await {
-                Ok(checked) => {
+                Ok((checked, etsi)) => {
                     let mut list = entries.write();
                     if let Some(entry) = list.iter_mut().find(|e| e.id == entry_id) {
                         entry.original_name = Some(original_name);
                         entry.original_bytes = Some(original_bytes);
                         entry.result = Some(checked);
+                        entry.etsi_report = Some(etsi);
                     }
                 }
                 Err(_) => error.set(true),
@@ -562,6 +593,51 @@ pub fn VerificationPage(
             extension: ext.to_owned(),
             bytes,
         };
+        busy.set(true);
+        save_notice.set(None);
+        spawn(async move {
+            let outcome = save_cb.call(report_file).await;
+            save_notice.set(Some(outcome));
+            busy.set(false);
+        });
+    };
+
+    let mut export_etsi_report = move |as_json: bool| {
+        let Some(save_cb) = on_save_report else {
+            return;
+        };
+        if *busy.peek() {
+            return;
+        }
+        let list = entries.peek();
+        let idx = if list.is_empty() {
+            return;
+        } else {
+            (*active_index.peek()).min(list.len() - 1)
+        };
+        let Some(entry) = list.get(idx) else {
+            return;
+        };
+        let Some(etsi_report) = entry.etsi_report.as_ref() else {
+            return;
+        };
+        let opts = ReportExportOptions::default();
+        let rendered = if as_json {
+            etsi_report.to_etsi_json(&opts)
+        } else {
+            etsi_report.to_etsi_xml(&opts)
+        };
+        let Ok(content) = rendered else {
+            save_notice.set(Some(ReportSaveOutcome::Failed));
+            return;
+        };
+        let ext = if as_json { "json" } else { "xml" };
+        let report_file = VerificationReportFile {
+            filename: etsi_report_filename(entry.document.name(), ext),
+            extension: ext.to_owned(),
+            bytes: content.into_bytes(),
+        };
+        drop(list);
         busy.set(true);
         save_notice.set(None);
         spawn(async move {
@@ -776,6 +852,28 @@ pub fn VerificationPage(
                         onclick: move |_| export_report(true),
                         {tr(es, "Guardar JSON…", "Save JSON…")}
                     }
+                    if active
+                        .as_ref()
+                        .and_then(|e| e.etsi_report.as_ref())
+                        .is_some_and(|r| !r.signatures.is_empty())
+                    {
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            id: "verify-export-etsi-xml",
+                            disabled: busy(),
+                            onclick: move |_| export_etsi_report(false),
+                            {tr(es, "Exportar ETSI XML…", "Export ETSI XML…")}
+                        }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            id: "verify-export-etsi-json",
+                            disabled: busy(),
+                            onclick: move |_| export_etsi_report(true),
+                            {tr(es, "Exportar ETSI JSON…", "Export ETSI JSON…")}
+                        }
+                    }
                 }
                 match save_notice() {
                     Some(ReportSaveOutcome::Saved) => rsx! {
@@ -900,7 +998,16 @@ pub fn VerificationPage(
                                     }
                                 }
                                 for (index, signature) in checks.iter().enumerate() {
-                                    SignatureResult { key: "{entry.id}-{index}", es, signature: signature.clone() }
+                                    SignatureResult {
+                                        key: "{entry.id}-{index}",
+                                        es,
+                                        signature: signature.clone(),
+                                        etsi: entry
+                                            .etsi_report
+                                            .as_ref()
+                                            .and_then(|r| r.signatures.get(index))
+                                            .cloned(),
+                                    }
                                 }
                                 if on_check_trust.is_some() || on_upgrade_ltv.is_some() {
                                     {
@@ -986,10 +1093,14 @@ pub fn VerificationPage(
                                                                         });
                                                                         spawn(async move {
                                                                             match fut.await {
-                                                                                TrustCheckOutcome::Updated(updated) => {
+                                                                                TrustCheckOutcome::Updated {
+                                                                                    verification: updated,
+                                                                                    etsi_report,
+                                                                                } => {
                                                                                     let mut list = entries.write();
                                                                                     if let Some(e) = list.iter_mut().find(|e| e.id == entry_id_for_actions) {
                                                                                         e.result = Some(updated);
+                                                                                        e.etsi_report = Some(etsi_report);
                                                                                     }
                                                                                 }
                                                                                 TrustCheckOutcome::Cancelled => {}
@@ -1083,8 +1194,23 @@ pub fn VerificationPage(
 }
 
 #[component]
-fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
+fn SignatureResult(
+    es: bool,
+    signature: DocumentSignature,
+    #[props(default)] etsi: Option<EtsiSignatureValidation>,
+) -> Element {
     let (status, badge_variant) = status_label(&signature, es);
+    let etsi_badge = etsi.as_ref().map(|e| etsi_indication_badge(e.indication));
+    let etsi_qual = etsi
+        .as_ref()
+        .and_then(|e| etsi_qualification_badge(e.signature_qualification));
+    let etsi_sub = etsi
+        .as_ref()
+        .and_then(|e| e.sub_indication)
+        .map(etsi_sub_indication_label);
+    let etsi_bst = etsi
+        .as_ref()
+        .map(|e| format_iso8601_time(e.best_signature_time));
     let holder = signature
         .certificate
         .as_ref()
@@ -1161,9 +1287,29 @@ fn SignatureResult(es: bool, signature: DocumentSignature) -> Element {
                     ) {
                         Badge { variant: BadgeVariant::Success, "TSL eIDAS" }
                     }
+                    if let Some((ind_label, ind_variant)) = etsi_badge {
+                        Badge { variant: ind_variant, "ETSI: {ind_label}" }
+                    }
+                    if let Some((qual_label, qual_variant)) = etsi_qual {
+                        Badge { variant: qual_variant, "{qual_label}" }
+                    }
                 }
             }
             dl { class: "details",
+                if let Some((ind_label, _)) = etsi_badge {
+                    dt { {tr(es, "Validación ETSI EN 319 102-1", "ETSI EN 319 102-1 validation")} }
+                    dd { class: "wrap-value",
+                        if let Some(sub) = etsi_sub {
+                            "{ind_label} / {sub}"
+                        } else {
+                            "{ind_label}"
+                        }
+                    }
+                }
+                if let Some(bst) = etsi_bst {
+                    dt { {tr(es, "Mejor hora de firma (Best Signature Time)", "Best Signature Time")} }
+                    dd { class: "wrap-value", "{bst}" }
+                }
                 if let Some(holder) = holder {
                     dt {
                         if signature.check.is_document_timestamp {

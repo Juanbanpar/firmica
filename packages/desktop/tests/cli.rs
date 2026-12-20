@@ -237,8 +237,11 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: None,
         trust_anchors: Vec::new(),
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Unsigned);
@@ -286,14 +289,19 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
             original: None,
             trust_anchors: Vec::new(),
             tsl: Vec::new(),
+            tsl_signers: Vec::new(),
             check_revocation: false,
             json: true,
+            report_xml: None,
+            report_json: None,
         })
         .unwrap();
         assert_eq!(st, CliVerifyStatus::Valid, "format fixture {name}");
         let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(parsed["status"], "valid");
         assert_eq!(parsed["signatures"][0]["integrity"], "valid");
+        assert!(parsed["signatures"][0]["etsi_indication"].is_string());
+        assert!(parsed["signatures"][0]["best_signature_time_utc"].is_string());
     }
 
     // 3. Detached CAdES requires --original, then verifies Valid with it.
@@ -312,8 +320,11 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: None,
         trust_anchors: Vec::new(),
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(st_missing, CliVerifyStatus::NeedsOriginal);
@@ -323,8 +334,11 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: Some(orig_path),
         trust_anchors: Vec::new(),
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(st_paired, CliVerifyStatus::Valid);
@@ -346,8 +360,11 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: None,
         trust_anchors: Vec::new(),
         tsl: vec![tsl_path],
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: true,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(st_trusted, CliVerifyStatus::Valid);
@@ -363,8 +380,11 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: None,
         trust_anchors: vec![other_pem_path],
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(st_untrusted, CliVerifyStatus::Untrusted);
@@ -375,11 +395,98 @@ fn cli_verify_handles_unsigned_detached_formats_tsl_trust_and_failures() {
         original: None,
         trust_anchors: Vec::new(),
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: true,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap_err();
     assert!(matches!(err, CliError::RevocationRequiresAnchors));
+}
+
+#[test]
+fn cli_verify_exports_etsi_reports_and_enforces_signed_tsl() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut id = TestIdentity::generate("ETSI CLI Root CA", "ETSI CLI Signer");
+    let mut tsl_signer = TestIdentity::generate("TSL Operator CA", "TSL Operator Leaf");
+
+    let signed_pades = id.sign_bytes("doc.pdf", PDF, Format::Pades(PdfOptions::default()));
+    let pades_path = dir.path().join("signed.pdf");
+    fs::write(&pades_path, &signed_pades).unwrap();
+
+    // Sign a TSL XML with tsl_signer using enveloped XAdES (same XMLDSig structure as EU TSLs).
+    let unsigned_tsl = minimal_tsl_xml(&id.ca.to_der().unwrap(), "Signed Synthetic QTSP");
+    let signed_tsl = tsl_signer.sign_bytes(
+        "es-tsl.xml",
+        unsigned_tsl.as_bytes(),
+        Format::xades(XmlMode::Enveloped),
+    );
+    let signed_tsl_path = dir.path().join("signed-tsl.xml");
+    fs::write(&signed_tsl_path, &signed_tsl).unwrap();
+
+    let tsl_signer_pem = dir.path().join("tsl-signer.pem");
+    fs::write(&tsl_signer_pem, tsl_signer.leaf.to_pem().unwrap()).unwrap();
+    let wrong_signer_pem = dir.path().join("wrong-signer.pem");
+    fs::write(&wrong_signer_pem, id.ca.to_pem().unwrap()).unwrap();
+
+    let report_xml_path = dir.path().join("etsi-report.xml");
+    let report_json_path = dir.path().join("etsi-report.json");
+
+    // Valid TSL signature + ETSI XML/JSON report export succeeds.
+    let (status, text) = verify_document(&VerifyArgs {
+        input: pades_path.clone(),
+        original: None,
+        trust_anchors: Vec::new(),
+        tsl: vec![signed_tsl_path.clone()],
+        tsl_signers: vec![tsl_signer_pem.clone()],
+        check_revocation: false,
+        json: false,
+        report_xml: Some(report_xml_path.clone()),
+        report_json: Some(report_json_path.clone()),
+    })
+    .unwrap();
+    assert_eq!(status, CliVerifyStatus::Valid);
+    assert!(text.contains("ETSI EN 319 102-1:"));
+    assert!(text.contains("Best Signature Time:"));
+
+    let xml_report = fs::read_to_string(&report_xml_path).unwrap();
+    assert!(xml_report.contains("http://uri.etsi.org/19102/v1.4.1#"));
+    assert!(xml_report.contains("<vr:ValidationReport"));
+
+    let json_report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_json_path).unwrap()).unwrap();
+    assert!(json_report["signatures"].as_array().unwrap().len() == 1);
+
+    // Refuses to overwrite existing report file.
+    let err = verify_document(&VerifyArgs {
+        input: pades_path.clone(),
+        original: None,
+        trust_anchors: Vec::new(),
+        tsl: vec![signed_tsl_path.clone()],
+        tsl_signers: vec![tsl_signer_pem],
+        check_revocation: false,
+        json: false,
+        report_xml: Some(report_xml_path),
+        report_json: None,
+    })
+    .unwrap_err();
+    assert!(matches!(err, CliError::ReportSave(_)));
+
+    // Wrong --tsl-signer fails closed.
+    let err = verify_document(&VerifyArgs {
+        input: pades_path,
+        original: None,
+        trust_anchors: Vec::new(),
+        tsl: vec![signed_tsl_path],
+        tsl_signers: vec![wrong_signer_pem],
+        check_revocation: false,
+        json: false,
+        report_xml: None,
+        report_json: None,
+    })
+    .unwrap_err();
+    assert!(matches!(err, CliError::InvalidTrustAnchor));
 }
 
 #[test]
@@ -401,6 +508,7 @@ fn cli_sign_fails_closed_without_password_or_with_invalid_tsa() {
             empty_password: false,
             algorithm: None,
             tsa: None,
+            certification_level: None,
         },
         &dir.path().join("worker"),
     )
@@ -418,6 +526,7 @@ fn cli_sign_fails_closed_without_password_or_with_invalid_tsa() {
             empty_password: true,
             algorithm: None,
             tsa: Some("http://127.0.0.1/tsa".into()),
+            certification_level: None,
         },
         &dir.path().join("worker"),
     )
@@ -454,6 +563,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             empty_password: false,
             algorithm: Some("ecdsa_p256_sha256".into()),
             tsa: None,
+            certification_level: None,
         },
         &worker,
     )
@@ -476,8 +586,11 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
         original: None,
         trust_anchors: vec![ca_pem],
         tsl: Vec::new(),
+        tsl_signers: Vec::new(),
         check_revocation: false,
         json: false,
+        report_xml: None,
+        report_json: None,
     })
     .unwrap();
     assert_eq!(status, CliVerifyStatus::Valid);
@@ -495,6 +608,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             empty_password: false,
             algorithm: None,
             tsa: None,
+            certification_level: None,
         },
         &worker,
     )
@@ -521,6 +635,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
                 empty_password: false,
                 algorithm: None,
                 tsa: None,
+                certification_level: None,
             },
             &worker,
         )
@@ -530,8 +645,11 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             original: None,
             trust_anchors: Vec::new(),
             tsl: Vec::new(),
+            tsl_signers: Vec::new(),
             check_revocation: false,
             json: false,
+            report_xml: None,
+            report_json: None,
         })
         .unwrap();
         assert_eq!(st, CliVerifyStatus::Valid);

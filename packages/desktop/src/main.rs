@@ -355,19 +355,23 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                 Ok(Ok(bytes)) => bytes,
                 _ => return ui::TrustCheckOutcome::Failed,
             };
-            let Ok(anchors) = ltv::load_trust_anchors(&raw) else {
+            let Ok((anchors, trusted_lists)) = ltv::load_trust_anchors_and_tsls(&raw) else {
                 return ui::TrustCheckOutcome::Failed;
             };
             let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
-            let updated = ltv::check_document_trust(
+            let (verification, etsi_report) = ltv::check_document_trust_with_etsi(
                 req.document_bytes,
                 req.original_bytes,
                 anchors,
+                trusted_lists,
                 req.fetch_online_revocation,
                 proxy,
             )
             .await;
-            ui::TrustCheckOutcome::Updated(updated)
+            ui::TrustCheckOutcome::Updated {
+                verification,
+                etsi_report,
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {

@@ -28,6 +28,7 @@ const C14N_10: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 const C14N_11: &str = "http://www.w3.org/2009/xml-c14n11";
 const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+const XPATH_FILTER2: &str = "http://www.w3.org/2002/06/xmldsig-filter2";
 const SHA1: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
@@ -425,6 +426,11 @@ fn parse_reference_transforms(
                 return Err(TslError::InvalidSignature);
             }
             has_enveloped = true;
+        } else if alg == XPATH_FILTER2 {
+            if has_enveloped || c14n_mode.is_some() || !is_subtract_signature_xpath(t) {
+                return Err(TslError::InvalidSignature);
+            }
+            has_enveloped = true;
         } else if let Some(mode) = parse_c14n_mode(alg) {
             if c14n_mode.is_some() {
                 return Err(TslError::InvalidSignature);
@@ -442,6 +448,24 @@ fn parse_reference_transforms(
         c14n_mode.unwrap_or(C14nMode::Inclusive),
         prefixes,
     ))
+}
+
+fn is_subtract_signature_xpath(transform: Node<'_, '_>) -> bool {
+    let mut children = transform.children().filter(Node::is_element);
+    let Some(xpath) = children.next() else {
+        return false;
+    };
+    if children.next().is_some() {
+        return false;
+    }
+    if !xpath.has_tag_name((XPATH_FILTER2, "XPath")) {
+        return false;
+    }
+    if xpath.attribute("Filter") != Some("subtract") {
+        return false;
+    }
+    let expr = xpath.text().unwrap_or_default().trim();
+    expr == "/descendant::ds:Signature" || expr == "descendant::ds:Signature"
 }
 
 fn parse_sig_method(sig_method: Node<'_, '_>) -> Result<VerifierAlg, TslError> {

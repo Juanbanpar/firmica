@@ -5,8 +5,9 @@
 //! exchanges run only when explicitly authorized by the caller.
 
 use firmica_core::verification::{
-    verify, verify_with_trust, DocumentSignature, SignatureFormat, TrustAnchor,
-    TrustVerificationOptions, Verification,
+    parse_trusted_list, validate_document, verify, verify_with_trust, DocumentSignature,
+    DocumentValidationReport, EtsiValidationPolicy, SignatureFormat, TrustAnchor,
+    TrustVerificationOptions, TrustedListSummary, Verification,
 };
 use firmica_engine::ltv::{self as engine_ltv, ValidationMaterial};
 use firmica_signing::{verification::Integrity, DigestAlgorithm};
@@ -43,6 +44,29 @@ pub enum LtvError {
     EncodingFailed,
 }
 
+/// Load trust anchors AND any full ETSI TS 119 612 `TrustedListSummary`
+/// (preserving `ServiceHistory` and `Qualifications`) from PEM/DER certificates
+/// or an EU eIDAS Trusted List XML file.
+pub fn load_trust_anchors_and_tsls(
+    raw: &[u8],
+) -> Result<(Vec<TrustAnchor>, Vec<TrustedListSummary>), LtvError> {
+    let trimmed = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &raw[i..])
+        .unwrap_or(&[]);
+    if trimmed.starts_with(b"<") {
+        let summary = parse_trusted_list(raw).map_err(|_| LtvError::InvalidAnchors)?;
+        if summary.anchors.is_empty() {
+            return Err(LtvError::InvalidAnchors);
+        }
+        let anchors = summary.anchors.clone();
+        return Ok((anchors, vec![summary]));
+    }
+    let anchors = load_trust_anchors(raw).map_err(|_| LtvError::InvalidAnchors)?;
+    Ok((anchors, Vec::new()))
+}
+
 /// Run trust-chain, eIDAS TSL, and optional consent-gated online OCSP/CRL
 /// revocation checks on `document_bytes`.
 pub async fn check_document_trust(
@@ -52,10 +76,40 @@ pub async fn check_document_trust(
     fetch_online_revocation: bool,
     proxy: Option<ProxyConfig>,
 ) -> Verification {
+    let (verification, _) = check_document_trust_with_etsi(
+        document_bytes,
+        original_bytes,
+        trust_anchors,
+        Vec::new(),
+        fetch_online_revocation,
+        proxy,
+    )
+    .await;
+    verification
+}
+
+/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
+/// qualification, and optional consent-gated online OCSP/CRL revocation checks
+/// on `document_bytes`.
+pub async fn check_document_trust_with_etsi(
+    document_bytes: Vec<u8>,
+    original_bytes: Option<Vec<u8>>,
+    trust_anchors: Vec<TrustAnchor>,
+    trusted_lists: Vec<TrustedListSummary>,
+    fetch_online_revocation: bool,
+    proxy: Option<ProxyConfig>,
+) -> (Verification, DocumentValidationReport) {
     let now = SystemTime::now();
     let base = verify(&document_bytes, original_bytes.as_deref());
+    let mut etsi_policy = EtsiValidationPolicy {
+        validation_time: now,
+        trust_anchors: trust_anchors.clone(),
+        trusted_lists,
+        ..EtsiValidationPolicy::default()
+    };
     let Verification::Signatures(ref sigs) = base else {
-        return base;
+        let etsi = validate_document(&document_bytes, original_bytes.as_deref(), &etsi_policy);
+        return (base, etsi);
     };
 
     let mut ocsp_responses_der = Vec::new();
@@ -124,6 +178,10 @@ pub async fn check_document_trust(
         }
     }
 
+    etsi_policy.extra_ocsps_der = ocsp_responses_der.clone();
+    etsi_policy.extra_crls_der = crls_der.clone();
+    let etsi = validate_document(&document_bytes, original_bytes.as_deref(), &etsi_policy);
+
     let opts = TrustVerificationOptions {
         trust_anchors,
         extra_certificates_der: Vec::new(),
@@ -131,7 +189,8 @@ pub async fn check_document_trust(
         crls_der,
         reference_time: now,
     };
-    verify_with_trust(&document_bytes, original_bytes.as_deref(), &opts)
+    let verification = verify_with_trust(&document_bytes, original_bytes.as_deref(), &opts);
+    (verification, etsi)
 }
 
 /// Upgrade a signed PAdES, CAdES, or XAdES document to **B-LT** (and **B-LTA**

@@ -1,7 +1,8 @@
 use crate::{algorithm_name, format_bytes, tr, BadgeVariant};
 use firmica_core::verification::{
     ChainStatus, DocumentSignature, PdfLaterRevisionKind, QualifiedTrustStatus, RevocationSource,
-    RevocationStatus, Verification,
+    RevocationStatus, SignatureQualification, ValidationIndication, ValidationSubIndication,
+    Verification,
 };
 use firmica_signing::{
     format::SignatureProductionPlace,
@@ -340,6 +341,63 @@ pub(super) fn status_label(
             BadgeVariant::Secondary,
         ),
     }
+}
+
+pub(super) fn etsi_indication_badge(
+    indication: ValidationIndication,
+) -> (&'static str, BadgeVariant) {
+    let variant = match indication {
+        ValidationIndication::TotalPassed => BadgeVariant::Success,
+        ValidationIndication::Indeterminate => BadgeVariant::Warning,
+        ValidationIndication::TotalFailed => BadgeVariant::Destructive,
+    };
+    (indication.dss_code(), variant)
+}
+
+pub(super) fn etsi_sub_indication_label(sub: ValidationSubIndication) -> &'static str {
+    sub.dss_code()
+}
+
+pub(super) fn etsi_qualification_badge(
+    qualification: SignatureQualification,
+) -> Option<(&'static str, BadgeVariant)> {
+    let variant = match qualification {
+        SignatureQualification::Qes
+        | SignatureQualification::Qeseal
+        | SignatureQualification::AdesQc
+        | SignatureQualification::AdesealQc => BadgeVariant::Success,
+        SignatureQualification::Ades | SignatureQualification::Adeseal => BadgeVariant::Secondary,
+        SignatureQualification::IndeterminateQes
+        | SignatureQualification::IndeterminateQeseal
+        | SignatureQualification::IndeterminateAdesQc
+        | SignatureQualification::IndeterminateAdesealQc
+        | SignatureQualification::IndeterminateAdes
+        | SignatureQualification::IndeterminateAdeseal => BadgeVariant::Warning,
+        SignatureQualification::NotApplicable => return None,
+        _ => BadgeVariant::Secondary,
+    };
+    Some((qualification.short_code(), variant))
+}
+
+pub(super) fn etsi_report_filename(document_name: &str, ext: &str) -> String {
+    let stem = document_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(document_name);
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = sanitized.trim_matches('_');
+    let base = if base.is_empty() { "document" } else { base };
+    format!("{base}-etsi-validation-report.{ext}")
 }
 
 pub(super) fn format_verification_summary(
