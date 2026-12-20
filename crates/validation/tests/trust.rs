@@ -1,13 +1,17 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bergshamra_c14n::{canonicalize, C14nMode};
 use der::{
     asn1::{BitString, GeneralizedTime, ObjectIdentifier, OctetString},
     Any, Decode, Encode, Sequence,
 };
 use firmica_signing::DigestAlgorithm;
 use firmica_validation::{
-    build_ocsp_request, build_ocsp_request_sha1, parse_trusted_list, verify_certificate_chain,
-    verify_crl, verify_ocsp_response, ChainStatus, RevocationSource, RevocationStatus, TrustAnchor,
-    TslError, SERVICE_STATUS_GRANTED, SERVICE_TYPE_CA_QC,
+    assess_document_signing, build_ocsp_request, build_ocsp_request_sha1, parse_iso8601_time,
+    parse_trusted_list, parse_verified_trusted_list, parse_verified_trusted_list_with_policy,
+    verify_certificate_chain, verify_crl, verify_ocsp_response, ChainStatus, RevocationSource,
+    RevocationStatus, TrustAnchor, TslError, TslVerificationPolicy, ASI_FOR_ESIGNATURES,
+    QUALIFIER_NOT_QUALIFIED, QUALIFIER_QC_WITH_QSCD, SERVICE_STATUS_GRANTED,
+    SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
@@ -560,6 +564,363 @@ fn parses_etsi_ts119612_tsl_and_rejects_dtd() {
 
     let dtd_xml = b"<!DOCTYPE foo [<!ENTITY xxe 'bad'>]><TrustServiceStatusList/>";
     assert_eq!(parse_trusted_list(dtd_xml), Err(TslError::Invalid));
+}
+
+fn sign_tsl_enveloped(
+    unsigned_tsl_xml: &str,
+    signer_cert_der: &[u8],
+    signer_key: &PKey<Private>,
+) -> String {
+    let root_c14n = canonicalize::<&str>(unsigned_tsl_xml, C14nMode::Exclusive, None, &[]).unwrap();
+    let root_digest = B64.encode(DigestAlgorithm::Sha256.digest(&root_c14n));
+
+    let signed_props = concat!(
+        r#"<xades:SignedProperties xmlns:xades="http://uri.etsi.org/01903/v1.3.2#" Id="tsl-signed-props">"#,
+        r#"<xades:SignedSignatureProperties><xades:SigningTime>2026-01-01T00:00:00Z</xades:SigningTime></xades:SignedSignatureProperties>"#,
+        r#"</xades:SignedProperties>"#
+    );
+    let props_c14n = canonicalize::<&str>(signed_props, C14nMode::Exclusive, None, &[]).unwrap();
+    let props_digest = B64.encode(DigestAlgorithm::Sha256.digest(&props_c14n));
+
+    let signed_info = format!(
+        concat!(
+            r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+            r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+            r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#,
+            r#"<ds:Reference URI="">"#,
+            r#"<ds:Transforms>"#,
+            r#"<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>"#,
+            r#"<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+            r#"</ds:Transforms>"#,
+            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
+            r#"<ds:DigestValue>{root_digest}</ds:DigestValue>"#,
+            r#"</ds:Reference>"#,
+            r##"<ds:Reference URI="#tsl-signed-props" Type="http://uri.etsi.org/01903#SignedProperties">"##,
+            r#"<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>"#,
+            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
+            r#"<ds:DigestValue>{props_digest}</ds:DigestValue>"#,
+            r#"</ds:Reference>"#,
+            r#"</ds:SignedInfo>"#
+        ),
+        root_digest = root_digest,
+        props_digest = props_digest
+    );
+    let si_c14n = canonicalize::<&str>(&signed_info, C14nMode::Exclusive, None, &[]).unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), signer_key).unwrap();
+    signer.update(&si_c14n).unwrap();
+    let sig_val = B64.encode(signer.sign_to_vec().unwrap());
+
+    let signature_block = format!(
+        concat!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Id="tsl-sig">"#,
+            "{signed_info}",
+            "<ds:SignatureValue>{sig_val}</ds:SignatureValue>",
+            "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>",
+            r##"<ds:Object><xades:QualifyingProperties xmlns:xades="http://uri.etsi.org/01903/v1.3.2#" Target="#tsl-sig">{signed_props}</xades:QualifyingProperties></ds:Object>"##,
+            "</ds:Signature>"
+        ),
+        signed_info = signed_info,
+        sig_val = sig_val,
+        cert = B64.encode(signer_cert_der),
+        signed_props = signed_props
+    );
+
+    let close_tag = "</TrustServiceStatusList>";
+    let pos = unsigned_tsl_xml.rfind(close_tag).unwrap();
+    let mut out = String::with_capacity(unsigned_tsl_xml.len() + signature_block.len());
+    out.push_str(&unsigned_tsl_xml[..pos]);
+    out.push_str(&signature_block);
+    out.push_str(close_tag);
+    out
+}
+
+#[test]
+fn verifies_signed_eu_lotl_to_member_state_tsl_and_rejects_tampering() {
+    let oj_key = rsa_key();
+    let es_signer_key = rsa_key();
+    let rogue_key = rsa_key();
+    let ca_key = rsa_key();
+
+    let (_, oj_cert_der) = build_cert("EU OJ LOTL Signer", 1, &oj_key, None, false, None, false);
+    let (_, es_signer_der) = build_cert(
+        "ES TSL Scheme Operator",
+        2,
+        &es_signer_key,
+        None,
+        false,
+        None,
+        false,
+    );
+    let (_, rogue_der) = build_cert("Rogue TSL Signer", 3, &rogue_key, None, false, None, false);
+    let (_, ca_der) = build_cert("ES Qualified CA", 4, &ca_key, None, true, None, false);
+
+    let now = SystemTime::now() + Duration::from_secs(60);
+    let next_update_future =
+        firmica_validation::format_iso8601_time(now + Duration::from_secs(86_400 * 10));
+    let next_update_past =
+        firmica_validation::format_iso8601_time(now - Duration::from_secs(86_400));
+
+    let unsigned_lotl = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>350</TSLSequenceNumber>
+    <TSLType>{TSL_TYPE_EU_LOTL}</TSLType>
+    <SchemeTerritory>EU</SchemeTerritory>
+    <ListIssueDateTime>2026-01-01T00:00:00Z</ListIssueDateTime>
+    <NextUpdate><dateTime>{next_update_future}</dateTime></NextUpdate>
+    <PointersToOtherTSL>
+      <OtherTSLPointer>
+        <ServiceDigitalIdentities>
+          <ServiceDigitalIdentity>
+            <DigitalId><X509Certificate>{es_signer}</X509Certificate></DigitalId>
+          </ServiceDigitalIdentity>
+        </ServiceDigitalIdentities>
+        <TSLLocation>https://sedeaplicaciones.minetur.gob.es/Prestadores/TSL/TSL.xml</TSLLocation>
+        <AdditionalInformation>
+          <OtherInformation><SchemeTerritory>ES</SchemeTerritory></OtherInformation>
+          <OtherInformation><TSLType>{TSL_TYPE_EU_GENERIC}</TSLType></OtherInformation>
+          <OtherInformation><MimeType>application/vnd.etsi.tsl+xml</MimeType></OtherInformation>
+        </AdditionalInformation>
+      </OtherTSLPointer>
+    </PointersToOtherTSL>
+  </SchemeInformation>
+</TrustServiceStatusList>"#,
+        es_signer = B64.encode(&es_signer_der)
+    );
+
+    let signed_lotl = sign_tsl_enveloped(&unsigned_lotl, &oj_cert_der, &oj_key);
+    let oj_anchor = TrustAnchor::from_der(oj_cert_der.clone()).unwrap();
+
+    // 1. Unsigned LOTL is rejected by verified parser.
+    assert_eq!(
+        parse_verified_trusted_list(
+            unsigned_lotl.as_bytes(),
+            std::slice::from_ref(&oj_anchor),
+            now
+        ),
+        Err(TslError::Unsigned)
+    );
+
+    // 2. Signed LOTL verifies against pinned OJ pivot certificate.
+    let lotl_summary = parse_verified_trusted_list(
+        signed_lotl.as_bytes(),
+        std::slice::from_ref(&oj_anchor),
+        now,
+    )
+    .unwrap();
+    assert!(lotl_summary.signature_verified);
+    assert_eq!(lotl_summary.tsl_type.as_deref(), Some(TSL_TYPE_EU_LOTL));
+    let es_ptr = lotl_summary.pointer_for_territory("es").unwrap();
+    assert_eq!(es_ptr.signing_certificates.len(), 1);
+
+    // 3. Build and sign the ES Member State TSL using the LOTL-endorsed ES signer.
+    let unsigned_es_tsl = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>200</TSLSequenceNumber>
+    <TSLType>{TSL_TYPE_EU_GENERIC}</TSLType>
+    <SchemeTerritory>ES</SchemeTerritory>
+    <NextUpdate><dateTime>{next_update_future}</dateTime></NextUpdate>
+  </SchemeInformation>
+  <TrustServiceProviderList>
+    <TrustServiceProvider>
+      <TSPInformation><TSPName><Name xml:lang="es">ES TSP</Name></TSPName></TSPInformation>
+      <TSPServices>
+        <TSPService>
+          <ServiceInformation>
+            <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+            <ServiceName><Name xml:lang="es">ES Qualified CA</Name></ServiceName>
+            <ServiceDigitalIdentity>
+              <DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId>
+            </ServiceDigitalIdentity>
+            <ServiceStatus>{SERVICE_STATUS_GRANTED}</ServiceStatus>
+            <StatusStartingTime>2024-01-01T00:00:00Z</StatusStartingTime>
+          </ServiceInformation>
+        </TSPService>
+      </TSPServices>
+    </TrustServiceProvider>
+  </TrustServiceProviderList>
+</TrustServiceStatusList>"#,
+        ca = B64.encode(&ca_der)
+    );
+    let signed_es_tsl = sign_tsl_enveloped(&unsigned_es_tsl, &es_signer_der, &es_signer_key);
+    let es_summary =
+        parse_verified_trusted_list(signed_es_tsl.as_bytes(), &es_ptr.signing_certificates, now)
+            .unwrap();
+    assert!(es_summary.signature_verified);
+    assert_eq!(es_summary.anchors.len(), 1);
+
+    // 4. Tampering with the TSL body invalidates the signature.
+    let tampered = signed_es_tsl.replace("ES Qualified CA", "Rogue Qualified CA");
+    assert_eq!(
+        parse_verified_trusted_list(tampered.as_bytes(), &es_ptr.signing_certificates, now),
+        Err(TslError::InvalidSignature)
+    );
+
+    // 5. Valid signature by an untrusted signer is rejected.
+    let rogue_signed = sign_tsl_enveloped(&unsigned_es_tsl, &rogue_der, &rogue_key);
+    assert_eq!(
+        parse_verified_trusted_list(rogue_signed.as_bytes(), &es_ptr.signing_certificates, now),
+        Err(TslError::UntrustedSigner)
+    );
+
+    // 6. Signer expired at verification time -> SignerExpired.
+    assert_eq!(
+        parse_verified_trusted_list(
+            signed_es_tsl.as_bytes(),
+            &es_ptr.signing_certificates,
+            now + Duration::from_secs(86_400 * 60),
+        ),
+        Err(TslError::SignerExpired)
+    );
+
+    // 7. Expired TSL NextUpdate rejected under default policy, allowed when policy disables NextUpdate check.
+    let expired_unsigned = unsigned_es_tsl.replace(&next_update_future, &next_update_past);
+    let expired_signed = sign_tsl_enveloped(&expired_unsigned, &es_signer_der, &es_signer_key);
+    assert_eq!(
+        parse_verified_trusted_list(expired_signed.as_bytes(), &es_ptr.signing_certificates, now),
+        Err(TslError::Expired)
+    );
+    let historical = parse_verified_trusted_list_with_policy(
+        expired_signed.as_bytes(),
+        &es_ptr.signing_certificates,
+        now,
+        &TslVerificationPolicy {
+            enforce_next_update: false,
+            allow_sha1_reference_digest: false,
+        },
+    )
+    .unwrap();
+    assert!(historical.signature_verified);
+}
+
+#[test]
+fn parses_service_history_intervals_and_qualification_criteria() {
+    let ca_key = rsa_key();
+    let leaf_key = rsa_key();
+    let (ca_x509, ca_der) = build_cert("Historical CA", 1, &ca_key, None, true, None, false);
+    let (_, leaf_der) = build_cert(
+        "Historical Leaf",
+        2,
+        &leaf_key,
+        Some((&ca_x509, &ca_key)),
+        false,
+        None,
+        false,
+    );
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLSequenceNumber>10</TSLSequenceNumber>
+    <SchemeTerritory>ES</SchemeTerritory>
+  </SchemeInformation>
+  <TrustServiceProviderList>
+    <TrustServiceProvider>
+      <TSPInformation><TSPName><Name xml:lang="en">Hist TSP</Name></TSPName></TSPInformation>
+      <TSPServices>
+        <TSPService>
+          <ServiceInformation>
+            <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+            <ServiceName><Name xml:lang="en">Historical CA/QC</Name></ServiceName>
+            <ServiceDigitalIdentity>
+              <DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId>
+            </ServiceDigitalIdentity>
+            <ServiceStatus>{SERVICE_STATUS_WITHDRAWN}</ServiceStatus>
+            <StatusStartingTime>2025-06-01T00:00:00Z</StatusStartingTime>
+          </ServiceInformation>
+          <ServiceHistory>
+            <ServiceHistoryInstance>
+              <ServiceTypeIdentifier>{SERVICE_TYPE_CA_QC}</ServiceTypeIdentifier>
+              <ServiceName><Name xml:lang="en">Historical CA/QC</Name></ServiceName>
+              <ServiceDigitalIdentity>
+                <DigitalId><X509Certificate>{ca}</X509Certificate></DigitalId>
+              </ServiceDigitalIdentity>
+              <ServiceStatus>{SERVICE_STATUS_GRANTED}</ServiceStatus>
+              <StatusStartingTime>2020-01-01T00:00:00Z</StatusStartingTime>
+              <ServiceInformationExtensions>
+                <Extension Critical="true">
+                  <AdditionalServiceInformation>
+                    <URI>{ASI_FOR_ESIGNATURES}</URI>
+                  </AdditionalServiceInformation>
+                </Extension>
+                <Extension Critical="true">
+                  <Qualifications>
+                    <QualificationElement>
+                      <Qualifiers>
+                        <Qualifier uri="{QUALIFIER_QC_WITH_QSCD}"/>
+                      </Qualifiers>
+                      <CriteriaList assert="all">
+                        <KeyUsage>
+                          <KeyUsageBit name="digitalSignature">true</KeyUsageBit>
+                          <KeyUsageBit name="keyCertSign">false</KeyUsageBit>
+                        </KeyUsage>
+                      </CriteriaList>
+                    </QualificationElement>
+                    <QualificationElement>
+                      <Qualifiers>
+                        <Qualifier uri="{QUALIFIER_NOT_QUALIFIED}"/>
+                      </Qualifiers>
+                      <CriteriaList assert="all">
+                        <KeyUsage>
+                          <KeyUsageBit name="nonRepudiation">true</KeyUsageBit>
+                        </KeyUsage>
+                      </CriteriaList>
+                    </QualificationElement>
+                  </Qualifications>
+                </Extension>
+              </ServiceInformationExtensions>
+            </ServiceHistoryInstance>
+          </ServiceHistory>
+        </TSPService>
+      </TSPServices>
+    </TrustServiceProvider>
+  </TrustServiceProviderList>
+</TrustServiceStatusList>"#,
+        ca = B64.encode(&ca_der)
+    );
+
+    let summary = parse_trusted_list(xml.as_bytes()).unwrap();
+    assert!(!summary.signature_verified);
+    // Withdrawn currently, so `anchors` is empty.
+    assert!(summary.anchors.is_empty());
+    assert_eq!(summary.services.len(), 1);
+
+    let svc = summary.find_service_for_anchor(&ca_der).unwrap();
+    let t_before = parse_iso8601_time("2019-12-31T23:59:59Z").unwrap();
+    let t_active = parse_iso8601_time("2023-05-01T12:00:00Z").unwrap();
+    let t_after = parse_iso8601_time("2025-06-01T00:00:00Z").unwrap();
+
+    assert!(svc.interval_at(t_before).is_none());
+    let active_interval = svc.interval_at(t_active).unwrap();
+    assert!(active_interval.is_granted());
+    assert_eq!(active_interval.end_time, Some(t_after));
+    assert_eq!(
+        active_interval.additional_service_info,
+        vec![ASI_FOR_ESIGNATURES.to_owned()]
+    );
+    assert_eq!(active_interval.qualifications.len(), 2);
+
+    // Historical anchor lookup restores the CA at 2023-05-01, not at 2025-06-01.
+    assert_eq!(summary.anchors_at(t_active).len(), 1);
+    assert!(summary.anchors_at(t_after).is_empty());
+    let after_interval = svc.interval_at(t_after).unwrap();
+    assert!(!after_interval.is_granted());
+    assert_eq!(after_interval.status, SERVICE_STATUS_WITHDRAWN);
+
+    // Evaluate QualificationElement CriteriaList against the synthetic leaf certificate
+    // (which has digitalSignature=true, keyCertSign=false, nonRepudiation=false).
+    let leaf_assessment =
+        assess_document_signing(&leaf_der, SystemTime::now() + Duration::from_secs(60)).unwrap();
+    assert!(active_interval.qualifications[0]
+        .criteria
+        .matches_certificate(&leaf_assessment));
+    assert!(!active_interval.qualifications[1]
+        .criteria
+        .matches_certificate(&leaf_assessment));
 }
 
 fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {

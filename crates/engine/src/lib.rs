@@ -56,9 +56,17 @@ pub use firmica_signing::{
     SignatureEncoding, SigningCapability, SigningError, SigningInput, SigningKey,
 };
 pub use firmica_validation::{
-    assess_document_signing, parse_trusted_list, verify_certificate_chain, verify_crl,
-    verify_ocsp_response, AssessmentError, CertificateAssessment, ChainStatus, ChainVerification,
-    KeyUsageFlags, QcType, Restriction, RevocationError, RevocationSource, RevocationStatus,
-    TrustAnchor, TrustedListSummary, TslError, UncheckedCheck, SERVICE_STATUS_GRANTED,
-    SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+    assess_document_signing, format_iso8601_time, parse_iso8601_time, parse_trusted_list,
+    parse_verified_trusted_list, parse_verified_trusted_list_with_policy, verify_certificate_chain,
+    verify_crl, verify_ocsp_response, AssessmentError, CertificateAssessment, ChainStatus,
+    ChainVerification, CriteriaAssert, CriteriaList, KeyUsageCriterion, KeyUsageFlags,
+    OtherTslPointer, QcType, QualificationElement, Restriction, RevocationError, RevocationSource,
+    RevocationStatus, ServiceStatusInterval, TrustAnchor, TrustService, TrustedListSummary,
+    TslError, TslVerificationPolicy, UncheckedCheck, ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES,
+    ASI_FOR_WSA, QUALIFIER_NOT_QUALIFIED, QUALIFIER_QC_FOR_ESEAL, QUALIFIER_QC_FOR_ESIG,
+    QUALIFIER_QC_FOR_WSA, QUALIFIER_QC_NO_QSCD, QUALIFIER_QC_NO_SSCD, QUALIFIER_QC_STATEMENT,
+    QUALIFIER_QC_WITH_QSCD, QUALIFIER_QC_WITH_SSCD, SERVICE_STATUS_DEPRECATED,
+    SERVICE_STATUS_GRANTED, SERVICE_STATUS_RECOGNISED, SERVICE_STATUS_WITHDRAWN,
+    SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC, SERVICE_TYPE_OCSP_QC, SERVICE_TYPE_QTST,
+    TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };

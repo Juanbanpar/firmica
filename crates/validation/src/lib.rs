@@ -1,26 +1,9 @@
-//! Local restrictions on using a leaf X.509 certificate for document signing.
+//! Offline X.509 leaf constraints, RFC 5280 chain validation, RFC 6960 OCSP / RFC 5280 CRL
+//! verification, and ETSI TS 119 612 EU eIDAS Trusted List (TSL & LOTL) parsing and
+//! XMLDSig verification.
 //!
 //! Pure offline assessment: accesses no files, network, native crypto
 //! libraries, or system trust stores, and does not authorize private-key use.
-//!
-//! ## Checked locally
-//!
-//! - Validity window and private-key usage period against the supplied clock.
-//! - Key Usage (if present, must allow `digitalSignature` or `contentCommitment`;
-//!   excludes `keyCertSign`) and Basic Constraints (excludes CA certificates).
-//! - Extended Key Usage (if present, must include `id-kp-documentSigning`,
-//!   Microsoft Document Signing used by FNMT citizen certificates, or
-//!   `anyExtendedKeyUsage`; see [RFC 5280 §4.2.1.12](https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12),
-//!   [RFC 9336](https://www.rfc-editor.org/rfc/rfc9336), and
-//!   [FNMT citizen profiles §§3, 5](https://www.sede.fnmt.gob.es/documents/10445900/10575386/perfiles_certificados_ac_usuarios.pdf)).
-//! - DNIe authentication policy OID (blocks signing even when EKU is absent; see
-//!   [DNIe CPS v3.4 §§7.1.2, 7.1.9](https://www.dnielectronico.es/PDFs/Politicas_de_certificacion_v3.4.pdf)).
-//! - Unhandled critical extensions (fail closed).
-//!
-//! ## Left unchecked
-//!
-//! Certificate signatures, issuer chains, trust anchors, revocation (CRL/OCSP),
-//! and legal qualification. Subject and issuer names are unauthenticated claims.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -29,7 +12,9 @@ mod assessment;
 mod chain;
 mod restrictions;
 mod revocation;
+mod time;
 mod tsl;
+mod tsl_sig;
 
 pub use assessment::{
     assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
@@ -40,7 +25,17 @@ pub use revocation::{
     build_ocsp_request, build_ocsp_request_sha1, verify_crl, verify_ocsp_response, RevocationError,
     RevocationSource, RevocationStatus,
 };
+pub use time::{format_iso8601_time, parse_iso8601_time};
 pub use tsl::{
-    parse_trusted_list, TrustedListSummary, TslError, SERVICE_STATUS_GRANTED, SERVICE_TYPE_CA_QC,
-    SERVICE_TYPE_QTST,
+    parse_trusted_list, CriteriaAssert, CriteriaList, KeyUsageCriterion, OtherTslPointer,
+    QualificationElement, ServiceStatusInterval, TrustService, TrustedListSummary, TslError,
+    ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES, ASI_FOR_WSA, QUALIFIER_NOT_QUALIFIED,
+    QUALIFIER_QC_FOR_ESEAL, QUALIFIER_QC_FOR_ESIG, QUALIFIER_QC_FOR_WSA, QUALIFIER_QC_NO_QSCD,
+    QUALIFIER_QC_NO_SSCD, QUALIFIER_QC_STATEMENT, QUALIFIER_QC_WITH_QSCD, QUALIFIER_QC_WITH_SSCD,
+    SERVICE_STATUS_DEPRECATED, SERVICE_STATUS_GRANTED, SERVICE_STATUS_RECOGNISED,
+    SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC, SERVICE_TYPE_OCSP_QC,
+    SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
+};
+pub use tsl_sig::{
+    parse_verified_trusted_list, parse_verified_trusted_list_with_policy, TslVerificationPolicy,
 };

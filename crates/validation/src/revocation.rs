@@ -3,7 +3,10 @@
 //! Performs zero network I/O; combine with `firmica_net::revocation` for
 //! explicit-consent online revocation fetching.
 
-use crate::chain::{is_valid_at, verify_cert_link, verify_x509_signature};
+use crate::{
+    chain::{is_valid_at, verify_cert_link, verify_x509_signature},
+    time::format_iso8601_time,
+};
 use der::{
     asn1::{BitString, GeneralizedTime, ObjectIdentifier, OctetString},
     Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
@@ -237,7 +240,7 @@ pub fn verify_crl(
                 });
                 return RevocationStatus::Revoked {
                     source: RevocationSource::Crl,
-                    revocation_time: format_iso_time(entry.revocation_date.to_system_time()),
+                    revocation_time: format_iso8601_time(entry.revocation_date.to_system_time()),
                     reason,
                 };
             }
@@ -246,8 +249,8 @@ pub fn verify_crl(
 
     RevocationStatus::Good {
         source: RevocationSource::Crl,
-        this_update: Some(format_iso_time(this_update)),
-        next_update: next_update_time.map(format_iso_time),
+        this_update: Some(format_iso8601_time(this_update)),
+        next_update: next_update_time.map(format_iso8601_time),
     }
 }
 
@@ -348,15 +351,15 @@ pub fn verify_ocsp_response(
         return match sr.status {
             ParsedOcspCertStatus::Good => RevocationStatus::Good {
                 source: RevocationSource::Ocsp,
-                this_update: Some(format_iso_time(sr.this_update)),
-                next_update: sr.next_update.map(format_iso_time),
+                this_update: Some(format_iso8601_time(sr.this_update)),
+                next_update: sr.next_update.map(format_iso8601_time),
             },
             ParsedOcspCertStatus::Revoked {
                 revocation_time,
                 reason,
             } => RevocationStatus::Revoked {
                 source: RevocationSource::Ocsp,
-                revocation_time: format_iso_time(revocation_time),
+                revocation_time: format_iso8601_time(revocation_time),
                 reason,
             },
             ParsedOcspCertStatus::Unknown => RevocationStatus::Unknown,
@@ -694,19 +697,4 @@ fn parse_crl_reason(der_bytes: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(label.to_owned())
-}
-
-fn format_iso_time(time: SystemTime) -> String {
-    match der::DateTime::from_system_time(time) {
-        Ok(dt) => format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minutes(),
-            dt.seconds()
-        ),
-        Err(_) => String::new(),
-    }
 }
