@@ -23,8 +23,9 @@ mod ltv;
 mod verification;
 
 pub use encoding::{
-    add_signature_timestamp, sign_compact, sign_detached_http_headers_json,
-    sign_detached_uri_hash_json, sign_json, sign_json_with_timestamp,
+    add_signature_timestamp, cosign_general_json, sign_compact, sign_detached_http_headers_json,
+    sign_detached_uri_hash_json, sign_general_json, sign_general_json_with_timestamp, sign_json,
+    sign_json_with_timestamp,
 };
 pub use error::{JadesError, VerificationError};
 pub use header::{

@@ -291,6 +291,13 @@ impl ApprovedSignature {
                         &jades_opts,
                         assessment.assessed_at(),
                     )?,
+                    JadesSerialization::GeneralJson => firmica_jades::sign_general_json(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
                 };
                 encoded.into_bytes()
             }
@@ -452,7 +459,7 @@ impl ApprovedSignature {
             }
             #[cfg(all(feature = "jades", feature = "cades"))]
             Format::Jades(options) => {
-                if options.serialization != JadesSerialization::FlattenedJson {
+                if options.serialization == JadesSerialization::Compact {
                     return Err(ApprovalError::TimestampFailed);
                 }
                 let jades_opts = JadesOptions {
@@ -461,20 +468,38 @@ impl ApprovedSignature {
                     production_place: options.production_place,
                 };
                 let mut tsa_error: Option<ApprovalError> = None;
-                let result = firmica_jades::sign_json_with_timestamp(
-                    key,
-                    &review.document,
-                    review.algorithm,
-                    &jades_opts,
-                    assessment.assessed_at(),
-                    |sig_b64| match fetch_verified_token(tsa_digest, sig_b64, nonce, exchange_tsa) {
-                        Ok(token) => Ok(token),
-                        Err(error) => {
-                            tsa_error = Some(error);
-                            Err(())
-                        }
-                    },
-                );
+                let ts_cb = |sig_b64: &[u8]| match fetch_verified_token(
+                    tsa_digest,
+                    sig_b64,
+                    nonce,
+                    exchange_tsa,
+                ) {
+                    Ok(token) => Ok(token),
+                    Err(error) => {
+                        tsa_error = Some(error);
+                        Err(())
+                    }
+                };
+                let result = match options.serialization {
+                    JadesSerialization::GeneralJson => {
+                        firmica_jades::sign_general_json_with_timestamp(
+                            key,
+                            &review.document,
+                            review.algorithm,
+                            &jades_opts,
+                            assessment.assessed_at(),
+                            ts_cb,
+                        )
+                    }
+                    _ => firmica_jades::sign_json_with_timestamp(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                        ts_cb,
+                    ),
+                };
                 if let Some(error) = tsa_error {
                     return Err(error);
                 }

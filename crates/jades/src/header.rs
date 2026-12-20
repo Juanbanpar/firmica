@@ -310,3 +310,110 @@ pub(crate) struct FlattenedJws {
     pub header: Option<Map<String, Value>>,
     pub signature: String,
 }
+
+/// One signature entry inside a JWS General JSON Serialization `"signatures"` array (RFC 7515 §7.2.1).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct GeneralJwsSignature {
+    pub protected: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<Map<String, Value>>,
+    pub signature: String,
+}
+
+/// JWS General JSON Serialization envelope (RFC 7515 §7.2.1).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct GeneralJws {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub payload: String,
+    pub signatures: Vec<GeneralJwsSignature>,
+}
+
+/// Parsed JWS JSON envelope supporting both Flattened (§7.2.2) and General (§7.2.1) serializations.
+#[derive(Clone, Debug)]
+pub(crate) enum JwsJsonEnvelope {
+    Flattened(FlattenedJws),
+    General(GeneralJws),
+}
+
+pub(crate) struct JwsSignatureRef<'a> {
+    pub protected: &'a str,
+    pub signature: &'a str,
+    pub header: Option<&'a Map<String, Value>>,
+}
+
+impl JwsJsonEnvelope {
+    pub(crate) fn parse_str(text: &str) -> Result<Self, JadesError> {
+        let root: Value =
+            serde_json::from_str(text).map_err(|_| JadesError::InvalidExistingSignature)?;
+        let obj = root
+            .as_object()
+            .ok_or(JadesError::InvalidExistingSignature)?;
+        if obj.contains_key("signatures") {
+            let general: GeneralJws =
+                serde_json::from_value(root).map_err(|_| JadesError::InvalidExistingSignature)?;
+            if general.signatures.is_empty() || general.signatures.len() > 32 {
+                return Err(JadesError::InvalidExistingSignature);
+            }
+            Ok(Self::General(general))
+        } else {
+            let flat: FlattenedJws =
+                serde_json::from_value(root).map_err(|_| JadesError::InvalidExistingSignature)?;
+            Ok(Self::Flattened(flat))
+        }
+    }
+
+    pub(crate) fn payload(&self) -> &str {
+        match self {
+            Self::Flattened(f) => &f.payload,
+            Self::General(g) => &g.payload,
+        }
+    }
+
+    pub(crate) fn latest_signature_parts(&self) -> Result<JwsSignatureRef<'_>, JadesError> {
+        match self {
+            Self::Flattened(f) => Ok(JwsSignatureRef {
+                protected: &f.protected,
+                signature: &f.signature,
+                header: f.header.as_ref(),
+            }),
+            Self::General(g) => {
+                let last = g
+                    .signatures
+                    .last()
+                    .ok_or(JadesError::InvalidExistingSignature)?;
+                Ok(JwsSignatureRef {
+                    protected: &last.protected,
+                    signature: &last.signature,
+                    header: last.header.as_ref(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn latest_header_mut(
+        &mut self,
+    ) -> Result<&mut Option<Map<String, Value>>, JadesError> {
+        match self {
+            Self::Flattened(f) => Ok(&mut f.header),
+            Self::General(g) => Ok(&mut g
+                .signatures
+                .last_mut()
+                .ok_or(JadesError::InvalidExistingSignature)?
+                .header),
+        }
+    }
+
+    pub(crate) fn to_json_string(&self) -> Result<String, JadesError> {
+        match self {
+            Self::Flattened(f) => serde_json::to_string(f).map_err(|_| JadesError::Encoding),
+            Self::General(g) => serde_json::to_string(g).map_err(|_| JadesError::Encoding),
+        }
+    }
+
+    pub(crate) fn to_json_vec(&self) -> Result<Vec<u8>, JadesError> {
+        match self {
+            Self::Flattened(f) => serde_json::to_vec(f).map_err(|_| JadesError::Encoding),
+            Self::General(g) => serde_json::to_vec(g).map_err(|_| JadesError::Encoding),
+        }
+    }
+}

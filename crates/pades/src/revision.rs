@@ -5,7 +5,7 @@ use crate::{
         appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
         resolve_placements, resolve_rotate,
     },
-    PadesError, PdfOptions, MAX_SIGNATURE_BYTES,
+    PadesError, PdfFieldLock, PdfOptions, MAX_SIGNATURE_BYTES,
 };
 use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningKey};
 use lopdf::{
@@ -344,22 +344,40 @@ where
         if let Some(contact_info) = &options.contact_info {
             sig_dict.set("ContactInfo", pdf_text_string(contact_info));
         }
+        let mut references: Vec<Object> = Vec::new();
         if let Some(perm) = options.certification_level {
-            sig_dict.set(
-                "Reference",
-                vec![Object::Dictionary(dictionary! {
-                    "Type" => "SigRef",
-                    "TransformMethod" => "DocMDP",
-                    "TransformParams" => dictionary! {
-                        "Type" => "TransformParams",
-                        "P" => perm.pdf_p_value(),
-                        "V" => "1.2",
-                    },
-                    "Data" => root,
-                })],
-            );
+            references.push(Object::Dictionary(dictionary! {
+                "Type" => "SigRef",
+                "TransformMethod" => "DocMDP",
+                "TransformParams" => dictionary! {
+                    "Type" => "TransformParams",
+                    "P" => perm.pdf_p_value(),
+                    "V" => "1.2",
+                },
+                "Data" => root,
+            }));
+        }
+        if let Some(lock) = &options.field_lock {
+            let params = build_field_mdp_params(lock)?;
+            references.push(Object::Dictionary(dictionary! {
+                "Type" => "SigRef",
+                "TransformMethod" => "FieldMDP",
+                "TransformParams" => params,
+                "Data" => root,
+            }));
+        }
+        if !references.is_empty() {
+            sig_dict.set("Reference", references);
         }
         new.add_object(sig_dict)
+    };
+
+    let field_lock_id = match &options.field_lock {
+        Some(lock) => {
+            let lock_dict = build_sig_field_lock_dict(lock)?;
+            Some(update.new_document.add_object(lock_dict))
+        }
+        None => None,
     };
 
     let (font, rubric) = match &options.appearance {
@@ -390,6 +408,9 @@ where
             .get_dictionary(field.field_id)?
             .clone();
         field_dict.set("V", sig);
+        if let Some(lock_id) = field_lock_id {
+            field_dict.set("Lock", lock_id);
+        }
         let field_rotate = page_rotations.get(&field.page_id).copied().unwrap_or(0);
         let stream = match (&options.appearance, placements.first()) {
             (Some(appearance), Some(primary)) => Some(appearance::add(
@@ -450,6 +471,9 @@ where
             "Rect" => vec![0.into(), 0.into(), 0.into(), 0.into()],
             "F" => 132,
         };
+        if let Some(lock_id) = field_lock_id {
+            widget.set("Lock", lock_id);
+        }
         if let (Some(appearance), Some(primary)) = (&options.appearance, placements.first()) {
             let primary_rotate = page_rotations.get(&primary_page_id).copied().unwrap_or(0);
             let stream = appearance::add(
@@ -655,4 +679,60 @@ fn pdf_text_string(value: &str) -> Object {
         bytes.extend_from_slice(&unit.to_be_bytes());
     }
     Object::String(bytes, StringFormat::Literal)
+}
+
+fn validate_lock_field_names(fields: &[String]) -> Result<Vec<Object>, PadesError> {
+    if fields.is_empty() || fields.len() > 256 {
+        return Err(PadesError::InvalidAppearance);
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    for name in fields {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(PadesError::InvalidAppearance);
+        }
+        out.push(pdf_text_string(trimmed));
+    }
+    Ok(out)
+}
+
+fn build_field_mdp_params(lock: &PdfFieldLock) -> Result<Dictionary, PadesError> {
+    let mut dict = dictionary! {
+        "Type" => "TransformParams",
+        "V" => "1.2",
+    };
+    match lock {
+        PdfFieldLock::All => {
+            dict.set("Action", Object::Name(b"All".to_vec()));
+        }
+        PdfFieldLock::Include(fields) => {
+            dict.set("Action", Object::Name(b"Include".to_vec()));
+            dict.set("Fields", validate_lock_field_names(fields)?);
+        }
+        PdfFieldLock::Exclude(fields) => {
+            dict.set("Action", Object::Name(b"Exclude".to_vec()));
+            dict.set("Fields", validate_lock_field_names(fields)?);
+        }
+    }
+    Ok(dict)
+}
+
+fn build_sig_field_lock_dict(lock: &PdfFieldLock) -> Result<Dictionary, PadesError> {
+    let mut dict = dictionary! {
+        "Type" => "SigFieldLock",
+    };
+    match lock {
+        PdfFieldLock::All => {
+            dict.set("Action", Object::Name(b"All".to_vec()));
+        }
+        PdfFieldLock::Include(fields) => {
+            dict.set("Action", Object::Name(b"Include".to_vec()));
+            dict.set("Fields", validate_lock_field_names(fields)?);
+        }
+        PdfFieldLock::Exclude(fields) => {
+            dict.set("Action", Object::Name(b"Exclude".to_vec()));
+            dict.set("Fields", validate_lock_field_names(fields)?);
+        }
+    }
+    Ok(dict)
 }

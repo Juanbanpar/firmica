@@ -23,7 +23,7 @@ use firmica_engine::{
     },
     format::{
         AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
-        JadesFormatOptions, JadesSerialization, PdfOptions, XadesOptions, XmlMode,
+        JadesFormatOptions, JadesSerialization, PdfFieldLock, PdfOptions, XadesOptions, XmlMode,
     },
     ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
     signing::{sign, sign_with_timestamp, ApprovalError},
@@ -1353,6 +1353,93 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     manifest_lines.push(format!(
         "embedded-ers-asice-xml\tCAdES_BASELINE_LT\t1\tfalse\t{}\t\tTOTAL_PASSED\t",
         asice_with_xml_er_path.display(),
+    ));
+
+    // ── 9. JAdES General JSON (co-sign + B-LTA) & PAdES FieldMDP / Lock ──
+    let jades_gen_1 = sign(
+        "payload.json",
+        JSON_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::jades(JadesSerialization::GeneralJson),
+    )
+    .unwrap();
+    let jades_gen_cosign = firmica_jades::cosign_general_json(
+        std::str::from_utf8(&jades_gen_1).unwrap(),
+        &mut signer,
+        alg,
+        &firmica_jades::JadesOptions::default(),
+        std::time::SystemTime::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    let jades_gen_cosign_path = run_dir.join("jades-general-cosign.json");
+    fs::write(&jades_gen_cosign_path, jades_gen_cosign.as_bytes()).unwrap();
+    manifest_lines.push(format!(
+        "jades-general-cosign-b\tJAdES_BASELINE_B\t0\tfalse\t{}\t\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
+        jades_gen_cosign_path.display(),
+    ));
+
+    let jades_gen_bt = sign_with_timestamp(
+        "payload.json",
+        JSON_DOC.to_vec(),
+        &mut signer,
+        alg,
+        Format::jades(JadesSerialization::GeneralJson),
+        8001,
+        |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )
+    .unwrap();
+    let jades_gen_blt = embed_validation_data(&jades_gen_bt, None, &material).unwrap();
+    let jades_gen_blta =
+        upgrade_archive_timestamp(&jades_gen_blt, None, DigestAlgorithm::Sha256, 8002, |req| {
+            pki.issue_rfc3161_reply(req)
+                .map_err(|_| LtvError::TimestampFailed)
+        })
+        .unwrap();
+    let jades_gen_blta_path = run_dir.join("jades-general-lta.json");
+    fs::write(&jades_gen_blta_path, &jades_gen_blta).unwrap();
+    manifest_lines.push(format!(
+        "jades-general-lta\tJAdES_BASELINE_LTA\t2\tfalse\t{}\t\tTOTAL_PASSED\t",
+        jades_gen_blta_path.display(),
+    ));
+
+    let pades_fieldmdp_all = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions {
+            field_lock: Some(PdfFieldLock::All),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let pades_fieldmdp_all_path = run_dir.join("pades-b-fieldmdp-all.pdf");
+    fs::write(&pades_fieldmdp_all_path, &pades_fieldmdp_all).unwrap();
+    manifest_lines.push(format!(
+        "pades-b-fieldmdp-all\tPAdES_BASELINE_B\t0\tfalse\t{}\t\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
+        pades_fieldmdp_all_path.display(),
+    ));
+
+    let pades_fieldmdp_inc = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions {
+            field_lock: Some(PdfFieldLock::Include(vec!["Amount".into(), "Date".into()])),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let pades_fieldmdp_inc_path = run_dir.join("pades-b-fieldmdp-include.pdf");
+    fs::write(&pades_fieldmdp_inc_path, &pades_fieldmdp_inc).unwrap();
+    manifest_lines.push(format!(
+        "pades-b-fieldmdp-include\tPAdES_BASELINE_B\t0\tfalse\t{}\t\tINDETERMINATE/CERTIFICATE_CHAIN_GENERAL_FAILURE\t",
+        pades_fieldmdp_inc_path.display(),
     ));
 
     let manifest_path = run_dir.join("manifest.tsv");

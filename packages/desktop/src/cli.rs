@@ -81,6 +81,8 @@ pub enum CliFormat {
     AsiceXades,
     /// ETSI JAdES Flattened JSON Serialization (`.json`, supports `--tsa`).
     Jades,
+    /// ETSI JAdES General JSON Multi-Signature Serialization (`.json`, supports `--tsa`).
+    JadesGeneral,
     /// ETSI JAdES Compact JWS Serialization (`.jws`).
     JadesCompact,
 }
@@ -104,6 +106,7 @@ impl CliFormat {
                 Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Xades)
             }
             Self::Jades => Format::jades(JadesSerialization::FlattenedJson),
+            Self::JadesGeneral => Format::jades(JadesSerialization::GeneralJson),
             Self::JadesCompact => Format::jades(JadesSerialization::Compact),
         }
     }

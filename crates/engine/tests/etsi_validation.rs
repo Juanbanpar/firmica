@@ -13,7 +13,7 @@ use der::{
 use firmica_engine::{
     format::{
         AsicContainerKind, AsicSignatureFormat, ContentMode, DocMdpPermission, Format,
-        JadesSerialization, PdfOptions, XmlMode,
+        JadesSerialization, PdfFieldLock, PdfOptions, XmlMode,
     },
     format_iso8601_time,
     ltv::{embed_validation_data, upgrade_archive_timestamp, LtvError, ValidationMaterial},
@@ -1024,6 +1024,113 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     };
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|s| s.check.status == Integrity::Valid));
+
+    // 1b. PAdES FieldMDP / Lock (All, Include, Exclude) + rejection of empty field list.
+    let locked_all = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            field_lock: Some(PdfFieldLock::All),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let Verification::Signatures(sigs_lock_all) = verify(&locked_all, None) else {
+        panic!("expected PAdES FieldMDP All signature");
+    };
+    assert_eq!(sigs_lock_all[0].check.status, Integrity::Valid);
+    assert_eq!(sigs_lock_all[0].pdf_field_lock, Some(PdfFieldLock::All));
+
+    let locked_inc = sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            field_lock: Some(PdfFieldLock::Include(vec!["Amount".into(), "Date".into()])),
+            ..PdfOptions::default()
+        }),
+    )
+    .unwrap();
+    let Verification::Signatures(sigs_lock_inc) = verify(&locked_inc, None) else {
+        panic!("expected PAdES FieldMDP Include signature");
+    };
+    assert_eq!(sigs_lock_inc[0].check.status, Integrity::Valid);
+    assert_eq!(
+        sigs_lock_inc[0].pdf_field_lock,
+        Some(PdfFieldLock::Include(vec!["Amount".into(), "Date".into(),]))
+    );
+    // Empty Include field list fails closed.
+    assert!(sign(
+        "doc.pdf",
+        PDF.to_vec(),
+        &mut key,
+        alg,
+        Format::Pades(PdfOptions {
+            field_lock: Some(PdfFieldLock::Include(Vec::new())),
+            ..PdfOptions::default()
+        }),
+    )
+    .is_err());
+
+    // 1c. JAdES General JSON multi-signature + B-T / B-LT / B-LTA.
+    let jades_gen_1 = sign(
+        "payload.json",
+        b"{\"doc\":\"general-jades\"}".to_vec(),
+        &mut key,
+        alg,
+        Format::jades(JadesSerialization::GeneralJson),
+    )
+    .unwrap();
+    let jades_gen_str = std::str::from_utf8(&jades_gen_1).unwrap();
+    assert!(jades_gen_str.contains("\"signatures\""));
+    let jades_gen_2 = firmica_jades::cosign_general_json(
+        jades_gen_str,
+        &mut key,
+        alg,
+        &firmica_jades::JadesOptions::default(),
+        now,
+    )
+    .unwrap();
+    let Verification::Signatures(gen_sigs) = verify(jades_gen_2.as_bytes(), None) else {
+        panic!("expected 2 General JSON JAdES signatures");
+    };
+    assert_eq!(gen_sigs.len(), 2);
+    assert!(gen_sigs.iter().all(|s| s.check.status == Integrity::Valid));
+
+    let jades_gen_bt = sign_with_timestamp(
+        "payload.json",
+        b"{\"doc\":\"general-lta\"}".to_vec(),
+        &mut key,
+        alg,
+        Format::jades(JadesSerialization::GeneralJson),
+        901,
+        |req| Ok(pki.reply_rfc3161(req, now, 31)),
+    )
+    .unwrap();
+    let jades_gen_blt = embed_validation_data(
+        &jades_gen_bt,
+        None,
+        &ValidationMaterial {
+            certificates: vec![pki.ca_der.clone()],
+            crls: vec![pki.sign_crl(now, now + std::time::Duration::from_secs(86400), None)],
+            ocsps: Vec::new(),
+        },
+    )
+    .unwrap();
+    let jades_gen_blta =
+        upgrade_archive_timestamp(&jades_gen_blt, None, DigestAlgorithm::Sha256, 902, |req| {
+            Ok::<_, LtvError>(pki.reply_rfc3161(req, now, 32))
+        })
+        .unwrap();
+    let gen_lta_summary = firmica_jades::inspect_ltv(&jades_gen_blta).unwrap();
+    assert_eq!(gen_lta_summary.archive_timestamps.len(), 1);
+    assert_eq!(
+        gen_lta_summary.archive_timestamps[0].status,
+        Integrity::Valid
+    );
 
     // 2. JAdES sigD detached modes (ObjectIdByURIHash & HttpHeaders with b64:false).
     let docs = [

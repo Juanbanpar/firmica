@@ -782,6 +782,17 @@ impl DocMdpPermission {
     }
 }
 
+/// ISO 32000-1 §12.8.2.3 FieldMDP / `/SigFieldLock` action locking AcroForm fields after signing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PdfFieldLock {
+    /// `/Action /All`: lock all form fields in the PDF document.
+    All,
+    /// `/Action /Include`: lock only the specified form field names.
+    Include(Vec<String>),
+    /// `/Action /Exclude`: lock all form fields except the specified field names.
+    Exclude(Vec<String>),
+}
+
 /// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfOptions {
@@ -811,6 +822,8 @@ pub struct PdfOptions {
     /// Optional ISO 32000 `/DocMDP` certification level to apply when creating the **first**
     /// signature in an unsigned PDF (`None` creates an ordinary approval signature).
     pub certification_level: Option<DocMdpPermission>,
+    /// Optional ISO 32000 §12.8.2.3 `/FieldMDP` + `/Lock` dictionary locking form fields.
+    pub field_lock: Option<PdfFieldLock>,
 }
 
 /// Placement of content relative to an XML Signature.
@@ -978,8 +991,10 @@ impl AsicFormatOptions {
 pub enum JadesSerialization {
     /// JWS Compact Serialization (`<protected>.<payload>.<signature>`).
     Compact,
-    /// JWS Flattened JSON Serialization (required for JAdES-B-T `etsiU` timestamps).
+    /// JWS Flattened JSON Serialization (RFC 7515 §7.2.2; single signature, supports `etsiU`).
     FlattenedJson,
+    /// JWS General JSON Serialization (RFC 7515 §7.2.1; multi-signature `"signatures"` array).
+    GeneralJson,
 }
 
 /// Complete JAdES signing options bound to a document review.
@@ -1125,6 +1140,7 @@ impl Format {
             },
             Self::Jades(options) => match options.serialization {
                 JadesSerialization::FlattenedJson => "JAdES (JSON)",
+                JadesSerialization::GeneralJson => "JAdES (General JSON)",
                 JadesSerialization::Compact => "JAdES (Compact)",
             },
         }
@@ -1140,7 +1156,7 @@ impl Format {
                 AsicContainerKind::Extended => "asice",
             },
             Self::Jades(options) => match options.serialization {
-                JadesSerialization::FlattenedJson => "json",
+                JadesSerialization::FlattenedJson | JadesSerialization::GeneralJson => "json",
                 JadesSerialization::Compact => "jws",
             },
         }

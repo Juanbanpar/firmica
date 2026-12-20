@@ -7,7 +7,7 @@
 
 use crate::{
     error::{JadesError, VerificationError},
-    header::{encode_etsi_u_component, FlattenedJws},
+    header::{encode_etsi_u_component, JwsJsonEnvelope},
     MAX_SIGNATURE_BYTES,
 };
 use base64::{
@@ -78,8 +78,9 @@ pub fn add_validation_data(
         validate_der_sequence(blob)?;
     }
 
-    let mut jws = parse_flattened(jades_json)?;
-    let mut header = jws.header.unwrap_or_default();
+    let mut env = parse_envelope(jades_json)?;
+    let header_slot = env.latest_header_mut()?;
+    let mut header = header_slot.take().unwrap_or_default();
     let etsi_u = header
         .entry("etsiU")
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -131,17 +132,18 @@ pub fn add_validation_data(
     if arr.len() > MAX_ETSI_U_ITEMS {
         return Err(JadesError::InputTooLarge);
     }
-    jws.header = Some(header);
-    serialize_flattened(&jws)
+    *header_slot = Some(header);
+    serialize_envelope(&env)
 }
 
 /// Compute the deterministic ETSI TS 119 182-1 §5.3.6.3.1 `arcTst` archive timestamp
-/// message-imprint input over a JAdES Flattened JSON Serialization document whose
+/// message-imprint input over a JAdES Flattened or General JSON Serialization document whose
 /// `header.etsiU` array contains Base64URL-encoded JSON strings:
 /// `<payload>.<protected>.<signature>.<etsiU_0><etsiU_1>...`
 pub fn archive_timestamp_input(jades_json: &[u8]) -> Result<Vec<u8>, JadesError> {
-    let jws = parse_flattened(jades_json)?;
-    let etsi_u_strings = match jws.header.as_ref().and_then(|h| h.get("etsiU")) {
+    let env = parse_envelope(jades_json)?;
+    let parts = env.latest_signature_parts()?;
+    let etsi_u_strings = match parts.header.and_then(|h| h.get("etsiU")) {
         Some(val) => {
             let arr = val.as_array().ok_or(JadesError::InvalidExistingSignature)?;
             ensure_uniform_b64url_strings(arr)?;
@@ -152,16 +154,16 @@ pub fn archive_timestamp_input(jades_json: &[u8]) -> Result<Vec<u8>, JadesError>
         None => Vec::new(),
     };
     Ok(build_arc_tst_imprint(
-        &jws.payload,
-        &jws.protected,
-        &jws.signature,
+        env.payload(),
+        parts.protected,
+        parts.signature,
         &etsi_u_strings,
     ))
 }
 
-/// Upgrade a JAdES-B-LT Flattened JSON Serialization document to **JAdES-B-LTA**
+/// Upgrade a JAdES-B-LT Flattened or General JSON Serialization document to **JAdES-B-LTA**
 /// by verifying an RFC 3161 `TimeStampToken` against [`archive_timestamp_input`]
-/// and appending a Base64URL-encoded `arcTst` component to `header.etsiU`
+/// and appending a Base64URL-encoded `arcTst` component to the latest signature's `header.etsiU`
 /// (ETSI TS 119 182-1 §5.3.6).
 pub fn add_archive_timestamp(jades_json: &[u8], token_der: &[u8]) -> Result<Vec<u8>, JadesError> {
     if token_der.is_empty() || token_der.len() > MAX_TST_TOKEN_BYTES {
@@ -174,8 +176,9 @@ pub fn add_archive_timestamp(jades_json: &[u8], token_der: &[u8]) -> Result<Vec<
         return Err(JadesError::InvalidTimestamp);
     }
 
-    let mut jws = parse_flattened(jades_json)?;
-    let mut header = jws.header.unwrap_or_default();
+    let mut env = parse_envelope(jades_json)?;
+    let header_slot = env.latest_header_mut()?;
+    let mut header = header_slot.take().unwrap_or_default();
     let etsi_u = header
         .entry("etsiU")
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -195,8 +198,8 @@ pub fn add_archive_timestamp(jades_json: &[u8], token_der: &[u8]) -> Result<Vec<
     if arr.len() > MAX_ETSI_U_ITEMS {
         return Err(JadesError::InputTooLarge);
     }
-    jws.header = Some(header);
-    serialize_flattened(&jws)
+    *header_slot = Some(header);
+    serialize_envelope(&env)
 }
 
 /// Inspect a JAdES Flattened or General JSON Serialization document offline for
@@ -534,16 +537,16 @@ fn build_arc_tst_imprint(
     out
 }
 
-fn parse_flattened(jades_json: &[u8]) -> Result<FlattenedJws, JadesError> {
+fn parse_envelope(jades_json: &[u8]) -> Result<JwsJsonEnvelope, JadesError> {
     if jades_json.is_empty() || jades_json.len() > MAX_SIGNATURE_BYTES {
         return Err(JadesError::InputTooLarge);
     }
     let text = std::str::from_utf8(jades_json).map_err(|_| JadesError::InvalidExistingSignature)?;
-    serde_json::from_str(text).map_err(|_| JadesError::InvalidExistingSignature)
+    JwsJsonEnvelope::parse_str(text)
 }
 
-fn serialize_flattened(jws: &FlattenedJws) -> Result<Vec<u8>, JadesError> {
-    let out = serde_json::to_vec(jws).map_err(|_| JadesError::Encoding)?;
+fn serialize_envelope(env: &JwsJsonEnvelope) -> Result<Vec<u8>, JadesError> {
+    let out = env.to_json_vec()?;
     if out.len() > MAX_SIGNATURE_BYTES {
         return Err(JadesError::InputTooLarge);
     }

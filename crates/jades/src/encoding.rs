@@ -4,9 +4,9 @@ use crate::{
     error::JadesError,
     header::{
         build_http_headers_payload, build_protected_header_b64,
-        build_protected_header_b64_with_sig_d, build_sig_tst_entry, FlattenedJws,
-        JadesDetachedDocument, JadesHttpHeader, JadesOptions, SIG_D_HTTP_HEADERS,
-        SIG_D_OBJECT_ID_BY_URI_HASH,
+        build_protected_header_b64_with_sig_d, build_sig_tst_entry, FlattenedJws, GeneralJws,
+        GeneralJwsSignature, JadesDetachedDocument, JadesHttpHeader, JadesOptions, JwsJsonEnvelope,
+        SIG_D_HTTP_HEADERS, SIG_D_OBJECT_ID_BY_URI_HASH,
     },
     MAX_SIGNATURE_BYTES,
 };
@@ -104,17 +104,141 @@ where
     Ok(json)
 }
 
-/// Upgrade an existing JAdES-B-B Flattened JSON Serialization document to **JAdES-B-T**
-/// by appending a verified RFC 3161 `TimeStampToken` as a `sigTst` component in `header.etsiU`.
+/// Sign `payload` as a **JAdES-B-B** JWS General JSON Serialization document
+/// (`{ "payload": "...", "signatures": [ ... ] }`, RFC 7515 §7.2.1).
+pub fn sign_general_json(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    let (protected_b64, payload_b64, signature_b64) =
+        sign_parts(key, payload, algorithm, options, signing_time)?;
+    let jws = GeneralJws {
+        payload: payload_b64,
+        signatures: vec![GeneralJwsSignature {
+            protected: protected_b64,
+            header: None,
+            signature: signature_b64,
+        }],
+    };
+    let json = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
+    if json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(json)
+}
+
+/// Sign `payload` as a **JAdES-B-T** JWS General JSON Serialization document (RFC 7515 §7.2.1).
+pub fn sign_general_json_with_timestamp<F, E>(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+    timestamp_fn: F,
+) -> Result<String, JadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let (protected_b64, payload_b64, signature_b64) =
+        sign_parts(key, payload, algorithm, options, signing_time)?;
+    let token_der =
+        timestamp_fn(signature_b64.as_bytes()).map_err(|_| JadesError::InvalidTimestamp)?;
+    verify_sig_timestamp(&token_der, signature_b64.as_bytes())?;
+
+    let mut header = Map::new();
+    header.insert(
+        "etsiU".into(),
+        Value::Array(vec![build_sig_tst_entry(&token_der)?]),
+    );
+
+    let jws = GeneralJws {
+        payload: payload_b64,
+        signatures: vec![GeneralJwsSignature {
+            protected: protected_b64,
+            header: Some(header),
+            signature: signature_b64,
+        }],
+    };
+    let json = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
+    if json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(json)
+}
+
+/// Co-sign an existing JAdES Flattened JSON or General JSON document, appending a new
+/// parallel signature entry to a **JWS General JSON Serialization** (`"signatures"` array).
+///
+/// The existing payload bytes are decoded from Base64URL and re-signed verbatim so every
+/// prior signature remains intact.
+pub fn cosign_general_json(
+    existing_json: &str,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    if existing_json.is_empty() || existing_json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    let env = JwsJsonEnvelope::parse_str(existing_json)?;
+    let payload_b64 = env.payload().to_owned();
+    if payload_b64.is_empty() {
+        return Err(JadesError::InvalidExistingSignature);
+    }
+    let payload_bytes = B64_URL
+        .decode(&payload_b64)
+        .map_err(|_| JadesError::InvalidExistingSignature)?;
+    let (protected_b64, new_payload_b64, signature_b64) =
+        sign_parts(key, &payload_bytes, algorithm, options, signing_time)?;
+    if new_payload_b64 != payload_b64 {
+        return Err(JadesError::InvalidExistingSignature);
+    }
+
+    let mut signatures = match env {
+        JwsJsonEnvelope::Flattened(f) => vec![GeneralJwsSignature {
+            protected: f.protected,
+            header: f.header,
+            signature: f.signature,
+        }],
+        JwsJsonEnvelope::General(g) => g.signatures,
+    };
+    if signatures.len() >= 32 {
+        return Err(JadesError::InputTooLarge);
+    }
+    signatures.push(GeneralJwsSignature {
+        protected: protected_b64,
+        header: None,
+        signature: signature_b64,
+    });
+
+    let out = serde_json::to_string(&GeneralJws {
+        payload: payload_b64,
+        signatures,
+    })
+    .map_err(|_| JadesError::Encoding)?;
+    if out.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(out)
+}
+
+/// Upgrade an existing JAdES-B-B Flattened or General JSON Serialization document to
+/// **JAdES-B-T** by appending a verified RFC 3161 `TimeStampToken` as a `sigTst`
+/// component in the latest signature's `header.etsiU`.
 pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<String, JadesError> {
     if jades_json.len() > MAX_SIGNATURE_BYTES {
         return Err(JadesError::InputTooLarge);
     }
-    let mut jws: FlattenedJws =
-        serde_json::from_str(jades_json).map_err(|_| JadesError::InvalidExistingSignature)?;
-    verify_sig_timestamp(token_der, jws.signature.as_bytes())?;
+    let mut env = JwsJsonEnvelope::parse_str(jades_json)?;
+    let sig_b64 = env.latest_signature_parts()?.signature;
+    verify_sig_timestamp(token_der, sig_b64.as_bytes())?;
 
-    let mut header = jws.header.unwrap_or_default();
+    let header_slot = env.latest_header_mut()?;
+    let mut header = header_slot.take().unwrap_or_default();
     let etsi_u = header
         .entry("etsiU")
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -122,9 +246,9 @@ pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<Str
         .as_array_mut()
         .ok_or(JadesError::InvalidExistingSignature)?;
     arr.push(build_sig_tst_entry(token_der)?);
-    jws.header = Some(header);
+    *header_slot = Some(header);
 
-    let out = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
+    let out = env.to_json_string()?;
     if out.len() > MAX_SIGNATURE_BYTES {
         return Err(JadesError::InputTooLarge);
     }

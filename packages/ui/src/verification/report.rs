@@ -1183,6 +1183,7 @@ mod tests {
             pdf_location: None,
             pdf_contact_info: None,
             pdf_certification_level: None,
+            pdf_field_lock: None,
             trust: Default::default(),
         }
     }

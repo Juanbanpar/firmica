@@ -1,4 +1,4 @@
-use crate::{dss::inspect_dss_document, DocMdpPermission, MAX_SIGNATURE_BYTES};
+use crate::{dss::inspect_dss_document, DocMdpPermission, PdfFieldLock, MAX_SIGNATURE_BYTES};
 use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{Integrity, SignatureCheck},
@@ -45,6 +45,8 @@ pub struct PdfSignatureCheck {
     pub contact_info: Option<String>,
     /// Optional ISO 32000 `/DocMDP` certification permission level (`/P 1`/`2`/`3`), when certified.
     pub doc_mdp_permission: Option<DocMdpPermission>,
+    /// Optional ISO 32000 §12.8.2.3 `/FieldMDP` form-field lock action, when present.
+    pub field_lock: Option<PdfFieldLock>,
 }
 
 /// Failure to inspect the PDF for signatures.
@@ -150,6 +152,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                     ),
                 };
             let doc_mdp_permission = extract_doc_mdp_permission(document, signature);
+            let field_lock = extract_field_lock(document, signature);
             result.push(PdfSignatureCheck {
                 signature: check_result,
                 later_revision,
@@ -159,6 +162,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 location,
                 contact_info,
                 doc_mdp_permission,
+                field_lock,
             });
         }
     }
@@ -191,6 +195,50 @@ fn extract_doc_mdp_permission(doc: &Document, signature: &Dictionary) -> Option<
                 Err(_) => 2,
             };
             return DocMdpPermission::from_pdf_p_value(p);
+        }
+    }
+    None
+}
+
+fn extract_field_lock(doc: &Document, signature: &Dictionary) -> Option<PdfFieldLock> {
+    let refs = doc
+        .dereference(signature.get(b"Reference").ok()?)
+        .ok()?
+        .1
+        .as_array()
+        .ok()?;
+    for entry in refs {
+        let dict = doc.dereference(entry).ok()?.1.as_dict().ok()?;
+        if dict.get(b"TransformMethod").and_then(Object::as_name).ok() == Some(b"FieldMDP") {
+            let params = doc
+                .dereference(dict.get(b"TransformParams").ok()?)
+                .ok()?
+                .1
+                .as_dict()
+                .ok()?;
+            let action = params.get(b"Action").and_then(Object::as_name).ok()?;
+            return match action {
+                b"All" => Some(PdfFieldLock::All),
+                b"Include" | b"Exclude" => {
+                    let fields_arr = doc
+                        .dereference(params.get(b"Fields").ok()?)
+                        .ok()?
+                        .1
+                        .as_array()
+                        .ok()?;
+                    let mut names = Vec::with_capacity(fields_arr.len());
+                    for item in fields_arr {
+                        let raw = doc.dereference(item).ok()?.1.as_str().ok()?;
+                        names.push(String::from_utf8_lossy(raw).into_owned());
+                    }
+                    if action == b"Include" {
+                        Some(PdfFieldLock::Include(names))
+                    } else {
+                        Some(PdfFieldLock::Exclude(names))
+                    }
+                }
+                _ => None,
+            };
         }
     }
     None

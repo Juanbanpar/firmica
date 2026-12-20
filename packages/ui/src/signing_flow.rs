@@ -511,6 +511,7 @@ pub fn SignatureStep(
         },
         Format::Jades(opts) => match opts.serialization {
             JadesSerialization::FlattenedJson => "jades-json",
+            JadesSerialization::GeneralJson => "jades-general-json",
             JadesSerialization::Compact => "jades-compact",
         },
         _ => "attached",
