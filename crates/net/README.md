@@ -4,6 +4,7 @@ SSRF-hardened, explicit-consent HTTP/HTTPS transport companion for electronic si
 
 - **RFC 3161 TSA** (`tsa`): `POST application/timestamp-query` over public `https://` endpoints, with both async and blocking helpers.
 - **RFC 6960 OCSP & RFC 5280 CRL** (`revocation`): `POST application/ocsp-request` and `GET` CRL downloads over validated public `http://` or `https://` endpoints, with async and blocking helpers.
+- **ETSI TS 119 612 EU LOTL / TSL Loader & Cache** (`tsl`): SSRF-hardened downloading, mandatory enveloped XMLDSig verification against pinned OJ pivot / LOTL-endorsed signing certificates (`fetch_verified_trusted_list`, `fetch_member_state_tsl_via_lotl`), and `NextUpdate`-aware private disk caching (`TslDiskCache`).
 - **Explicit HTTP/HTTPS proxy** (`proxy`): validated `ProxyConfig` with `no_proxy` domain/CIDR/wildcard matching and credential redaction in `Debug`/display output. Ambient `HTTP_PROXY` / `HTTPS_PROXY` environment variables are always ignored.
 - **Public-IP SSRF guard** (`is_public_ip`): resolves DNS before connecting, rejects loopback, RFC 1918 private, link-local, CGNAT, documentation, ULA, and multicast addresses, pins connections to the validated IP addresses (preventing DNS rebinding), disables HTTP redirects and retries, and enforces strict request/response byte limits and timeouts.
 

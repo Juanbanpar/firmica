@@ -7,6 +7,8 @@
 //!
 //! - [`tsa`]: bounded `https://` RFC 3161 `TimeStampReq` / `TimeStampResp` exchange.
 //! - [`revocation`]: bounded `http://` / `https://` RFC 6960 OCSP and RFC 5280 CRL fetching.
+//! - [`tsl`]: bounded, XMLDSig-verified ETSI TS 119 612 EU LOTL / Member State TSL downloading
+//!   and `NextUpdate`-aware private disk caching.
 //! - [`proxy`]: validated explicit HTTP/HTTPS proxy configuration with `no_proxy` bypass
 //!   matching and redacted `Debug` output; ambient environment proxies are never consulted.
 //! - [`is_public_ip`]: globally-routable unicast IP predicate used to block SSRF against
@@ -41,6 +43,7 @@ pub mod proxy;
 mod public_ip;
 pub mod revocation;
 pub mod tsa;
+pub mod tsl;
 
 #[cfg(test)]
 #[path = "../tests/support/tls.rs"]
@@ -56,4 +59,9 @@ pub use revocation::{
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,
     request_timestamp_with_proxy, validate_tsa_url, TsaError,
+};
+pub use tsl::{
+    fetch_member_state_tsl_via_lotl, fetch_tsl_xml, fetch_verified_trusted_list,
+    fetch_verified_trusted_list_blocking, validate_tsl_url, TslDiskCache, TslFetchError,
+    TslFetchOptions, EU_LOTL_URL, MAX_TSL_DOWNLOAD_BYTES, MAX_TSL_URL_LEN,
 };
