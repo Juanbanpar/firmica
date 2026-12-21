@@ -66,6 +66,7 @@ pub(crate) fn digest_method_uri(digest: DigestAlgorithm) -> &'static str {
         DigestAlgorithm::Sha3_256 => SHA3_256_URI,
         DigestAlgorithm::Sha3_384 => SHA3_384_URI,
         DigestAlgorithm::Sha3_512 => SHA3_512_URI,
+        DigestAlgorithm::Shake256 => SHA512_URI,
         DigestAlgorithm::Ripemd160 => RIPEMD160_URI,
     }
 }

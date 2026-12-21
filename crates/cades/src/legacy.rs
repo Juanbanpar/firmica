@@ -20,12 +20,9 @@ use crate::{
     CadesError, ID_AA_ETS_ARCHIVE_TIMESTAMP_V2, ID_AA_ETS_ATTR_CERTIFICATE_REFS,
     ID_AA_ETS_ATTR_REVOCATION_REFS, ID_AA_ETS_CERTIFICATE_REFS, ID_AA_ETS_CERT_CRL_TIMESTAMP,
     ID_AA_ETS_CERT_VALUES, ID_AA_ETS_ESC_TIMESTAMP, ID_AA_ETS_REVOCATION_REFS,
-    ID_AA_ETS_REVOCATION_VALUES, ID_AA_SIGNATURE_TIMESTAMP_TOKEN, SIGNED_DATA,
+    ID_AA_ETS_REVOCATION_VALUES, ID_AA_SIGNATURE_TIMESTAMP_TOKEN,
 };
-use cms::{
-    content_info::ContentInfo,
-    signed_data::{SignedData, SignerInfo, SignerInfos, UnsignedAttributes},
-};
+use cms::signed_data::{SignedData, SignerInfo, SignerInfos, UnsignedAttributes};
 use der::{
     asn1::{ContextSpecificRef, ObjectIdentifier, OctetString, OctetStringRef, SetOfVec},
     Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, TagMode, TagNumber, Tagged,
@@ -575,11 +572,7 @@ pub fn add_legacy_cades_c_refs(
 
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 fn extract_basic_ocsp_id_fields(
@@ -663,11 +656,7 @@ pub fn add_legacy_cades_x_timestamp(
     });
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 /// **Strictly opt-in legacy CAdES-XL** (ETSI TS 101 733 §6.3.3–§6.3.4): embed
@@ -735,11 +724,7 @@ pub fn add_legacy_cades_xl_values(
 
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 /// **Strictly opt-in legacy CAdES-A v2** (ETSI TS 101 733 §6.4.1): build the
@@ -791,11 +776,7 @@ pub fn add_legacy_archive_timestamp_v2(
     });
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {

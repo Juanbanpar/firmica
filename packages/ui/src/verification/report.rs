@@ -68,6 +68,7 @@ pub(super) fn digest_label(digest: DigestAlgorithm) -> &'static str {
         DigestAlgorithm::Sha3_256 => "SHA3-256",
         DigestAlgorithm::Sha3_384 => "SHA3-384",
         DigestAlgorithm::Sha3_512 => "SHA3-512",
+        DigestAlgorithm::Shake256 => "SHAKE256",
         DigestAlgorithm::Ripemd160 => "RIPEMD-160",
     }
 }

@@ -58,7 +58,7 @@ pub struct PdfModificationEntry {
 }
 
 /// Per-page pixel difference between a signature's signed revision and the final PDF
-/// (populated by [`analyze_visual_modifications`] when the `visual-diff` feature is enabled).
+/// (populated by `analyze_visual_modifications` when the `visual-diff` feature is enabled).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PdfVisualPageDiff {
     /// One-based page number compared.
@@ -87,7 +87,7 @@ pub struct PdfModificationReport {
     pub later_revision_kind: LaterRevisionKind,
     /// Fine-grained structural changes observed between the signed revision and final PDF.
     pub entries: Vec<PdfModificationEntry>,
-    /// Per-page pixel diffs (populated only by [`analyze_visual_modifications`]).
+    /// Per-page pixel diffs (populated only by `analyze_visual_modifications`).
     pub visual_diffs: Vec<PdfVisualPageDiff>,
 }
 

@@ -417,8 +417,12 @@ pub fn countersign_signature_at(
         return Err(JadesError::InvalidExistingSignature);
     }
     let (leaf_der, chain_der) = validate_key_certs(key)?;
-    // Counter-signature signs the target signature's Base64URL JWS `signature` value as a
-    // detached RFC 7515 payload (`<cs_protected>.<b64url(target_sig_b64)>`).
+    // Counter-signature signs the target signature's raw signature bytes as a detached
+    // RFC 7515 payload per ETSI TS 119 182-1 §5.3.2 (`<cs_protected>.<b64url(raw_sig)>` ==
+    // `<cs_protected>.<target_sig_b64>` when `b64` is true).
+    let target_sig_raw = B64_URL
+        .decode(&target_sig_b64)
+        .map_err(|_| JadesError::InvalidExistingSignature)?;
     let mut cs_ext = ext.clone();
     if cs_ext.typ.is_none() {
         cs_ext.typ = Some("jose+json".into());
@@ -433,7 +437,7 @@ pub fn countersign_signature_at(
         None,
         false,
     )?;
-    let cs_payload_b64 = B64_URL.encode(target_sig_b64.as_bytes());
+    let cs_payload_b64 = B64_URL.encode(&target_sig_raw);
     let cs_input = format!("{cs_protected}.{cs_payload_b64}");
     let cs_sig_b64 = sign_jws_input(key, algorithm, cs_input.as_bytes())?;
 

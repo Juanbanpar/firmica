@@ -294,7 +294,17 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
 
     #[cfg(feature = "xades")]
     if text.starts_with(b"<") {
-        return match firmica_xades::verify_all_with_timestamps(bytes) {
+        let xades_res = if let Some(orig) = original {
+            let ext = [firmica_xades::XadesExternalDocument {
+                uri: "",
+                bytes: orig,
+                mime_type: None,
+            }];
+            firmica_xades::verify_detached_with_timestamps(bytes, &ext)
+        } else {
+            firmica_xades::verify_all_with_timestamps(bytes)
+        };
+        return match xades_res {
             Ok(signatures) if signatures.is_empty() => Verification::Unsigned,
             Ok(signatures) => Verification::Signatures(
                 signatures
@@ -414,15 +424,41 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
     #[cfg(feature = "jades")]
     if text.starts_with(b"{") || text.starts_with(b"eyJ") {
         let jades_res = if let Some(orig) = original {
-            match firmica_jades::verify_detached_payload(bytes, orig) {
-                Ok(sigs)
-                    if sigs.iter().any(|s| {
-                        s.status != firmica_signing::verification::Integrity::Unsupported
-                    }) =>
-                {
+            let ext = [firmica_jades::JadesDetachedDocument {
+                uri: "",
+                bytes: orig,
+                content_type: None,
+            }];
+            let is_resolved = |res: &Result<
+                Vec<firmica_signing::verification::SignatureCheck>,
+                firmica_jades::VerificationError,
+            >| {
+                matches!(
+                    res,
                     Ok(sigs)
+                        if !sigs.is_empty()
+                            && sigs.iter().all(|s| {
+                                s.status == firmica_signing::verification::Integrity::Valid
+                            })
+                )
+            };
+            let detached_payload = firmica_jades::verify_detached_payload(bytes, orig);
+            if is_resolved(&detached_payload) {
+                detached_payload
+            } else {
+                let uri_hash = firmica_jades::verify_detached_uri_hash(bytes, &ext);
+                if is_resolved(&uri_hash) {
+                    uri_hash
+                } else {
+                    let uri = firmica_jades::verify_detached_uri(bytes, &ext);
+                    if is_resolved(&uri) {
+                        uri
+                    } else if detached_payload.is_ok() {
+                        detached_payload
+                    } else {
+                        firmica_jades::verify(bytes)
+                    }
                 }
-                _ => firmica_jades::verify(bytes),
             }
         } else {
             firmica_jades::verify(bytes)

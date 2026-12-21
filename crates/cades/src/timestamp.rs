@@ -205,9 +205,7 @@ pub fn latest_signature_value(cades_der: &[u8]) -> Result<Vec<u8>, CadesError> {
     if content.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let sd: SignedData = content
-        .content
-        .decode_as()
+    let sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let last = sd
         .signer_infos
@@ -242,20 +240,14 @@ pub fn add_timestamp_token_for_signature(
     if content.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut sd: SignedData = content
-        .content
-        .decode_as()
+    let mut sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut infos: Vec<SignerInfo> = sd.signer_infos.0.as_slice().to_vec();
     if !attach_timestamp_recursive(&mut infos, target_signature_value, token_der, 0)? {
         return Err(CadesError::InvalidExistingSignature);
     }
     sd.signer_infos = SignerInfos(SetOfVec::try_from(infos)?);
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 fn attach_timestamp_recursive(
@@ -431,7 +423,7 @@ pub(crate) fn extract_tst_hash_algorithm(token_der: &[u8]) -> Option<DigestAlgor
     if content.content_type != SIGNED_DATA {
         return None;
     }
-    let sd: SignedData = content.content.decode_as().ok()?;
+    let sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content).ok()?;
     if sd.encap_content_info.econtent_type != ID_CT_TST_INFO {
         return None;
     }
@@ -560,10 +552,8 @@ fn verify_token_with_tst(
     if content.content_type != SIGNED_DATA {
         return Err(Integrity::Unsupported);
     }
-    let signed_data: SignedData = content
-        .content
-        .decode_as()
-        .map_err(|_| Integrity::Invalid)?;
+    let signed_data: SignedData =
+        crate::rfc5652::decode_signed_data_any(&content.content).map_err(|_| Integrity::Invalid)?;
     if signed_data.encap_content_info.econtent_type != ID_CT_TST_INFO {
         return Err(Integrity::Unsupported);
     }

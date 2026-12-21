@@ -264,7 +264,10 @@ pub fn check_rsa_pkcs1_with_digest(
         DigestAlgorithm::Sha3_256 => Some(SignatureAlgorithm::RsaPkcs1v15Sha3_256),
         DigestAlgorithm::Sha3_384 => Some(SignatureAlgorithm::RsaPkcs1v15Sha3_384),
         DigestAlgorithm::Sha3_512 => Some(SignatureAlgorithm::RsaPkcs1v15Sha3_512),
-        DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => None,
+        DigestAlgorithm::Sha224
+        | DigestAlgorithm::Sha3_224
+        | DigestAlgorithm::Shake256
+        | DigestAlgorithm::Ripemd160 => None,
     };
 
     // Fast-path with `ring` for standard >=2048-bit SHA-2 RSA signatures.
@@ -325,6 +328,7 @@ pub fn check_rsa_pkcs1_with_digest(
         DigestAlgorithm::Ripemd160 => pkcs1v15::VerifyingKey::<ripemd::Ripemd160>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
+        DigestAlgorithm::Shake256 => return Integrity::Unsupported.into(),
     };
     if !ok {
         return Integrity::Invalid.into();
@@ -457,6 +461,7 @@ pub fn check_rsa_pss_with_params(
                     .verify(message, &sig)
                     .is_ok()
             }
+            DigestAlgorithm::Shake256 => return Integrity::Unsupported.into(),
         }
     } else {
         verify_rsa_pss_distinct_mgf1(&rsa_pub, hash_alg, mgf1_alg, salt_len, message, value)
@@ -761,7 +766,7 @@ fn digest_to_oid(alg: DigestAlgorithm) -> Option<ObjectIdentifier> {
         DigestAlgorithm::Sha3_256 => Some(SHA3_256_OID),
         DigestAlgorithm::Sha3_384 => Some(SHA3_384_OID),
         DigestAlgorithm::Sha3_512 => Some(SHA3_512_OID),
-        DigestAlgorithm::Ripemd160 => None,
+        DigestAlgorithm::Shake256 | DigestAlgorithm::Ripemd160 => None,
     }
 }
 

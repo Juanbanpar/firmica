@@ -28,7 +28,7 @@ where
     let (start, end) =
         locate_and_fill_byte_range(&mut output, previous_length, signature_object, reserve)?;
     let digest = algorithm
-        .digest()
+        .cms_digest()
         .digest_slices(&[&output[..start], &output[end..]]);
     let mut cms = firmica_cades::sign_pdf_digest_extended(
         key,

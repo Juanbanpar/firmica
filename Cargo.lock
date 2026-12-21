@@ -2653,6 +2653,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "sha3",
+ "shake",
  "signature",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",

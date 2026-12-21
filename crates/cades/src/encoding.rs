@@ -135,7 +135,7 @@ pub fn sign_with_extended_options(
             return Err(CadesError::InvalidExistingSignature);
         }
     }
-    let digest = options.algorithm.digest().digest(content);
+    let digest = options.algorithm.cms_digest().digest(content);
     encode(
         key,
         content,
@@ -159,7 +159,7 @@ pub fn sign_detached_digest(
     options: SigningOptions,
     ext: &CadesExtendedOptions,
 ) -> Result<Vec<u8>, CadesError> {
-    let expected_alg = options.algorithm.digest();
+    let expected_alg = options.algorithm.cms_digest();
     if content_digest.len() != expected_alg.digest_len() {
         return Err(SigningError::UnsupportedOperation.into());
     }
@@ -277,7 +277,7 @@ fn cosign_inner(
     if content.len() > MAX_CONTENT_BYTES {
         return Err(CadesError::InputTooLarge);
     }
-    let content_digest = options.algorithm.digest().digest(&content);
+    let content_digest = options.algorithm.cms_digest().digest(&content);
     let (signer_info, digest_algorithm, new_certs) = build_signer_info(
         key,
         &content_digest,
@@ -297,11 +297,7 @@ fn cosign_inner(
     let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
     infos.push(signer_info);
     data.signer_infos = SignerInfos::try_from(infos)?;
-    let der = ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&data)?,
-    }
-    .to_der()?;
+    let der = crate::rfc5652::encode_signed_data_content_info(&data)?;
     Ok((der, new_signature_value))
 }
 
@@ -349,7 +345,7 @@ pub fn countersign_signer(
     }
     let sig_digest = options
         .algorithm
-        .digest()
+        .cms_digest()
         .digest(target.signature.as_bytes());
     let (counter_si, digest_algorithm, new_certs) = build_signer_info(
         key,
@@ -378,11 +374,7 @@ pub fn countersign_signer(
     merge_digest_algorithm(&mut data, digest_algorithm)?;
     merge_certificates(&mut data, new_certs)?;
     data.signer_infos = SignerInfos::try_from(infos)?;
-    let der = ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&data)?,
-    }
-    .to_der()?;
+    let der = crate::rfc5652::encode_signed_data_content_info(&data)?;
     Ok((der, counter_sig_bytes))
 }
 
@@ -437,11 +429,7 @@ pub fn countersign_with_signature_values(
     }
     merge_certificates(&mut data, merged_certs)?;
     data.signer_infos = SignerInfos::try_from(infos)?;
-    let der = ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&data)?,
-    }
-    .to_der()?;
+    let der = crate::rfc5652::encode_signed_data_content_info(&data)?;
     Ok((der, added_sigs))
 }
 
@@ -529,7 +517,10 @@ fn apply_countersign_tree(
         attr.values = SetOfVec::try_from(updated_values)?;
     }
     if !had_children || target == CountersignTarget::Tree {
-        let sig_digest = options.algorithm.digest().digest(node.signature.as_bytes());
+        let sig_digest = options
+            .algorithm
+            .cms_digest()
+            .digest(node.signature.as_bytes());
         let (counter_si, digest_algorithm, new_certs) = build_signer_info(
             key,
             &sig_digest,
@@ -603,7 +594,7 @@ pub fn sign_pdf_digest_extended(
     claimed_roles: &[String],
     ext: &CadesExtendedOptions,
 ) -> Result<Vec<u8>, CadesError> {
-    if digest.len() != algorithm.digest().digest_len() {
+    if digest.len() != algorithm.cms_digest().digest_len() {
         return Err(SigningError::UnsupportedOperation.into());
     }
     encode(
@@ -737,8 +728,10 @@ fn build_signer_info(
     {
         return Err(SigningError::InvalidSignature.into());
     }
+    // RFC 8419 §3.1: Ed448 uses id-shake256 (2.16.840.1.101.3.4.2.12, parameters absent)
+    // with 512-bit (64-byte) output; verifier also accepts RFC 8702 id-shake256-len (512).
     let digest_algorithm = AlgorithmIdentifierOwned {
-        oid: crate::digest_to_oid(algorithm.digest()),
+        oid: crate::digest_to_oid(algorithm.cms_digest()),
         parameters: None,
     };
     let signature_algorithm =
@@ -845,9 +838,7 @@ fn parse_existing_signed_data(existing: &[u8]) -> Result<SignedData, CadesError>
     if pos != existing.len() || content.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let data: SignedData = content
-        .content
-        .decode_as()
+    let data: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     if data.encap_content_info.econtent_type != DATA || data.signer_infos.0.is_empty() {
         return Err(CadesError::InvalidExistingSignature);

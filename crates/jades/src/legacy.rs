@@ -243,7 +243,7 @@ fn digest_jades_id(alg: DigestAlgorithm) -> Result<&'static str, JadesError> {
         DigestAlgorithm::Sha3_256 => Ok("SHA3-256"),
         DigestAlgorithm::Sha3_384 => Ok("SHA3-384"),
         DigestAlgorithm::Sha3_512 => Ok("SHA3-512"),
-        DigestAlgorithm::Ripemd160 => Err(JadesError::InvalidOptions),
+        DigestAlgorithm::Shake256 | DigestAlgorithm::Ripemd160 => Err(JadesError::InvalidOptions),
     }
 }
 

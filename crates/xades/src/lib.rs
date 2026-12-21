@@ -119,6 +119,7 @@ pub(crate) fn digest_to_uri(alg: firmica_signing::DigestAlgorithm) -> &'static s
         DigestAlgorithm::Sha3_256 => SHA3_256,
         DigestAlgorithm::Sha3_384 => SHA3_384,
         DigestAlgorithm::Sha3_512 => SHA3_512,
+        DigestAlgorithm::Shake256 => SHA512,
         DigestAlgorithm::Ripemd160 => RIPEMD160,
     }
 }

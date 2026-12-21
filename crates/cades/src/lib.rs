@@ -43,6 +43,7 @@ mod error;
 pub mod ers;
 pub mod legacy;
 mod ltv;
+mod rfc5652;
 mod timestamp;
 mod verification;
 
@@ -92,6 +93,8 @@ const SHA3_224: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.
 const SHA3_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.8");
 const SHA3_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.9");
 const SHA3_512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.10");
+const SHAKE256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.12");
+const SHAKE256_LEN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.18");
 const RIPEMD160: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.36.3.2.1");
 const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
 const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
@@ -198,6 +201,7 @@ pub(crate) fn digest_to_oid(alg: firmica_signing::DigestAlgorithm) -> ObjectIden
         DigestAlgorithm::Sha3_256 => SHA3_256,
         DigestAlgorithm::Sha3_384 => SHA3_384,
         DigestAlgorithm::Sha3_512 => SHA3_512,
+        DigestAlgorithm::Shake256 => SHAKE256,
         DigestAlgorithm::Ripemd160 => RIPEMD160,
     }
 }
@@ -222,6 +226,8 @@ pub(crate) fn oid_to_digest(oid: ObjectIdentifier) -> Option<firmica_signing::Di
         Some(DigestAlgorithm::Sha3_384)
     } else if oid == SHA3_512 {
         Some(DigestAlgorithm::Sha3_512)
+    } else if oid == SHAKE256 || oid == SHAKE256_LEN {
+        Some(DigestAlgorithm::Shake256)
     } else if oid == RIPEMD160 {
         Some(DigestAlgorithm::Ripemd160)
     } else {

@@ -379,9 +379,7 @@ fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError>
     if content.content_type != SIGNED_DATA {
         return Err(VerificationError::Unsupported);
     }
-    let data: SignedData = content
-        .content
-        .decode_as()
+    let data: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| VerificationError::Invalid)?;
     if data.signer_infos.0.len() > 32 {
         return Err(VerificationError::Unsupported);
@@ -513,15 +511,25 @@ fn check_signed_data_signer_inner(
     binding_policy: CertBindingPolicy,
 ) -> Result<SignatureCheck, Integrity> {
     let digest_alg = digest_algorithm(signer.digest_alg.oid).ok_or(Integrity::Unsupported)?;
+    let digest_params_ok = if signer.digest_alg.oid == crate::SHAKE256_LEN {
+        signer
+            .digest_alg
+            .parameters
+            .as_ref()
+            .and_then(|p| p.decode_as::<u32>().ok())
+            == Some(512)
+    } else {
+        signer
+            .digest_alg
+            .parameters
+            .as_ref()
+            .is_none_or(|p| p.is_null())
+    };
     if !data
         .digest_algorithms
         .iter()
         .any(|algorithm| algorithm.oid == signer.digest_alg.oid)
-        || signer
-            .digest_alg
-            .parameters
-            .as_ref()
-            .is_some_and(|p| !p.is_null())
+        || !digest_params_ok
     {
         return Err(Integrity::Unsupported);
     }
@@ -662,9 +670,10 @@ fn check_signed_data_signer_inner(
         (DigestAlgorithm::Sha512, ED25519) if params_absent => {
             VerifierAlgorithm::Standard(SignatureAlgorithm::Ed25519)
         }
-        (DigestAlgorithm::Sha512 | DigestAlgorithm::Sha3_512, crate::ED448) if params_absent => {
-            VerifierAlgorithm::Standard(SignatureAlgorithm::Ed448)
-        }
+        (
+            DigestAlgorithm::Shake256 | DigestAlgorithm::Sha512 | DigestAlgorithm::Sha3_512,
+            crate::ED448,
+        ) if params_absent => VerifierAlgorithm::Standard(SignatureAlgorithm::Ed448),
         (d, crate::DSA_ENCRYPTION) => VerifierAlgorithm::Dsa(d),
         (DigestAlgorithm::Sha1, crate::DSA_SHA1) => VerifierAlgorithm::Dsa(DigestAlgorithm::Sha1),
         (DigestAlgorithm::Sha256, crate::DSA_SHA256) => {

@@ -50,6 +50,8 @@ pub enum DigestAlgorithm {
     Sha3_384,
     /// SHA3-512 (64 bytes, FIPS 202 / ETSI TS 119 312).
     Sha3_512,
+    /// SHAKE256 with 512-bit (64-byte) output (RFC 8419 §3.1 for Ed448 in CMS / ETSI TS 119 312).
+    Shake256,
     /// Legacy RIPEMD-160 (20 bytes; verification and explicit opt-in legacy creation only).
     Ripemd160,
 }
@@ -62,7 +64,7 @@ impl DigestAlgorithm {
             Self::Sha224 | Self::Sha3_224 => 28,
             Self::Sha256 | Self::Sha3_256 => 32,
             Self::Sha384 | Self::Sha3_384 => 48,
-            Self::Sha512 | Self::Sha3_512 => 64,
+            Self::Sha512 | Self::Sha3_512 | Self::Shake256 => 64,
         }
     }
 
@@ -86,6 +88,7 @@ impl DigestAlgorithm {
             Self::Sha3_256 => "sha3_256",
             Self::Sha3_384 => "sha3_384",
             Self::Sha3_512 => "sha3_512",
+            Self::Shake256 => "shake256",
             Self::Ripemd160 => "ripemd160",
         }
     }
@@ -102,6 +105,7 @@ impl DigestAlgorithm {
             "sha3_256" | "sha3-256" => Some(Self::Sha3_256),
             "sha3_384" | "sha3-384" => Some(Self::Sha3_384),
             "sha3_512" | "sha3-512" => Some(Self::Sha3_512),
+            "shake256" | "shake-256" => Some(Self::Shake256),
             "ripemd160" | "ripemd-160" => Some(Self::Ripemd160),
             _ => None,
         }
@@ -177,6 +181,16 @@ impl DigestAlgorithm {
                     h.update(slice);
                 }
                 h.finalize().to_vec()
+            }
+            Self::Shake256 => {
+                use shake::{ExtendableOutput, Update, XofReader};
+                let mut h = shake::Shake256::default();
+                for slice in slices {
+                    h.update(slice);
+                }
+                let mut out = vec![0u8; 64];
+                h.finalize_xof().read(&mut out);
+                out
             }
             Self::Ripemd160 => {
                 let mut h = Ripemd160::new();
@@ -431,6 +445,18 @@ impl SignatureAlgorithm {
         }
     }
 
+    /// Digest algorithm required by CMS / CAdES / PAdES (`SignedData.digestAlgorithms` and
+    /// `messageDigest`) for this signature algorithm.
+    ///
+    /// Per RFC 8419 §3.1, PureEdDSA on Curve448 (`Ed448`) requires 512-bit `SHAKE256`
+    /// (`2.16.840.1.101.3.4.2.12`) in CMS, whereas XMLDSig/XAdES uses [`Self::digest`].
+    pub const fn cms_digest(self) -> DigestAlgorithm {
+        match self {
+            Self::Ed448 => DigestAlgorithm::Shake256,
+            other => other.digest(),
+        }
+    }
+
     /// Required output encoding for this algorithm.
     pub const fn encoding(self) -> SignatureEncoding {
         match self {
@@ -538,9 +564,10 @@ impl SignatureAlgorithm {
             DigestAlgorithm::Sha3_256 => InputKind::Sha3_256Digest,
             DigestAlgorithm::Sha3_384 => InputKind::Sha3_384Digest,
             DigestAlgorithm::Sha3_512 => InputKind::Sha3_512Digest,
-            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => {
-                InputKind::Message
-            }
+            DigestAlgorithm::Sha224
+            | DigestAlgorithm::Sha3_224
+            | DigestAlgorithm::Shake256
+            | DigestAlgorithm::Ripemd160 => InputKind::Message,
         }
     }
 
@@ -726,7 +753,10 @@ impl<'a> SigningInput<'a> {
             DigestAlgorithm::Sha3_256 => digest.try_into().map(Self::Sha3_256Digest),
             DigestAlgorithm::Sha3_384 => digest.try_into().map(Self::Sha3_384Digest),
             DigestAlgorithm::Sha3_512 => digest.try_into().map(Self::Sha3_512Digest),
-            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => {
+            DigestAlgorithm::Sha224
+            | DigestAlgorithm::Sha3_224
+            | DigestAlgorithm::Shake256
+            | DigestAlgorithm::Ripemd160 => {
                 return Err(SigningError::UnsupportedOperation);
             }
         }

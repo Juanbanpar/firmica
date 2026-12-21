@@ -207,9 +207,7 @@ where
     if ci.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut sd = ci
-        .content
-        .decode_as::<SignedData>()
+    let mut sd = crate::rfc5652::decode_signed_data_any(&ci.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     if sd.signer_infos.0.is_empty() {
         return Err(CadesError::InvalidExistingSignature);
@@ -285,9 +283,7 @@ pub fn add_external_evidence_record(
     if ci.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut sd = ci
-        .content
-        .decode_as::<SignedData>()
+    let mut sd = crate::rfc5652::decode_signed_data_any(&ci.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
     let idx = target_signer_index.unwrap_or_else(|| signers.len().saturating_sub(1));
@@ -341,9 +337,7 @@ where
     if ci.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut sd = ci
-        .content
-        .decode_as::<SignedData>()
+    let mut sd = crate::rfc5652::decode_signed_data_any(&ci.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let mut signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
     let mut renewed = false;
@@ -393,9 +387,7 @@ where
     if ci.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut sd = ci
-        .content
-        .decode_as::<SignedData>()
+    let mut sd = crate::rfc5652::decode_signed_data_any(&ci.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     let is_detached = sd.encap_content_info.econtent.is_none();
     let all_signers: Vec<SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
@@ -482,9 +474,7 @@ pub fn verify_embedded_evidence_records(
     if ci.content_type != SIGNED_DATA {
         return Err(VerificationError::Invalid);
     }
-    let sd = ci
-        .content
-        .decode_as::<SignedData>()
+    let sd = crate::rfc5652::decode_signed_data_any(&ci.content)
         .map_err(|_| VerificationError::Invalid)?;
     let is_detached = sd.encap_content_info.econtent.is_none();
 
@@ -625,12 +615,7 @@ where
 }
 
 fn encode_cms_content_info(sd: &SignedData) -> Result<Vec<u8>, CadesError> {
-    let sd_der = sd.to_der()?;
-    let ci = ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::from_der(&sd_der)?,
-    };
-    Ok(ci.to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(sd)
 }
 
 /// Perform **RFC 4998 §5.2 Simple Archive Time-Stamp Renewal** on an existing DER

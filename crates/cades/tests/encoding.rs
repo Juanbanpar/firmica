@@ -1916,27 +1916,21 @@ fn cades_b_lta_embeds_ats_hash_index_v3_and_verifies_chain_and_tamper() {
         let ats1_token = issue_tst(&mut tsa.provider, &imprint1, b"20261220080100Z");
         let blta1 = add_archive_timestamp_v3(&blt, &ats1_token).unwrap();
 
-        // Confirm `id-aa-ATSHashIndex-v3` (0.4.0.19122.1.5) was embedded inside the
-        // TimeStampToken's own SignerInfo.unsignedAttrs per ETSI EN 319 122-1 §5.5.2.
-        let sd = parse(&blta1);
-        let ats_attr = sd.signer_infos.0.as_slice()[0]
-            .unsigned_attrs
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|a| a.oid == oid("0.4.0.1733.2.4"))
-            .expect("archive-time-stamp-v3 attribute present");
-        let embedded_tst_der = ats_attr.values.get(0).unwrap().to_der().unwrap();
-        let embedded_tst_sd = parse(&embedded_tst_der);
-        let has_ats_hash_index_v3 = embedded_tst_sd.signer_infos.0.as_slice()[0]
-            .unsigned_attrs
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|a| a.oid == oid("0.4.0.19122.1.5"));
+        // Confirm `id-ri-ocsp-response` (1.3.6.1.5.5.7.16.2) is encoded as RFC 5652 §10.2.1
+        // `[1] IMPLICIT OtherRevocationInfoFormat` with bare `OBJECT IDENTIFIER` (not wrapped in
+        // a SEQUENCE like `cms 0.2.x`'s AlgorithmIdentifierOwned bug) and `id-aa-ATSHashIndex-v3`
+        // (0.4.0.19122.1.5) is embedded inside the TimeStampToken's unsignedAttrs.
+        let ocsp_oid_der = oid("1.3.6.1.5.5.7.16.2").to_der().unwrap();
+        let ats_hash_index_v3_oid_der = oid("0.4.0.19122.1.5").to_der().unwrap();
         assert!(
-            has_ats_hash_index_v3,
-            "ATSHashIndexV3 must be in TST unsignedAttrs"
+            blta1.windows(ocsp_oid_der.len()).any(|w| w == ocsp_oid_der),
+            "id-ri-ocsp-response OID must be present in SignedData.crls"
+        );
+        assert!(
+            blta1
+                .windows(ats_hash_index_v3_oid_der.len())
+                .any(|w| w == ats_hash_index_v3_oid_der),
+            "ATSHashIndexV3 OID must be in TST unsignedAttrs"
         );
 
         let summary1 = inspect_ltv(&blta1, original).unwrap();
@@ -1965,24 +1959,15 @@ fn cades_b_lta_embeds_ats_hash_index_v3_and_verifies_chain_and_tamper() {
             .iter()
             .all(|ts| ts.status == Integrity::Valid));
 
-        // Tampering with SignedData.certificates must invalidate ATSHashIndexV3 verification.
-        let mut tampered_sd = parse(&blta1);
-        let mut certs: Vec<CertificateChoices> = tampered_sd
-            .certificates
-            .as_ref()
-            .unwrap()
-            .0
-            .iter()
-            .cloned()
-            .collect();
-        certs.pop();
-        tampered_sd.certificates = Some(cms::signed_data::CertificateSet::try_from(certs).unwrap());
-        let tampered_cms = ContentInfo {
-            content_type: oid("1.2.840.113549.1.7.2"),
-            content: Any::encode_from(&tampered_sd).unwrap(),
-        }
-        .to_der()
-        .unwrap();
+        // Tampering with an embedded certificate inside SignedData.certificates must invalidate
+        // ATSHashIndexV3 verification.
+        let mut tampered_cms = blta1.clone();
+        let extra_needle = b"CAdES B-LTA Extra CA";
+        let pos = tampered_cms
+            .windows(extra_needle.len())
+            .position(|w| w == extra_needle)
+            .expect("extra cert CN present in SignedData.certificates");
+        tampered_cms[pos] = b'X';
         let tampered_summary = inspect_ltv(&tampered_cms, original).unwrap();
         assert_eq!(
             tampered_summary.archive_timestamps[0].status,

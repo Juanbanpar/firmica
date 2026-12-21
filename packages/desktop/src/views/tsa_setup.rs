@@ -66,6 +66,7 @@ pub fn TsaSetup() -> Element {
                 firmica_signing::DigestAlgorithm::Sha3_256 => "SHA3-256",
                 firmica_signing::DigestAlgorithm::Sha3_384 => "SHA3-384",
                 firmica_signing::DigestAlgorithm::Sha3_512 => "SHA3-512",
+                firmica_signing::DigestAlgorithm::Shake256 => "SHAKE256",
                 firmica_signing::DigestAlgorithm::Ripemd160 => "RIPEMD-160",
             };
             let proxy = cfg.active_proxy().map(|p| p.redacted_url());

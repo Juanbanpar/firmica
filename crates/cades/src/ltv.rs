@@ -194,11 +194,7 @@ pub fn add_validation_data(
         sd.crls = Some(RevocationInfoChoices::try_from(crls)?);
     }
 
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 /// Build the deterministic ETSI EN 319 122-1 §5.5.3 `archive-time-stamp-v3` message
@@ -315,11 +311,7 @@ pub fn add_archive_timestamp_v3_for_signer(
         sd.digest_algorithms = DigestAlgorithmIdentifiers::try_from(digest_algs)?;
     }
 
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 /// Embed an ETSI EN 319 122-1 §5.3.2 `id-aa-ets-sigPolicyStore` (`0.4.0.19122.1.3`)
@@ -389,11 +381,7 @@ pub fn add_signature_policy_store(
     });
     target.unsigned_attrs = Some(UnsignedAttributes::try_from(unsigned)?);
     sd.signer_infos = SignerInfos::try_from(infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&sd)
 }
 
 /// Extract all per-`SignerInfo` timestamps (content, signature, legacy CAdES-X, and archive v2/v3)
@@ -583,9 +571,7 @@ fn ensure_token_carries_ats_hash_index_v3(
     if content.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let mut tst_sd: SignedData = content
-        .content
-        .decode_as()
+    let mut tst_sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     if tst_sd.encap_content_info.econtent_type != ID_CT_TST_INFO || tst_sd.signer_infos.0.len() != 1
     {
@@ -617,11 +603,7 @@ fn ensure_token_carries_ats_hash_index_v3(
     });
     tst_signer.unsigned_attrs = Some(UnsignedAttributes::try_from(tst_unsigned)?);
     tst_sd.signer_infos = SignerInfos::try_from(tst_infos)?;
-    Ok(ContentInfo {
-        content_type: SIGNED_DATA,
-        content: Any::encode_from(&tst_sd)?,
-    }
-    .to_der()?)
+    crate::rfc5652::encode_signed_data_content_info(&tst_sd)
 }
 
 fn build_ats_hash_index_v3_der(
@@ -638,7 +620,8 @@ fn build_ats_hash_index_v3_der(
     let mut crls_hashes = Vec::new();
     if let Some(crls) = &sd.crls {
         for r in crls.0.iter() {
-            crls_hashes.push(OctetString::new(digest_alg.digest(&r.to_der()?))?);
+            let der_bytes = crate::rfc5652::revocation_info_choice_to_der(r)?;
+            crls_hashes.push(OctetString::new(digest_alg.digest(&der_bytes))?);
         }
     }
     let mut unsigned_hashes = Vec::new();
@@ -672,7 +655,7 @@ fn extract_ats_hash_index_from_token(token_der: &[u8]) -> Option<ParsedAtsHashIn
     if content.content_type != SIGNED_DATA {
         return None;
     }
-    let tst_sd: SignedData = content.content.decode_as().ok()?;
+    let tst_sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content).ok()?;
     if tst_sd.encap_content_info.econtent_type != ID_CT_TST_INFO || tst_sd.signer_infos.0.len() != 1
     {
         return None;
@@ -801,7 +784,11 @@ fn verify_ats_hash_index_members(
         .map(|crls| {
             crls.0
                 .iter()
-                .filter_map(|r| r.to_der().ok().map(|b| parsed.digest_alg.digest(&b)))
+                .filter_map(|r| {
+                    crate::rfc5652::revocation_info_choice_to_der(r)
+                        .ok()
+                        .map(|b| parsed.digest_alg.digest(&b))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -945,9 +932,7 @@ pub(crate) fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError>
     if !reader.is_finished() || content.content_type != SIGNED_DATA {
         return Err(CadesError::InvalidExistingSignature);
     }
-    let sd: SignedData = content
-        .content
-        .decode_as()
+    let sd: SignedData = crate::rfc5652::decode_signed_data_any(&content.content)
         .map_err(|_| CadesError::InvalidExistingSignature)?;
     if (sd.encap_content_info.econtent_type != DATA
         && sd.encap_content_info.econtent_type != ID_CT_TST_INFO)

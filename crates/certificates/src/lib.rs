@@ -102,6 +102,7 @@ pub(crate) fn openssl_md(digest: DigestAlgorithm) -> &'static MdRef {
         DigestAlgorithm::Sha3_256 => Md::sha3_256(),
         DigestAlgorithm::Sha3_384 => Md::sha3_384(),
         DigestAlgorithm::Sha3_512 => Md::sha3_512(),
+        DigestAlgorithm::Shake256 => Md::shake256(),
         DigestAlgorithm::Ripemd160 => Md::ripemd160(),
     }
 }

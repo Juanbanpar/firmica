@@ -160,7 +160,10 @@ impl CryptoAgilityPolicy {
                 DigestAlgorithm::Sha384,
                 DigestAlgorithm::Sha512,
             ],
-            DigestAlgorithm::Sha224 | DigestAlgorithm::Sha3_224 | DigestAlgorithm::Ripemd160 => &[
+            DigestAlgorithm::Sha224
+            | DigestAlgorithm::Sha3_224
+            | DigestAlgorithm::Shake256
+            | DigestAlgorithm::Ripemd160 => &[
                 DigestAlgorithm::Sha256,
                 DigestAlgorithm::Sha384,
                 DigestAlgorithm::Sha512,

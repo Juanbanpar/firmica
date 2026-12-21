@@ -490,6 +490,9 @@ fn collect_countersignatures(
     let Some(etsi_u) = unprotected.get("etsiU").and_then(Value::as_array) else {
         return Ok(());
     };
+    let Ok(target_sig_raw) = B64_URL.decode(target_signature_b64) else {
+        return Ok(());
+    };
     for item in etsi_u.iter().take(MAX_ETSI_U_ITEMS) {
         let Some(map) = decode_etsi_u_map(item) else {
             continue;
@@ -516,7 +519,7 @@ fn collect_countersignatures(
                     None,
                     cs_sig,
                     cs_unprot,
-                    DetachedVerificationInput::RawPayload(target_signature_b64.as_bytes()),
+                    DetachedVerificationInput::RawPayload(&target_sig_raw),
                     extra_certs_der,
                     true,
                 );
@@ -548,7 +551,7 @@ fn collect_countersignatures(
                     None,
                     cs_sig,
                     None,
-                    DetachedVerificationInput::RawPayload(target_signature_b64.as_bytes()),
+                    DetachedVerificationInput::RawPayload(&target_sig_raw),
                     extra_certs_der,
                     true,
                 );
@@ -1040,6 +1043,10 @@ fn verify_sig_d_uri(
         let matched = docs
             .iter()
             .find(|d| d.uri == uri)
+            .or(match docs {
+                [only] if only.uri.is_empty() => Some(only),
+                _ => None,
+            })
             .ok_or(Integrity::Invalid)?;
         ordered.push(*matched);
     }
@@ -1078,6 +1085,10 @@ fn verify_sig_d_uri_hash(
         let matched_doc = docs
             .iter()
             .find(|d| d.uri == uri)
+            .or(match docs {
+                [only] if only.uri.is_empty() => Some(only),
+                _ => None,
+            })
             .ok_or(Integrity::Invalid)?;
         let actual = if b64_flag {
             let b64_doc = B64_URL.encode(matched_doc.bytes);

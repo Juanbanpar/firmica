@@ -719,11 +719,14 @@ fn parse_signature_constraints(
                     .revocation_data_skip = parse_multi_value_constraint(rev_skip)?;
             }
             if let Some(fresh) = child_element(signing_cert, "RevocationFreshness") {
-                if let Some(dur) = parse_time_constraint(fresh)? {
-                    policy.revocation_freshness = Some(dur);
-                }
-                if let Some(lvl) = parse_opt_level(fresh)? {
+                let lvl = parse_opt_level(fresh)?;
+                if let Some(lvl) = lvl {
                     policy.extended.revocation.revocation_freshness_level = lvl;
+                }
+                if lvl == Some(ConstraintLevel::Ignore) {
+                    policy.revocation_freshness = None;
+                } else if let Some(dur) = parse_time_constraint(fresh)? {
+                    policy.revocation_freshness = Some(dur);
                 }
             }
             if let Some(fresh_nu) = child_element(signing_cert, "RevocationFreshnessNextUpdate") {

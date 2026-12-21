@@ -783,7 +783,10 @@ fn resolve_reference_bytes<'a, 'i>(
     external_documents: &[XadesExternalDocument<'_>],
 ) -> Result<Vec<u8>, Integrity> {
     let ref_type = reference.attribute("Type");
-    if ref_type.is_some() && ref_type != Some(DS_MANIFEST_TYPE) {
+    if ref_type.is_some()
+        && ref_type != Some(DS_MANIFEST_TYPE)
+        && ref_type != Some("http://www.w3.org/2000/09/xmldsig#Object")
+    {
         return Err(Integrity::Unsupported);
     }
     let uri = reference.attribute("URI").ok_or(Integrity::Unsupported)?;
@@ -844,6 +847,10 @@ fn resolve_reference_bytes<'a, 'i>(
     let ext_doc = external_documents
         .iter()
         .find(|d| d.uri == uri)
+        .or(match external_documents {
+            [only] if only.uri.is_empty() => Some(only),
+            _ => None,
+        })
         .ok_or(Integrity::Unsupported)?;
     if reference
         .children()

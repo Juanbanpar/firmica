@@ -259,6 +259,7 @@ mod native {
                 DigestAlgorithm::Sha224 => "-sha224",
                 DigestAlgorithm::Sha3_224 => "-sha3-224",
                 DigestAlgorithm::Ripemd160 => "-ripemd160",
+                DigestAlgorithm::Shake256 => "-shake256",
             };
             let mut verify_cmd = Command::new("openssl");
             verify_cmd.current_dir(temp.path()).args([
@@ -279,6 +280,7 @@ mod native {
                     DigestAlgorithm::Sha224 => "sha224",
                     DigestAlgorithm::Sha3_224 => "sha3-224",
                     DigestAlgorithm::Ripemd160 => "ripemd160",
+                    DigestAlgorithm::Shake256 => "shake256",
                 };
                 verify_cmd.args([
                     "-sigopt",

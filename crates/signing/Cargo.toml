@@ -55,6 +55,7 @@ ripemd.workspace = true
 sha1_11.workspace = true
 sha2_11 = { package = "sha2", version = "0.11.1" }
 sha3.workspace = true
+shake.workspace = true
 bp256 = { workspace = true, optional = true }
 bp384 = { workspace = true, optional = true }
 crypto-bigint = { workspace = true, optional = true }

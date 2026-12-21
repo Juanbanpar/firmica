@@ -25,22 +25,30 @@ import eu.europa.esig.validationreport.jaxb.ValidationReportType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.Security;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 /**
  * Offline cross-validation harness using official EU eSignature DSS 6.5.2.
  *
  * Runs strictly offline against disposable synthetic keys, certificates, CRLs,
- * and RFC 3161 timestamps produced by Firmica tests. Never makes network calls.
+ * OCSP responses, and RFC 3161 timestamps produced by Firmica tests. Never makes network calls.
  */
 public final class DssInteropValidator {
     private DssInteropValidator() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2) {
-            System.err.println("Usage: DssInteropValidator <ca-cert.der> <manifest.tsv>");
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            BouncyCastleProvider bc = new BouncyCastleProvider();
+            // EU DSS DigestAlgorithm.SHAKE256 (RFC 8419 id-shake256) requests JCA name "SHAKE-256",
+            // whereas BouncyCastle registers the 512-bit SHAKE256 MessageDigest as "SHAKE256-512".
+            bc.put("Alg.Alias.MessageDigest.SHAKE-256", "SHAKE256-512");
+            Security.addProvider(bc);
+        }
+        if (args.length < 2 || args.length > 3) {
+            System.err.println("Usage: DssInteropValidator <ca-cert.der> <manifest.tsv> [policy.xml]");
             System.exit(2);
         }
 
@@ -54,6 +62,7 @@ public final class DssInteropValidator {
         verifier.setCrlSource(null);
         verifier.setAIASource(null);
 
+        Path policyPath = args.length == 3 ? Path.of(args[2]) : null;
         List<String> lines = Files.readAllLines(Path.of(args[1]), StandardCharsets.UTF_8);
         int failures = 0;
         int passed = 0;
@@ -63,7 +72,7 @@ public final class DssInteropValidator {
                 continue;
             }
             String[] parts = line.split("\t", -1);
-            if (parts.length < 6 || parts.length > 8) {
+            if (parts.length < 6 || parts.length > 9) {
                 throw new IllegalArgumentException("Malformed manifest line: " + line);
             }
             String label = parts[0];
@@ -73,7 +82,10 @@ public final class DssInteropValidator {
             Path signedPath = Path.of(parts[4]);
             String detachedPath = parts[5];
             String expectedIndication = parts.length >= 7 ? parts[6] : "";
-            String etsiReportXmlPath = parts.length == 8 ? parts[7] : "";
+            String etsiReportXmlPath = parts.length >= 8 ? parts[7] : "";
+            int minSignatures = parts.length >= 9 && !parts[8].isEmpty()
+                    ? Integer.parseInt(parts[8])
+                    : 1;
 
             try {
                 if (expectedFormat.equals("ASN1_EVIDENCE_RECORD")
@@ -85,11 +97,17 @@ public final class DssInteropValidator {
                             minTimestamps,
                             signedPath,
                             detachedPath);
+                } else if (expectedFormat.equals("ASIC_TIMESTAMP_CONTAINER")) {
+                    validateAsicTimestampContainer(verifier, label, minTimestamps, signedPath);
+                } else if (expectedFormat.equals("ASIC_ER_CONTAINER")) {
+                    validateAsicErContainer(verifier, label, minTimestamps, signedPath);
                 } else {
                     validateOne(
                             verifier,
+                            policyPath,
                             label,
                             expectedFormat,
+                            minSignatures,
                             minTimestamps,
                             requireAtsHashIndex,
                             signedPath,
@@ -111,10 +129,73 @@ public final class DssInteropValidator {
         }
     }
 
-    private static void validateOne(
+    private static void validateAsicTimestampContainer(
             CommonCertificateVerifier verifier,
             String label,
+            int minTimestamps,
+            Path containerPath) {
+        DSSDocument doc = new FileDocument(containerPath.toFile());
+        SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(doc);
+        validator.setCertificateVerifier(verifier);
+        Reports reports = validator.validateDocument();
+        DiagnosticData diag = reports.getDiagnosticData();
+        List<TimestampWrapper> timestamps = diag.getTimestampList();
+        if (timestamps.size() < minTimestamps) {
+            throw new AssertionError("Expected at least " + minTimestamps + " container timestamp(s), found " + timestamps.size());
+        }
+        for (TimestampWrapper ts : timestamps) {
+            if (!ts.isMessageImprintDataFound() || !ts.isMessageImprintDataIntact()) {
+                throw new AssertionError("ASiC standalone timestamp imprint invalid");
+            }
+            if (!ts.isSignatureIntact() || !ts.isSignatureValid()) {
+                throw new AssertionError("ASiC standalone timestamp signature invalid");
+            }
+        }
+        System.out.println("PASS [" + label + "] type=ASIC_TIMESTAMP_CONTAINER timestamps=" + timestamps.size());
+    }
+
+    private static void validateAsicErContainer(
+            CommonCertificateVerifier verifier,
+            String label,
+            int minTimestamps,
+            Path containerPath) {
+        DSSDocument doc = new FileDocument(containerPath.toFile());
+        SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(doc);
+        validator.setCertificateVerifier(verifier);
+        Reports reports = validator.validateDocument();
+        DiagnosticData diag = reports.getDiagnosticData();
+        List<EvidenceRecordWrapper> ers = diag.getEvidenceRecords();
+        if (ers.isEmpty()) {
+            throw new AssertionError("Expected standalone Evidence Record in ASiC container, found none");
+        }
+        for (EvidenceRecordWrapper er : ers) {
+            if (!er.isStructuralValidationValid()) {
+                throw new AssertionError("ASiC ER structural validation failed: " + er.getStructuralValidationMessages());
+            }
+            for (XmlDigestMatcher m : er.getDigestMatchers()) {
+                if (!m.isDataFound() || !m.isDataIntact()) {
+                    throw new AssertionError("ASiC ER digest matcher failed: " + m.getDocumentName());
+                }
+            }
+            if (er.getTimestampList().size() < minTimestamps) {
+                throw new AssertionError("ASiC ER had fewer timestamps than expected");
+            }
+            for (TimestampWrapper ts : er.getTimestampList()) {
+                if (!ts.isMessageImprintDataFound() || !ts.isMessageImprintDataIntact()
+                        || !ts.isSignatureIntact() || !ts.isSignatureValid()) {
+                    throw new AssertionError("ASiC ER timestamp invalid");
+                }
+            }
+        }
+        System.out.println("PASS [" + label + "] type=ASIC_ER_CONTAINER ers=" + ers.size());
+    }
+
+    private static void validateOne(
+            CommonCertificateVerifier verifier,
+            Path policyPath,
+            String label,
             String expectedFormat,
+            int minSignatures,
             int minTimestamps,
             boolean requireAtsHashIndex,
             Path signedPath,
@@ -125,22 +206,30 @@ public final class DssInteropValidator {
         SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(signedDoc);
         validator.setCertificateVerifier(verifier);
         if (!detachedPath.isEmpty()) {
-            validator.setDetachedContents(
-                    Collections.singletonList(new FileDocument(Path.of(detachedPath).toFile())));
+            List<DSSDocument> detachedDocs = new ArrayList<>();
+            for (String p : detachedPath.split(";")) {
+                if (!p.isEmpty()) {
+                    detachedDocs.add(new FileDocument(Path.of(p).toFile()));
+                }
+            }
+            validator.setDetachedContents(detachedDocs);
         }
 
-        Reports reports = validator.validateDocument();
+        Reports reports = policyPath != null
+                ? validator.validateDocument(policyPath.toFile())
+                : validator.validateDocument();
         DiagnosticData diag = reports.getDiagnosticData();
         List<SignatureWrapper> sigs = diag.getSignatures();
-        if (sigs.isEmpty()) {
-            throw new AssertionError("No signatures detected by EU DSS");
+        if (sigs.size() < minSignatures) {
+            throw new AssertionError(
+                    "Expected at least " + minSignatures + " signature(s), EU DSS found " + sigs.size());
         }
 
         for (SignatureWrapper sig : sigs) {
             String detectedFormat = sig.getSignatureFormat() != null
                     ? sig.getSignatureFormat().name()
                     : "NULL";
-            if (!detectedFormat.equals(expectedFormat)) {
+            if (!expectedFormat.equals("*") && !detectedFormat.equals(expectedFormat)) {
                 throw new AssertionError(
                         "Expected signature format " + expectedFormat + " but EU DSS detected " + detectedFormat);
             }
@@ -187,7 +276,8 @@ public final class DssInteropValidator {
         }
 
         int embeddedErCount = 0;
-        if (label.startsWith("embedded-ers-")) {
+        if (label.startsWith("embedded-ers-")
+                || (label.contains("-embedded-ers") && !label.startsWith("jades-"))) {
             List<EvidenceRecordWrapper> embeddedErs = diag.getEvidenceRecords();
             if (embeddedErs.isEmpty()) {
                 throw new AssertionError("Expected embedded Evidence Record in " + label + " but EU DSS found none");

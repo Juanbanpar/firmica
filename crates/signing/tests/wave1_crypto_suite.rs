@@ -58,6 +58,7 @@ fn openssl_md(d: DigestAlgorithm) -> MessageDigest {
         DigestAlgorithm::Sha3_256 => MessageDigest::sha3_256(),
         DigestAlgorithm::Sha3_384 => MessageDigest::sha3_384(),
         DigestAlgorithm::Sha3_512 => MessageDigest::sha3_512(),
+        DigestAlgorithm::Shake256 => MessageDigest::shake_256(),
         DigestAlgorithm::Ripemd160 => MessageDigest::ripemd160(),
     }
 }

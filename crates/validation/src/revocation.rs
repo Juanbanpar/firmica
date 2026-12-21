@@ -243,6 +243,7 @@ pub fn build_ocsp_request_with_nonce(
         DigestAlgorithm::Sha3_256 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.8"),
         DigestAlgorithm::Sha3_384 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.9"),
         DigestAlgorithm::Sha3_512 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.10"),
+        DigestAlgorithm::Shake256 => ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.12"),
         DigestAlgorithm::Ripemd160 => ObjectIdentifier::new_unwrap("1.3.36.3.2.1"),
     };
     build_ocsp_request_with_hash(

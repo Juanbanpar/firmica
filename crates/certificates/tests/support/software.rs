@@ -142,6 +142,7 @@ pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message
         DigestAlgorithm::Sha3_384 => "-sha3-384",
         DigestAlgorithm::Sha3_512 => "-sha3-512",
         DigestAlgorithm::Ripemd160 => "-rmd160",
+        DigestAlgorithm::Shake256 => "-shake256",
     };
     let mut command = Command::new("openssl");
     command.args(["dgst", digest_flag, "-verify"]).arg(public);
@@ -157,6 +158,7 @@ pub(super) fn verify_with_cli(certificate: &X509, signature: &Signature, message
             DigestAlgorithm::Sha3_384 => "sha3-384",
             DigestAlgorithm::Sha3_512 => "sha3-512",
             DigestAlgorithm::Ripemd160 => "rmd160",
+            DigestAlgorithm::Shake256 => "shake256",
         };
         command.args([
             "-sigopt",
