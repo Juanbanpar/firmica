@@ -101,7 +101,13 @@ enum LocalCommand {
     /// Sign a document headlessly using a PKCS#12 keystore in the isolated key worker.
     Sign(crate::cli::SignArgs),
     /// Verify a signed document offline (or with explicit trust anchors / TSL / revocation).
-    Verify(crate::cli::VerifyArgs),
+    Verify(Box<crate::cli::VerifyArgs>),
+    /// Verify a standalone X.509 certificate (PEM or DER) under RFC 5280 / ETSI / eIDAS TSL.
+    VerifyCert(crate::cli::VerifyCertArgs),
+    /// Verify a standalone RFC 3161 timestamp token (`.tsr` / `.tst`) and eIDAS QTSA/TSA status.
+    VerifyTimestamp(crate::cli::VerifyTimestampArgs),
+    /// Verify a standalone RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Record.
+    VerifyEr(crate::cli::VerifyErArgs),
 }
 
 enum BrowserTls {
@@ -152,7 +158,16 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
                 crate::cli::execute_sign(sign_args).map_err(|e| e.to_string())
             }
             LocalCommand::Verify(verify_args) => {
-                crate::cli::execute_verify(verify_args).map_err(|e| e.to_string())
+                crate::cli::execute_verify(*verify_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyCert(cert_args) => {
+                crate::cli::execute_verify_cert(cert_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyTimestamp(ts_args) => {
+                crate::cli::execute_verify_timestamp(ts_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyEr(er_args) => {
+                crate::cli::execute_verify_er(er_args).map_err(|e| e.to_string())
             }
         };
     }

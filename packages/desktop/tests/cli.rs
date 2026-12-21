@@ -2,10 +2,11 @@
 
 use base64::Engine;
 use desktop::cli::{
-    execute_sign_with_worker, verify_document, CliError, CliFormat, CliVerifyStatus, SignArgs,
-    VerifyArgs,
+    execute_sign_with_worker, verify_certificate_cli, verify_document, CliError, CliFormat,
+    CliValidationModel, CliVerifyStatus, SignArgs, VerifyArgs, VerifyCertArgs,
 };
 use firmica_core::signing::SigningReview;
+use firmica_core::verification::ValidationIndication;
 use firmica_signing::{
     format::{
         AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesSerialization,
@@ -194,13 +195,23 @@ fn base_verify_args(input: PathBuf) -> VerifyArgs {
     VerifyArgs {
         input,
         original: None,
+        evidence_records: Vec::new(),
         trust_anchors: Vec::new(),
         tsl: Vec::new(),
         tsl_signers: Vec::new(),
         check_revocation: false,
+        aia_fetch: false,
+        validation_model: None,
         json: false,
         report_xml: None,
         report_json: None,
+        report_diagnostic: None,
+        report_detailed: None,
+        report_simple: None,
+        sign_report: false,
+        report_pkcs12: None,
+        report_password_env: None,
+        report_empty_password: false,
         policy: None,
         lotl_cache: None,
         lotl_signers: Vec::new(),
@@ -819,4 +830,98 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
     }
 
     std::env::remove_var(env_var);
+}
+
+#[test]
+fn cli_verify_cert_dss_reports_and_validation_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut id = TestIdentity::generate("Wave8 CLI Root CA", "Wave8 CLI Signer");
+
+    let ca_pem = dir.path().join("ca.pem");
+    let leaf_pem = dir.path().join("leaf.pem");
+    fs::write(&ca_pem, id.ca.to_pem().unwrap()).unwrap();
+    fs::write(&leaf_pem, id.leaf.to_pem().unwrap()).unwrap();
+
+    // 1. Standalone `firmica verify-cert` + SimpleCertificateReport XML & JSON
+    let scr_xml = dir.path().join("cert-report.xml");
+    let (ind, text) = verify_certificate_cli(&VerifyCertArgs {
+        input: leaf_pem.clone(),
+        trust_anchors: vec![ca_pem.clone()],
+        tsl: Vec::new(),
+        tsl_signers: Vec::new(),
+        extra_certs: Vec::new(),
+        crls: Vec::new(),
+        ocsps: Vec::new(),
+        policy: None,
+        validation_model: Some(CliValidationModel::Chain),
+        aia_fetch: false,
+        json: false,
+        report_simple_cert: Some(scr_xml.clone()),
+    })
+    .unwrap();
+    assert_eq!(ind, ValidationIndication::TotalPassed);
+    assert!(text.contains("TOTAL_PASSED"));
+    let scr_xml_content = fs::read_to_string(&scr_xml).unwrap();
+    assert!(scr_xml_content.contains("<SimpleCertificateReport"));
+
+    let scr_json = dir.path().join("cert-report.json");
+    let (ind_j, json_out) = verify_certificate_cli(&VerifyCertArgs {
+        input: leaf_pem,
+        trust_anchors: vec![ca_pem.clone()],
+        tsl: Vec::new(),
+        tsl_signers: Vec::new(),
+        extra_certs: Vec::new(),
+        crls: Vec::new(),
+        ocsps: Vec::new(),
+        policy: None,
+        validation_model: Some(CliValidationModel::Hybrid),
+        aia_fetch: false,
+        json: true,
+        report_simple_cert: Some(scr_json.clone()),
+    })
+    .unwrap();
+    assert_eq!(ind_j, ValidationIndication::TotalPassed);
+    assert!(json_out.contains("\"TOTAL_PASSED\""));
+    assert!(fs::read_to_string(&scr_json)
+        .unwrap()
+        .contains("\"TOTAL_PASSED\""));
+
+    // 2. `firmica verify` exporting DiagnosticData XML, DetailedReport JSON, and SimpleReport XML
+    let signed_cades = SigningReview::prepare(
+        "wave8.txt".to_owned(),
+        b"Wave 8 DSS reports CLI test".to_vec(),
+        &id.identity,
+        &id.caps,
+        SignatureAlgorithm::EcdsaP256Sha256,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap()
+    .approve()
+    .sign(&mut id)
+    .unwrap();
+    let csig_path = dir.path().join("wave8.csig");
+    fs::write(&csig_path, &signed_cades).unwrap();
+
+    let diag_xml = dir.path().join("diagnostic.xml");
+    let det_json = dir.path().join("detailed.json");
+    let simp_xml = dir.path().join("simple.xml");
+    let (status, _) = verify_document(&VerifyArgs {
+        trust_anchors: vec![ca_pem],
+        validation_model: Some(CliValidationModel::Chain),
+        report_diagnostic: Some(diag_xml.clone()),
+        report_detailed: Some(det_json.clone()),
+        report_simple: Some(simp_xml.clone()),
+        ..base_verify_args(csig_path)
+    })
+    .unwrap();
+    assert_eq!(status, CliVerifyStatus::Valid);
+    assert!(fs::read_to_string(&diag_xml)
+        .unwrap()
+        .contains("<DiagnosticData"));
+    assert!(fs::read_to_string(&det_json)
+        .unwrap()
+        .contains("\"basicBuildingBlocks\""));
+    assert!(fs::read_to_string(&simp_xml)
+        .unwrap()
+        .contains("<SimpleReport"));
 }

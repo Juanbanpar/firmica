@@ -1,6 +1,8 @@
 use crate::signature_drawing::Strokes;
 use firmica_pades::MAX_PLACEMENTS;
-use firmica_signing::format::{Appearance, AppearanceStyle, SignaturePlacement, SignatureTemplate};
+use firmica_signing::format::{
+    Appearance, AppearanceStyle, EmbeddedFontData, SignaturePlacement, SignatureTemplate,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -73,6 +75,7 @@ pub struct PdfPlacementBlueprint {
     pub(super) boxes_by_page: BTreeMap<u32, Vec<BoxPosition>>,
     pub(super) template: Option<SignatureTemplate>,
     pub(super) drawing: Strokes,
+    pub(super) embedded_font: Option<EmbeddedFontData>,
     pub(super) style: AppearanceStyle,
 }
 
@@ -144,7 +147,7 @@ impl PdfPlacementBlueprint {
             template: self.template.clone(),
             drawing: self.drawing.clone(),
             rubric_image: None,
-            embedded_font: None,
+            embedded_font: self.embedded_font.clone(),
             style: self.style,
         })
     }
@@ -335,6 +338,7 @@ mod tests {
             boxes_by_page: BTreeMap::new(),
             template: template.clone(),
             drawing: vec![vec![[100, 200], [500, 600]]],
+            embedded_font: None,
             style,
         };
         let applied = all_blueprint.apply_to_pdf(pdf).unwrap();
@@ -352,6 +356,7 @@ mod tests {
             boxes_by_page: missing_pages,
             template,
             drawing: Vec::new(),
+            embedded_font: None,
             style,
         };
         assert!(selected_blueprint.apply_to_pdf(pdf).is_none());
@@ -365,6 +370,7 @@ mod tests {
             boxes_by_page: mixed_pages,
             template: None,
             drawing: Vec::new(),
+            embedded_font: None,
             style,
         };
         let mapped = mixed_blueprint.apply_to_pdf(pdf).unwrap();

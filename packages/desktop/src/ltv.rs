@@ -5,20 +5,24 @@
 //! exchanges run only when explicitly authorized by the caller.
 
 use firmica_core::verification::{
-    extract_embedded_certificates, parse_trusted_list, validate_document, verify,
-    verify_with_trust, DocumentSignature, DocumentValidationReport, EtsiValidationPolicy,
-    SignatureFormat, TrustAnchor, TrustVerificationOptions, TrustedListSummary, Verification,
+    extract_embedded_certificates, parse_trusted_list, validate_document,
+    validate_document_with_evidence_records, verify, verify_with_trust, DocumentSignature,
+    DocumentValidationReport, EtsiValidationPolicy, SignatureFormat, TrustAnchor,
+    TrustVerificationOptions, TrustedListSummary, Verification,
 };
 use firmica_engine::ltv::{self as engine_ltv, ValidationMaterial};
 use firmica_signing::{verification::Integrity, DigestAlgorithm};
 use firmica_transport::{
-    revocation::{fetch_crl_with_proxy, fetch_ocsp_with_proxy, validate_revocation_url},
+    revocation::{
+        fetch_aia_certificates_with_proxy, fetch_crl_with_proxy, fetch_ocsp_with_proxy,
+        validate_revocation_url,
+    },
     tsa::{request_timestamp_with_proxy, validate_tsa_url},
     ProxyConfig,
 };
 use firmica_validation::{
-    build_ocsp_request, build_ocsp_request_sha1, verify_certificate_chain, verify_crl,
-    verify_ocsp_response, RevocationStatus,
+    assess_document_signing, build_ocsp_request, build_ocsp_request_sha1, verify_certificate_chain,
+    verify_crl, verify_ocsp_response, RevocationStatus,
 };
 use std::time::SystemTime;
 
@@ -86,6 +90,91 @@ pub async fn check_document_trust(
     )
     .await;
     verification
+}
+
+/// Opt-in bounded AIA `caIssuers` intermediate certificate fetcher (max 4 hops, SSRF-hardened).
+pub async fn fetch_aia_intermediates(
+    seed_certs_der: &[Vec<u8>],
+    proxy: Option<ProxyConfig>,
+) -> Vec<Vec<u8>> {
+    let now = SystemTime::now();
+    let mut fetched: Vec<Vec<u8>> = Vec::new();
+    let mut queue: Vec<Vec<u8>> = seed_certs_der.to_vec();
+    let mut visited_urls: Vec<String> = Vec::new();
+    for _depth in 0..4 {
+        let mut next_queue = Vec::new();
+        for cert_der in &queue {
+            let Ok(assessment) = assess_document_signing(cert_der, now) else {
+                continue;
+            };
+            for url_str in assessment.ca_issuer_urls() {
+                if visited_urls.iter().any(|u| u == url_str) || visited_urls.len() >= 16 {
+                    continue;
+                }
+                visited_urls.push(url_str.clone());
+                let Ok(url) = validate_revocation_url(url_str) else {
+                    continue;
+                };
+                if let Ok(certs) = fetch_aia_certificates_with_proxy(&url, proxy.as_ref()).await {
+                    for c in certs {
+                        if !fetched.contains(&c) && !seed_certs_der.contains(&c) {
+                            fetched.push(c.clone());
+                            next_queue.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        if next_queue.is_empty() {
+            break;
+        }
+        queue = next_queue;
+    }
+    fetched
+}
+
+/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
+/// qualification, optional external Evidence Records, and optional consent-gated online
+/// OCSP/CRL + AIA fetches on `document_bytes` under an explicit [`EtsiValidationPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub async fn check_document_trust_with_policy_and_er(
+    document_bytes: Vec<u8>,
+    original_bytes: Option<Vec<u8>>,
+    external_evidence_records: &[&[u8]],
+    trust_anchors: Vec<TrustAnchor>,
+    mut etsi_policy: EtsiValidationPolicy,
+    fetch_online_revocation: bool,
+    fetch_aia: bool,
+    proxy: Option<ProxyConfig>,
+) -> (Verification, DocumentValidationReport) {
+    let now = SystemTime::now();
+    if fetch_aia {
+        let embedded = extract_embedded_certificates(&document_bytes, original_bytes.as_deref());
+        let aia_certs = fetch_aia_intermediates(&embedded, proxy.clone()).await;
+        for c in aia_certs {
+            if !etsi_policy.extra_certificates_der.contains(&c) {
+                etsi_policy.extra_certificates_der.push(c);
+            }
+        }
+    }
+    let (verification, _) = check_document_trust_with_policy(
+        document_bytes.clone(),
+        original_bytes.clone(),
+        trust_anchors.clone(),
+        etsi_policy.clone(),
+        fetch_online_revocation,
+        proxy,
+    )
+    .await;
+    etsi_policy.validation_time = now;
+    etsi_policy.trust_anchors = trust_anchors;
+    let etsi = validate_document_with_evidence_records(
+        &document_bytes,
+        original_bytes.as_deref(),
+        external_evidence_records,
+        &etsi_policy,
+    );
+    (verification, etsi)
 }
 
 /// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL

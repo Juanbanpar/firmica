@@ -73,7 +73,8 @@ pub use timestamp::{
     build_timestamp_request, build_timestamp_request_digest, build_timestamp_request_slices,
     extract_verified_timestamp_token, extract_verified_timestamp_token_digest,
     extract_verified_timestamp_token_slices, latest_signature_value, verify_pdf_timestamp_slices,
-    verify_timestamp_token, verify_timestamp_token_digest, MAX_TIMESTAMP_TOKEN_BYTES,
+    verify_standalone_timestamp_token, verify_timestamp_token, verify_timestamp_token_digest,
+    MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
     extract_signature_details, verify, verify_pdf_digest, verify_pdf_pkcs7_sha1, verify_pdf_slices,

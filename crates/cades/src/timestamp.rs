@@ -329,6 +329,66 @@ fn minimal_u64_be(value: u64) -> Vec<u8> {
     be[first_nonzero..].to_vec()
 }
 
+/// Verify a standalone RFC 3161 `TimeStampResp` (`.tsr`) or `TimeStampToken` (`.tst`)
+/// offline. When `data` is `Some(bytes)`, also verifies that `TSTInfo.messageImprint`
+/// matches `bytes`; when `None`, verifies the CMS TSA signature, `SigningCertificate`
+/// binding, and `id-kp-timeStamping` EKU without requiring the covered payload.
+pub fn verify_standalone_timestamp_token(
+    token_or_resp_der: &[u8],
+    data: Option<&[u8]>,
+) -> TimestampCheck {
+    if token_or_resp_der.is_empty() || token_or_resp_der.len() > MAX_TIMESTAMP_TOKEN_BYTES + 4096 {
+        return TimestampCheck::from(Integrity::Unsupported);
+    }
+    let unwrapped_storage: Vec<u8>;
+    let token_der: &[u8] = if let Ok(content) = ContentInfo::from_der(token_or_resp_der) {
+        if content.content_type == SIGNED_DATA {
+            token_or_resp_der
+        } else {
+            return TimestampCheck::from(Integrity::Unsupported);
+        }
+    } else if let Some(inner) = unwrap_timestamp_resp(token_or_resp_der) {
+        unwrapped_storage = inner;
+        &unwrapped_storage
+    } else {
+        return TimestampCheck::from(Integrity::Invalid);
+    };
+
+    let expected = match data {
+        Some(bytes) => ExpectedImprint::Slices(&[bytes]),
+        None => ExpectedImprint::Any,
+    };
+    match verify_token_with_tst(token_der, expected, false) {
+        Ok((check, _)) => check,
+        Err(status) => TimestampCheck::from(status),
+    }
+}
+
+fn unwrap_timestamp_resp(response_der: &[u8]) -> Option<Vec<u8>> {
+    let mut outer = SliceReader::new(response_der).ok()?;
+    let (status_code, token_der) = outer
+        .sequence(|reader| {
+            let status_code = reader.sequence(|status_reader| {
+                let code = u8::decode(status_reader)?;
+                while !status_reader.is_finished() {
+                    let _ = der::AnyRef::decode(status_reader)?;
+                }
+                Ok(code)
+            })?;
+            let token_der = if !reader.is_finished() {
+                Some(der::AnyRef::decode(reader)?.to_der()?)
+            } else {
+                None
+            };
+            Ok((status_code, token_der))
+        })
+        .ok()?;
+    if status_code != 0 && status_code != 1 {
+        return None;
+    }
+    token_der
+}
+
 /// Verify an RFC 3161 `TimeStampToken` (DER-encoded CMS `ContentInfo`) directly against
 /// an expected `(DigestAlgorithm, digest)` pair (for RFC 4998 / RFC 6283 Evidence Record
 /// Merkle roots).
@@ -446,6 +506,7 @@ pub(crate) fn verify_cades_timestamp(signer: &SignerInfo) -> Option<TimestampChe
 enum ExpectedImprint<'a> {
     Slices(&'a [&'a [u8]]),
     Digest(DigestAlgorithm, &'a [u8]),
+    Any,
 }
 
 fn verify_token_inner(token_der: &[u8], slices: &[&[u8]], padded: bool) -> TimestampCheck {
@@ -547,6 +608,7 @@ fn verify_token_with_tst(
         ExpectedImprint::Digest(alg, digest) => {
             tst.hash_algorithm == alg && tst.hashed_message.as_slice() == digest
         }
+        ExpectedImprint::Any => true,
     };
     if !matches_imprint {
         return Err(Integrity::Invalid);

@@ -360,11 +360,20 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                 return ui::TrustCheckOutcome::Failed;
             };
             let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
-            let (verification, etsi_report) = ltv::check_document_trust_with_etsi(
+            let mut policy = req
+                .policy_xml
+                .as_deref()
+                .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
+                .map(|p| p.policy)
+                .unwrap_or_default();
+            policy.trust_anchors = anchors.clone();
+            policy.trusted_lists = trusted_lists;
+            policy.validation_model = req.validation_model;
+            let (verification, etsi_report) = ltv::check_document_trust_with_policy(
                 req.document_bytes,
                 req.original_bytes,
                 anchors,
-                trusted_lists,
+                policy,
                 req.fetch_online_revocation,
                 proxy,
             )
@@ -387,31 +396,61 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             use firmica_transport::tsl::{
-                validate_tsl_url, TslDiskCache, TslFetchOptions, EU_LOTL_URL,
+                resolve_lotl_pivot_chain, validate_tsl_url, TslDiskCache, TslFetchOptions,
+                EU_LOTL_URL,
             };
             use secrecy::ExposeSecretMut;
-            let Some(file) = views::file_dialog()
+            let Some(files) = views::file_dialog()
                 .add_filter(
-                    "EU OJ LOTL Signer Certificate",
-                    &["pem", "crt", "cer", "der"],
+                    "EU OJ LOTL Signer Cert & Optional Pivot XMLs",
+                    &["pem", "crt", "cer", "der", "xml"],
                 )
-                .pick_file()
+                .pick_files()
                 .await
             else {
                 return ui::TrustCheckOutcome::Cancelled;
             };
-            let path = file.path().to_owned();
-            let raw = match tokio::task::spawn_blocking(move || {
-                let mut secret = signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
-                Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
-            })
-            .await
-            {
-                Ok(Ok(bytes)) => bytes,
-                _ => return ui::TrustCheckOutcome::Failed,
-            };
-            let Ok(oj_signers) = ltv::load_trust_anchors(&raw) else {
+            if files.is_empty() {
+                return ui::TrustCheckOutcome::Cancelled;
+            }
+            let mut oj_signers = Vec::new();
+            let mut pivot_blobs = Vec::new();
+            for file in files {
+                let path = file.path().to_owned();
+                let is_xml = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+                let raw = match tokio::task::spawn_blocking(move || {
+                    let mut secret =
+                        signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                    Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => return ui::TrustCheckOutcome::Failed,
+                };
+                if is_xml {
+                    pivot_blobs.push(raw);
+                } else if let Ok(certs) = ltv::load_trust_anchors(&raw) {
+                    oj_signers.extend(certs);
+                } else {
+                    return ui::TrustCheckOutcome::Failed;
+                }
+            }
+            if oj_signers.is_empty() {
                 return ui::TrustCheckOutcome::Failed;
+            }
+            let now = std::time::SystemTime::now();
+            let active_signers = if pivot_blobs.is_empty() {
+                oj_signers
+            } else {
+                let pivot_slices: Vec<&[u8]> = pivot_blobs.iter().map(Vec::as_slice).collect();
+                let Ok(rotated) = resolve_lotl_pivot_chain(&oj_signers, &pivot_slices, now) else {
+                    return ui::TrustCheckOutcome::Failed;
+                };
+                rotated
             };
             let Ok(lotl_url) = validate_tsl_url(EU_LOTL_URL, false) else {
                 return ui::TrustCheckOutcome::Failed;
@@ -429,9 +468,9 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             let Ok((_, ms_tsl)) = cache
                 .load_or_fetch_member_state_via_lotl(
                     &lotl_url,
-                    &oj_signers,
+                    &active_signers,
                     &req.territory,
-                    std::time::SystemTime::now(),
+                    now,
                     &fetch_opts,
                 )
                 .await
@@ -439,11 +478,20 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
                 return ui::TrustCheckOutcome::Failed;
             };
             let anchors = ms_tsl.anchors.clone();
-            let (verification, etsi_report) = ltv::check_document_trust_with_etsi(
+            let mut policy = req
+                .policy_xml
+                .as_deref()
+                .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
+                .map(|p| p.policy)
+                .unwrap_or_default();
+            policy.trust_anchors = anchors.clone();
+            policy.trusted_lists = vec![ms_tsl];
+            policy.validation_model = req.validation_model;
+            let (verification, etsi_report) = ltv::check_document_trust_with_policy(
                 req.document_bytes,
                 req.original_bytes,
                 anchors,
-                vec![ms_tsl],
+                policy,
                 req.fetch_online_revocation,
                 proxy,
             )

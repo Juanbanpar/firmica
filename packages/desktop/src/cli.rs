@@ -22,12 +22,14 @@ use crate::{
 };
 use clap::{Args, ValueEnum};
 use firmica_core::verification::{
-    self, format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
-    parse_verified_trusted_list, validate_document, ChainStatus, DocumentSignature,
-    DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, PdfLaterRevisionKind,
-    QualifiedTrustStatus, ReportExportOptions, RevocationStatus, TrustVerificationOptions,
-    ValidationIndication, ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES,
-    MAX_SIGNED_DOCUMENT_BYTES,
+    self, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
+    format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
+    parse_verified_trusted_list, validate_certificate, validate_document_with_evidence_records,
+    validate_evidence_record_standalone, validate_timestamp_token, ChainStatus, DocumentSignature,
+    DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
+    PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
+    TrustVerificationOptions, ValidationIndication, ValidationModel, ValidationReportContext,
+    ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
@@ -206,6 +208,28 @@ pub struct SignArgs {
     pub extra_files: Vec<PathBuf>,
 }
 
+/// Temporal certificate chain validation model selector for CLI commands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum CliValidationModel {
+    /// RFC 5280 Shell model (every certificate valid at control time).
+    #[default]
+    Shell,
+    /// Chain model (each CA valid at its child certificate's `notBefore`).
+    Chain,
+    /// Hybrid model (Shell for leaf, Chain for CA chain).
+    Hybrid,
+}
+
+impl From<CliValidationModel> for ValidationModel {
+    fn from(value: CliValidationModel) -> Self {
+        match value {
+            CliValidationModel::Shell => ValidationModel::Shell,
+            CliValidationModel::Chain => ValidationModel::Chain,
+            CliValidationModel::Hybrid => ValidationModel::Hybrid,
+        }
+    }
+}
+
 /// Arguments for `firmica verify`.
 #[derive(Args, Debug)]
 pub struct VerifyArgs {
@@ -214,6 +238,9 @@ pub struct VerifyArgs {
     /// Optional original document bytes for detached CAdES/XAdES signatures.
     #[arg(long)]
     pub original: Option<PathBuf>,
+    /// Optional external detached RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Record file (repeatable).
+    #[arg(long = "er")]
+    pub evidence_records: Vec<PathBuf>,
     /// Optional PEM/DER CA certificate bundle or ETSI TS 119 612 TSL XML file (repeatable).
     #[arg(long = "trust-anchor")]
     pub trust_anchors: Vec<PathBuf>,
@@ -226,6 +253,12 @@ pub struct VerifyArgs {
     /// Explicitly opt in to online OCSP/CRL revocation lookup (requires `--trust-anchor` or `--tsl`).
     #[arg(long)]
     pub check_revocation: bool,
+    /// Explicitly opt in to SSRF-hardened AIA `caIssuers` intermediate certificate fetching.
+    #[arg(long = "aia-fetch")]
+    pub aia_fetch: bool,
+    /// Certificate path temporal validation model (`shell`, `chain`, or `hybrid`).
+    #[arg(long = "validation-model", value_enum)]
+    pub validation_model: Option<CliValidationModel>,
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -235,6 +268,27 @@ pub struct VerifyArgs {
     /// Write an ETSI TS 119 102-2 JSON validation report to this new file path.
     #[arg(long = "report-json")]
     pub report_json: Option<PathBuf>,
+    /// Write an EU DSS `DiagnosticData` report to this new file path (`.json` for JSON, otherwise XML).
+    #[arg(long = "report-diagnostic")]
+    pub report_diagnostic: Option<PathBuf>,
+    /// Write an EU DSS `DetailedReport` to this new file path (`.json` for JSON, otherwise XML).
+    #[arg(long = "report-detailed")]
+    pub report_detailed: Option<PathBuf>,
+    /// Write an EU DSS `SimpleReport` to this new file path (`.json` for JSON, otherwise XML).
+    #[arg(long = "report-simple")]
+    pub report_simple: Option<PathBuf>,
+    /// Sign the exported `--report-xml` document with an enveloped XAdES-B-B signature using `--report-pkcs12`.
+    #[arg(long = "sign-report")]
+    pub sign_report: bool,
+    /// PKCS#12 keystore used to sign `--report-xml` when `--sign-report` is enabled.
+    #[arg(long = "report-pkcs12")]
+    pub report_pkcs12: Option<PathBuf>,
+    /// Environment variable holding the passphrase for `--report-pkcs12`.
+    #[arg(long = "report-password-env")]
+    pub report_password_env: Option<String>,
+    /// Explicitly authorize an empty passphrase for `--report-pkcs12`.
+    #[arg(long = "report-empty-password")]
+    pub report_empty_password: bool,
     /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`) overriding constraint levels and crypto rules.
     #[arg(long = "policy")]
     pub policy: Option<PathBuf>,
@@ -256,6 +310,102 @@ pub struct VerifyArgs {
     /// Explicitly authorize HTTPS download/refresh of the EU LOTL and `--tsl-territory` Member State TSL into `--lotl-cache`.
     #[arg(long = "sync-lotl")]
     pub sync_lotl: bool,
+}
+
+/// Arguments for `firmica verify-cert`.
+#[derive(Args, Debug)]
+pub struct VerifyCertArgs {
+    /// Path to the X.509 certificate (PEM or DER) to validate.
+    pub input: PathBuf,
+    /// Optional PEM/DER CA certificate bundle or TSL XML file (repeatable).
+    #[arg(long = "trust-anchor")]
+    pub trust_anchors: Vec<PathBuf>,
+    /// Optional ETSI TS 119 612 Trusted List XML file (repeatable).
+    #[arg(long = "tsl")]
+    pub tsl: Vec<PathBuf>,
+    /// Optional PEM/DER signing certificate(s) to verify `--tsl` XMLDSig signatures (repeatable).
+    #[arg(long = "tsl-signer")]
+    pub tsl_signers: Vec<PathBuf>,
+    /// Optional intermediate CA certificate PEM/DER file(s) (repeatable).
+    #[arg(long = "extra-cert")]
+    pub extra_certs: Vec<PathBuf>,
+    /// Optional DER CRL file(s) (repeatable).
+    #[arg(long = "crl")]
+    pub crls: Vec<PathBuf>,
+    /// Optional DER OCSP response file(s) (repeatable).
+    #[arg(long = "ocsp")]
+    pub ocsps: Vec<PathBuf>,
+    /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`).
+    #[arg(long = "policy")]
+    pub policy: Option<PathBuf>,
+    /// Certificate path temporal validation model (`shell`, `chain`, or `hybrid`).
+    #[arg(long = "validation-model", value_enum)]
+    pub validation_model: Option<CliValidationModel>,
+    /// Explicitly opt in to SSRF-hardened AIA `caIssuers` intermediate certificate fetching.
+    #[arg(long = "aia-fetch")]
+    pub aia_fetch: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// Write an EU DSS `SimpleCertificateReport` to this new file path (`.json` for JSON, otherwise XML).
+    #[arg(long = "report-simple-cert")]
+    pub report_simple_cert: Option<PathBuf>,
+}
+
+/// Arguments for `firmica verify-timestamp`.
+#[derive(Args, Debug)]
+pub struct VerifyTimestampArgs {
+    /// Path to the RFC 3161 `TimeStampResp` (`.tsr`) or `TimeStampToken` (`.tst`) DER file.
+    pub input: PathBuf,
+    /// Optional original data file whose digest is checked against `TSTInfo.messageImprint`.
+    #[arg(long = "data")]
+    pub data: Option<PathBuf>,
+    /// Optional PEM/DER CA/TSA trust anchor bundle or TSL XML file (repeatable).
+    #[arg(long = "trust-anchor")]
+    pub trust_anchors: Vec<PathBuf>,
+    /// Optional ETSI TS 119 612 Trusted List XML file (repeatable).
+    #[arg(long = "tsl")]
+    pub tsl: Vec<PathBuf>,
+    /// Optional PEM/DER signing certificate(s) to verify `--tsl` XMLDSig signatures (repeatable).
+    #[arg(long = "tsl-signer")]
+    pub tsl_signers: Vec<PathBuf>,
+    /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`).
+    #[arg(long = "policy")]
+    pub policy: Option<PathBuf>,
+    /// Certificate path temporal validation model (`shell`, `chain`, or `hybrid`).
+    #[arg(long = "validation-model", value_enum)]
+    pub validation_model: Option<CliValidationModel>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `firmica verify-er`.
+#[derive(Args, Debug)]
+pub struct VerifyErArgs {
+    /// Path to the RFC 4998 (ASN.1 `.ers`) or RFC 6283 (XMLERS `.xml`) Evidence Record file.
+    pub input: PathBuf,
+    /// Covered data object file(s) protected by the Evidence Record (repeatable).
+    #[arg(long = "data")]
+    pub data: Vec<PathBuf>,
+    /// Optional PEM/DER CA/TSA trust anchor bundle or TSL XML file (repeatable).
+    #[arg(long = "trust-anchor")]
+    pub trust_anchors: Vec<PathBuf>,
+    /// Optional ETSI TS 119 612 Trusted List XML file (repeatable).
+    #[arg(long = "tsl")]
+    pub tsl: Vec<PathBuf>,
+    /// Optional PEM/DER signing certificate(s) to verify `--tsl` XMLDSig signatures (repeatable).
+    #[arg(long = "tsl-signer")]
+    pub tsl_signers: Vec<PathBuf>,
+    /// Optional EU DSS / ETSI XML validation policy (`constraint.xml`).
+    #[arg(long = "policy")]
+    pub policy: Option<PathBuf>,
+    /// Certificate path temporal validation model (`shell`, `chain`, or `hybrid`).
+    #[arg(long = "validation-model", value_enum)]
+    pub validation_model: Option<CliValidationModel>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Static error outcomes for headless CLI subcommands (never logs secrets or document bytes).
@@ -633,28 +783,44 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         }
         None => EtsiValidationPolicy::default(),
     };
+    if let Some(model) = args.validation_model {
+        base_etsi_policy.validation_model = model.into();
+    }
     base_etsi_policy.trust_anchors = anchors.clone();
-    base_etsi_policy.trusted_lists = trusted_lists;
+    base_etsi_policy.trusted_lists = trusted_lists.clone();
+
+    let mut external_er_blobs: Vec<Vec<u8>> = Vec::with_capacity(args.evidence_records.len());
+    for er_path in &args.evidence_records {
+        external_er_blobs.push(read_file_bounded(er_path, MAX_SIGNED_DOCUMENT_BYTES)?);
+    }
+    let external_er_slices: Vec<&[u8]> = external_er_blobs.iter().map(Vec::as_slice).collect();
 
     let anchors_loaded = anchors.len();
-    let (result, etsi_report) = if args.check_revocation {
+    let (result, etsi_report) = if args.check_revocation || args.aia_fetch {
         let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| CliError::Runtime)?;
-        rt.block_on(ltv::check_document_trust_with_policy(
-            doc_bytes,
-            original_bytes,
+        rt.block_on(ltv::check_document_trust_with_policy_and_er(
+            doc_bytes.clone(),
+            original_bytes.clone(),
+            &external_er_slices,
             anchors,
-            base_etsi_policy,
-            true,
+            base_etsi_policy.clone(),
+            args.check_revocation,
+            args.aia_fetch,
             proxy,
         ))
     } else {
         let now = SystemTime::now();
         base_etsi_policy.validation_time = now;
-        let etsi = validate_document(&doc_bytes, original_bytes.as_deref(), &base_etsi_policy);
+        let etsi = validate_document_with_evidence_records(
+            &doc_bytes,
+            original_bytes.as_deref(),
+            &external_er_slices,
+            &base_etsi_policy,
+        );
         let verification = if !anchors.is_empty() {
             let opts = TrustVerificationOptions {
                 trust_anchors: anchors,
@@ -670,19 +836,88 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         (verification, etsi)
     };
 
+    let doc_name = args
+        .input
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    let dss_ctx = DssReportContext {
+        document_name: doc_name.clone(),
+        policy_name: base_etsi_policy.extended.policy_name.clone(),
+        policy_description: base_etsi_policy.extended.policy_description.clone(),
+        validation_time: Some(etsi_report.validation_time),
+        trusted_lists,
+        ..DssReportContext::default()
+    };
+    let report_opts = ReportExportOptions::default();
+
     if let Some(xml_path) = &args.report_xml {
-        let xml_bytes = etsi_report
-            .to_etsi_xml(&ReportExportOptions::default())
-            .map_err(|_| CliError::ReportSave("failed to generate ETSI TS 119 102-2 XML report"))?;
-        write_report_file(xml_path, xml_bytes.as_bytes())?;
+        let xml_str = if etsi_report.signatures.is_empty() {
+            let vr_ctx = ValidationReportContext {
+                document_name: doc_name.clone(),
+                policy_identifier: base_etsi_policy.extended.policy_name.clone(),
+                validation_time: Some(etsi_report.validation_time),
+                ..ValidationReportContext::default()
+            };
+            etsi_report
+                .to_etsi_xml_with_context(&vr_ctx, &report_opts)
+                .map_err(|_| {
+                    CliError::ReportSave("failed to generate ETSI TS 119 102-2 XML report")
+                })?
+        } else {
+            etsi_report.to_etsi_xml(&report_opts).map_err(|_| {
+                CliError::ReportSave("failed to generate ETSI TS 119 102-2 XML report")
+            })?
+        };
+        if args.sign_report {
+            sign_and_save_xml_report(args, xml_path, xml_str.into_bytes())?;
+        } else {
+            write_report_file(xml_path, xml_str.as_bytes())?;
+        }
     }
     if let Some(json_path) = &args.report_json {
-        let json_bytes = etsi_report
-            .to_etsi_json(&ReportExportOptions::default())
-            .map_err(|_| {
-                CliError::ReportSave("failed to generate ETSI TS 119 102-2 JSON report")
-            })?;
+        let json_bytes = etsi_report.to_etsi_json(&report_opts).map_err(|_| {
+            CliError::ReportSave("failed to generate ETSI TS 119 102-2 JSON report")
+        })?;
         write_report_file(json_path, json_bytes.as_bytes())?;
+    }
+    if let Some(diag_path) = &args.report_diagnostic {
+        let is_json = diag_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let data = if is_json {
+            etsi_report.to_dss_diagnostic_json(&dss_ctx, &report_opts)
+        } else {
+            etsi_report.to_dss_diagnostic_xml(&dss_ctx, &report_opts)
+        }
+        .map_err(|_| CliError::ReportSave("failed to generate DSS DiagnosticData report"))?;
+        write_report_file(diag_path, data.as_bytes())?;
+    }
+    if let Some(det_path) = &args.report_detailed {
+        let is_json = det_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let data = if is_json {
+            etsi_report.to_dss_detailed_json(&dss_ctx, &report_opts)
+        } else {
+            etsi_report.to_dss_detailed_xml(&dss_ctx, &report_opts)
+        }
+        .map_err(|_| CliError::ReportSave("failed to generate DSS DetailedReport"))?;
+        write_report_file(det_path, data.as_bytes())?;
+    }
+    if let Some(simple_path) = &args.report_simple {
+        let is_json = simple_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let data = if is_json {
+            etsi_report.to_dss_simple_json(&dss_ctx, &report_opts)
+        } else {
+            etsi_report.to_dss_simple_xml(&dss_ctx, &report_opts)
+        }
+        .map_err(|_| CliError::ReportSave("failed to generate DSS SimpleReport"))?;
+        write_report_file(simple_path, data.as_bytes())?;
     }
 
     let status = classify_status(
@@ -711,6 +946,350 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         )
     };
     Ok((status, rendered))
+}
+
+fn sign_and_save_xml_report(
+    args: &VerifyArgs,
+    xml_path: &Path,
+    xml_bytes: Vec<u8>,
+) -> Result<(), CliError> {
+    let p12 = args.report_pkcs12.as_ref().ok_or(CliError::ReportSave(
+        "--sign-report requires --report-pkcs12 <path>",
+    ))?;
+    let password = if args.report_empty_password {
+        SecretString::from(String::new())
+    } else if let Some(var) = &args.report_password_env {
+        let val = std::env::var(var).map_err(|_| CliError::PasswordEnvUnreadable)?;
+        if val.len() > MAX_PASSWORD_BYTES {
+            return Err(CliError::PasswordEnvUnreadable);
+        }
+        SecretString::from(val)
+    } else {
+        return Err(CliError::MissingPasswordSource);
+    };
+    let worker = signing::packaged_worker().map_err(map_signing_error)?;
+    let selection = KeyStoreSelection::load(
+        &worker,
+        p12,
+        password.clone(),
+        FileType::Pkcs12,
+        None,
+        &|| false,
+    )
+    .map_err(map_signing_error)?;
+    if !selection.ready() {
+        let _ = selection.close();
+        return Err(CliError::ReportSave(
+            "no eligible signing certificate found in --report-pkcs12",
+        ));
+    }
+    let prepared = selection
+        .prepare(
+            ("validation-report.xml".to_owned(), xml_bytes),
+            password,
+            Format::xades(XmlMode::Enveloped),
+            None,
+            &|| false,
+        )
+        .map_err(map_signing_error)?;
+    let cancelled = AtomicBool::new(false);
+    prepared
+        .sign_and_save(xml_path, &cancelled)
+        .map_err(map_signing_error)
+}
+
+fn load_standalone_policy(
+    trust_anchors: &[PathBuf],
+    tsl: &[PathBuf],
+    tsl_signers: &[PathBuf],
+    policy_path: Option<&PathBuf>,
+    validation_model: Option<CliValidationModel>,
+) -> Result<EtsiValidationPolicy, CliError> {
+    let mut tsl_signer_anchors = Vec::new();
+    for path in tsl_signers {
+        let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+            .map_err(|_| CliError::InvalidTrustAnchor)?;
+        tsl_signer_anchors
+            .extend(ltv::load_trust_anchors(&raw).map_err(|_| CliError::InvalidTrustAnchor)?);
+    }
+    let mut anchors = Vec::new();
+    let mut trusted_lists = Vec::new();
+    for path in trust_anchors {
+        let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+            .map_err(|_| CliError::InvalidTrustAnchor)?;
+        let (a, t) =
+            ltv::load_trust_anchors_and_tsls(&raw).map_err(|_| CliError::InvalidTrustAnchor)?;
+        anchors.extend(a);
+        trusted_lists.extend(t);
+    }
+    for path in tsl {
+        let raw = read_file_bounded(path, MAX_ANCHOR_FILE_BYTES)
+            .map_err(|_| CliError::InvalidTrustAnchor)?;
+        let summary = if !tsl_signer_anchors.is_empty() {
+            parse_verified_trusted_list(&raw, &tsl_signer_anchors, SystemTime::now())
+                .map_err(|_| CliError::InvalidTrustAnchor)?
+        } else {
+            parse_trusted_list(&raw).map_err(|_| CliError::InvalidTrustAnchor)?
+        };
+        anchors.extend(summary.anchors.clone());
+        trusted_lists.push(summary);
+    }
+    let mut policy = match policy_path {
+        Some(p) => {
+            let raw = read_file_bounded(p, 2 * 1024 * 1024)
+                .map_err(|_| CliError::InvalidValidationPolicy)?;
+            parse_validation_policy_xml(&raw)
+                .map_err(|_| CliError::InvalidValidationPolicy)?
+                .policy
+        }
+        None => EtsiValidationPolicy::default(),
+    };
+    if let Some(m) = validation_model {
+        policy.validation_model = m.into();
+    }
+    policy.validation_time = SystemTime::now();
+    policy.trust_anchors = anchors;
+    policy.trusted_lists = trusted_lists;
+    Ok(policy)
+}
+
+/// Execute `firmica verify-cert`, printing the text or JSON report to stdout.
+pub fn execute_verify_cert(args: VerifyCertArgs) -> Result<(), CliError> {
+    let (ind, rendered) = verify_certificate_cli(&args)?;
+    println!("{rendered}");
+    if ind == ValidationIndication::TotalPassed {
+        Ok(())
+    } else {
+        Err(CliError::VerificationFailed(
+            "certificate validation did not pass",
+        ))
+    }
+}
+
+/// Inspect a standalone X.509 certificate according to [`VerifyCertArgs`].
+pub fn verify_certificate_cli(
+    args: &VerifyCertArgs,
+) -> Result<(ValidationIndication, String), CliError> {
+    let cert_bytes = read_file_bounded(&args.input, MAX_ANCHOR_FILE_BYTES)?;
+    let mut policy = load_standalone_policy(
+        &args.trust_anchors,
+        &args.tsl,
+        &args.tsl_signers,
+        args.policy.as_ref(),
+        args.validation_model,
+    )?;
+    if args.crls.is_empty() && args.ocsps.is_empty() && args.policy.is_none() {
+        policy.require_revocation_check = false;
+    }
+    let mut extra_certs = Vec::new();
+    for p in &args.extra_certs {
+        let raw = read_file_bounded(p, MAX_ANCHOR_FILE_BYTES)?;
+        for a in ltv::load_trust_anchors(&raw).map_err(|_| CliError::InvalidTrustAnchor)? {
+            extra_certs.push(a.certificate_der);
+        }
+    }
+    let mut crls = Vec::new();
+    for p in &args.crls {
+        crls.push(read_file_bounded(p, MAX_ANCHOR_FILE_BYTES)?);
+    }
+    let mut ocsps = Vec::new();
+    for p in &args.ocsps {
+        ocsps.push(read_file_bounded(p, MAX_ANCHOR_FILE_BYTES)?);
+    }
+    if args.aia_fetch {
+        let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| CliError::Runtime)?;
+        let seed = ltv::load_trust_anchors(&cert_bytes)
+            .map(|v| v.into_iter().map(|a| a.certificate_der).collect())
+            .unwrap_or_else(|_| vec![cert_bytes.clone()]);
+        let fetched = rt.block_on(ltv::fetch_aia_intermediates(&seed, proxy));
+        extra_certs.extend(fetched);
+    }
+    let report = validate_certificate(&cert_bytes, &extra_certs, &crls, &ocsps, &policy);
+    if let Some(out_path) = &args.report_simple_cert {
+        let opts = ReportExportOptions::default();
+        let is_json = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let data = if is_json {
+            export_dss_simple_certificate_report_json(&report, &opts)
+        } else {
+            export_dss_simple_certificate_report_xml(&report, &opts)
+        }
+        .map_err(|_| CliError::ReportSave("failed to generate SimpleCertificateReport"))?;
+        write_report_file(out_path, data.as_bytes())?;
+    }
+    let rendered = if args.json {
+        export_dss_simple_certificate_report_json(&report, &ReportExportOptions::default())
+            .unwrap_or_else(|_| "{}".to_owned())
+    } else {
+        let mut out = format!(
+            "Certificate: {}\nIndication: {}",
+            args.input.display(),
+            report.indication.dss_code()
+        );
+        if let Some(sub) = report.sub_indication {
+            out.push_str(&format!(" / {}", sub.dss_code()));
+        }
+        out.push('\n');
+        if let Some(ref s) = report.subject {
+            out.push_str(&format!("Subject: {s}\n"));
+        }
+        if let Some(ref i) = report.issuer {
+            out.push_str(&format!("Issuer: {i}\n"));
+        }
+        out.push_str(&format!(
+            "Qualification (issuance / validation): {} / {}\n",
+            report.qualification_at_issuance.label(),
+            report.qualification_at_validation.label()
+        ));
+        out.trim_end().to_owned()
+    };
+    Ok((report.indication, rendered))
+}
+
+/// Execute `firmica verify-timestamp`, printing the text or JSON report to stdout.
+pub fn execute_verify_timestamp(args: VerifyTimestampArgs) -> Result<(), CliError> {
+    let (ind, rendered) = verify_timestamp_cli(&args)?;
+    println!("{rendered}");
+    if ind == ValidationIndication::TotalPassed {
+        Ok(())
+    } else {
+        Err(CliError::VerificationFailed(
+            "timestamp validation did not pass",
+        ))
+    }
+}
+
+/// Inspect a standalone RFC 3161 timestamp token according to [`VerifyTimestampArgs`].
+pub fn verify_timestamp_cli(
+    args: &VerifyTimestampArgs,
+) -> Result<(ValidationIndication, String), CliError> {
+    let token_bytes = read_file_bounded(&args.input, MAX_ANCHOR_FILE_BYTES)?;
+    let data_bytes = match &args.data {
+        Some(p) => Some(read_file_bounded(p, MAX_ORIGINAL_BYTES)?),
+        None => None,
+    };
+    let policy = load_standalone_policy(
+        &args.trust_anchors,
+        &args.tsl,
+        &args.tsl_signers,
+        args.policy.as_ref(),
+        args.validation_model,
+    )?;
+    let report = validate_timestamp_token(&token_bytes, data_bytes.as_deref(), &policy);
+    let rendered = if args.json {
+        #[derive(Serialize)]
+        struct JsonTsOut {
+            indication: &'static str,
+            sub_indication: Option<&'static str>,
+            gen_time: Option<String>,
+            tsa_subject: Option<String>,
+            policy_oid: Option<String>,
+            timestamp_qualification: &'static str,
+        }
+        serde_json::to_string_pretty(&JsonTsOut {
+            indication: report.indication.dss_code(),
+            sub_indication: report.sub_indication.map(ValidationSubIndication::dss_code),
+            gen_time: report.gen_time.map(format_iso8601_time),
+            tsa_subject: report.tsa_subject.clone(),
+            policy_oid: report.policy_oid.clone(),
+            timestamp_qualification: report.timestamp_qualification.short_code(),
+        })
+        .unwrap_or_else(|_| "{}".to_owned())
+    } else {
+        let mut out = format!(
+            "Timestamp: {}\nIndication: {}",
+            args.input.display(),
+            report.indication.dss_code()
+        );
+        if let Some(sub) = report.sub_indication {
+            out.push_str(&format!(" / {}", sub.dss_code()));
+        }
+        out.push('\n');
+        if let Some(gt) = report.gen_time {
+            out.push_str(&format!("GenTime: {}\n", format_iso8601_time(gt)));
+        }
+        out.push_str(&format!(
+            "Qualification: {}\n",
+            report.timestamp_qualification.short_code()
+        ));
+        out.trim_end().to_owned()
+    };
+    Ok((report.indication, rendered))
+}
+
+/// Execute `firmica verify-er`, printing the text or JSON report to stdout.
+pub fn execute_verify_er(args: VerifyErArgs) -> Result<(), CliError> {
+    let (ind, rendered) = verify_er_cli(&args)?;
+    println!("{rendered}");
+    if ind == ValidationIndication::TotalPassed {
+        Ok(())
+    } else {
+        Err(CliError::VerificationFailed(
+            "evidence record validation did not pass",
+        ))
+    }
+}
+
+/// Inspect a standalone RFC 4998 / RFC 6283 Evidence Record according to [`VerifyErArgs`].
+pub fn verify_er_cli(args: &VerifyErArgs) -> Result<(ValidationIndication, String), CliError> {
+    let er_bytes = read_file_bounded(&args.input, MAX_SIGNED_DOCUMENT_BYTES)?;
+    let mut data_blobs = Vec::with_capacity(args.data.len());
+    for p in &args.data {
+        data_blobs.push(read_file_bounded(p, MAX_ORIGINAL_BYTES)?);
+    }
+    let data_slices: Vec<&[u8]> = data_blobs.iter().map(Vec::as_slice).collect();
+    let policy = load_standalone_policy(
+        &args.trust_anchors,
+        &args.tsl,
+        &args.tsl_signers,
+        args.policy.as_ref(),
+        args.validation_model,
+    )?;
+    let report = validate_evidence_record_standalone(&er_bytes, &data_slices, &policy);
+    let rendered = if args.json {
+        #[derive(Serialize)]
+        struct JsonErOut {
+            format: String,
+            indication: &'static str,
+            sub_indication: Option<&'static str>,
+            lowest_poe: Option<String>,
+            timestamps: usize,
+        }
+        serde_json::to_string_pretty(&JsonErOut {
+            format: report.format_label.clone(),
+            indication: report.indication.dss_code(),
+            sub_indication: report.sub_indication.map(ValidationSubIndication::dss_code),
+            lowest_poe: report.lowest_poe.map(format_iso8601_time),
+            timestamps: report.timestamps.len(),
+        })
+        .unwrap_or_else(|_| "{}".to_owned())
+    } else {
+        let mut out = format!(
+            "Evidence Record: {} ({})\nIndication: {}",
+            args.input.display(),
+            report.format_label,
+            report.indication.dss_code()
+        );
+        if let Some(sub) = report.sub_indication {
+            out.push_str(&format!(" / {}", sub.dss_code()));
+        }
+        out.push('\n');
+        if let Some(poe) = report.lowest_poe {
+            out.push_str(&format!("Lowest POE: {}\n", format_iso8601_time(poe)));
+        }
+        out.push_str(&format!(
+            "Archive Timestamps: {}\n",
+            report.timestamps.len()
+        ));
+        out.trim_end().to_owned()
+    };
+    Ok((report.indication, rendered))
 }
 
 fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {

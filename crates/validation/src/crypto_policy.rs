@@ -115,16 +115,24 @@ pub struct RsaKeySizeRule {
 pub struct CryptoValidationPolicy {
     /// Optional expiration timestamps for digest algorithms (SHA-2, SHA-3, SHA-224, etc.).
     pub digest_expirations: Vec<(DigestAlgorithm, SystemTime)>,
+    /// Explicitly disallowed digest algorithms (rejected regardless of timestamp).
+    pub disallowed_digests: Vec<DigestAlgorithm>,
     /// Optional expiration timestamps for signature algorithms.
     pub signature_expirations: Vec<(SignatureAlgorithm, SystemTime)>,
     /// RSA key-size minimum cutoff rules (checked in order; earliest matching cutoff applies).
     pub rsa_key_size_rules: Vec<RsaKeySizeRule>,
+    /// Static minimum RSA modulus size in bits (from `<MiniPublicKeySize><Algo Size="...">RSA</Algo>`).
+    pub min_rsa_bits: u32,
     /// Cutoff after which legacy SHA-1 certificate/signature/digest algorithms are considered expired.
     pub sha1_expiration: Option<SystemTime>,
     /// Cutoff after which legacy RIPEMD-160 digests are considered expired.
     pub ripemd160_expiration: Option<SystemTime>,
     /// Cutoff after which legacy FIPS 186-4 DSA signatures/keys are considered expired.
     pub dsa_expiration: Option<SystemTime>,
+    /// Whether PKCS#1 v1.5 RSA signatures and RSA keys are accepted.
+    pub allow_rsa: bool,
+    /// Whether RSASSA-PSS signatures are accepted.
+    pub allow_rsa_pss: bool,
     /// Whether Ed25519 keys and signatures are accepted.
     pub allow_ed25519: bool,
     /// Whether Ed448 keys and signatures are accepted.
@@ -135,6 +143,8 @@ pub struct CryptoValidationPolicy {
     pub allow_brainpool: bool,
     /// Minimum ECDSA curve bit size permitted (default: 256).
     pub min_ecdsa_bits: u32,
+    /// Minimum DSA key size permitted in bits (default: 2048).
+    pub min_dsa_bits: u32,
 }
 
 impl Default for CryptoValidationPolicy {
@@ -158,6 +168,7 @@ impl CryptoValidationPolicy {
         let t_2024 = parse_iso8601_time("2024-01-01T00:00:00Z").expect("valid constant");
         Self {
             digest_expirations: Vec::new(),
+            disallowed_digests: Vec::new(),
             signature_expirations: Vec::new(),
             rsa_key_size_rules: vec![
                 RsaKeySizeRule {
@@ -169,14 +180,18 @@ impl CryptoValidationPolicy {
                     effective_from: t_2024,
                 },
             ],
+            min_rsa_bits: 1024,
             sha1_expiration: Some(t_2013),
             ripemd160_expiration: Some(t_2015),
             dsa_expiration: Some(t_2020),
+            allow_rsa: true,
+            allow_rsa_pss: true,
             allow_ed25519: true,
             allow_ed448: true,
             allow_ecdsa_nist: true,
             allow_brainpool: true,
             min_ecdsa_bits: 256,
+            min_dsa_bits: 2048,
         }
     }
 
@@ -213,6 +228,11 @@ impl CryptoValidationPolicy {
         alg: DigestAlgorithm,
         at_time: SystemTime,
     ) -> CryptoAlgorithmStatus {
+        if self.disallowed_digests.contains(&alg) {
+            return CryptoAlgorithmStatus::Rejected(format!(
+                "digest algorithm {alg:?} disallowed by crypto policy"
+            ));
+        }
         if let Some((_, expires_at)) = self.digest_expirations.iter().find(|(a, _)| *a == alg) {
             if at_time >= *expires_at {
                 return CryptoAlgorithmStatus::ExpiredAt {
@@ -252,6 +272,26 @@ impl CryptoValidationPolicy {
         rsa_bits: Option<u32>,
         at_time: SystemTime,
     ) -> CryptoAlgorithmStatus {
+        if matches!(
+            alg,
+            SignatureAlgorithm::RsaPkcs1v15Sha1
+                | SignatureAlgorithm::RsaPkcs1v15Sha256
+                | SignatureAlgorithm::RsaPkcs1v15Sha384
+                | SignatureAlgorithm::RsaPkcs1v15Sha512
+                | SignatureAlgorithm::RsaPkcs1v15Sha3_256
+                | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+                | SignatureAlgorithm::RsaPkcs1v15Sha3_512
+        ) && !self.allow_rsa
+        {
+            return CryptoAlgorithmStatus::Rejected(
+                "RSA PKCS#1 v1.5 disallowed by crypto policy".into(),
+            );
+        }
+        if alg.is_rsa_pss() && !self.allow_rsa_pss {
+            return CryptoAlgorithmStatus::Rejected(
+                "RSASSA-PSS disallowed by crypto policy".into(),
+            );
+        }
         if matches!(
             alg,
             SignatureAlgorithm::EcdsaP256Sha1
@@ -361,9 +401,28 @@ impl CryptoValidationPolicy {
             return self.check_signature_algorithm(SignatureAlgorithm::DsaSha256, None, at_time);
         }
         if oid == RSA_PSS_OID {
+            if !self.allow_rsa_pss {
+                return CryptoAlgorithmStatus::Rejected(
+                    "RSASSA-PSS disallowed by crypto policy".into(),
+                );
+            }
             let hash = extract_pss_hash_digest(sig_alg.parameters.as_ref())
                 .unwrap_or(DigestAlgorithm::Sha1);
             return self.check_digest_algorithm(hash, at_time);
+        }
+        if (oid == OID_RSA_SHA1
+            || oid == OID_RSA_SHA224
+            || oid == OID_RSA_SHA256
+            || oid == OID_RSA_SHA384
+            || oid == OID_RSA_SHA512
+            || oid == OID_RSA_SHA3_256
+            || oid == OID_RSA_SHA3_384
+            || oid == OID_RSA_SHA3_512)
+            && !self.allow_rsa
+        {
+            return CryptoAlgorithmStatus::Rejected(
+                "RSA PKCS#1 v1.5 disallowed by crypto policy".into(),
+            );
         }
         if let Some(digest) = x509_sig_oid_digest(oid) {
             return self.check_digest_algorithm(digest, at_time);
@@ -389,6 +448,11 @@ impl CryptoValidationPolicy {
         // Check public key type and size.
         let spki = &cert.tbs_certificate.subject_public_key_info;
         if spki.algorithm.oid == RSA_OID || spki.algorithm.oid == RSA_PSS_OID {
+            if !self.allow_rsa && !self.allow_rsa_pss {
+                return CryptoAlgorithmStatus::Rejected(
+                    "RSA public keys disallowed by crypto policy".into(),
+                );
+            }
             let Some(bits) = rsa_modulus_bits(spki) else {
                 return CryptoAlgorithmStatus::Rejected("malformed RSA public key".into());
             };
@@ -516,9 +580,10 @@ impl CryptoValidationPolicy {
     }
 
     fn check_rsa_bits(&self, bits: u32, at_time: SystemTime) -> CryptoAlgorithmStatus {
-        if bits < 1024 {
+        if bits < 1024 || bits < self.min_rsa_bits {
             return CryptoAlgorithmStatus::Rejected(format!(
-                "RSA key size {bits} bits is below absolute minimum"
+                "RSA key size {bits} bits is below required minimum {} bits",
+                self.min_rsa_bits.max(1024)
             ));
         }
         let mut earliest_violation: Option<(u32, SystemTime)> = None;

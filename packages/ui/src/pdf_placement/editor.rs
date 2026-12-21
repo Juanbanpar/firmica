@@ -11,7 +11,8 @@ use crate::{
 };
 use dioxus::{document::Eval, prelude::*};
 use firmica_signing::format::{
-    Appearance, AppearanceStyle, DrawingPosition, SignatureTemplate, TemplateFields,
+    Appearance, AppearanceStyle, DrawingPosition, EmbeddedFontData, SignatureTemplate,
+    TemplateFields, TextHorizontalAlign, MAX_EMBEDDED_FONT_BYTES,
 };
 use std::collections::BTreeMap;
 
@@ -107,9 +108,27 @@ fn PlacementEditor(
         initial
             .as_ref()
             .map(|entry| entry.style.rotation)
-            .filter(|angle| matches!(angle, 0 | 90 | 180 | 270))
+            .filter(|angle| *angle < 360)
             .unwrap_or(0)
     });
+    let mut opacity_percent = use_signal(|| {
+        initial
+            .as_ref()
+            .and_then(|entry| entry.style.opacity_percent)
+            .unwrap_or(100)
+    });
+    let mut horizontal_align = use_signal(|| {
+        initial
+            .as_ref()
+            .map(|entry| entry.style.horizontal_align)
+            .unwrap_or_default()
+    });
+    let mut embedded_font = use_signal(|| {
+        initial
+            .as_ref()
+            .and_then(|entry| entry.embedded_font.clone())
+    });
+    let mut font_error = use_signal(|| false);
     let has_initial = initial.is_some();
     use_future(move || async move {
         if has_initial {
@@ -225,7 +244,10 @@ fn PlacementEditor(
             Vec::new()
         };
         let has_text = !body.trim().is_empty();
-        if (!has_text && strokes.is_empty()) || !firmica_pades::supports_appearance_text(&body) {
+        let active_font = embedded_font();
+        if (!has_text && strokes.is_empty())
+            || (active_font.is_none() && !firmica_pades::supports_appearance_text(&body))
+        {
             emit_none(true);
             return;
         }
@@ -235,10 +257,13 @@ fn PlacementEditor(
             boxes_by_page: boxes_by_page(),
             template: has_text.then_some(SignatureTemplate { body, spanish: es }),
             drawing: strokes,
+            embedded_font: active_font,
             style: AppearanceStyle {
                 drawing_position: drawing_position(),
                 border: show_border(),
                 rotation: rotation(),
+                opacity_percent: (opacity_percent() < 100).then_some(opacity_percent()),
+                horizontal_align: horizontal_align(),
                 ..AppearanceStyle::default()
             },
         };
@@ -779,6 +804,112 @@ fn PlacementEditor(
                                                     size: ButtonSize::Small,
                                                     onclick: move |_| rotation.set(angle),
                                                     "{angle}°"
+                                                }
+                                            }
+                                            input {
+                                                class: "dx-input",
+                                                r#type: "number",
+                                                min: "0",
+                                                max: "359",
+                                                step: "1",
+                                                style: "width: 4.5rem;",
+                                                aria_label: tr(es, "Ángulo personalizado (0–359°)", "Custom angle (0–359°)"),
+                                                value: "{rotation}",
+                                                onchange: move |event: FormEvent| {
+                                                    if let Ok(val) = event.value().trim().parse::<u16>() {
+                                                        rotation.set(val % 360);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                    Collapsible { title: tr(es, "Apariencia avanzada y fuente Unicode (.ttf/.otf)", "Advanced appearance & Unicode font (.ttf/.otf)").to_owned(),
+                                        div { class: "field-grid",
+                                            label { class: "field-label",
+                                                {tr(es, "Opacidad (%)", "Opacity (%)")}
+                                                input {
+                                                    class: "dx-input",
+                                                    r#type: "number",
+                                                    min: "10",
+                                                    max: "100",
+                                                    step: "5",
+                                                    value: "{opacity_percent}",
+                                                    onchange: move |event: FormEvent| {
+                                                        if let Ok(v) = event.value().trim().parse::<u8>() {
+                                                            opacity_percent.set(v.clamp(10, 100));
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                            div { class: "page-summary-block",
+                                                span { class: "field-sublabel", {tr(es, "Alineación del texto", "Text alignment")} }
+                                                div { class: "chip-row",
+                                                    for (align, label) in [
+                                                        (TextHorizontalAlign::Left, tr(es, "Izq.", "Left")),
+                                                        (TextHorizontalAlign::Center, tr(es, "Centro", "Center")),
+                                                        (TextHorizontalAlign::Right, tr(es, "Der.", "Right")),
+                                                    ] {
+                                                        Button {
+                                                            key: "align-{label}",
+                                                            variant: if horizontal_align() == align { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                            size: ButtonSize::Small,
+                                                            onclick: move |_| horizontal_align.set(align),
+                                                            "{label}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "page-summary-block",
+                                            span { class: "field-sublabel", {tr(es, "Fuente TrueType/OpenType incrustada (Unicode / PDF/A)", "Embedded TrueType/OpenType font (Unicode / PDF/A)")} }
+                                            input {
+                                                r#type: "file",
+                                                accept: ".ttf,.otf",
+                                                onchange: move |event: FormEvent| {
+                                                    let files = event.files();
+                                                    if let Some(file) = files.into_iter().next() {
+                                                        font_error.set(false);
+                                                        spawn(async move {
+                                                            match file.read_bytes().await {
+                                                                Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_EMBEDDED_FONT_BYTES => {
+                                                                    let raw_name = file.name();
+                                                                    let clean_name: String = raw_name
+                                                                        .rsplit_once('.')
+                                                                        .map_or(raw_name.as_str(), |(s, _)| s)
+                                                                        .chars()
+                                                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                                                        .take(48)
+                                                                        .collect();
+                                                                    let font = EmbeddedFontData {
+                                                                        name: if clean_name.is_empty() { "CustomFont".to_owned() } else { clean_name },
+                                                                        bytes: bytes.to_vec(),
+                                                                    };
+                                                                    if font.is_valid() {
+                                                                        embedded_font.set(Some(font));
+                                                                    } else {
+                                                                        font_error.set(true);
+                                                                    }
+                                                                }
+                                                                _ => font_error.set(true),
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                            }
+                                            if let Some(ref f) = *embedded_font.read() {
+                                                div { class: "actions",
+                                                    Badge { variant: BadgeVariant::Secondary, "{f.name}" }
+                                                    Button {
+                                                        variant: ButtonVariant::Ghost,
+                                                        size: ButtonSize::Small,
+                                                        onclick: move |_| embedded_font.set(None),
+                                                        {tr(es, "Quitar fuente", "Clear font")}
+                                                    }
+                                                }
+                                            }
+                                            if font_error() {
+                                                Alert { variant: AlertVariant::Destructive,
+                                                    {tr(es, "Fuente no válida o demasiado grande.", "Invalid or oversized font file.")}
                                                 }
                                             }
                                         }

@@ -11,6 +11,7 @@
 mod assessment;
 mod chain;
 mod crypto_policy;
+mod dss_reports;
 mod etsi_engine;
 mod mra;
 mod policy_xml;
@@ -21,6 +22,7 @@ mod revocation;
 mod time;
 mod tsl;
 mod tsl_sig;
+mod validators;
 
 pub use assessment::{
     assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
@@ -31,6 +33,14 @@ pub use chain::{
     TrustAnchor, ValidationModel,
 };
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
+pub use dss_reports::{
+    export_dss_detailed_report_json, export_dss_detailed_report_xml,
+    export_dss_diagnostic_data_json, export_dss_diagnostic_data_xml,
+    export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
+    export_dss_simple_report_json, export_dss_simple_report_xml, DssReportContext,
+    DSS_DETAILED_REPORT_NS, DSS_DIAGNOSTIC_DATA_NS, DSS_SIMPLE_CERTIFICATE_REPORT_NS,
+    DSS_SIMPLE_REPORT_NS,
+};
 pub use etsi_engine::{
     validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
     EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
@@ -42,7 +52,11 @@ pub use mra::{
     ServiceTypeMapping, TrustServiceEquivalence, MRA_EQUIVALENCE_ENACTED,
 };
 pub use policy_xml::{
-    parse_validation_policy_xml, ParsedValidationPolicy, ValidationPolicyXmlError, DSS_POLICY_NS,
+    parse_validation_policy_xml, CaCertificateConstraints, ContainerConstraints,
+    CounterSignatureConstraints, EidasConstraints, EvidenceRecordConstraints,
+    ExtendedPolicyConstraints, MultiValueConstraint, ParsedValidationPolicy, RevocationConstraints,
+    SignaturePolicyConstraints, SignedAttributesConstraints, SigningCertificateConstraints,
+    TimestampConstraints, UnsignedAttributesConstraints, ValidationPolicyXmlError, DSS_POLICY_NS,
     MAX_POLICY_XML_BYTES,
 };
 pub use qualification::{
@@ -51,8 +65,11 @@ pub use qualification::{
     CertificateQualification, SignatureQualification, TimestampQualification,
 };
 pub use report::{
-    export_etsi_validation_report_json, export_etsi_validation_report_xml, ReportError,
-    ReportExportOptions, ETSI_VALIDATION_REPORT_NS,
+    export_etsi_validation_report_json, export_etsi_validation_report_with_context_json,
+    export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml, ReportError,
+    ReportExportOptions, ValidationReportContext, ETSI_VALIDATION_REPORT_NS,
+    OBJECT_TYPE_CERTIFICATE, OBJECT_TYPE_CRL, OBJECT_TYPE_EVIDENCE_RECORD, OBJECT_TYPE_OCSP,
+    OBJECT_TYPE_PUBLIC_KEY, OBJECT_TYPE_SIGNED_DATA, OBJECT_TYPE_TIMESTAMP,
 };
 pub use revocation::{
     build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce, verify_crl,
@@ -73,4 +90,10 @@ pub use tsl::{
 };
 pub use tsl_sig::{
     parse_verified_trusted_list, parse_verified_trusted_list_with_policy, TslVerificationPolicy,
+};
+pub use validators::{
+    validate_certificate_etsi, validate_evidence_record_etsi, validate_timestamp_etsi,
+    CertificateValidationInput, CertificateValidationReport, StandaloneEvidenceRecordInput,
+    StandaloneEvidenceRecordReport, StandaloneTimestampValidationInput,
+    StandaloneTimestampValidationReport,
 };

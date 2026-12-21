@@ -10,9 +10,18 @@ use crate::verification::{
 };
 use firmica_signing::verification::{Integrity, TimestampCheck};
 use firmica_validation::{
-    export_etsi_validation_report_json, export_etsi_validation_report_xml, validate_signature_etsi,
-    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
-    ReportError, ReportExportOptions, SignatureValidationInput, TimestampValidationInput,
+    export_dss_detailed_report_json, export_dss_detailed_report_xml,
+    export_dss_diagnostic_data_json, export_dss_diagnostic_data_xml, export_dss_simple_report_json,
+    export_dss_simple_report_xml, export_etsi_validation_report_json,
+    export_etsi_validation_report_with_context_json,
+    export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml,
+    validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi,
+    validate_timestamp_etsi, CertificateValidationInput, CertificateValidationReport,
+    DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput,
+    PoeKind, ReportError, ReportExportOptions, SignatureValidationInput,
+    StandaloneEvidenceRecordInput, StandaloneEvidenceRecordReport,
+    StandaloneTimestampValidationInput, StandaloneTimestampValidationReport,
+    TimestampValidationInput, ValidationReportContext,
 };
 use std::time::SystemTime;
 
@@ -61,6 +70,80 @@ impl DocumentValidationReport {
     /// Export this report as structured ETSI TS 119 102-2 aligned JSON.
     pub fn to_etsi_json(&self, options: &ReportExportOptions) -> Result<String, ReportError> {
         export_etsi_validation_report_json(&self.signatures, options)
+    }
+
+    /// Export this report (including 0-signature documents and full validation objects) as
+    /// **ETSI TS 119 102-2 V1.4.1** XML.
+    pub fn to_etsi_xml_with_context(
+        &self,
+        context: &ValidationReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_etsi_validation_report_with_context_xml(&self.signatures, context, options)
+    }
+
+    /// Export this report (including 0-signature documents and full validation objects) as
+    /// ETSI TS 119 102-2 aligned JSON.
+    pub fn to_etsi_json_with_context(
+        &self,
+        context: &ValidationReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_etsi_validation_report_with_context_json(&self.signatures, context, options)
+    }
+
+    /// Export this report as an EU DSS-aligned `DiagnosticData` XML document.
+    pub fn to_dss_diagnostic_xml(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_diagnostic_data_xml(&self.signatures, context, options)
+    }
+
+    /// Export this report as EU DSS-aligned `DiagnosticData` JSON.
+    pub fn to_dss_diagnostic_json(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_diagnostic_data_json(&self.signatures, context, options)
+    }
+
+    /// Export this report as an EU DSS-aligned `DetailedReport` XML document.
+    pub fn to_dss_detailed_xml(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_detailed_report_xml(&self.signatures, context, options)
+    }
+
+    /// Export this report as EU DSS-aligned `DetailedReport` JSON.
+    pub fn to_dss_detailed_json(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_detailed_report_json(&self.signatures, context, options)
+    }
+
+    /// Export this report as an EU DSS-aligned `SimpleReport` XML document.
+    pub fn to_dss_simple_xml(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_simple_report_xml(&self.signatures, context, options)
+    }
+
+    /// Export this report as EU DSS-aligned `SimpleReport` JSON.
+    pub fn to_dss_simple_json(
+        &self,
+        context: &DssReportContext,
+        options: &ReportExportOptions,
+    ) -> Result<String, ReportError> {
+        export_dss_simple_report_json(&self.signatures, context, options)
     }
 
     /// Export this report as an **ETSI TS 119 102-2 V1.4.1** XML document wrapped with an
@@ -139,6 +222,93 @@ pub fn extract_embedded_certificates(bytes: &[u8], original: Option<&[u8]>) -> V
         }
     }
     certs
+}
+
+/// Validate a standalone X.509 certificate (DER or PEM) offline under RFC 5280,
+/// ETSI EN 319 102-1, ETSI TS 119 312, and ETSI TS 119 172-4.
+pub fn validate_certificate(
+    cert_bytes: &[u8],
+    extra_certs_der: &[Vec<u8>],
+    crls_der: &[Vec<u8>],
+    ocsps_der: &[Vec<u8>],
+    policy: &EtsiValidationPolicy,
+) -> CertificateValidationReport {
+    let cert_der = decode_single_cert_der(cert_bytes).unwrap_or_else(|| cert_bytes.to_vec());
+    validate_certificate_etsi(
+        &CertificateValidationInput {
+            certificate_der: cert_der,
+            extra_certificates_der: extra_certs_der.to_vec(),
+            crls_der: crls_der.to_vec(),
+            ocsps_der: ocsps_der.to_vec(),
+        },
+        policy,
+    )
+}
+
+/// Validate a standalone RFC 3161 `TimeStampResp` (`.tsr`) or `TimeStampToken` (`.tst`)
+/// offline against optional covered `data` bytes under ETSI EN 319 102-1 and eIDAS `QTSA`/`TSA`.
+#[cfg(feature = "cades")]
+pub fn validate_timestamp_token(
+    token_or_resp_der: &[u8],
+    data: Option<&[u8]>,
+    policy: &EtsiValidationPolicy,
+) -> StandaloneTimestampValidationReport {
+    let check = firmica_cades::verify_standalone_timestamp_token(token_or_resp_der, data);
+    validate_timestamp_etsi(
+        &StandaloneTimestampValidationInput {
+            check,
+            extra_certificates_der: Vec::new(),
+            crls_der: Vec::new(),
+            ocsps_der: Vec::new(),
+            kind: PoeKind::External,
+        },
+        policy,
+    )
+}
+
+/// Validate a standalone RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Record offline
+/// against the covered `data_objects` under ETSI EN 319 102-1 & RFC 4998 §5.3.
+pub fn validate_evidence_record_standalone(
+    er_bytes: &[u8],
+    data_objects: &[&[u8]],
+    policy: &EtsiValidationPolicy,
+) -> StandaloneEvidenceRecordReport {
+    let input = match crate::ers::verify_evidence_record(er_bytes, data_objects) {
+        Ok(ver) => {
+            let label = match ver.format {
+                crate::ers::EvidenceRecordFormat::Asn1Ers => "ERS-ASN1",
+                crate::ers::EvidenceRecordFormat::XmlErs => "XMLERS",
+            };
+            EvidenceRecordValidationInput {
+                format_label: label.to_owned(),
+                hash_chain_valid: ver.status == Integrity::Valid,
+                covers_signature: ver.status == Integrity::Valid,
+                archive_timestamps: ver.timestamps,
+            }
+        }
+        Err(_) => EvidenceRecordValidationInput {
+            format_label: "ERS".to_owned(),
+            hash_chain_valid: false,
+            covers_signature: false,
+            archive_timestamps: Vec::new(),
+        },
+    };
+    validate_evidence_record_etsi(
+        &StandaloneEvidenceRecordInput {
+            evidence_record: input,
+            extra_certificates_der: Vec::new(),
+            crls_der: Vec::new(),
+            ocsps_der: Vec::new(),
+        },
+        policy,
+    )
+}
+
+fn decode_single_cert_der(raw: &[u8]) -> Option<Vec<u8>> {
+    firmica_validation::TrustAnchor::from_pem_bundle(raw)
+        .into_iter()
+        .next()
+        .map(|a| a.certificate_der)
 }
 
 /// Validate a signed document offline according to **ETSI EN 319 102-1**,

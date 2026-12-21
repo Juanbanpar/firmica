@@ -13,9 +13,12 @@ use crate::{
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
-    self, format_iso8601_time, validate_document, ChainStatus, DocumentSignature,
-    DocumentValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, QualifiedTrustStatus,
-    ReportExportOptions, RevocationStatus, Verification,
+    self, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
+    format_iso8601_time, parse_validation_policy_xml, validate_certificate, validate_document,
+    validate_timestamp_token, CertificateValidationReport, ChainStatus, DocumentSignature,
+    DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
+    QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
+    StandaloneTimestampValidationReport, ValidationModel, Verification,
 };
 use firmica_signing::verification::Integrity;
 use std::path::PathBuf;
@@ -78,6 +81,10 @@ pub struct LotlSyncRequest {
     pub territory: String,
     /// True only when the user explicitly opted in to online OCSP/CRL lookup.
     pub fetch_online_revocation: bool,
+    /// Optional raw EU DSS `constraint.xml` validation policy bytes selected by the user.
+    pub policy_xml: Option<Vec<u8>>,
+    /// Certificate path temporal validation model (`Shell`, `Chain`, or `Hybrid`).
+    pub validation_model: ValidationModel,
 }
 
 /// Parameters passed to the host's opt-in trust/revocation check callback.
@@ -89,6 +96,10 @@ pub struct TrustCheckRequest {
     pub original_bytes: Option<Vec<u8>>,
     /// True only when the user explicitly opted in to online OCSP/CRL lookup.
     pub fetch_online_revocation: bool,
+    /// Optional raw EU DSS `constraint.xml` validation policy bytes selected by the user.
+    pub policy_xml: Option<Vec<u8>>,
+    /// Certificate path temporal validation model (`Shell`, `Chain`, or `Hybrid`).
+    pub validation_model: ValidationModel,
 }
 
 /// Outcome of an opt-in trust / revocation check.
@@ -249,6 +260,12 @@ pub fn VerificationPage(
     let mut lotl_territory = use_signal(|| "ES".to_owned());
     let mut trust_notice = use_signal(|| None::<&'static str>);
     let mut ltv_notice = use_signal(|| None::<LtvUpgradeOutcome>);
+    let mut policy_xml_state = use_signal(|| None::<(String, Vec<u8>)>);
+    let mut policy_error = use_signal(|| false);
+    let mut validation_model = use_signal(|| ValidationModel::Shell);
+    let mut standalone_cert = use_signal(|| None::<(String, CertificateValidationReport)>);
+    let mut standalone_ts = use_signal(|| None::<(String, StandaloneTimestampValidationReport)>);
+    let mut standalone_error = use_signal(|| false);
 
     let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
         if inputs.is_empty() {
@@ -662,6 +679,136 @@ pub fn VerificationPage(
         });
     };
 
+    let mut export_dss_report = move |kind: &'static str, as_json: bool| {
+        let Some(save_cb) = on_save_report else {
+            return;
+        };
+        if *busy.peek() {
+            return;
+        }
+        let list = entries.peek();
+        let idx = if list.is_empty() {
+            return;
+        } else {
+            (*active_index.peek()).min(list.len() - 1)
+        };
+        let Some(entry) = list.get(idx) else {
+            return;
+        };
+        let Some(etsi_report) = entry.etsi_report.as_ref() else {
+            return;
+        };
+        let ctx = DssReportContext {
+            document_name: Some(entry.document.name().to_owned()),
+            policy_name: policy_xml_state.peek().as_ref().map(|(n, _)| n.clone()),
+            validation_time: Some(etsi_report.validation_time),
+            ..DssReportContext::default()
+        };
+        let opts = ReportExportOptions::default();
+        let rendered = match (kind, as_json) {
+            ("diagnostic", false) => etsi_report.to_dss_diagnostic_xml(&ctx, &opts),
+            ("diagnostic", true) => etsi_report.to_dss_diagnostic_json(&ctx, &opts),
+            ("detailed", false) => etsi_report.to_dss_detailed_xml(&ctx, &opts),
+            ("detailed", true) => etsi_report.to_dss_detailed_json(&ctx, &opts),
+            ("simple", false) => etsi_report.to_dss_simple_xml(&ctx, &opts),
+            _ => etsi_report.to_dss_simple_json(&ctx, &opts),
+        };
+        let Ok(content) = rendered else {
+            save_notice.set(Some(ReportSaveOutcome::Failed));
+            return;
+        };
+        let ext = if as_json { "json" } else { "xml" };
+        let stem = entry
+            .document
+            .name()
+            .rsplit_once('.')
+            .map_or(entry.document.name(), |(s, _)| s);
+        let report_file = VerificationReportFile {
+            filename: format!("{stem}-dss-{kind}.{ext}"),
+            extension: ext.to_owned(),
+            bytes: content.into_bytes(),
+        };
+        drop(list);
+        busy.set(true);
+        save_notice.set(None);
+        spawn(async move {
+            let outcome = save_cb.call(report_file).await;
+            save_notice.set(Some(outcome));
+            busy.set(false);
+        });
+    };
+
+    let mut pick_policy_xml = move || {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        policy_error.set(false);
+        let fut = on_pick.call(2 * 1024 * 1024);
+        spawn(async move {
+            match fut.await {
+                Ok(Some(doc)) => {
+                    match parse_validation_policy_xml(doc.bytes()) {
+                        Ok(parsed) => {
+                            let label = parsed.name.unwrap_or_else(|| doc.name().to_owned());
+                            let mut pol = parsed.policy;
+                            pol.validation_model = *validation_model.peek();
+                            policy_xml_state.set(Some((label, doc.bytes().to_vec())));
+                            // Re-run offline ETSI validation on all loaded entries with the new policy.
+                            let mut list = entries.write();
+                            for entry in list.iter_mut() {
+                                entry.etsi_report = Some(validate_document(
+                                    entry.document.bytes(),
+                                    entry.original_bytes.as_deref(),
+                                    &pol,
+                                ));
+                            }
+                        }
+                        Err(_) => policy_error.set(true),
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => policy_error.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
+    let mut inspect_standalone_artifact = move |is_timestamp: bool| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        standalone_error.set(false);
+        let fut = on_pick.call(4 * 1024 * 1024);
+        spawn(async move {
+            match fut.await {
+                Ok(Some(doc)) => {
+                    let mut pol = policy_xml_state
+                        .peek()
+                        .as_ref()
+                        .and_then(|(_, raw)| parse_validation_policy_xml(raw).ok())
+                        .map(|p| p.policy)
+                        .unwrap_or_default();
+                    pol.validation_model = *validation_model.peek();
+                    pol.require_revocation_check = false;
+                    if is_timestamp {
+                        let rep = validate_timestamp_token(doc.bytes(), None, &pol);
+                        standalone_ts.set(Some((doc.name().to_owned(), rep)));
+                        standalone_cert.set(None);
+                    } else {
+                        let rep = validate_certificate(doc.bytes(), &[], &[], &[], &pol);
+                        standalone_cert.set(Some((doc.name().to_owned(), rep)));
+                        standalone_ts.set(None);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => standalone_error.set(true),
+            }
+            busy.set(false);
+        });
+    };
+
     let list = entries.read();
     let count = list.len();
     let current_index = if count == 0 {
@@ -888,6 +1035,30 @@ pub fn VerificationPage(
                             onclick: move |_| export_etsi_report(true),
                             {tr(es, "Exportar ETSI JSON…", "Export ETSI JSON…")}
                         }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            id: "verify-export-dss-simple",
+                            disabled: busy(),
+                            onclick: move |_| export_dss_report("simple", false),
+                            {tr(es, "DSS Simple XML…", "DSS Simple XML…")}
+                        }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            id: "verify-export-dss-detailed",
+                            disabled: busy(),
+                            onclick: move |_| export_dss_report("detailed", false),
+                            {tr(es, "DSS Detallado XML…", "DSS Detailed XML…")}
+                        }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            id: "verify-export-dss-diagnostic",
+                            disabled: busy(),
+                            onclick: move |_| export_dss_report("diagnostic", false),
+                            {tr(es, "DSS Diagnóstico XML…", "DSS Diagnostic XML…")}
+                        }
                     }
                 }
                 match save_notice() {
@@ -1113,6 +1284,8 @@ pub fn VerificationPage(
                                                                             document_bytes: doc_b.clone(),
                                                                             original_bytes: orig_b.clone(),
                                                                             fetch_online_revocation: allow_online_revocation(),
+                                                                            policy_xml: policy_xml_state.peek().as_ref().map(|(_, b)| b.clone()),
+                                                                            validation_model: validation_model(),
                                                                         });
                                                                         spawn(async move {
                                                                             match fut.await {
@@ -1180,6 +1353,8 @@ pub fn VerificationPage(
                                                                             original_bytes: orig_b.clone(),
                                                                             territory: lotl_territory.read().clone(),
                                                                             fetch_online_revocation: allow_online_revocation(),
+                                                                            policy_xml: policy_xml_state.peek().as_ref().map(|(_, b)| b.clone()),
+                                                                            validation_model: validation_model(),
                                                                         });
                                                                         spawn(async move {
                                                                             match fut.await {
@@ -1243,6 +1418,48 @@ pub fn VerificationPage(
                                                         }
                                                     }
                                                 }
+                                                div { class: "actions",
+                                                    Button {
+                                                        variant: ButtonVariant::Outline,
+                                                        size: ButtonSize::Small,
+                                                        id: "verify-load-policy-xml",
+                                                        disabled: busy(),
+                                                        onclick: move |_| pick_policy_xml(),
+                                                        {tr(es, "Cargar política XML (constraint.xml)…", "Load XML policy (constraint.xml)…")}
+                                                    }
+                                                    if let Some((ref pol_name, _)) = *policy_xml_state.read() {
+                                                        Badge { variant: BadgeVariant::Secondary, "{pol_name}" }
+                                                        Button {
+                                                            variant: ButtonVariant::Ghost,
+                                                            size: ButtonSize::Small,
+                                                            disabled: busy(),
+                                                            onclick: move |_| policy_xml_state.set(None),
+                                                            {tr(es, "Quitar política", "Clear policy")}
+                                                        }
+                                                    }
+                                                }
+                                                if policy_error() {
+                                                    Alert { variant: AlertVariant::Destructive,
+                                                        {tr(es, "Archivo constraint.xml no válido o no compatible.", "Invalid or unsupported constraint.xml file.")}
+                                                    }
+                                                }
+                                                div { class: "actions",
+                                                    span { class: "supporting-text", {tr(es, "Modelo de validación:", "Validation model:")} }
+                                                    for (m, label) in [
+                                                        (ValidationModel::Shell, "Shell"),
+                                                        (ValidationModel::Chain, "Chain"),
+                                                        (ValidationModel::Hybrid, "Hybrid"),
+                                                    ] {
+                                                        Button {
+                                                            key: "vm-{label}",
+                                                            variant: if validation_model() == m { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                            size: ButtonSize::Small,
+                                                            disabled: busy(),
+                                                            onclick: move |_| validation_model.set(m),
+                                                            "{label}"
+                                                        }
+                                                    }
+                                                }
                                                 if let Some(msg) = trust_notice() {
                                                     Alert { variant: AlertVariant::Destructive, "{msg}" }
                                                 }
@@ -1277,6 +1494,119 @@ pub fn VerificationPage(
                         }
                     }
                     Some(Verification::NeedsOriginal) | None | Some(_) => VNode::empty(),
+                }
+            }
+            Collapsible {
+                title: tr(es, "Inspección individual (certificado X.509 / sello RFC 3161)", "Standalone inspection (X.509 certificate / RFC 3161 timestamp)").to_owned(),
+                div { class: "actions",
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        id: "verify-inspect-cert",
+                        disabled: busy(),
+                        onclick: move |_| inspect_standalone_artifact(false),
+                        {tr(es, "Inspeccionar certificado (.cer/.pem)…", "Inspect certificate (.cer/.pem)…")}
+                    }
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        id: "verify-inspect-ts",
+                        disabled: busy(),
+                        onclick: move |_| inspect_standalone_artifact(true),
+                        {tr(es, "Inspeccionar sello (.tsr/.tst)…", "Inspect timestamp (.tsr/.tst)…")}
+                    }
+                }
+                if standalone_error() {
+                    Alert { variant: AlertVariant::Destructive,
+                        {tr(es, "No se pudo leer el certificado o sello de tiempo.", "Could not read certificate or timestamp file.")}
+                    }
+                }
+                if let Some((ref cert_name, ref cert_rep)) = *standalone_cert.read() {
+                    Card {
+                        h3 { "{cert_name}" }
+                        p { class: "supporting-text",
+                            "{cert_rep.indication.dss_code()}"
+                            if let Some(sub) = cert_rep.sub_indication {
+                                " / {sub.dss_code()}"
+                            }
+                        }
+                        if let Some(ref s) = cert_rep.subject {
+                            p { class: "wrap-value", strong { {tr(es, "Titular: ", "Subject: ")} } "{s}" }
+                        }
+                        if let Some(ref i) = cert_rep.issuer {
+                            p { class: "wrap-value", strong { {tr(es, "Emisor: ", "Issuer: ")} } "{i}" }
+                        }
+                        if let Some(save_cb) = on_save_report {
+                            {
+                                let rep_xml = cert_rep.clone();
+                                let name_xml = cert_name.clone();
+                                let rep_json = cert_rep.clone();
+                                let name_json = cert_name.clone();
+                                rsx! {
+                                    div { class: "actions",
+                                        Button {
+                                            variant: ButtonVariant::Outline,
+                                            size: ButtonSize::Small,
+                                            disabled: busy(),
+                                            onclick: move |_| {
+                                                if let Ok(xml) = export_dss_simple_certificate_report_xml(&rep_xml, &ReportExportOptions::default()) {
+                                                    let rf = VerificationReportFile {
+                                                        filename: format!("{name_xml}-cert-report.xml"),
+                                                        extension: "xml".to_owned(),
+                                                        bytes: xml.into_bytes(),
+                                                    };
+                                                    busy.set(true);
+                                                    spawn(async move {
+                                                        save_notice.set(Some(save_cb.call(rf).await));
+                                                        busy.set(false);
+                                                    });
+                                                }
+                                            },
+                                            {tr(es, "Exportar SimpleCertificateReport XML…", "Export SimpleCertificateReport XML…")}
+                                        }
+                                        Button {
+                                            variant: ButtonVariant::Outline,
+                                            size: ButtonSize::Small,
+                                            disabled: busy(),
+                                            onclick: move |_| {
+                                                if let Ok(js) = export_dss_simple_certificate_report_json(&rep_json, &ReportExportOptions::default()) {
+                                                    let rf = VerificationReportFile {
+                                                        filename: format!("{name_json}-cert-report.json"),
+                                                        extension: "json".to_owned(),
+                                                        bytes: js.into_bytes(),
+                                                    };
+                                                    busy.set(true);
+                                                    spawn(async move {
+                                                        save_notice.set(Some(save_cb.call(rf).await));
+                                                        busy.set(false);
+                                                    });
+                                                }
+                                            },
+                                            {tr(es, "Exportar SimpleCertificateReport JSON…", "Export SimpleCertificateReport JSON…")}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((ref ts_name, ref ts_rep)) = *standalone_ts.read() {
+                    Card {
+                        h3 { "{ts_name}" }
+                        p { class: "supporting-text",
+                            "{ts_rep.indication.dss_code()}"
+                            if let Some(sub) = ts_rep.sub_indication {
+                                " / {sub.dss_code()}"
+                            }
+                            " · {ts_rep.timestamp_qualification.short_code()}"
+                        }
+                        if let Some(gt) = ts_rep.gen_time {
+                            p { strong { "GenTime: " } "{format_iso8601_time(gt)}" }
+                        }
+                        if let Some(ref tsa) = ts_rep.tsa_subject {
+                            p { class: "wrap-value", strong { "TSA: " } "{tsa}" }
+                        }
+                    }
                 }
             }
         }

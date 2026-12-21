@@ -11,9 +11,10 @@
 //! or extracted offline from the signed document.
 
 use crate::{
-    assessment::{assess_document_signing, Restriction},
+    assessment::{assess_document_signing, QcType, Restriction},
     chain::{verify_certificate_chain_with_model, ChainStatus, TrustAnchor, ValidationModel},
     crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy},
+    policy_xml::{ExtendedPolicyConstraints, MultiValueConstraint},
     qualification::{
         evaluate_certificate_qualification, evaluate_signature_qualification_with_ades,
         evaluate_timestamp_qualification, CertificateQualification, SignatureQualification,
@@ -26,8 +27,10 @@ use crate::{
     time::parse_iso8601_time,
     tsl::{TrustService, TrustedListSummary, SERVICE_TYPE_QTST},
 };
+use der::Decode as _;
 use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
 use std::time::{Duration, SystemTime};
+use x509_cert::Certificate;
 
 /// ETSI EN 319 102-1 §5.1.2 main validation indication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -367,6 +370,9 @@ pub struct EtsiValidationPolicy {
     pub tsa_revocation_level: ConstraintLevel,
     /// When `true`, gate ETSI TS 119 172-4 signature qualification on `input.is_ades` (Annex B).
     pub enforce_ades_for_qualification: bool,
+    /// Full EU DSS `constraint.xml` extended constraint groups (container, signature attributes,
+    /// signing/CA certificate constraints, timestamp, revocation, evidence record, and eIDAS TSL rules).
+    pub extended: ExtendedPolicyConstraints,
 }
 
 impl Default for EtsiValidationPolicy {
@@ -390,6 +396,7 @@ impl Default for EtsiValidationPolicy {
             intermediate_ca_revocation_level: ConstraintLevel::Ignore,
             tsa_revocation_level: ConstraintLevel::Ignore,
             enforce_ades_for_qualification: false,
+            extended: ExtendedPolicyConstraints::default(),
         }
     }
 }
@@ -521,6 +528,90 @@ pub fn validate_signature_etsi(
             result.building_blocks = blocks;
             result.errors = errors;
             return result;
+        }
+    }
+
+    // 1b. Extended Format & Container Constraints (FC)
+    if policy.extended.signature.acceptable_formats.is_active() {
+        let fmt_norm = normalize_format_token(&input.format_label);
+        let fmt_ok = policy
+            .extended
+            .signature
+            .acceptable_formats
+            .values
+            .iter()
+            .any(|allowed| {
+                let a = normalize_format_token(allowed);
+                a == "*" || fmt_norm == a || fmt_norm.starts_with(&a) || a.starts_with(&fmt_norm)
+            });
+        if !fmt_ok {
+            let msg = format!(
+                "signature format '{}' is not in policy AcceptableFormats",
+                input.format_label
+            );
+            match policy.extended.signature.acceptable_formats.level {
+                ConstraintLevel::Fail => {
+                    blocks.push(BuildingBlockResult {
+                        name: "FC".into(),
+                        indication: ValidationIndication::TotalFailed,
+                        sub_indication: Some(ValidationSubIndication::FormatFailure),
+                        message: Some(msg.clone()),
+                    });
+                    errors.push(msg);
+                    result.indication = ValidationIndication::TotalFailed;
+                    result.sub_indication = Some(ValidationSubIndication::FormatFailure);
+                    result.building_blocks = blocks;
+                    result.warnings = warnings;
+                    result.errors = errors;
+                    return result;
+                }
+                ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg),
+                ConstraintLevel::Ignore => {}
+            }
+        }
+    }
+    if input.format_label.to_ascii_uppercase().starts_with("ASIC")
+        && policy
+            .extended
+            .container
+            .acceptable_container_types
+            .is_active()
+    {
+        let fmt_upper = input.format_label.to_ascii_uppercase();
+        let ok = policy
+            .extended
+            .container
+            .acceptable_container_types
+            .values
+            .iter()
+            .any(|v| {
+                let vu = v.to_ascii_uppercase();
+                vu == "*" || fmt_upper.starts_with(&vu)
+            });
+        if !ok {
+            let msg = format!(
+                "ASiC container '{}' is not in policy AcceptableContainerTypes",
+                input.format_label
+            );
+            match policy.extended.container.acceptable_container_types.level {
+                ConstraintLevel::Fail => {
+                    blocks.push(BuildingBlockResult {
+                        name: "FC".into(),
+                        indication: ValidationIndication::TotalFailed,
+                        sub_indication: Some(ValidationSubIndication::FormatFailure),
+                        message: Some(msg.clone()),
+                    });
+                    errors.push(msg);
+                    result.indication = ValidationIndication::TotalFailed;
+                    result.sub_indication = Some(ValidationSubIndication::FormatFailure);
+                    result.building_blocks = blocks;
+                    result.warnings = warnings;
+                    result.errors = errors;
+                    return result;
+                }
+                ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg),
+                ConstraintLevel::Ignore => {}
+            }
         }
     }
 
@@ -696,23 +787,75 @@ pub fn validate_signature_etsi(
         .unwrap_or(policy.validation_time);
     result.best_signature_time = best_signature_time;
 
-    // Timestamp ordering checks (ETSI EN 319 102-1 §5.6.3.4).
-    if let (Some(sig_t), Some(arc_t)) = (earliest_sig_ts, earliest_arc_ts) {
-        if arc_t < sig_t {
-            let msg = "archive/document timestamp precedes signature timestamp";
-            blocks.push(BuildingBlockResult {
-                name: "POE".into(),
-                indication: ValidationIndication::Indeterminate,
-                sub_indication: Some(ValidationSubIndication::TimestampOrderFailure),
-                message: Some(msg.into()),
-            });
-            errors.push(msg.into());
-            result.indication = ValidationIndication::Indeterminate;
-            result.sub_indication = Some(ValidationSubIndication::TimestampOrderFailure);
-            result.building_blocks = blocks;
-            result.warnings = warnings;
-            result.errors = errors;
-            return result;
+    // Timestamp ordering checks (ETSI EN 319 102-1 §5.6.3.4) & TimestampDelay.
+    if policy.extended.timestamp.coherence != ConstraintLevel::Ignore {
+        if let (Some(sig_t), Some(arc_t)) = (earliest_sig_ts, earliest_arc_ts) {
+            if arc_t < sig_t {
+                let msg = "archive/document timestamp precedes signature timestamp";
+                match policy.extended.timestamp.coherence {
+                    ConstraintLevel::Fail => {
+                        blocks.push(BuildingBlockResult {
+                            name: "POE".into(),
+                            indication: ValidationIndication::Indeterminate,
+                            sub_indication: Some(ValidationSubIndication::TimestampOrderFailure),
+                            message: Some(msg.into()),
+                        });
+                        errors.push(msg.into());
+                        result.indication = ValidationIndication::Indeterminate;
+                        result.sub_indication =
+                            Some(ValidationSubIndication::TimestampOrderFailure);
+                        result.building_blocks = blocks;
+                        result.warnings = warnings;
+                        result.errors = errors;
+                        return result;
+                    }
+                    ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg.into()),
+                    ConstraintLevel::Ignore => {}
+                }
+            }
+        }
+    }
+    if let (Some(max_delay), Some(sig_ts)) =
+        (policy.extended.timestamp.timestamp_delay, earliest_sig_ts)
+    {
+        if policy.extended.timestamp.timestamp_delay_level != ConstraintLevel::Ignore {
+            if let Some(claimed_t) = input
+                .check
+                .claimed_signing_time
+                .as_deref()
+                .and_then(parse_iso8601_time)
+            {
+                let delay_exceeded = sig_ts
+                    .duration_since(claimed_t)
+                    .is_ok_and(|delta| delta > max_delay);
+                if delay_exceeded {
+                    let msg = "signature timestamp exceeds configured TimestampDelay";
+                    match policy.extended.timestamp.timestamp_delay_level {
+                        ConstraintLevel::Fail => {
+                            blocks.push(BuildingBlockResult {
+                                name: "POE".into(),
+                                indication: ValidationIndication::Indeterminate,
+                                sub_indication: Some(
+                                    ValidationSubIndication::TimestampOrderFailure,
+                                ),
+                                message: Some(msg.into()),
+                            });
+                            errors.push(msg.into());
+                            result.indication = ValidationIndication::Indeterminate;
+                            result.sub_indication =
+                                Some(ValidationSubIndication::TimestampOrderFailure);
+                            result.building_blocks = blocks;
+                            result.warnings = warnings;
+                            result.errors = errors;
+                            return result;
+                        }
+                        ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                            warnings.push(msg.into())
+                        }
+                        ConstraintLevel::Ignore => {}
+                    }
+                }
+            }
         }
     }
     if has_trusted_poe && best_signature_time < leaf_assessment_at_val.not_before() {
@@ -798,51 +941,91 @@ pub fn validate_signature_etsi(
         }
     }
 
-    // 4b. Validation Context Initialization (VCI — §5.2.4) expected signature policy check
-    if let Some(expected_policy) = policy.expected_signature_policy.as_deref() {
-        if policy.constraint_levels.signature_policy != ConstraintLevel::Ignore {
-            fn norm_policy(s: &str) -> &str {
-                let t = s.trim();
-                t.strip_prefix("urn:oid:").unwrap_or(t)
+    // 4b. Validation Context Initialization (VCI — §5.2.4) signature policy check (single or full list)
+    let has_policy_list = policy.extended.signature.acceptable_policies.is_active();
+    if (policy.expected_signature_policy.is_some() || has_policy_list)
+        && policy.constraint_levels.signature_policy != ConstraintLevel::Ignore
+    {
+        fn norm_policy(s: &str) -> &str {
+            let t = s.trim();
+            t.strip_prefix("urn:oid:").unwrap_or(t)
+        }
+        let matched = if has_policy_list {
+            let list = &policy.extended.signature.acceptable_policies.values;
+            let allows_any = list.iter().any(|p| p == "ANY_POLICY" || p == "*");
+            let allows_no_policy = list.iter().any(|p| p == "NO_POLICY");
+            match input.check.policy.as_deref() {
+                Some(actual) => {
+                    allows_any
+                        || list
+                            .iter()
+                            .any(|expected| norm_policy(actual) == norm_policy(expected))
+                }
+                None => allows_no_policy,
             }
-            let matched = input
+        } else if let Some(expected_policy) = policy.expected_signature_policy.as_deref() {
+            input
                 .check
                 .policy
                 .as_deref()
-                .is_some_and(|actual| norm_policy(actual) == norm_policy(expected_policy));
-            if !matched {
-                let msg = "signature policy identifier does not match required validation policy";
-                match policy.constraint_levels.signature_policy {
-                    ConstraintLevel::Fail => {
-                        blocks.push(BuildingBlockResult {
-                            name: "VCI".into(),
-                            indication: ValidationIndication::Indeterminate,
-                            sub_indication: Some(ValidationSubIndication::PolicyProcessingError),
-                            message: Some(msg.into()),
-                        });
-                        errors.push(msg.into());
-                        result.indication = ValidationIndication::Indeterminate;
-                        result.sub_indication =
-                            Some(ValidationSubIndication::PolicyProcessingError);
-                        result.building_blocks = blocks;
-                        result.warnings = warnings;
-                        result.errors = errors;
-                        return result;
-                    }
-                    ConstraintLevel::Warn | ConstraintLevel::Inform => {
-                        warnings.push(msg.into());
-                    }
-                    ConstraintLevel::Ignore => {}
+                .is_some_and(|actual| norm_policy(actual) == norm_policy(expected_policy))
+        } else {
+            true
+        };
+        if !matched {
+            let msg = "signature policy identifier does not match required validation policy";
+            match policy.constraint_levels.signature_policy {
+                ConstraintLevel::Fail => {
+                    blocks.push(BuildingBlockResult {
+                        name: "VCI".into(),
+                        indication: ValidationIndication::Indeterminate,
+                        sub_indication: Some(ValidationSubIndication::PolicyProcessingError),
+                        message: Some(msg.into()),
+                    });
+                    errors.push(msg.into());
+                    result.indication = ValidationIndication::Indeterminate;
+                    result.sub_indication = Some(ValidationSubIndication::PolicyProcessingError);
+                    result.building_blocks = blocks;
+                    result.warnings = warnings;
+                    result.errors = errors;
+                    return result;
                 }
-            } else {
-                blocks.push(BuildingBlockResult {
-                    name: "VCI".into(),
-                    indication: ValidationIndication::TotalPassed,
-                    sub_indication: None,
-                    message: None,
-                });
+                ConstraintLevel::Warn | ConstraintLevel::Inform => {
+                    warnings.push(msg.into());
+                }
+                ConstraintLevel::Ignore => {}
             }
+        } else {
+            blocks.push(BuildingBlockResult {
+                name: "VCI".into(),
+                indication: ValidationIndication::TotalPassed,
+                sub_indication: None,
+                message: None,
+            });
         }
+    }
+
+    // 4c. Extended SignedAttributes & SigningCertificate constraints from constraint.xml
+    if let Err((ind, sub, msg)) = check_extended_signed_attributes_and_cert(
+        &input.check,
+        &leaf_at_bst,
+        leaf_der,
+        policy,
+        &mut warnings,
+    ) {
+        blocks.push(BuildingBlockResult {
+            name: "SAV".into(),
+            indication: ind,
+            sub_indication: Some(sub),
+            message: Some(msg.clone()),
+        });
+        errors.push(msg);
+        result.indication = ind;
+        result.sub_indication = Some(sub);
+        result.building_blocks = blocks;
+        result.warnings = warnings;
+        result.errors = errors;
+        return result;
     }
 
     // 5. X.509 Certificate Validation (XCV) at Best Signature Time
@@ -866,45 +1049,87 @@ pub fn validate_signature_etsi(
     }
 
     let enforce_rev_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
-    let rev_opts = build_revocation_options(&all_certs, &all_ocsps, &all_crls, &anchors_at_bst);
+    let rev_opts = build_revocation_options_with_policy(
+        &all_certs,
+        &all_ocsps,
+        &all_crls,
+        &anchors_at_bst,
+        policy,
+    );
 
     let (mut final_indication, mut final_sub_indication, matched_anchor) = match &chain.status {
         ChainStatus::Trusted { .. } => {
-            // Check leaf revocation with freshness, post-BST, and smart selector.
-            let (leaf_rev, leaf_rev_crypto_fail) = chain
-                .issuer_der
-                .as_deref()
-                .map(|issuer_der| {
-                    evaluate_cert_revocation(
-                        leaf_der,
-                        issuer_der,
-                        &all_ocsps,
-                        &all_crls,
-                        &rev_probe_times,
-                        &rev_opts,
-                        policy,
-                        best_signature_time,
-                        enforce_rev_crypto,
-                    )
-                })
-                .unwrap_or((None, None));
+            // Check CA max_path_length constraint if configured in constraint.xml.
+            let mut path_len_failed = None;
+            if let Some(max_len) = policy.extended.signature.ca_certificate.max_path_length {
+                let inter_count = chain.verified_chain_der.len().saturating_sub(2) as u32;
+                if inter_count > max_len {
+                    let msg = format!(
+                        "intermediate CA chain length {inter_count} exceeds policy MaxPathLength {max_len}"
+                    );
+                    match policy
+                        .extended
+                        .signature
+                        .ca_certificate
+                        .max_path_length_level
+                    {
+                        ConstraintLevel::Fail => {
+                            errors.push(msg);
+                            path_len_failed = Some((
+                                ValidationIndication::TotalFailed,
+                                Some(ValidationSubIndication::ChainConstraintsFailure),
+                            ));
+                        }
+                        ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg),
+                        ConstraintLevel::Ignore => {}
+                    }
+                }
+            }
+
+            // Check leaf revocation with freshness, post-BST, and smart selector (or RevocationDataSkip).
+            let skip_rev = should_skip_revocation_for_cert(&leaf_at_bst, leaf_der, policy);
+            let (leaf_rev, leaf_rev_crypto_fail) = if skip_rev {
+                (None, None)
+            } else {
+                chain
+                    .issuer_der
+                    .as_deref()
+                    .map(|issuer_der| {
+                        evaluate_cert_revocation(
+                            leaf_der,
+                            issuer_der,
+                            &all_ocsps,
+                            &all_crls,
+                            &rev_probe_times,
+                            &rev_opts,
+                            policy,
+                            best_signature_time,
+                            enforce_rev_crypto,
+                        )
+                    })
+                    .unwrap_or((None, None))
+            };
             result.leaf_revocation = leaf_rev.clone();
 
-            let effective_rev_level = if policy.require_revocation_check {
-                policy.constraint_levels.revocation_missing
-            } else {
+            let effective_rev_level = if skip_rev || !policy.require_revocation_check {
                 ConstraintLevel::Ignore
+            } else {
+                policy.constraint_levels.revocation_missing
             };
-            let xcv_outcome = evaluate_revocation_outcome(
-                leaf_rev.as_ref(),
-                leaf_rev_crypto_fail.as_ref(),
-                best_signature_time,
-                has_trusted_poe,
-                effective_rev_level,
-                false,
-                &mut warnings,
-                &mut errors,
-            );
+            let xcv_outcome = if let Some(fail) = path_len_failed {
+                fail
+            } else {
+                evaluate_revocation_outcome(
+                    leaf_rev.as_ref(),
+                    leaf_rev_crypto_fail.as_ref(),
+                    best_signature_time,
+                    has_trusted_poe,
+                    effective_rev_level,
+                    false,
+                    &mut warnings,
+                    &mut errors,
+                )
+            };
 
             // If leaf passed, also check intermediate CA revocation per `intermediate_ca_revocation_level`.
             let xcv_outcome = if xcv_outcome.0 == ValidationIndication::TotalPassed {
@@ -1114,14 +1339,27 @@ pub fn validate_signature_etsi(
     if final_indication == ValidationIndication::TotalPassed
         && policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore
     {
-        let crypto_outcome = check_all_crypto_constraints(
+        let sig_crypto = policy
+            .extended
+            .signature
+            .crypto_policy
+            .as_ref()
+            .unwrap_or(&policy.crypto_policy);
+        let ca_crypto = policy
+            .extended
+            .signature
+            .ca_crypto_policy
+            .as_ref()
+            .unwrap_or(sig_crypto);
+        let crypto_outcome = check_all_crypto_constraints_split(
             input.check.algorithm,
             &leaf_at_bst,
             leaf_der,
             &result.verified_chain_der,
             best_signature_time,
             has_trusted_poe,
-            &policy.crypto_policy,
+            sig_crypto,
+            ca_crypto,
         );
         match crypto_outcome {
             Ok(()) => {
@@ -1164,6 +1402,80 @@ pub fn validate_signature_etsi(
         .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
     let cert_qual =
         evaluate_certificate_qualification(&leaf_at_bst, matched_service, leaf_at_bst.not_before());
+
+    // Enforce SigningCertificate Qualification / QSCD / NaturalOrLegalPerson constraints from constraint.xml
+    if final_indication == ValidationIndication::TotalPassed {
+        let sc = &policy.extended.signature.signing_certificate;
+        if sc.qualification != ConstraintLevel::Ignore && !cert_qual.is_qualified() {
+            let msg = "signing certificate is not qualified under supplied Trusted Lists";
+            match sc.qualification {
+                ConstraintLevel::Fail => {
+                    errors.push(msg.into());
+                    final_indication = ValidationIndication::TotalFailed;
+                    final_sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+                }
+                ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg.into()),
+                ConstraintLevel::Ignore => {}
+            }
+        }
+        if final_indication == ValidationIndication::TotalPassed
+            && sc.qscd != ConstraintLevel::Ignore
+        {
+            let has_qscd = cert_qual.is_qscd() || leaf_at_bst.is_qscd();
+            if !has_qscd {
+                let msg = "signing certificate is not supported by a QSCD";
+                match sc.qscd {
+                    ConstraintLevel::Fail => {
+                        errors.push(msg.into());
+                        final_indication = ValidationIndication::TotalFailed;
+                        final_sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+                    }
+                    ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg.into()),
+                    ConstraintLevel::Ignore => {}
+                }
+            }
+        }
+        if final_indication == ValidationIndication::TotalPassed
+            && sc.natural_or_legal_person.is_active()
+        {
+            let wants_natural = sc
+                .natural_or_legal_person
+                .values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("NATURAL_PERSON"));
+            let wants_legal = sc
+                .natural_or_legal_person
+                .values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("LEGAL_PERSON"));
+            let is_natural = matches!(
+                cert_qual,
+                CertificateQualification::CertForEsigQualifiedWithQscd
+                    | CertificateQualification::CertForEsigQualified
+                    | CertificateQualification::CertForEsigNonQualified
+            ) || leaf_at_bst.qc_types().contains(&QcType::Esign);
+            let is_legal = matches!(
+                cert_qual,
+                CertificateQualification::CertForEsealQualifiedWithQscd
+                    | CertificateQualification::CertForEsealQualified
+                    | CertificateQualification::CertForEsealNonQualified
+            ) || leaf_at_bst.qc_types().contains(&QcType::Eseal);
+            let ok = (wants_natural && is_natural) || (wants_legal && is_legal);
+            if !ok {
+                let msg = "signing certificate natural/legal person type violates policy";
+                match sc.natural_or_legal_person.level {
+                    ConstraintLevel::Fail => {
+                        errors.push(msg.into());
+                        final_indication = ValidationIndication::TotalFailed;
+                        final_sub_indication = Some(ValidationSubIndication::SigConstraintsFailure);
+                    }
+                    ConstraintLevel::Warn | ConstraintLevel::Inform => warnings.push(msg.into()),
+                    ConstraintLevel::Ignore => {}
+                }
+            }
+        }
+    }
+
     let is_ades_ok = !policy.enforce_ades_for_qualification || input.is_ades;
     let sig_qual =
         evaluate_signature_qualification_with_ades(final_indication, cert_qual, is_ades_ok);
@@ -1188,7 +1500,7 @@ fn validate_timestamp(
     validate_timestamp_with_poe(ts, all_certs, all_crls, all_ocsps, policy, None)
 }
 
-fn validate_timestamp_with_poe(
+pub(crate) fn validate_timestamp_with_poe(
     ts: &TimestampValidationInput,
     all_certs: &[Vec<u8>],
     all_crls: &[Vec<u8>],
@@ -1238,10 +1550,14 @@ fn validate_timestamp_with_poe(
     };
 
     if policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore {
+        let ts_crypto = policy
+            .extended
+            .timestamp
+            .crypto_policy
+            .as_ref()
+            .unwrap_or(&policy.crypto_policy);
         if let Some(hash_alg) = ts.check.hash_algorithm {
-            if policy
-                .crypto_policy
-                .check_digest_algorithm(hash_alg, crypto_eval_time)
+            if ts_crypto.check_digest_algorithm(hash_alg, crypto_eval_time)
                 != CryptoAlgorithmStatus::Accepted
             {
                 return TimestampValidationResult {
@@ -1255,9 +1571,7 @@ fn validate_timestamp_with_poe(
                 };
             }
         }
-        if policy
-            .crypto_policy
-            .check_certificate_crypto(tsa_cert_der, crypto_eval_time)
+        if ts_crypto.check_certificate_crypto(tsa_cert_der, crypto_eval_time)
             != CryptoAlgorithmStatus::Accepted
         {
             return TimestampValidationResult {
@@ -1357,10 +1671,10 @@ fn validate_timestamp_with_poe(
         }
     }
 
-    let matched_tsl_svc = tsa_chain
-        .matched_anchor
-        .as_ref()
-        .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
+    let matched_tsl_svc = tsa_chain.matched_anchor.as_ref().and_then(|anchor| {
+        find_tsl_service_of_type(policy, &anchor.certificate_der, SERVICE_TYPE_QTST)
+            .or_else(|| find_tsl_service(policy, &anchor.certificate_der))
+    });
     let mut timestamp_qualification = evaluate_timestamp_qualification(matched_tsl_svc, gen_t);
     if timestamp_qualification == TimestampQualification::NotApplicable
         && tsa_chain
@@ -1383,14 +1697,16 @@ fn validate_timestamp_with_poe(
     }
 }
 
-fn check_all_crypto_constraints(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_all_crypto_constraints_split(
     sig_alg: Option<firmica_signing::SignatureAlgorithm>,
     leaf_assessment: &crate::assessment::CertificateAssessment,
     leaf_der: &[u8],
     verified_chain_der: &[Vec<u8>],
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
-    crypto_policy: &CryptoValidationPolicy,
+    sig_crypto_policy: &CryptoValidationPolicy,
+    ca_crypto_policy: &CryptoValidationPolicy,
 ) -> Result<(), (ValidationIndication, ValidationSubIndication, String)> {
     let check_status = |status: CryptoAlgorithmStatus| match status {
         CryptoAlgorithmStatus::Accepted => Ok(()),
@@ -1417,24 +1733,26 @@ fn check_all_crypto_constraints(
     };
 
     if let Some(alg) = sig_alg {
-        check_status(crypto_policy.check_signature_algorithm(
+        check_status(sig_crypto_policy.check_signature_algorithm(
             alg,
             leaf_assessment.rsa_modulus_bits(),
             best_signature_time,
         ))?;
     }
-    check_status(crypto_policy.check_certificate_crypto(leaf_der, best_signature_time))?;
+    check_status(sig_crypto_policy.check_certificate_crypto(leaf_der, best_signature_time))?;
 
     // Check intermediate CA certificates (all links except the self-trusted root anchor at the end).
     if verified_chain_der.len() > 2 {
         for inter_der in &verified_chain_der[1..verified_chain_der.len() - 1] {
-            check_status(crypto_policy.check_certificate_crypto(inter_der, best_signature_time))?;
+            check_status(
+                ca_crypto_policy.check_certificate_crypto(inter_der, best_signature_time),
+            )?;
         }
     }
     Ok(())
 }
 
-fn build_revocation_options(
+pub(crate) fn build_revocation_options(
     all_certs: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     all_crls: &[Vec<u8>],
@@ -1451,12 +1769,28 @@ fn build_revocation_options(
     }
 }
 
+pub(crate) fn build_revocation_options_with_policy(
+    all_certs: &[Vec<u8>],
+    all_ocsps: &[Vec<u8>],
+    all_crls: &[Vec<u8>],
+    trust_anchors: &[TrustAnchor],
+    policy: &EtsiValidationPolicy,
+) -> RevocationCheckOptions {
+    let mut opts = build_revocation_options(all_certs, all_ocsps, all_crls, trust_anchors);
+    if policy.extended.revocation.ocsp_cert_hash_present == ConstraintLevel::Fail
+        || policy.extended.revocation.ocsp_cert_hash_match == ConstraintLevel::Fail
+    {
+        opts.require_cert_hash = true;
+    }
+    opts
+}
+
 /// Smart revocation selector (ETSI EN 319 102-1 §5.2.5.4): evaluates OCSP & CRL artifacts,
 /// checks crypto policy, freshness, nextUpdate, and post-BST proof, immediately returns
 /// definitive `Revoked`/`OnHold`, and otherwise selects the freshest valid `Good` evidence
 /// (preferring post-BST over pre-BST and OCSP over CRL at equal freshness).
 #[allow(clippy::too_many_arguments)]
-fn evaluate_cert_revocation(
+pub(crate) fn evaluate_cert_revocation(
     cert_der: &[u8],
     issuer_der: &[u8],
     ocsps: &[Vec<u8>],
@@ -1470,6 +1804,12 @@ fn evaluate_cert_revocation(
     if ocsps.is_empty() && crls.is_empty() {
         return (None, None);
     }
+    let rev_crypto = policy
+        .extended
+        .revocation
+        .crypto_policy
+        .as_ref()
+        .unwrap_or(&policy.crypto_policy);
     let mut best_good: Option<(RevocationDetails, bool)> = None;
     let mut best_on_hold: Option<RevocationStatus> = None;
     let mut fallback: Option<RevocationStatus> = None;
@@ -1532,7 +1872,7 @@ fn evaluate_cert_revocation(
     for &t in probe_times {
         for ocsp in ocsps {
             if enforce_crypto {
-                let status = policy.crypto_policy.check_ocsp_crypto(ocsp, t);
+                let status = rev_crypto.check_ocsp_crypto(ocsp, t);
                 if status != CryptoAlgorithmStatus::Accepted {
                     if crypto_failure.is_none() {
                         crypto_failure = Some(status);
@@ -1567,7 +1907,7 @@ fn evaluate_cert_revocation(
         }
         for crl in crls {
             if enforce_crypto {
-                let status = policy.crypto_policy.check_crl_crypto(crl, t);
+                let status = rev_crypto.check_crl_crypto(crl, t);
                 if status != CryptoAlgorithmStatus::Accepted {
                     if crypto_failure.is_none() {
                         crypto_failure = Some(status);
@@ -1612,7 +1952,7 @@ fn evaluate_cert_revocation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_revocation_outcome(
+pub(crate) fn evaluate_revocation_outcome(
     status: Option<&RevocationStatus>,
     rev_crypto_failure: Option<&CryptoAlgorithmStatus>,
     best_signature_time: SystemTime,
@@ -1727,7 +2067,7 @@ fn evaluate_revocation_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_intermediate_revocation(
+pub(crate) fn check_intermediate_revocation(
     verified_chain_der: &[Vec<u8>],
     ocsps: &[Vec<u8>],
     crls: &[Vec<u8>],
@@ -1774,10 +2114,42 @@ fn check_intermediate_revocation(
     (ValidationIndication::TotalPassed, None)
 }
 
-fn collect_anchors_at(policy: &EtsiValidationPolicy, at_time: SystemTime) -> Vec<TrustAnchor> {
+fn is_tsl_acceptable(tsl: &TrustedListSummary, policy: &EtsiValidationPolicy) -> bool {
+    if policy.require_trusted_list_signature && !tsl.signature_verified {
+        return false;
+    }
+    let eidas = &policy.extended.eidas;
+    if eidas.tl_not_expired == ConstraintLevel::Fail {
+        if let Some(nu) = tsl.next_update.as_deref().and_then(parse_iso8601_time) {
+            if policy.validation_time > nu {
+                return false;
+            }
+        }
+    }
+    if eidas.tl_freshness_level == ConstraintLevel::Fail {
+        if let (Some(max_age), Some(issued)) = (eidas.tl_freshness, tsl.list_issue_time) {
+            if policy.validation_time > issued + max_age {
+                return false;
+            }
+        }
+    }
+    if eidas.tl_version_level == ConstraintLevel::Fail && !eidas.tl_version.is_empty() {
+        if let Some(ver) = tsl.tsl_version_identifier {
+            if !eidas.tl_version.contains(&ver) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn collect_anchors_at(
+    policy: &EtsiValidationPolicy,
+    at_time: SystemTime,
+) -> Vec<TrustAnchor> {
     let mut anchors = policy.trust_anchors.clone();
     for tsl in &policy.trusted_lists {
-        if policy.require_trusted_list_signature && !tsl.signature_verified {
+        if !is_tsl_acceptable(tsl, policy) {
             continue;
         }
         for anchor in tsl.anchors_at(at_time) {
@@ -1792,12 +2164,12 @@ fn collect_anchors_at(policy: &EtsiValidationPolicy, at_time: SystemTime) -> Vec
     anchors
 }
 
-fn find_tsl_service<'a>(
+pub(crate) fn find_tsl_service<'a>(
     policy: &'a EtsiValidationPolicy,
     anchor_der: &[u8],
 ) -> Option<&'a TrustService> {
     for tsl in &policy.trusted_lists {
-        if policy.require_trusted_list_signature && !tsl.signature_verified {
+        if !is_tsl_acceptable(tsl, policy) {
             continue;
         }
         if let Some(svc) = tsl.find_service_for_anchor(anchor_der) {
@@ -1805,6 +2177,253 @@ fn find_tsl_service<'a>(
         }
     }
     None
+}
+
+pub(crate) fn find_tsl_service_of_type<'a>(
+    policy: &'a EtsiValidationPolicy,
+    anchor_der: &[u8],
+    service_type: &str,
+) -> Option<&'a TrustService> {
+    for tsl in &policy.trusted_lists {
+        if !is_tsl_acceptable(tsl, policy) {
+            continue;
+        }
+        if let Some(svc) = tsl.services.iter().find(|s| {
+            s.matches_certificate_der(anchor_der)
+                && (s.current.service_type == service_type
+                    || s.history.iter().any(|h| h.service_type == service_type))
+        }) {
+            return Some(svc);
+        }
+    }
+    None
+}
+
+fn normalize_format_token(raw: &str) -> String {
+    raw.trim().to_ascii_uppercase().replace(['_', ' '], "-")
+}
+
+fn apply_level_check(
+    ok: bool,
+    level: ConstraintLevel,
+    msg: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), (ValidationIndication, ValidationSubIndication, String)> {
+    if ok {
+        return Ok(());
+    }
+    match level {
+        ConstraintLevel::Fail => Err((
+            ValidationIndication::TotalFailed,
+            ValidationSubIndication::SigConstraintsFailure,
+            msg.to_owned(),
+        )),
+        ConstraintLevel::Warn | ConstraintLevel::Inform => {
+            warnings.push(msg.to_owned());
+            Ok(())
+        }
+        ConstraintLevel::Ignore => Ok(()),
+    }
+}
+
+fn matches_mvc(mvc: &MultiValueConstraint, candidates: &[&str]) -> bool {
+    if !mvc.is_active() {
+        return true;
+    }
+    mvc.values.iter().any(|allowed| {
+        let a = allowed.trim();
+        a == "*" || candidates.iter().any(|c| c.trim().eq_ignore_ascii_case(a))
+    })
+}
+
+fn should_skip_revocation_for_cert(
+    leaf: &crate::assessment::CertificateAssessment,
+    leaf_der: &[u8],
+    policy: &EtsiValidationPolicy,
+) -> bool {
+    let sc_skip = &policy
+        .extended
+        .signature
+        .signing_certificate
+        .revocation_data_skip;
+    let rev_skip = &policy.extended.revocation.revocation_skip;
+    if !sc_skip.is_active() && !rev_skip.is_active() {
+        return false;
+    }
+    let ext_oids = extract_cert_extension_oids(leaf_der);
+    let mut all_oids: Vec<&str> = leaf.policy_oids().iter().map(String::as_str).collect();
+    for oid in &ext_oids {
+        all_oids.push(oid.as_str());
+    }
+    (sc_skip.is_active() && matches_mvc(sc_skip, &all_oids))
+        || (rev_skip.is_active() && matches_mvc(rev_skip, &all_oids))
+}
+
+fn extract_cert_extension_oids(cert_der: &[u8]) -> Vec<String> {
+    let Ok(cert) = Certificate::from_der(cert_der) else {
+        return Vec::new();
+    };
+    cert.tbs_certificate
+        .extensions
+        .as_ref()
+        .map(|exts| exts.iter().map(|e| e.extn_id.to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn check_extended_signed_attributes_and_cert(
+    check: &SignatureCheck,
+    leaf: &crate::assessment::CertificateAssessment,
+    leaf_der: &[u8],
+    policy: &EtsiValidationPolicy,
+    warnings: &mut Vec<String>,
+) -> Result<(), (ValidationIndication, ValidationSubIndication, String)> {
+    let sa = &policy.extended.signature.signed_attributes;
+    if sa.signing_time != ConstraintLevel::Ignore {
+        apply_level_check(
+            check.claimed_signing_time.is_some(),
+            sa.signing_time,
+            "required SigningTime signed attribute is absent",
+            warnings,
+        )?;
+    }
+    if sa.signer_location != ConstraintLevel::Ignore {
+        apply_level_check(
+            check.production_place.is_some(),
+            sa.signer_location,
+            "required SignerLocation / production place attribute is absent",
+            warnings,
+        )?;
+    }
+    if sa.claimed_roles.is_active() {
+        let refs: Vec<&str> = check.claimed_roles.iter().map(String::as_str).collect();
+        apply_level_check(
+            matches_mvc(&sa.claimed_roles, &refs),
+            sa.claimed_roles.level,
+            "claimed signer role does not satisfy policy ClaimedRoles",
+            warnings,
+        )?;
+    }
+    if sa.signing_certificate_present != ConstraintLevel::Ignore {
+        apply_level_check(
+            check.certificate_der.is_some(),
+            sa.signing_certificate_present,
+            "required SigningCertificate attribute is absent",
+            warnings,
+        )?;
+    }
+
+    let sc = &policy.extended.signature.signing_certificate;
+    if sc.qc_statements != ConstraintLevel::Ignore {
+        apply_level_check(
+            leaf.is_qualified(),
+            sc.qc_statements,
+            "signing certificate lacks required QCStatements qualification claim",
+            warnings,
+        )?;
+    }
+    if sc.extended_key_usage.is_active() {
+        let ekus: Vec<&str> = leaf
+            .extended_key_usages()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        apply_level_check(
+            matches_mvc(&sc.extended_key_usage, &ekus),
+            sc.extended_key_usage.level,
+            "signing certificate ExtendedKeyUsage does not satisfy policy",
+            warnings,
+        )?;
+    }
+    if sc.policy_ids.is_active() {
+        let oids: Vec<&str> = leaf.policy_oids().iter().map(String::as_str).collect();
+        apply_level_check(
+            matches_mvc(&sc.policy_ids, &oids),
+            sc.policy_ids.level,
+            "signing certificate does not contain an acceptable CertificatePolicies OID",
+            warnings,
+        )?;
+    }
+    if sc.forbidden_extensions.is_active() {
+        let ext_oids = extract_cert_extension_oids(leaf_der);
+        let has_forbidden = sc.forbidden_extensions.values.iter().any(|forb| {
+            ext_oids
+                .iter()
+                .any(|present| present.eq_ignore_ascii_case(forb.trim()))
+        });
+        apply_level_check(
+            !has_forbidden,
+            sc.forbidden_extensions.level,
+            "signing certificate contains a policy-forbidden X.509 extension",
+            warnings,
+        )?;
+    }
+    if sc.key_usage.is_active() {
+        let mut present = Vec::new();
+        if let Some(ku) = leaf.key_usage() {
+            if ku.digital_signature {
+                present.push("digitalSignature");
+            }
+            if ku.non_repudiation {
+                present.push("nonRepudiation");
+                present.push("contentCommitment");
+            }
+            if ku.key_encipherment {
+                present.push("keyEncipherment");
+            }
+            if ku.data_encipherment {
+                present.push("dataEncipherment");
+            }
+            if ku.key_agreement {
+                present.push("keyAgreement");
+            }
+            if ku.key_cert_sign {
+                present.push("keyCertSign");
+            }
+            if ku.crl_sign {
+                present.push("cRLSign");
+            }
+        }
+        apply_level_check(
+            matches_mvc(&sc.key_usage, &present),
+            sc.key_usage.level,
+            "signing certificate KeyUsage does not satisfy policy",
+            warnings,
+        )?;
+    }
+    let attrs = leaf.subject_attributes();
+    let check_dn =
+        |mvc: &MultiValueConstraint, oid: &str, label: &str, warnings: &mut Vec<String>| {
+            if !mvc.is_active() {
+                return Ok(());
+            }
+            let vals: Vec<&str> = attrs
+                .iter()
+                .filter(|(k, _)| k == oid)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            apply_level_check(
+                matches_mvc(mvc, &vals),
+                mvc.level,
+                &format!("signing certificate Subject DN {label} does not satisfy policy"),
+                warnings,
+            )
+        };
+    check_dn(&sc.common_name, "2.5.4.3", "CN", warnings)?;
+    check_dn(&sc.organization_name, "2.5.4.10", "O", warnings)?;
+    check_dn(&sc.organizational_unit, "2.5.4.11", "OU", warnings)?;
+    check_dn(&sc.country, "2.5.4.6", "C", warnings)?;
+    if sc.serial_number_present != ConstraintLevel::Ignore {
+        let has_sn = attrs
+            .iter()
+            .any(|(k, v)| k == "2.5.4.5" && !v.trim().is_empty());
+        apply_level_check(
+            has_sn,
+            sc.serial_number_present,
+            "signing certificate Subject DN lacks required serialNumber",
+            warnings,
+        )?;
+    }
+    Ok(())
 }
 
 fn merge_blobs(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
