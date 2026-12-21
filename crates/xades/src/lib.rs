@@ -16,24 +16,39 @@ mod canonical;
 mod encoding;
 mod error;
 pub mod ers;
+pub mod legacy;
 mod ltv;
 mod markup;
 mod preflight;
 mod verification;
 
-pub use encoding::{add_timestamp_token, cosign, countersign, latest_signature_value_c14n, sign};
+pub use encoding::{
+    add_timestamp_token, add_timestamp_token_for_id, all_data_objects_timestamp_input, cosign,
+    cosign_enveloping, cosign_internally_detached, countersign, countersign_signature_id,
+    countersign_with_ids, latest_signature_value_c14n, sign, sign_externally_detached,
+    sign_internally_detached_xml, sign_manifest, sign_with_extended_options, sign_xml_enveloping,
+    signature_value_c14n_for_id, XadesDataObjectFormat, XadesExtendedOptions,
+    XadesExternalDocument,
+};
 pub use error::XadesError;
-pub use firmica_signing::format::{CountersignTarget, SignaturePolicy, XadesOptions, XmlMode};
+pub use firmica_signing::format::{
+    CommitmentType, CountersignTarget, SignaturePolicy, SignatureProductionPlace,
+    SpDocSpecification, SpUserNotice, XadesOptions, XmlMode,
+};
 use firmica_signing::limits::MAX_CONTENT_BYTES;
 pub use ltv::{
-    add_archive_timestamp, add_validation_data, archive_timestamp_input, extract_validation_data,
-    inspect_ltv, XadesLtvSummary, XadesValidationData, XADES141,
+    add_any_validation_data, add_archive_timestamp, add_archive_timestamp_for_id,
+    add_signature_policy_store, add_timestamp_validation_data, add_validation_data,
+    add_validation_data_for_id, archive_timestamp_input, archive_timestamp_input_for_id,
+    extract_validation_data, inspect_ltv, XadesLtvSummary, XadesPolicyStoreInput,
+    XadesValidationData, XADES141,
 };
 pub use preflight::{
     is_facturae_xml, preflight, preflight_cosign, preflight_countersign, preflight_facturae,
 };
 pub use verification::{
-    verify, verify_all, verify_all_with_timestamps, ExtractedTimestamp, VerificationError,
+    extract_signature_details, verify, verify_all, verify_all_with_timestamps, verify_detached,
+    ExtractedTimestamp, VerificationError, XadesSignatureDetails,
 };
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
@@ -41,6 +56,8 @@ const DSIG11: &str = "http://www.w3.org/2009/xmldsig11#";
 const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
 const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
 const XADES_COUNTERSIGNED_TYPE: &str = "http://uri.etsi.org/01903#CountersignedSignature";
+const DS_MANIFEST_TYPE: &str = "http://www.w3.org/2000/09/xmldsig#Manifest";
+const EC_NS: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const SHA1: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const SHA224: &str = "http://www.w3.org/2001/04/xmldsig-more#sha224";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
@@ -52,8 +69,11 @@ const SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-384";
 const SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#sha3-512";
 const RIPEMD160: &str = "http://www.w3.org/2001/04/xmlenc#ripemd160";
 const C14N_10: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+const C14N_10_COMMENTS: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments";
 const C14N_11: &str = "http://www.w3.org/2006/12/xml-c14n11";
+const C14N_11_COMMENTS: &str = "http://www.w3.org/2006/12/xml-c14n11#WithComments";
 const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+const EXC_COMMENTS: &str = "http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
 const XPATH_FILTER2: &str = "http://www.w3.org/2002/06/xmldsig-filter2";
 const XPATH_10: &str = "http://www.w3.org/TR/1999/REC-xpath-19991116";
 const BASE64: &str = "http://www.w3.org/2000/09/xmldsig#base64";

@@ -9,11 +9,12 @@
 //! free of a CMS dependency.
 
 use crate::{
-    canonical::{document_with_mode, parse_c14n_mode, subtree_at_with_mode},
+    canonical::{document_with_spec, parse_c14n_node, subtree_at_with_spec, C14nSpec},
     ltv::{
-        collect_signature_components_for_sig, insert_into_unsigned_sig_props,
+        collect_signature_components_for_sig_spec, insert_into_unsigned_sig_props,
         last_top_level_signature, parse_xml,
     },
+    markup::escape_xml,
     XadesError, DS, EXC, MAX_SIGNATURE_BYTES,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -76,6 +77,18 @@ pub struct XmlErsTimestampTarget {
     pub token_der: Vec<u8>,
 }
 
+/// Optional RFC 6283 §2.2 `<SupportingInformationList>` / `<CryptographicInformationList>`
+/// and `<Attributes>` metadata for XML Evidence Record construction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct XmlErsExtraMetadata {
+    /// Entries for `<SupportingInformationList><SupportingInformation Type="...">...</SupportingInformation></SupportingInformationList>`.
+    pub supporting_info: Vec<(String, String)>,
+    /// Entries for `<CryptographicInformationList><CryptographicInformation Order="..." Type="...">...</CryptographicInformation></CryptographicInformationList>`.
+    pub cryptographic_info: Vec<(String, String)>,
+    /// Entries for `<ArchiveTimeStamp><Attributes><Attribute Order="..." Type="...">...</Attribute></Attributes>`.
+    pub attributes: Vec<(String, String)>,
+}
+
 /// Verified structure and extracted timestamp targets of an RFC 6283 XMLERS document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtractedXmlErs {
@@ -83,6 +96,12 @@ pub struct ExtractedXmlErs {
     pub chain_count: usize,
     /// Ordered RFC 3161 timestamp targets to verify against the expected digests.
     pub timestamps: Vec<XmlErsTimestampTarget>,
+    /// Number of `<SupportingInformation>` entries present in `<SupportingInformationList>`.
+    pub supporting_info_count: usize,
+    /// Number of `<CryptographicInformation>` entries present in `<CryptographicInformationList>`.
+    pub cryptographic_info_count: usize,
+    /// Total `<Attribute>` entries present across `<ArchiveTimeStamp><Attributes>`.
+    pub attributes_count: usize,
 }
 
 /// Computes the Merkle root digest of an RFC 6283 §3.2.1 reduced hash tree.
@@ -117,17 +136,19 @@ pub fn compute_reduced_hash_tree_root(
     Ok(current)
 }
 
-/// Canonicalizes an XML data object using Exclusive C14N (without comments) per
-/// RFC 6283 §3.2.1 when hashing XML artifacts for an `XMLERS` evidence record.
-///
-/// Returns `None` if `bytes` is not well-formed UTF-8 XML.
+/// Canonicalizes an XML data object using the specified `C14nMode` (default Exclusive C14N)
+/// per RFC 6283 §3.2.1 when hashing XML artifacts for an `XMLERS` evidence record.
 pub fn canonicalize_xml_data_object(bytes: &[u8]) -> Option<Vec<u8>> {
+    canonicalize_xml_data_object_with_spec(bytes, &C14nSpec::new(C14nMode::Exclusive))
+}
+
+fn canonicalize_xml_data_object_with_spec(bytes: &[u8], spec: &C14nSpec) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start();
     if !trimmed.starts_with('<') || text.contains("<!DOCTYPE") || text.contains("<!ENTITY") {
         return None;
     }
-    document_with_mode(text, C14nMode::Exclusive).ok()
+    document_with_spec(text, spec).ok()
 }
 
 /// Computes the RFC 6283 Merkle root digest over `data_objects` for initial TSA timestamping.
@@ -147,13 +168,26 @@ pub fn xml_evidence_record_root_digest(
 }
 
 /// Builds an initial RFC 6283 XML Evidence Record embedding `token_der`.
-///
-/// The caller must have obtained `token_der` (a DER-encoded RFC 3161
-/// `TimeStampToken`) covering [`xml_evidence_record_root_digest`].
 pub fn build_xml_evidence_record_with_token(
     data_objects: &[&[u8]],
     digest_alg: DigestAlgorithm,
     token_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
+    build_xml_evidence_record_with_metadata(
+        data_objects,
+        digest_alg,
+        token_der,
+        &XmlErsExtraMetadata::default(),
+    )
+}
+
+/// Builds an initial RFC 6283 XML Evidence Record embedding `token_der` and optional
+/// `<SupportingInformationList>`, `<CryptographicInformationList>`, and `<Attributes>`.
+pub fn build_xml_evidence_record_with_metadata(
+    data_objects: &[&[u8]],
+    digest_alg: DigestAlgorithm,
+    token_der: &[u8],
+    extra: &XmlErsExtraMetadata,
 ) -> Result<Vec<u8>, XadesError> {
     if data_objects.is_empty() || data_objects.len() > MAX_DIGESTS_PER_LEVEL || token_der.is_empty()
     {
@@ -171,13 +205,36 @@ pub fn build_xml_evidence_record_with_token(
     xml.push_str(&format!(
         r#"<EvidenceRecord xmlns="{XMLERS_NS}" Version="1.0">"#
     ));
+    if !extra.supporting_info.is_empty() {
+        xml.push_str("<SupportingInformationList>");
+        for (ty, val) in &extra.supporting_info {
+            xml.push_str(&format!(
+                r#"<SupportingInformation Type="{}">{}</SupportingInformation>"#,
+                escape_xml(ty),
+                escape_xml(val)
+            ));
+        }
+        xml.push_str("</SupportingInformationList>");
+    }
     xml.push_str("<ArchiveTimeStampSequence>");
     xml.push_str(r#"<ArchiveTimeStampChain Order="1">"#);
     xml.push_str(&format!(r#"<DigestMethod Algorithm="{digest_uri}"/>"#));
     xml.push_str(&format!(r#"<CanonicalizationMethod Algorithm="{EXC}"/>"#));
     xml.push_str(r#"<ArchiveTimeStamp Order="1">"#);
     write_hash_tree(&mut xml, &[leaves]);
-    write_timestamp(&mut xml, token_der);
+    write_timestamp_with_crypto(&mut xml, token_der, &extra.cryptographic_info);
+    if !extra.attributes.is_empty() {
+        xml.push_str("<Attributes>");
+        for (idx, (ty, val)) in extra.attributes.iter().enumerate() {
+            xml.push_str(&format!(
+                r#"<Attribute Order="{}" Type="{}">{}</Attribute>"#,
+                idx + 1,
+                escape_xml(ty),
+                escape_xml(val)
+            ));
+        }
+        xml.push_str("</Attributes>");
+    }
     xml.push_str("</ArchiveTimeStamp>");
     xml.push_str("</ArchiveTimeStampChain>");
     xml.push_str("</ArchiveTimeStampSequence>");
@@ -188,6 +245,30 @@ pub fn build_xml_evidence_record_with_token(
         return Err(XadesError::InputTooLarge);
     }
     Ok(bytes)
+}
+
+fn write_timestamp_with_crypto(
+    xml: &mut String,
+    token_der: &[u8],
+    crypto_info: &[(String, String)],
+) {
+    xml.push_str("<TimeStamp>");
+    xml.push_str(r#"<TimeStampToken Type="RFC3161">"#);
+    xml.push_str(&B64.encode(token_der));
+    xml.push_str("</TimeStampToken>");
+    if !crypto_info.is_empty() {
+        xml.push_str("<CryptographicInformationList>");
+        for (idx, (ty, val)) in crypto_info.iter().enumerate() {
+            xml.push_str(&format!(
+                r#"<CryptographicInformation Order="{}" Type="{}">{}</CryptographicInformation>"#,
+                idx + 1,
+                escape_xml(ty),
+                escape_xml(val)
+            ));
+        }
+        xml.push_str("</CryptographicInformationList>");
+    }
+    xml.push_str("</TimeStamp>");
 }
 
 /// Builds an initial RFC 6283 XML Evidence Record from one or more pre-computed
@@ -253,8 +334,8 @@ pub fn xades_sealing_evidence_record_digest(
     let text = parse_utf8_xml(signed_xml)?;
     let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
     let sig = last_top_level_signature(&doc).ok_or(XadesError::InvalidXml)?;
-    let c14n_mode = signature_c14n_mode(sig).ok_or(XadesError::InvalidXml)?;
-    let components = collect_signature_components_for_sig(text, &doc, sig, c14n_mode, None)
+    let c14n_spec = signature_c14n_spec(sig).ok_or(XadesError::InvalidXml)?;
+    let components = collect_signature_components_for_sig_spec(text, &doc, sig, &c14n_spec, None)
         .map_err(|_| XadesError::InvalidXml)?;
     if components.is_empty() {
         return Err(XadesError::InvalidXml);
@@ -311,16 +392,16 @@ pub fn extract_embedded_evidence_records(
                 .skip(1)
                 .any(|a| a.has_tag_name((DS, "Signature")))
     }) {
-        let c14n_mode = signature_c14n_mode(sig).ok_or(XmlErsError::Unsupported)?;
+        let c14n_spec = signature_c14n_spec(sig).ok_or(XmlErsError::Unsupported)?;
         for sealing in sig
             .descendants()
             .filter(|n| n.has_tag_name((XADESEN_NS, "SealingEvidenceRecords")))
         {
-            let components = collect_signature_components_for_sig(
+            let components = collect_signature_components_for_sig_spec(
                 text,
                 &doc,
                 sig,
-                c14n_mode,
+                &c14n_spec,
                 Some(sealing.id()),
             )
             .map_err(|_| XmlErsError::Invalid)?;
@@ -354,17 +435,163 @@ pub fn extract_embedded_evidence_records(
     Ok(results)
 }
 
-fn signature_c14n_mode(sig: Node<'_, '_>) -> Option<C14nMode> {
+/// Computes the `(DigestAlgorithm, digest)` required for a simple RFC 6283 §4.2
+/// timestamp renewal of the last embedded XMLERS inside `<xadesen:SealingEvidenceRecords>`
+/// of the last top-level `<ds:Signature>`.
+pub fn embedded_xml_evidence_record_renewal_digest(
+    signed_xml: &[u8],
+) -> Result<(DigestAlgorithm, Vec<u8>), XadesError> {
+    let text = parse_utf8_xml(signed_xml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let (_, _, er_range) = last_embedded_xml_er(&doc).ok_or(XadesError::InvalidXml)?;
+    xml_evidence_record_renewal_digest(text[er_range].as_bytes())
+}
+
+/// Performs an in-place RFC 6283 §4.2 simple timestamp renewal on the last embedded
+/// XMLERS inside `<xadesen:SealingEvidenceRecords>` of the last top-level `<ds:Signature>`.
+pub fn renew_embedded_xml_evidence_record_timestamp(
+    signed_xml: &[u8],
+    token_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
+    let text = parse_utf8_xml(signed_xml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let (_, _, er_range) = last_embedded_xml_er(&doc).ok_or(XadesError::InvalidXml)?;
+    let renewed_er =
+        renew_xml_evidence_record_timestamp(text[er_range.clone()].as_bytes(), token_der)?;
+    let renewed_str = std::str::from_utf8(&renewed_er).map_err(|_| XadesError::Encoding)?;
+    let mut out = String::with_capacity(text.len() + renewed_str.len());
+    out.push_str(&text[..er_range.start]);
+    out.push_str(renewed_str);
+    out.push_str(&text[er_range.end..]);
+    let bytes = out.into_bytes();
+    if bytes.len() > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Computes the Merkle root digest required for an RFC 6283 §4.3 hash-tree renewal
+/// of the last embedded XMLERS inside `<xadesen:SealingEvidenceRecords>` using
+/// `new_digest_alg`.
+pub fn embedded_xml_evidence_record_hash_tree_renewal_digest(
+    signed_xml: &[u8],
+    new_digest_alg: DigestAlgorithm,
+) -> Result<Vec<u8>, XadesError> {
+    let text = parse_utf8_xml(signed_xml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let (sig, sealing, er_range) = last_embedded_xml_er(&doc).ok_or(XadesError::InvalidXml)?;
+    let c14n_spec = signature_c14n_spec(sig).ok_or(XadesError::InvalidXml)?;
+    let components =
+        collect_signature_components_for_sig_spec(text, &doc, sig, &c14n_spec, Some(sealing.id()))
+            .map_err(|_| XadesError::InvalidXml)?;
+    let er_str = &text[er_range];
+    let er_doc = Document::parse(er_str).map_err(|_| XadesError::InvalidXml)?;
+    let _ = parse_xml_ers_doc(&er_doc).map_err(|_| XadesError::InvalidXml)?;
+    let seq_c14n =
+        canonicalize_sequence_prefix(er_str, usize::MAX, &C14nSpec::new(C14nMode::Exclusive))?;
+    let mut leaves = vec![
+        new_digest_alg.digest(&seq_c14n),
+        compute_xades_digest_group(&components, new_digest_alg),
+    ];
+    leaves.sort();
+    compute_reduced_hash_tree_root(new_digest_alg, &[leaves])
+}
+
+/// Performs an in-place RFC 6283 §4.3 hash-tree renewal on the last embedded XMLERS
+/// inside `<xadesen:SealingEvidenceRecords>` of the last top-level `<ds:Signature>`.
+pub fn renew_embedded_xml_evidence_record_hash_tree(
+    signed_xml: &[u8],
+    new_digest_alg: DigestAlgorithm,
+    token_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
+    if token_der.is_empty() {
+        return Err(XadesError::Encoding);
+    }
+    let text = parse_utf8_xml(signed_xml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let (sig, sealing, er_range) = last_embedded_xml_er(&doc).ok_or(XadesError::InvalidXml)?;
+    let c14n_spec = signature_c14n_spec(sig).ok_or(XadesError::InvalidXml)?;
+    let components =
+        collect_signature_components_for_sig_spec(text, &doc, sig, &c14n_spec, Some(sealing.id()))
+            .map_err(|_| XadesError::InvalidXml)?;
+    let er_str = &text[er_range.clone()];
+    let er_doc = Document::parse(er_str).map_err(|_| XadesError::InvalidXml)?;
+    let parsed = parse_xml_ers_doc(&er_doc).map_err(|_| XadesError::InvalidXml)?;
+    if parsed.chains.len() >= MAX_CHAINS {
+        return Err(XadesError::InputTooLarge);
+    }
+    let seq_c14n =
+        canonicalize_sequence_prefix(er_str, usize::MAX, &C14nSpec::new(C14nMode::Exclusive))?;
+    let mut leaves = vec![
+        new_digest_alg.digest(&seq_c14n),
+        compute_xades_digest_group(&components, new_digest_alg),
+    ];
+    leaves.sort();
+
+    let next_chain_order = parsed.chains.len() + 1;
+    let digest_uri = digest_uri(new_digest_alg);
+    let (close_seq, prefix) =
+        find_last_closing_tag(er_str, "ArchiveTimeStampSequence").ok_or(XadesError::InvalidXml)?;
+    let pfx = prefix.map(|p| format!("{p}:")).unwrap_or_default();
+
+    let mut fragment = String::with_capacity(512 + token_der.len() * 2);
+    fragment.push_str(&format!(
+        r#"<{pfx}ArchiveTimeStampChain Order="{next_chain_order}">"#
+    ));
+    fragment.push_str(&format!(r#"<{pfx}DigestMethod Algorithm="{digest_uri}"/>"#));
+    fragment.push_str(&format!(
+        r#"<{pfx}CanonicalizationMethod Algorithm="{EXC}"/>"#
+    ));
+    fragment.push_str(&format!(r#"<{pfx}ArchiveTimeStamp Order="1">"#));
+    write_hash_tree_prefixed(&mut fragment, &pfx, &[leaves]);
+    write_timestamp_prefixed(&mut fragment, &pfx, token_der);
+    fragment.push_str(&format!("</{pfx}ArchiveTimeStamp>"));
+    fragment.push_str(&format!("</{pfx}ArchiveTimeStampChain>"));
+
+    let mut renewed_er = String::with_capacity(er_str.len() + fragment.len());
+    renewed_er.push_str(&er_str[..close_seq]);
+    renewed_er.push_str(&fragment);
+    renewed_er.push_str(&er_str[close_seq..]);
+
+    let mut out = String::with_capacity(text.len() + fragment.len());
+    out.push_str(&text[..er_range.start]);
+    out.push_str(&renewed_er);
+    out.push_str(&text[er_range.end..]);
+    let bytes = out.into_bytes();
+    if bytes.len() > MAX_SIGNATURE_BYTES {
+        return Err(XadesError::InputTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn last_embedded_xml_er<'a, 'i>(
+    doc: &'a Document<'i>,
+) -> Option<(Node<'a, 'i>, Node<'a, 'i>, std::ops::Range<usize>)> {
+    let sig = last_top_level_signature(doc)?;
+    let mut found = None;
+    for sealing in sig
+        .descendants()
+        .filter(|n| n.has_tag_name((XADESEN_NS, "SealingEvidenceRecords")))
+    {
+        for child in sealing.children().filter(Node::is_element) {
+            if is_ers_element(child, "EvidenceRecord") {
+                found = Some((sig, sealing, child.range()));
+            }
+        }
+    }
+    found
+}
+
+fn signature_c14n_spec(sig: Node<'_, '_>) -> Option<C14nSpec> {
     let signed_info = sig
         .children()
         .find(|n| n.has_tag_name((DS, "SignedInfo")))?;
-    let c14n_uri = signed_info
+    let c14n_node = signed_info
         .children()
-        .find(|n| n.has_tag_name((DS, "CanonicalizationMethod")))
-        .and_then(|n| n.attribute("Algorithm"));
-    match c14n_uri {
-        Some(uri) => parse_c14n_mode(uri),
-        None => Some(C14nMode::Inclusive),
+        .find(|n| n.has_tag_name((DS, "CanonicalizationMethod")));
+    match c14n_node {
+        Some(node) => parse_c14n_node(node),
+        None => Some(C14nSpec::new(C14nMode::Inclusive)),
     }
 }
 
@@ -396,12 +623,12 @@ where
                     .map_err(|_| XmlErsError::Invalid)?
             } else if ats_idx > 0 {
                 let prev_ts_idx = global_ts_idx.checked_sub(1).ok_or(XmlErsError::Invalid)?;
-                let prev_ts_c14n = subtree_at_with_mode(
+                let prev_ts_c14n = subtree_at_with_spec(
                     text,
                     XMLERS_NS,
                     "TimeStamp",
                     prev_ts_idx,
-                    chain.c14n_mode,
+                    &chain.c14n_spec,
                 )
                 .map_err(|_| XmlErsError::Invalid)?;
                 let prev_ts_digest = chain.digest_alg.digest(&prev_ts_c14n);
@@ -419,7 +646,7 @@ where
             } else {
                 let levels = ats.hash_tree.as_ref().ok_or(XmlErsError::Invalid)?;
                 let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
-                let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, chain.c14n_mode)
+                let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, &chain.c14n_spec)
                     .map_err(|_| XmlErsError::Invalid)?;
                 let prev_seq_digest = chain.digest_alg.digest(&prev_seq_c14n);
                 if !first_level.iter().any(|entry| entry == &prev_seq_digest) {
@@ -448,6 +675,9 @@ where
     Ok(ExtractedXmlErs {
         chain_count: parsed.chains.len(),
         timestamps: targets,
+        supporting_info_count: parsed.supporting_info_count,
+        cryptographic_info_count: parsed.cryptographic_info_count,
+        attributes_count: parsed.attributes_count,
     })
 }
 
@@ -469,12 +699,12 @@ pub fn xml_evidence_record_renewal_digest(
         .total_timestamps
         .checked_sub(1)
         .ok_or(XadesError::InvalidXml)?;
-    let c14n_ts = subtree_at_with_mode(
+    let c14n_ts = subtree_at_with_spec(
         text,
         XMLERS_NS,
         "TimeStamp",
         last_ts_global_index,
-        last_chain.c14n_mode,
+        &last_chain.c14n_spec,
     )?;
     Ok((
         last_chain.digest_alg,
@@ -539,7 +769,8 @@ pub fn xml_evidence_record_hash_tree_renewal_digest(
     let doc = Document::parse(text).map_err(|_| XadesError::InvalidXml)?;
     let _ = parse_xml_ers_doc(&doc).map_err(|_| XadesError::InvalidXml)?;
 
-    let seq_c14n = canonicalize_sequence_prefix(text, usize::MAX, C14nMode::Exclusive)?;
+    let seq_c14n =
+        canonicalize_sequence_prefix(text, usize::MAX, &C14nSpec::new(C14nMode::Exclusive))?;
     let mut leaves = Vec::with_capacity(data_objects.len() + 1);
     leaves.push(new_digest_alg.digest(&seq_c14n));
     for obj in data_objects {
@@ -570,7 +801,8 @@ pub fn renew_xml_evidence_record_hash_tree(
         return Err(XadesError::InputTooLarge);
     }
 
-    let seq_c14n = canonicalize_sequence_prefix(text, usize::MAX, C14nMode::Exclusive)?;
+    let seq_c14n =
+        canonicalize_sequence_prefix(text, usize::MAX, &C14nSpec::new(C14nMode::Exclusive))?;
     let mut leaves = Vec::with_capacity(data_objects.len() + 1);
     leaves.push(new_digest_alg.digest(&seq_c14n));
     for obj in data_objects {
@@ -634,8 +866,15 @@ pub fn extract_xml_evidence_record(
                 let levels = ats.hash_tree.as_ref().ok_or(XmlErsError::Invalid)?;
                 let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
                 for obj in data_objects {
-                    let obj_digest = chain.digest_alg.digest(obj);
-                    if !first_level.iter().any(|entry| entry == &obj_digest) {
+                    let raw_digest = chain.digest_alg.digest(obj);
+                    let matches_raw = first_level.iter().any(|entry| entry == &raw_digest);
+                    let matches_c14n = !matches_raw
+                        && canonicalize_xml_data_object_with_spec(obj, &chain.c14n_spec)
+                            .is_some_and(|c14n| {
+                                let cd = chain.digest_alg.digest(&c14n);
+                                first_level.iter().any(|entry| entry == &cd)
+                            });
+                    if !matches_raw && !matches_c14n {
                         return Err(XmlErsError::DigestMismatch);
                     }
                 }
@@ -644,12 +883,12 @@ pub fn extract_xml_evidence_record(
             } else if ats_idx > 0 {
                 // RFC 6283 §4.2: simple timestamp renewal covers canonicalized previous <TimeStamp>.
                 let prev_ts_idx = global_ts_idx.checked_sub(1).ok_or(XmlErsError::Invalid)?;
-                let prev_ts_c14n = subtree_at_with_mode(
+                let prev_ts_c14n = subtree_at_with_spec(
                     text,
                     XMLERS_NS,
                     "TimeStamp",
                     prev_ts_idx,
-                    chain.c14n_mode,
+                    &chain.c14n_spec,
                 )
                 .map_err(|_| XmlErsError::Invalid)?;
                 let prev_ts_digest = chain.digest_alg.digest(&prev_ts_c14n);
@@ -668,7 +907,7 @@ pub fn extract_xml_evidence_record(
                 // RFC 6283 §4.3: hash-tree renewal starting a new <ArchiveTimeStampChain>.
                 let levels = ats.hash_tree.as_ref().ok_or(XmlErsError::Invalid)?;
                 let first_level = levels.first().ok_or(XmlErsError::Invalid)?;
-                let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, chain.c14n_mode)
+                let prev_seq_c14n = canonicalize_sequence_prefix(text, chain_idx, &chain.c14n_spec)
                     .map_err(|_| XmlErsError::Invalid)?;
                 let prev_seq_digest = chain.digest_alg.digest(&prev_seq_c14n);
                 if !levels
@@ -678,8 +917,15 @@ pub fn extract_xml_evidence_record(
                     return Err(XmlErsError::DigestMismatch);
                 }
                 for obj in data_objects {
-                    let obj_digest = chain.digest_alg.digest(obj);
-                    if !first_level.iter().any(|entry| entry == &obj_digest) {
+                    let raw_digest = chain.digest_alg.digest(obj);
+                    let matches_raw = first_level.iter().any(|entry| entry == &raw_digest);
+                    let matches_c14n = !matches_raw
+                        && canonicalize_xml_data_object_with_spec(obj, &chain.c14n_spec)
+                            .is_some_and(|c14n| {
+                                let cd = chain.digest_alg.digest(&c14n);
+                                first_level.iter().any(|entry| entry == &cd)
+                            });
+                    if !matches_raw && !matches_c14n {
                         return Err(XmlErsError::DigestMismatch);
                     }
                 }
@@ -701,17 +947,23 @@ pub fn extract_xml_evidence_record(
     Ok(ExtractedXmlErs {
         chain_count: parsed.chains.len(),
         timestamps: targets,
+        supporting_info_count: parsed.supporting_info_count,
+        cryptographic_info_count: parsed.cryptographic_info_count,
+        attributes_count: parsed.attributes_count,
     })
 }
 
 struct ParsedXmlErs {
     chains: Vec<ParsedChain>,
     total_timestamps: usize,
+    supporting_info_count: usize,
+    cryptographic_info_count: usize,
+    attributes_count: usize,
 }
 
 struct ParsedChain {
     digest_alg: DigestAlgorithm,
-    c14n_mode: C14nMode,
+    c14n_spec: C14nSpec,
     timestamps: Vec<ParsedAts>,
 }
 
@@ -768,8 +1020,19 @@ fn parse_xml_ers_doc(doc: &Document<'_>) -> Result<ParsedXmlErs, XmlErsError> {
     }
     raw_chains.sort_by_key(|(order, _)| *order);
 
+    let supporting_info_count = root
+        .children()
+        .filter(|n| is_ers_element(*n, "SupportingInformationList"))
+        .flat_map(|list| {
+            list.children()
+                .filter(|c| is_ers_element(*c, "SupportingInformation"))
+        })
+        .count();
+
     let mut chains = Vec::with_capacity(raw_chains.len());
     let mut total_timestamps = 0usize;
+    let mut cryptographic_info_count = 0usize;
+    let mut attributes_count = 0usize;
     for (idx, (order, chain_node)) in raw_chains.into_iter().enumerate() {
         if order != idx + 1 {
             return Err(XmlErsError::Invalid);
@@ -781,12 +1044,11 @@ fn parse_xml_ers_doc(doc: &Document<'_>) -> Result<ParsedXmlErs, XmlErsError> {
             .ok_or(XmlErsError::Invalid)?;
         let digest_alg = parse_digest_uri(digest_uri).ok_or(XmlErsError::Unsupported)?;
 
-        let c14n_uri = chain_node
+        let c14n_node = chain_node
             .children()
             .find(|n| is_ers_element(*n, "CanonicalizationMethod"))
-            .and_then(|n| n.attribute("Algorithm"))
             .ok_or(XmlErsError::Invalid)?;
-        let c14n_mode = parse_c14n_mode(c14n_uri).ok_or(XmlErsError::Unsupported)?;
+        let c14n_spec = parse_c14n_node(c14n_node).ok_or(XmlErsError::Unsupported)?;
 
         let mut raw_ats: Vec<(usize, Node<'_, '_>)> = Vec::new();
         for child in chain_node
@@ -820,6 +1082,19 @@ fn parse_xml_ers_doc(doc: &Document<'_>) -> Result<ParsedXmlErs, XmlErsError> {
                 .children()
                 .find(|n| is_ers_element(*n, "TimeStamp"))
                 .ok_or(XmlErsError::Invalid)?;
+            cryptographic_info_count += ts_node
+                .children()
+                .filter(|n| is_ers_element(*n, "CryptographicInformationList"))
+                .flat_map(|list| {
+                    list.children()
+                        .filter(|c| is_ers_element(*c, "CryptographicInformation"))
+                })
+                .count();
+            attributes_count += ats_node
+                .children()
+                .filter(|n| is_ers_element(*n, "Attributes"))
+                .flat_map(|list| list.children().filter(|c| is_ers_element(*c, "Attribute")))
+                .count();
             let token_node = ts_node
                 .children()
                 .find(|n| is_ers_element(*n, "TimeStampToken"))
@@ -847,7 +1122,7 @@ fn parse_xml_ers_doc(doc: &Document<'_>) -> Result<ParsedXmlErs, XmlErsError> {
         }
         chains.push(ParsedChain {
             digest_alg,
-            c14n_mode,
+            c14n_spec,
             timestamps,
         });
     }
@@ -855,6 +1130,9 @@ fn parse_xml_ers_doc(doc: &Document<'_>) -> Result<ParsedXmlErs, XmlErsError> {
     Ok(ParsedXmlErs {
         chains,
         total_timestamps,
+        supporting_info_count,
+        cryptographic_info_count,
+        attributes_count,
     })
 }
 
@@ -914,10 +1192,10 @@ fn parse_hash_tree(ht_node: Node<'_, '_>) -> Result<Vec<Vec<Vec<u8>>>, XmlErsErr
 fn canonicalize_sequence_prefix(
     xml: &str,
     keep_chains: usize,
-    mode: C14nMode,
+    spec: &C14nSpec,
 ) -> Result<Vec<u8>, XadesError> {
     if keep_chains == usize::MAX {
-        return subtree_at_with_mode(xml, XMLERS_NS, "ArchiveTimeStampSequence", 0, mode);
+        return subtree_at_with_spec(xml, XMLERS_NS, "ArchiveTimeStampSequence", 0, spec);
     }
     let doc = Document::parse(xml).map_err(|_| XadesError::InvalidXml)?;
     let seq = doc
@@ -932,7 +1210,7 @@ fn canonicalize_sequence_prefix(
         .map(|n| n.range())
         .collect();
     if ranges.is_empty() {
-        return subtree_at_with_mode(xml, XMLERS_NS, "ArchiveTimeStampSequence", 0, mode);
+        return subtree_at_with_spec(xml, XMLERS_NS, "ArchiveTimeStampSequence", 0, spec);
     }
     ranges.sort_by_key(|r| r.start);
     let mut stripped = String::with_capacity(xml.len());
@@ -942,7 +1220,7 @@ fn canonicalize_sequence_prefix(
         cursor = r.end;
     }
     stripped.push_str(&xml[cursor..]);
-    subtree_at_with_mode(&stripped, XMLERS_NS, "ArchiveTimeStampSequence", 0, mode)
+    subtree_at_with_spec(&stripped, XMLERS_NS, "ArchiveTimeStampSequence", 0, spec)
 }
 
 fn is_ers_element(node: Node<'_, '_>, local_name: &str) -> bool {

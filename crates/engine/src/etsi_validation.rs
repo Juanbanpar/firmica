@@ -338,13 +338,45 @@ fn extract_container_evidence(
                     let _ = raw_ats;
                     Vec::new()
                 };
+                #[cfg(feature = "cades")]
+                let per_signature_extra_timestamps =
+                    firmica_xades::extract_signature_details(bytes, &[])
+                        .ok()
+                        .map(|all| {
+                            all.into_iter()
+                                .map(|details| {
+                                    let mut extra = Vec::new();
+                                    for ts in details.signature_timestamps.into_iter().skip(1) {
+                                        extra.push(TimestampValidationInput {
+                                            kind: PoeKind::SignatureTimestamp,
+                                            check: firmica_cades::verify_timestamp_token(
+                                                &ts.token_der,
+                                                &[&ts.target_bytes],
+                                            ),
+                                        });
+                                    }
+                                    for ts in details.legacy.xades_x_timestamps {
+                                        extra.push(TimestampValidationInput {
+                                            kind: PoeKind::SignatureTimestamp,
+                                            check: firmica_cades::verify_timestamp_token(
+                                                &ts.token_der,
+                                                &[&ts.target_bytes],
+                                            ),
+                                        });
+                                    }
+                                    extra
+                                })
+                                .collect()
+                        });
+                #[cfg(not(feature = "cades"))]
+                let per_signature_extra_timestamps = None;
                 ExtractedContainerEvidence {
                     certificates: data.certificates,
                     crls: data.crls,
                     ocsps: data.ocsps,
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
-                    per_signature_extra_timestamps: None,
+                    per_signature_extra_timestamps,
                 }
             })
             .unwrap_or_default(),

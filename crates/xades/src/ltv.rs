@@ -1,10 +1,14 @@
-//! XAdES-B-LT (`<xades:CertificateValues>`, `<xades:RevocationValues>`) and
-//! XAdES-B-LTA (`<xades141:ArchiveTimeStamp>`) per ETSI EN 319 132-1 §5.4–§5.5.
+//! XAdES-B-LT (`<xades:CertificateValues>`, `<xades:RevocationValues>`,
+//! `<xades141:TimeStampValidationData>`, `<xades141:AnyValidationData>`),
+//! `<xades141:SignaturePolicyStore>`, and XAdES-B-LTA (`<xades141:ArchiveTimeStamp>`)
+//! per ETSI EN 319 132-1 §5.3–§5.5.
 
 use crate::{
-    canonical::{document_with_mode, subtree_at_with_mode},
-    ExtractedTimestamp, VerificationError, XadesError, BASE64, C14N_10, C14N_11, DS, ENVELOPED,
-    EXC, MAX_SIGNATURE_BYTES, XADES, XPATH_FILTER2,
+    canonical::{document_with_spec, parse_c14n_node, subtree_at_with_spec, C14nSpec},
+    legacy::inspect_legacy_xades,
+    markup::escape_xml,
+    ExtractedTimestamp, VerificationError, XadesError, BASE64, DS, ENVELOPED, EXC,
+    MAX_SIGNATURE_BYTES, XADES, XPATH_FILTER2,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bergshamra_c14n::C14nMode;
@@ -29,26 +33,138 @@ pub struct XadesValidationData {
     pub ocsps: Vec<Vec<u8>>,
 }
 
+/// Content placed inside ETSI EN 319 132-1 §5.3.2 `<xades141:SignaturePolicyStore>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum XadesPolicyStoreInput {
+    /// Raw policy document bytes (`<xades141:SignaturePolicyDocument>` Base64).
+    PolicyDocument(Vec<u8>),
+    /// Local reference URI (`<xades141:SigPolDocLocalURI>`).
+    LocalUri(String),
+}
+
 /// Offline summary of embedded XAdES-B-LT / B-LTA validation data and archive timestamps.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct XadesLtvSummary {
-    /// Number of `<xades:EncapsulatedX509Certificate>` entries in `<xades:CertificateValues>`.
+    /// Number of `<xades:EncapsulatedX509Certificate>` entries (including `TimeStampValidationData`/`AnyValidationData`).
     pub certificate_value_count: usize,
-    /// Number of `<xades:EncapsulatedCRLValue>` entries in `<xades:CRLValues>`.
+    /// Number of `<xades:EncapsulatedCRLValue>` entries.
     pub crl_value_count: usize,
-    /// Number of `<xades:EncapsulatedOCSPValue>` entries in `<xades:OCSPValues>`.
+    /// Number of `<xades:EncapsulatedOCSPValue>` entries.
     pub ocsp_value_count: usize,
-    /// Extracted `<xades141:ArchiveTimeStamp>` DER tokens paired with their canonicalized input bytes.
+    /// Extracted `<xades141:ArchiveTimeStamp>` (and legacy v1.3.2 `<xades:ArchiveTimeStamp>`) tokens.
     pub archive_timestamps: Vec<ExtractedTimestamp>,
 }
 
 /// Upgrade a signed XAdES XML document to **XAdES-B-LT** by embedding
 /// `<xades:CertificateValues>` and `<xades:RevocationValues>` inside
 /// `<xades:UnsignedSignatureProperties>` of the last top-level `<ds:Signature>`.
+///
+/// When the target signature ALREADY carries `<xades:CertificateValues>` or
+/// `<xades:RevocationValues>` (e.g. during 2nd/3rd LTA archive-timestamp renewals),
+/// automatically wraps the new validation data in `<xades141:TimeStampValidationData>`
+/// per ETSI EN 319 132-1 §5.5.1 instead of duplicating `<xades:CertificateValues>`.
 pub fn add_validation_data(
     signed_xml: &[u8],
     data: &XadesValidationData,
 ) -> Result<Vec<u8>, XadesError> {
+    add_validation_data_for_id(signed_xml, None, data)
+}
+
+/// Per-signature variant of [`add_validation_data`] targeting the `<ds:Signature Id="..."/>`
+/// (including countersignatures), or the last top-level signature when `target_sig_id` is `None`.
+pub fn add_validation_data_for_id(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
+    data: &XadesValidationData,
+) -> Result<Vec<u8>, XadesError> {
+    validate_ltv_data(data)?;
+    let text = std::str::from_utf8(signed_xml).map_err(|_| XadesError::InvalidXml)?;
+    let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
+    let sig = find_signature_node(&doc, target_sig_id).ok_or(XadesError::InvalidXml)?;
+    let already_has_lt = sig.descendants().any(|n| {
+        n.has_tag_name((XADES, "CertificateValues")) || n.has_tag_name((XADES, "RevocationValues"))
+    });
+    if already_has_lt {
+        add_timestamp_validation_data(signed_xml, target_sig_id, data)
+    } else {
+        let inner = build_cert_and_rev_values_xml(data);
+        insert_into_unsigned_sig_props_for_id(signed_xml, target_sig_id, &inner)
+    }
+}
+
+/// Explicitly embed validation data inside `<xades141:TimeStampValidationData>`
+/// (ETSI EN 319 132-1 §5.5.1, used on 2nd/3rd LTA renewals).
+pub fn add_timestamp_validation_data(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
+    data: &XadesValidationData,
+) -> Result<Vec<u8>, XadesError> {
+    validate_ltv_data(data)?;
+    let inner = build_cert_and_rev_values_xml(data);
+    let fragment = format!(
+        "<xades141:TimeStampValidationData xmlns:xades141=\"{XADES141}\">{inner}</xades141:TimeStampValidationData>"
+    );
+    insert_into_unsigned_sig_props_for_id(signed_xml, target_sig_id, &fragment)
+}
+
+/// Explicitly embed validation data inside `<xades141:AnyValidationData>`
+/// (ETSI EN 319 132-1 V1.3.1 §5.5.1.2).
+pub fn add_any_validation_data(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
+    data: &XadesValidationData,
+) -> Result<Vec<u8>, XadesError> {
+    validate_ltv_data(data)?;
+    let inner = build_cert_and_rev_values_xml(data);
+    let fragment = format!(
+        "<xades141:AnyValidationData xmlns:xades141=\"{XADES141}\">{inner}</xades141:AnyValidationData>"
+    );
+    insert_into_unsigned_sig_props_for_id(signed_xml, target_sig_id, &fragment)
+}
+
+/// Embed an ETSI EN 319 132-1 §5.3.2 `<xades141:SignaturePolicyStore>` unsigned property.
+pub fn add_signature_policy_store(
+    signed_xml: &[u8],
+    sp_doc_spec_id: &str,
+    input: &XadesPolicyStoreInput,
+    target_sig_id: Option<&str>,
+) -> Result<Vec<u8>, XadesError> {
+    let trimmed_spec = sp_doc_spec_id.trim();
+    if trimmed_spec.is_empty()
+        || trimmed_spec.len() > 512
+        || trimmed_spec.chars().any(char::is_control)
+    {
+        return Err(XadesError::InvalidPolicy);
+    }
+    let doc_elem = match input {
+        XadesPolicyStoreInput::PolicyDocument(bytes) => {
+            if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+                return Err(XadesError::InputTooLarge);
+            }
+            format!(
+                "<xades141:SignaturePolicyDocument>{}</xades141:SignaturePolicyDocument>",
+                B64.encode(bytes)
+            )
+        }
+        XadesPolicyStoreInput::LocalUri(uri) => {
+            let trimmed = uri.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(XadesError::InvalidPolicy);
+            }
+            format!(
+                "<xades141:SigPolDocLocalURI>{}</xades141:SigPolDocLocalURI>",
+                escape_xml(trimmed)
+            )
+        }
+    };
+    let fragment = format!(
+        "<xades141:SignaturePolicyStore xmlns:xades141=\"{XADES141}\" xmlns:xades=\"{XADES}\"><xades141:SPDocSpecification><xades:Identifier>{}</xades:Identifier></xades141:SPDocSpecification>{doc_elem}</xades141:SignaturePolicyStore>",
+        escape_xml(trimmed_spec)
+    );
+    insert_into_unsigned_sig_props_for_id(signed_xml, target_sig_id, &fragment)
+}
+
+fn validate_ltv_data(data: &XadesValidationData) -> Result<(), XadesError> {
     if data.certificates.is_empty() && data.crls.is_empty() && data.ocsps.is_empty() {
         return Err(XadesError::InvalidPolicy);
     }
@@ -71,7 +187,10 @@ pub fn add_validation_data(
         }
         validate_der_sequence(blob)?;
     }
+    Ok(())
+}
 
+fn build_cert_and_rev_values_xml(data: &XadesValidationData) -> String {
     let mut fragment = String::new();
     if !data.certificates.is_empty() {
         fragment.push_str(&format!(
@@ -109,27 +228,41 @@ pub fn add_validation_data(
         }
         fragment.push_str("</xades:RevocationValues>");
     }
-    insert_into_unsigned_sig_props(signed_xml, &fragment)
+    fragment
 }
 
 /// Compute the deterministic canonicalized input bytes for an ETSI EN 319 132-1 §5.5.2.2
 /// `<xades141:ArchiveTimeStamp>` (using Exclusive C14N, matching [`add_archive_timestamp`])
-/// over the last top-level `<ds:Signature>`:
-/// 1. Processed octets of every `<ds:Reference>` in `<ds:SignedInfo>` in order of appearance
-/// 2. Canonicalized `<ds:SignedInfo>`, `<ds:SignatureValue>`, and `<ds:KeyInfo>` (if present)
-/// 3. Canonicalized preceding children of `<xades:UnsignedSignatureProperties>` in order
-/// 4. Canonicalized `<ds:Object>` children of `<ds:Signature>` excluding `<xades:QualifyingProperties>`
+/// over the last top-level `<ds:Signature>`.
 pub fn archive_timestamp_input(signed_xml: &[u8]) -> Result<Vec<u8>, XadesError> {
+    archive_timestamp_input_for_id(signed_xml, None)
+}
+
+/// Per-signature variant of [`archive_timestamp_input`] targeting `<ds:Signature Id="..."/>`
+/// (including countersignatures), or the last top-level signature when `target_sig_id` is `None`.
+pub fn archive_timestamp_input_for_id(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
+) -> Result<Vec<u8>, XadesError> {
     let text = std::str::from_utf8(signed_xml).map_err(|_| XadesError::InvalidXml)?;
     let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
-    let top_sig = last_top_level_signature(&doc).ok_or(XadesError::InvalidXml)?;
-    compute_archive_input_for_sig(text, &doc, top_sig, C14nMode::Exclusive, None)
+    let sig = find_signature_node(&doc, target_sig_id).ok_or(XadesError::InvalidXml)?;
+    compute_archive_input_for_sig_spec(text, &doc, sig, &C14nSpec::new(C14nMode::Exclusive), None)
         .map_err(|_| XadesError::InvalidXml)
 }
 
 /// Upgrade a XAdES-B-LT XML document to **XAdES-B-LTA** by embedding a DER-encoded
 /// RFC 3161 `TimeStampToken` inside `<xades141:ArchiveTimeStamp>`.
 pub fn add_archive_timestamp(signed_xml: &[u8], token_der: &[u8]) -> Result<Vec<u8>, XadesError> {
+    add_archive_timestamp_for_id(signed_xml, None, token_der)
+}
+
+/// Per-signature variant of [`add_archive_timestamp`] targeting `<ds:Signature Id="..."/>`.
+pub fn add_archive_timestamp_for_id(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
+    token_der: &[u8],
+) -> Result<Vec<u8>, XadesError> {
     if token_der.is_empty() || token_der.len() > 256 * 1024 {
         return Err(XadesError::InputTooLarge);
     }
@@ -138,75 +271,34 @@ pub fn add_archive_timestamp(signed_xml: &[u8], token_der: &[u8]) -> Result<Vec<
         "<xades141:ArchiveTimeStamp xmlns:xades141=\"{XADES141}\" xmlns:xades=\"{XADES}\" xmlns:ds=\"{DS}\"><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><xades:EncapsulatedTimeStamp>{}</xades:EncapsulatedTimeStamp></xades141:ArchiveTimeStamp>",
         B64.encode(token_der)
     );
-    insert_into_unsigned_sig_props(signed_xml, &fragment)
+    insert_into_unsigned_sig_props_for_id(signed_xml, target_sig_id, &fragment)
 }
 
-/// Inspect embedded `<xades:CertificateValues>`, `<xades:RevocationValues>`, and
-/// `<xades141:ArchiveTimeStamp>` elements offline per ETSI EN 319 132-1 §5.4–§5.5.
+/// Inspect embedded `<xades:CertificateValues>`, `<xades:RevocationValues>`,
+/// `<xades141:TimeStampValidationData>`, `<xades141:AnyValidationData>`, and
+/// `<xades141:ArchiveTimeStamp>` (plus legacy v1.3.2 `<xades:ArchiveTimeStamp>`) offline.
 pub fn inspect_ltv(signed_xml: &[u8]) -> Result<XadesLtvSummary, VerificationError> {
-    if signed_xml.len() > MAX_SIGNATURE_BYTES {
-        return Err(VerificationError::Unsupported);
-    }
-    let text = std::str::from_utf8(signed_xml).map_err(|_| VerificationError::Invalid)?;
-    let doc = parse_xml(text).map_err(|_| VerificationError::Invalid)?;
-    let mut summary = XadesLtvSummary::default();
-
-    for sig in doc.descendants().filter(|n| {
-        n.has_tag_name((DS, "Signature"))
-            && !n
-                .ancestors()
-                .skip(1)
-                .any(|a| a.has_tag_name((DS, "Signature")))
-    }) {
-        for node in sig.descendants().filter(Node::is_element) {
-            if node.has_tag_name((XADES, "EncapsulatedX509Certificate")) {
-                summary.certificate_value_count += 1;
-            } else if node.has_tag_name((XADES, "EncapsulatedCRLValue")) {
-                summary.crl_value_count += 1;
-            } else if node.has_tag_name((XADES, "EncapsulatedOCSPValue")) {
-                summary.ocsp_value_count += 1;
-            } else if node.has_tag_name((XADES141, "ArchiveTimeStamp")) {
-                let c14n_mode = match node
-                    .children()
-                    .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
-                {
-                    Some(cm) => cm
-                        .attribute("Algorithm")
-                        .and_then(parse_c14n_mode)
-                        .ok_or(VerificationError::Unsupported)?,
-                    // ETSI EN 319 132-1 §4.5: default canonicalization is Inclusive C14N 1.0 when omitted.
-                    None => C14nMode::Inclusive,
-                };
-                let Some(enc) = node
-                    .children()
-                    .find(|c| c.has_tag_name((XADES, "EncapsulatedTimeStamp")))
-                else {
-                    return Err(VerificationError::Invalid);
-                };
-                let b64: String = enc
-                    .text()
-                    .ok_or(VerificationError::Invalid)?
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                let token_der = B64.decode(b64).map_err(|_| VerificationError::Invalid)?;
-                let target_bytes =
-                    compute_archive_input_for_sig(text, &doc, sig, c14n_mode, Some(node.id()))
-                        .map_err(|_| VerificationError::Invalid)?;
-                summary.archive_timestamps.push(ExtractedTimestamp {
-                    token_der,
-                    target_bytes,
-                });
-            }
-        }
-    }
-    Ok(summary)
+    let (data, archive_timestamps) = extract_validation_data_inner(signed_xml, false)?;
+    Ok(XadesLtvSummary {
+        certificate_value_count: data.certificates.len(),
+        crl_value_count: data.crls.len(),
+        ocsp_value_count: data.ocsps.len(),
+        archive_timestamps,
+    })
 }
 
-/// Extract embedded DER certificates (including `<ds:KeyInfo>` and `<xades:CertificateValues>`),
-/// CRLs, OCSP responses, and `<xades141:ArchiveTimeStamp>` tokens from a signed XAdES XML document.
+/// Extract embedded DER certificates (including `<ds:KeyInfo>`, `<xades:CertificateValues>`,
+/// `<xades141:TimeStampValidationData>`, `<xades141:AnyValidationData>`, and legacy
+/// `<xades:AttrAuthoritiesCertValues>`), CRLs, OCSP responses, and archive timestamps.
 pub fn extract_validation_data(
     signed_xml: &[u8],
+) -> Result<(XadesValidationData, Vec<ExtractedTimestamp>), VerificationError> {
+    extract_validation_data_inner(signed_xml, true)
+}
+
+fn extract_validation_data_inner(
+    signed_xml: &[u8],
+    include_key_info_certs: bool,
 ) -> Result<(XadesValidationData, Vec<ExtractedTimestamp>), VerificationError> {
     if signed_xml.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
@@ -226,16 +318,14 @@ pub fn extract_validation_data(
         (!bytes.is_empty()).then_some(bytes)
     };
 
-    for sig in doc.descendants().filter(|n| {
-        n.has_tag_name((DS, "Signature"))
-            && !n
-                .ancestors()
-                .skip(1)
-                .any(|a| a.has_tag_name((DS, "Signature")))
-    }) {
+    for sig in doc
+        .descendants()
+        .filter(|n| n.has_tag_name((DS, "Signature")))
+    {
+        let legacy = inspect_legacy_xades(text, &doc, sig, &mut data);
         for node in sig.descendants().filter(Node::is_element) {
             if node.has_tag_name((XADES, "EncapsulatedX509Certificate"))
-                || node.has_tag_name((DS, "X509Certificate"))
+                || (include_key_info_certs && node.has_tag_name((DS, "X509Certificate")))
             {
                 if let Some(der) = decode_node(node) {
                     if !data.certificates.contains(&der) {
@@ -255,46 +345,58 @@ pub fn extract_validation_data(
                     }
                 }
             } else if node.has_tag_name((XADES141, "ArchiveTimeStamp")) {
-                let c14n_mode = match node
+                // Only process ArchiveTimeStamp belonging directly to `sig` (not a nested countersignature).
+                let owning_sig = node.ancestors().find(|a| a.has_tag_name((DS, "Signature")));
+                if owning_sig != Some(sig) {
+                    continue;
+                }
+                let spec = match node
                     .children()
                     .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
                 {
-                    Some(cm) => cm
-                        .attribute("Algorithm")
-                        .and_then(parse_c14n_mode)
-                        .ok_or(VerificationError::Unsupported)?,
-                    None => C14nMode::Inclusive,
+                    Some(cm) => parse_c14n_node(cm).ok_or(VerificationError::Unsupported)?,
+                    None => C14nSpec::new(C14nMode::Inclusive),
                 };
-                let Some(enc) = node
-                    .children()
-                    .find(|c| c.has_tag_name((XADES, "EncapsulatedTimeStamp")))
-                else {
-                    return Err(VerificationError::Invalid);
-                };
-                let token_der = decode_node(enc).ok_or(VerificationError::Invalid)?;
                 let target_bytes =
-                    compute_archive_input_for_sig(text, &doc, sig, c14n_mode, Some(node.id()))
+                    compute_archive_input_for_sig_spec(text, &doc, sig, &spec, Some(node.id()))
                         .map_err(|_| VerificationError::Invalid)?;
-                archive_timestamps.push(ExtractedTimestamp {
-                    token_der,
-                    target_bytes,
-                });
+                let mut found_enc = false;
+                for enc in node
+                    .children()
+                    .filter(|c| c.has_tag_name((XADES, "EncapsulatedTimeStamp")))
+                {
+                    found_enc = true;
+                    let token_der = decode_node(enc).ok_or(VerificationError::Invalid)?;
+                    archive_timestamps.push(ExtractedTimestamp {
+                        token_der,
+                        target_bytes: target_bytes.clone(),
+                    });
+                }
+                if !found_enc {
+                    return Err(VerificationError::Invalid);
+                }
             }
         }
+        archive_timestamps.extend(legacy.archive_v132_timestamps);
     }
     Ok((data, archive_timestamps))
 }
 
 /// ETSI EN 319 132-1 §5.5.2.2 `ArchiveTimeStamp` message-imprint octet stream construction.
-fn compute_archive_input_for_sig(
+pub(crate) fn compute_archive_input_for_sig_spec(
     text: &str,
     doc: &Document<'_>,
     sig: Node<'_, '_>,
-    c14n_mode: C14nMode,
+    c14n_spec: &C14nSpec,
     stop_before_archive_id: Option<roxmltree::NodeId>,
 ) -> Result<Vec<u8>, ()> {
-    let parts =
-        collect_signature_components_for_sig(text, doc, sig, c14n_mode, stop_before_archive_id)?;
+    let parts = collect_signature_components_for_sig_spec(
+        text,
+        doc,
+        sig,
+        c14n_spec,
+        stop_before_archive_id,
+    )?;
     let total: usize = parts.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(total);
     for part in parts {
@@ -306,11 +408,11 @@ fn compute_archive_input_for_sig(
 /// Collect the individual ordered component octet streams of a `<ds:Signature>` used by both
 /// ETSI EN 319 132-1 §5.5.2.2 (`ArchiveTimeStamp`) and ETSI TS 119 132-3 §5.2.3.1
 /// (`SealingEvidenceRecords`).
-pub(crate) fn collect_signature_components_for_sig(
+pub(crate) fn collect_signature_components_for_sig_spec(
     text: &str,
     doc: &Document<'_>,
     sig: Node<'_, '_>,
-    c14n_mode: C14nMode,
+    c14n_spec: &C14nSpec,
     stop_before_unsigned_prop_id: Option<roxmltree::NodeId>,
 ) -> Result<Vec<Vec<u8>>, ()> {
     let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
@@ -335,7 +437,7 @@ pub(crate) fn collect_signature_components_for_sig(
 
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let append_element =
-        |out: &mut Vec<u8>, target: Node<'_, '_>, mode: C14nMode| -> Result<(), ()> {
+        |out: &mut Vec<u8>, target: Node<'_, '_>, spec: &C14nSpec| -> Result<(), ()> {
             let ns = target.tag_name().namespace().unwrap_or("");
             let name = target.tag_name().name();
             let idx = doc
@@ -347,13 +449,12 @@ pub(crate) fn collect_signature_components_for_sig(
                 })
                 .position(|n| n.id() == target.id())
                 .ok_or(())?;
-            let c14n = subtree_at_with_mode(text, ns, name, idx, mode).map_err(|_| ())?;
+            let c14n = subtree_at_with_spec(text, ns, name, idx, spec).map_err(|_| ())?;
             out.extend_from_slice(&c14n);
             Ok(())
         };
 
-    // 1. All <ds:Reference> elements in order of appearance within <ds:SignedInfo>
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 2 / TS 119 132-3 §5.2.3.1 step 1).
+    // 1. All <ds:Reference> elements in order of appearance within <ds:SignedInfo>.
     let signed_info = sig
         .children()
         .find(|n| n.has_tag_name((DS, "SignedInfo")))
@@ -370,16 +471,15 @@ pub(crate) fn collect_signature_components_for_sig(
             reference,
             &ids,
             &top_level_sig_ranges,
-            c14n_mode,
+            c14n_spec,
             &append_element,
         )?;
         parts.push(buf);
     }
 
-    // 2. <ds:SignedInfo>, <ds:SignatureValue>, and <ds:KeyInfo> if present
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 3 / TS 119 132-3 §5.2.3.1 step 2).
+    // 2. <ds:SignedInfo>, <ds:SignatureValue>, and <ds:KeyInfo> if present.
     let mut si_buf = Vec::new();
-    append_element(&mut si_buf, signed_info, c14n_mode)?;
+    append_element(&mut si_buf, signed_info, c14n_spec)?;
     parts.push(si_buf);
 
     let sig_val = sig
@@ -387,18 +487,16 @@ pub(crate) fn collect_signature_components_for_sig(
         .find(|n| n.has_tag_name((DS, "SignatureValue")))
         .ok_or(())?;
     let mut sv_buf = Vec::new();
-    append_element(&mut sv_buf, sig_val, c14n_mode)?;
+    append_element(&mut sv_buf, sig_val, c14n_spec)?;
     parts.push(sv_buf);
 
     if let Some(key_info) = sig.children().find(|n| n.has_tag_name((DS, "KeyInfo"))) {
         let mut ki_buf = Vec::new();
-        append_element(&mut ki_buf, key_info, c14n_mode)?;
+        append_element(&mut ki_buf, key_info, c14n_spec)?;
         parts.push(ki_buf);
     }
 
-    // 3. All unsigned signature properties appearing before this target element
-    //    in order of appearance within <xades:UnsignedSignatureProperties>
-    //    (ETSI EN 319 132-1 §5.5.2.2 step 4 / TS 119 132-3 §5.2.3.1 step 3).
+    // 3. Preceding children of <xades:UnsignedSignatureProperties>.
     if let Some(usp) = sig
         .children()
         .filter(|n| n.has_tag_name((DS, "Object")))
@@ -420,13 +518,12 @@ pub(crate) fn collect_signature_components_for_sig(
                 break;
             }
             let mut prop_buf = Vec::new();
-            append_element(&mut prop_buf, child, c14n_mode)?;
+            append_element(&mut prop_buf, child, c14n_spec)?;
             parts.push(prop_buf);
         }
     }
 
-    // 4. All <ds:Object> children of <ds:Signature> except the one containing
-    //    <xades:QualifyingProperties> (ETSI EN 319 132-1 §5.5.2.2 step 5 / TS 119 132-3 step 5).
+    // 4. <ds:Object> children excluding QualifyingProperties.
     for obj in sig.children().filter(|n| n.has_tag_name((DS, "Object"))) {
         if obj
             .children()
@@ -435,7 +532,7 @@ pub(crate) fn collect_signature_components_for_sig(
             continue;
         }
         let mut obj_buf = Vec::new();
-        append_element(&mut obj_buf, obj, c14n_mode)?;
+        append_element(&mut obj_buf, obj, c14n_spec)?;
         parts.push(obj_buf);
     }
 
@@ -450,29 +547,32 @@ fn append_reference_bytes<'a, 'i, F>(
     reference: Node<'a, 'i>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
     top_level_sig_ranges: &[std::ops::Range<usize>],
-    archive_c14n: C14nMode,
+    archive_c14n: &C14nSpec,
     append_element: &F,
 ) -> Result<(), ()>
 where
-    F: Fn(&mut Vec<u8>, Node<'a, 'i>, C14nMode) -> Result<(), ()>,
+    F: Fn(&mut Vec<u8>, Node<'a, 'i>, &C14nSpec) -> Result<(), ()>,
 {
     let uri = reference.attribute("URI").ok_or(())?;
-    let transforms: Vec<&str> = reference
+    let transform_nodes: Vec<Node<'a, 'i>> = reference
         .children()
         .find(|n| n.has_tag_name((DS, "Transforms")))
         .map(|ts| {
             ts.children()
                 .filter(|n| n.has_tag_name((DS, "Transform")))
-                .filter_map(|t| t.attribute("Algorithm"))
                 .collect()
         })
         .unwrap_or_default();
+    let transforms: Vec<&str> = transform_nodes
+        .iter()
+        .filter_map(|t| t.attribute("Algorithm"))
+        .collect();
 
-    // If a <ds:Reference> explicitly ends with a C14N transform, XMLDSig reference processing
-    // outputs an octet stream using that C14N transform; otherwise (node-set output), ETSI
-    // EN 319 132-1 §5.5.2.2 canonicalizes using the ArchiveTimeStamp's CanonicalizationMethod.
-    let explicit_c14n = transforms.iter().rev().find_map(|alg| parse_c14n_mode(alg));
-    let effective_c14n = explicit_c14n.unwrap_or(archive_c14n);
+    let explicit_c14n = transform_nodes
+        .iter()
+        .rev()
+        .find_map(|t| parse_c14n_node(*t));
+    let effective_c14n = explicit_c14n.as_ref().unwrap_or(archive_c14n);
 
     if uri.is_empty() {
         let strip_all = transforms.contains(&XPATH_FILTER2);
@@ -485,7 +585,7 @@ where
         } else {
             strip_ranges(text, &[sig.range()])
         };
-        let canonical = document_with_mode(&outside, effective_c14n).map_err(|_| ())?;
+        let canonical = document_with_spec(&outside, effective_c14n).map_err(|_| ())?;
         out.extend_from_slice(&canonical);
         return Ok(());
     }
@@ -518,17 +618,16 @@ fn strip_ranges(xml: &str, sorted_ranges: &[std::ops::Range<usize>]) -> String {
     out
 }
 
-fn parse_c14n_mode(alg: &str) -> Option<C14nMode> {
-    match alg {
-        EXC => Some(C14nMode::Exclusive),
-        C14N_10 => Some(C14nMode::Inclusive),
-        C14N_11 => Some(C14nMode::Inclusive11),
-        _ => None,
-    }
-}
-
 pub(crate) fn insert_into_unsigned_sig_props(
     signed_xml: &[u8],
+    inner: &str,
+) -> Result<Vec<u8>, XadesError> {
+    insert_into_unsigned_sig_props_for_id(signed_xml, None, inner)
+}
+
+pub(crate) fn insert_into_unsigned_sig_props_for_id(
+    signed_xml: &[u8],
+    target_sig_id: Option<&str>,
     inner: &str,
 ) -> Result<Vec<u8>, XadesError> {
     if signed_xml.len() + inner.len() + 512 > MAX_SIGNATURE_BYTES {
@@ -536,8 +635,8 @@ pub(crate) fn insert_into_unsigned_sig_props(
     }
     let text = std::str::from_utf8(signed_xml).map_err(|_| XadesError::InvalidXml)?;
     let doc = parse_xml(text).map_err(|_| XadesError::InvalidXml)?;
-    let top_sig = last_top_level_signature(&doc).ok_or(XadesError::InvalidXml)?;
-    let qualifying = top_sig
+    let sig = find_signature_node(&doc, target_sig_id).ok_or(XadesError::InvalidXml)?;
+    let qualifying = sig
         .children()
         .filter(|n| n.has_tag_name((DS, "Object")))
         .find_map(|obj| {
@@ -583,6 +682,21 @@ pub(crate) fn insert_into_unsigned_sig_props(
     out.push_str(&text[insert_at..]);
     parse_xml(&out).map_err(|_| XadesError::InvalidXml)?;
     Ok(out.into_bytes())
+}
+
+pub(crate) fn find_signature_node<'a, 'i>(
+    doc: &'a Document<'i>,
+    target_sig_id: Option<&str>,
+) -> Option<Node<'a, 'i>> {
+    match target_sig_id {
+        Some(id) => doc.descendants().find(|n| {
+            n.has_tag_name((DS, "Signature"))
+                && (n.attribute("Id") == Some(id)
+                    || n.attribute("ID") == Some(id)
+                    || n.attribute("id") == Some(id))
+        }),
+        None => last_top_level_signature(doc),
+    }
 }
 
 pub(crate) fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {

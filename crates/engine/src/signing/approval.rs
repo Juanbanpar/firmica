@@ -323,13 +323,6 @@ impl ApprovedSignature {
         if nonce == 0 {
             return Err(ApprovalError::TimestampFailed);
         }
-        #[cfg(feature = "xades")]
-        if matches!(
-            &review.format,
-            Format::Xades(options) if options.operation == SignOperation::Countersign
-        ) {
-            return Err(ApprovalError::TimestampFailed);
-        }
         if key.identity() != &review.identity {
             return Err(ApprovalError::IdentityChanged);
         }
@@ -411,32 +404,53 @@ impl ApprovedSignature {
                 Ok(result?)
             }
             #[cfg(all(feature = "xades", feature = "cades"))]
-            Format::Xades(options) => {
-                let xml = match options.operation {
-                    SignOperation::Sign => firmica_xades::sign(
+            Format::Xades(options) => match options.operation {
+                SignOperation::Sign => {
+                    let xml = firmica_xades::sign(
                         key,
                         &review.document,
                         review.algorithm,
                         options,
                         assessment.assessed_at(),
-                    )?,
-                    SignOperation::Cosign => firmica_xades::cosign(
+                    )?;
+                    let sig_c14n = firmica_xades::latest_signature_value_c14n(&xml)
+                        .map_err(|_| ApprovalError::TimestampFailed)?;
+                    let token = fetch_verified_token(tsa_digest, &sig_c14n, nonce, exchange_tsa)?;
+                    firmica_xades::add_timestamp_token(&xml, &token)
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                }
+                SignOperation::Cosign => {
+                    let xml = firmica_xades::cosign(
                         key,
                         &review.document,
                         review.algorithm,
                         options,
                         assessment.assessed_at(),
-                    )?,
-                    SignOperation::Countersign => {
-                        return Err(firmica_xades::XadesError::InvalidXml.into());
-                    }
-                };
-                let sig_c14n = firmica_xades::latest_signature_value_c14n(&xml)
-                    .map_err(|_| ApprovalError::TimestampFailed)?;
-                let token = fetch_verified_token(tsa_digest, &sig_c14n, nonce, exchange_tsa)?;
-                firmica_xades::add_timestamp_token(&xml, &token)
-                    .map_err(|_| ApprovalError::TimestampFailed)
-            }
+                    )?;
+                    let sig_c14n = firmica_xades::latest_signature_value_c14n(&xml)
+                        .map_err(|_| ApprovalError::TimestampFailed)?;
+                    let token = fetch_verified_token(tsa_digest, &sig_c14n, nonce, exchange_tsa)?;
+                    firmica_xades::add_timestamp_token(&xml, &token)
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                }
+                SignOperation::Countersign => {
+                    let (xml, new_ids) = firmica_xades::countersign_with_ids(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        options,
+                        assessment.assessed_at(),
+                    )?;
+                    let [only_id]: [String; 1] = new_ids
+                        .try_into()
+                        .map_err(|_| ApprovalError::TimestampFailed)?;
+                    let sig_c14n = firmica_xades::signature_value_c14n_for_id(&xml, Some(&only_id))
+                        .map_err(|_| ApprovalError::TimestampFailed)?;
+                    let token = fetch_verified_token(tsa_digest, &sig_c14n, nonce, exchange_tsa)?;
+                    firmica_xades::add_timestamp_token_for_id(&xml, Some(&only_id), &token)
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                }
+            },
             #[cfg(all(feature = "asic", feature = "cades"))]
             Format::Asic(options) => {
                 let entry_name = sanitize_asic_entry_name(&document_name);
