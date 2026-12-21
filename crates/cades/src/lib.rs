@@ -1,16 +1,19 @@
-//! Single-signer CMS/CAdES B-B / B-EPES encoding and offline verification.
+//! CAdES (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A v2`),
+//! RFC 3161 timestamps, and RFC 4998 ASN.1 Evidence Records encoding and offline verification.
 //!
-//! Produces and verifies DER `SignedData` with SHA-256/384/512, `content-type`,
-//! `message-digest`, `signing-time`, `SigningCertificateV2`, and optional
-//! `id-aa-ets-sigPolicyId` / `id-aa-ets-signerAttr` attributes
-//! following [CMS (RFC 5652)](https://www.rfc-editor.org/rfc/rfc5652),
+//! Produces and verifies DER `SignedData` (normalizing bounded BER inputs on decode) with
+//! RSA PKCS#1 v1.5 / RSASSA-PSS (SHA-2 & SHA-3), ECDSA (NIST, Brainpool, PLAIN-ECDSA),
+//! Ed25519, Ed448 (RFC 8419 `SHAKE256`), and strictly opt-in legacy algorithms, together
+//! with `content-type`, `message-digest`, `signing-time`, `SigningCertificateV2`, extended
+//! signed/unsigned attributes, attached/detached co-signing and recursive countersigning,
+//! RFC 5652 §10.2.1 OCSP/CRL embedding, and `ATSHashIndexV3` archive timestamps following
+//! [CMS (RFC 5652)](https://www.rfc-editor.org/rfc/rfc5652),
 //! [ESSCertIDv2 (RFC 5035)](https://www.rfc-editor.org/rfc/rfc5035), and
-//! [ETSI EN 319 122-1 V1.3.1](https://www.etsi.org/deliver/etsi_en/319100_319199/31912201/01.03.01_60/en_31912201v010301p.pdf)
-//! clauses 5 and 6.3.
+//! [ETSI EN 319 122-1](https://www.etsi.org/deliver/etsi_en/319100_319199/31912201/01.03.01_60/en_31912201v010301p.pdf).
 //!
-//! Scope limits: does not perform certificate trust/revocation checks, add
-//! timestamps, or fetch policy documents over the network. Signing
-//! time is an unauthenticated caller claim.
+//! Scope limits: does not perform certificate trust/revocation checks or network access
+//! (callers pair with `firmica-validation` / `firmica-net`). Signing time is an
+//! unauthenticated caller claim until corroborated by a trusted timestamp or Evidence Record.
 //!
 //! Signing providers may block; run encoding off the main thread and confirm
 //! provider cleanup succeeds before publishing output.

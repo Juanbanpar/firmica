@@ -1,10 +1,11 @@
 # `firmica-net`
 
-SSRF-hardened, explicit-consent HTTP/HTTPS transport companion for electronic signature timestamping and revocation evidence:
+SSRF-hardened, explicit-consent HTTP/HTTPS transport companion for electronic signature timestamping, revocation evidence, AIA intermediates, and EU Trusted Lists:
 
 - **RFC 3161 TSA** (`tsa`): `POST application/timestamp-query` over public `https://` endpoints, with both async and blocking helpers.
-- **RFC 6960 OCSP & RFC 5280 CRL** (`revocation`): `POST application/ocsp-request` and `GET` CRL downloads over validated public `http://` or `https://` endpoints, with async and blocking helpers.
-- **ETSI TS 119 612 EU LOTL / TSL Loader & Cache** (`tsl`): SSRF-hardened downloading, mandatory enveloped XMLDSig verification against pinned OJ pivot / LOTL-endorsed signing certificates (`fetch_verified_trusted_list`, `fetch_member_state_tsl_via_lotl`), and `NextUpdate`-aware private disk caching (`TslDiskCache`).
+- **RFC 6960 OCSP & RFC 5280 CRL** (`revocation`): `POST application/ocsp-request`, RFC 6960 Appendix A.1 `GET` OCSP requests, and `GET` CRL downloads over validated public `http://` or `https://` endpoints, with async and blocking helpers.
+- **AIA `caIssuers` Loader** (`aia`): SSRF-hardened fetching and decoding of DER, PEM, and PKCS#7 certs-only intermediate CA certificates from Authority Information Access URLs.
+- **ETSI TS 119 612 EU LOTL / TSL Loader, Pivot Rotation & Cache** (`tsl`): SSRF-hardened downloading, mandatory enveloped XMLDSig verification against pinned Official Journal pivot / LOTL-endorsed signing certificates (`fetch_verified_trusted_list`, `resolve_lotl_pivot_chain`, `fetch_member_state_tsl_via_lotl`), multi-territory `TLValidationJob` synchronization, and `NextUpdate`-aware private disk caching (`TslDiskCache`).
 - **Explicit HTTP/HTTPS proxy** (`proxy`): validated `ProxyConfig` with `no_proxy` domain/CIDR/wildcard matching and credential redaction in `Debug`/display output. Ambient `HTTP_PROXY` / `HTTPS_PROXY` environment variables are always ignored.
 - **Public-IP SSRF guard** (`is_public_ip`): resolves DNS before connecting, rejects loopback, RFC 1918 private, link-local, CGNAT, documentation, ULA, and multicast addresses, pins connections to the validated IP addresses (preventing DNS rebinding), disables HTTP redirects and retries, and enforces strict request/response byte limits and timeouts.
 
@@ -53,7 +54,7 @@ let signed = sign_with_timestamp(
 
 ## Security Model
 
-- Callers are responsible for obtaining explicit user consent for remote endpoints before transmitting signature hashes or certificate identifiers, and for cryptographically verifying returned RFC 3161 tokens, OCSP responses, and CRLs (for example via `firmica-engine` / `firmica-validation`).
+- Callers are responsible for obtaining explicit user consent for remote endpoints before transmitting signature hashes or certificate identifiers, and for cryptographically verifying returned RFC 3161 tokens, OCSP responses, CRLs, AIA certificates, and TSLs (for example via `firmica-engine` / `firmica-validation`).
 - Error variants are static and never include document bytes, credentials, or server-controlled error text.
 
 ## License

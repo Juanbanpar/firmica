@@ -6,7 +6,7 @@ The AutoFirma comparison follows [the pinned desktop source][revision], includin
 
 The [AutoFirma 1.9 installation manual][manual], sections 2 and 9.3, lists Windows 7 through 11 (including 8.1), macOS Big Sur through Ventura, and testing on Ubuntu, Fedora and openSUSE. These are published application-level requirements for 1.9.0. Provider-specific coverage at the pinned source revision depends on the runtime and middleware. The manual also documents missing Windows elliptic-curve identities with older Java builds.
 
-In the algorithm column, **RSA** means RSA PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512 and a modulus of at least 2048 bits. **P-256** and **P-384** mean ECDSA P-256 with SHA-256 and ECDSA P-384 with SHA-384. These are Firmica’s software-signing profiles. AutoFirma delegates to the selected JCA provider and key. Hardware compatibility depends on the device, middleware and operating system.
+In the algorithm column, **RSA** means RSA PKCS#1 v1.5 and RSASSA-PSS (2048–8192-bit) with SHA-256, SHA-384, or SHA-512 (plus SHA3-256/384/512 in pure-Rust `SoftwareKey` and OpenSSL worker stores; legacy Windows CSP and tokens lacking PSS are restricted to RSA PKCS#1 v1.5). **ECDSA** means NIST P-256/SHA-256, P-384/SHA-384, and P-521/SHA-512 (plus SHA-3, Brainpool P-256r1/P-384r1, Ed25519, Ed448, and strictly opt-in legacy SHA-1/DSA in software stores; Windows CNG, macOS `SecKey`, and NSS Softoken advertise their native SHA-2 subset only). AutoFirma delegates to the selected JCA provider and key. Hardware compatibility depends on the device, middleware and operating system.
 
 | AutoFirma identifier or target | Classification and discovery | Private-key access, authentication and algorithms | Platform and prerequisites | Firmica evidence and required verification |
 | --- | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ The selected directory must hold an NSS SQL database with `cert9.db` and `key4.d
 
 Selection fixes the document bytes, certificate, algorithm and options through review. A file container may require separate store and entry passwords. Native stores may prompt after approval. Firmica checks the key and certificate again before signing, verifies signatures against the reviewed leaf and requires worker cleanup before publishing. Cancellation or expiry discards a late result. Dismiss any native authorization prompt that stays open.
 
-The local assessment checks leaf validity, key usage and supported certificate policies. Issuer-signature validation, chain trust, revocation and legal qualification are outside the assessment.
+The default pre-signing local assessment checks leaf validity, key usage and supported certificate policies without network access. Full RFC 5280 chain validation, OCSP/CRL revocation, ETSI TS 119 612 TSL/LOTL verification and ETSI TS 119 172-4 qualification evaluation are handled separately in Firmica's verification layer when trust anchors, TSLs or explicit online checks are supplied (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
 ### Windows hardware checks
 

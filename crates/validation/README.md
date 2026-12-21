@@ -1,13 +1,12 @@
 # `firmica-validation`
 
-Pure-Rust, offline X.509 certificate validation for electronic document signing:
+Pure-Rust, offline X.509 certificate, timestamp, Evidence Record, and ETSI EN 319 102-1 signature validation engine:
 
-- Leaf-certificate constraints (validity window, `KeyUsage`, `BasicConstraints`, `ExtendedKeyUsage`, DNIe authentication certificate blocking, unverified `QCStatement` / `QcType` and AIA/CDP URL extraction).
-- RFC 5280 certificate path building and signature verification (`verify_certificate_chain`).
-- RFC 6960 OCSP request/response and RFC 5280 CRL verification (`build_ocsp_request`, `verify_ocsp_response`, `verify_crl`).
-- ETSI TS 119 612 EU eIDAS Trusted List (TSL & LOTL) XML parsing (`parse_trusted_list`) and enveloped XMLDSig verification (`parse_verified_trusted_list`), including `PointersToOtherTSL`, `ServiceHistory` temporal intervals, and `ServiceInformationExtensions` (`AdditionalServiceInformation` and `Qualifications` / `CriteriaList`).
-- ETSI EN 319 102-1 offline signature validation engine (`validate_signature_etsi`) with `TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE` and ETSI sub-indications, POE / Best Signature Time, ETSI TS 119 312 validation-time cryptographic policy (`CryptoValidationPolicy`), and ETSI TS 119 172-4 qualification (`CertificateQualification` / `SignatureQualification`).
-- ETSI TS 119 102-2 V1.4.1 standardized Validation Report export in schema-validated XML (`export_etsi_validation_report_xml`) and JSON (`export_etsi_validation_report_json`).
+- **Leaf & path validation**: validity window, `KeyUsage`, `BasicConstraints`, `ExtendedKeyUsage`, DNIe authentication certificate blocking, `QCStatement` / `QcType` and AIA/CDP extraction, backtracking DFS path building (bridge/cross-certified CAs), `Shell` / `Chain` / `Hybrid` temporal models, and RFC 5280 `NameConstraints`, `PolicyConstraints`/`PolicyMappings`/`inhibitAnyPolicy`, and critical CA extensions.
+- **Revocation**: RFC 6960 OCSP (`OnHold`, `ocsp-nocheck`, `Nonce`, German `CertHash`, `ArchiveCutoff`) and RFC 5280 CRL (indirect, delta, partitioned, `ExpiredCertsOnCRL`), freshness & `nextUpdate`, and CA/TSA certificate revocation.
+- **Trusted Lists & Qualification**: ETSI TS 119 612 EU eIDAS TSL & LOTL XML parsing and enveloped XMLDSig verification (`PointersToOtherTSL`, `ServiceHistory`, `ServiceInformationExtensions`, `TLFreshness`, TSL-signer revocation), eIDAS Art. 14 MRA equivalence, and ETSI TS 119 172-4 `CertificateQualification`, `SignatureQualification`, and `TimestampQualification` (`QTSA`/`TSA`).
+- **Validation Policy & Engine**: ETSI EN 319 102-1 building blocks (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE` + sub-indications), POE / `BestSignatureTime` with timestamp & ERS POE chaining, ETSI TS 119 312 `CryptoValidationPolicy`, and full EU DSS `constraint.xml` parsing and enforcement (`parse_validation_policy_xml`).
+- **Standalone Validators & Reports**: standalone `validate_certificate_etsi`, `validate_timestamp_etsi`, and `validate_evidence_record_etsi`; XSD-validated ETSI TS 119 102-2 V1.4.1 XML & JSON reports; and EU DSS `DiagnosticData`, `DetailedReport`, `SimpleReport`, and `SimpleCertificateReport` exports in both XML and JSON.
 
 Part of the [Firmica](https://github.com/Juanbanpar/firmica) crate family. Most applications should depend on [`firmica-engine`](https://crates.io/crates/firmica-engine).
 

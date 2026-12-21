@@ -2,12 +2,13 @@
 
 ## Scope & Security Model
 
-Firmica is designed around explicit user consent, fail-closed parsing, and private-key isolation:
+Firmica is designed around explicit user consent, fail-closed parsing, offline-by-default verification, and private-key isolation:
 
 - **Consent binding:** Reviews freeze the exact document bytes, SHA-256 digest, certificate identity, algorithm, and signature format/appearance before authorization. New invocations never replace or authorize a pending review.
-- **Key isolation:** Software key containers (PKCS#12, JKS/JCEKS, PKCS#8), NSS databases, and PKCS#11 modules run inside a resource-bounded companion worker (`firmica-key-worker`) with per-operation deadlines. OS-native stores (Windows CAPI/CNG, macOS Keychain, Android KeyChain/Keystore, iOS Keychain) keep private keys inside the platform provider.
+- **Key isolation:** Software key containers (PKCS#12, JKS/CaseExactJKS/JCEKS, PKCS#8), NSS databases, and PKCS#11 modules run inside a resource-bounded companion worker (`firmica-key-worker`) with per-operation deadlines. OS-native stores (Windows CAPI/CNG, macOS Keychain, Android KeyChain/Keystore, iOS Keychain) keep private keys inside the platform provider.
 - **Cleanup before publication:** Signed outputs are written only after confirmed worker/provider cleanup succeeds. Existing files and symlinks are never overwritten (`0600` permissions on Unix).
-- **Explicit non-goals (not checked locally):** Certificate chain trust, issuer signatures, CRL/OCSP revocation, trusted timestamps, and legal qualification are not verified by Firmica and are reported as unchecked.
+- **Offline-by-default verification & explicit trust boundaries:** Bare offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps / Evidence Records, and leaf-certificate constraints only, and reports unchecked items explicitly. Full RFC 5280 chain validation, OCSP/CRL revocation, EU TS 119 612 Trusted List (TSL/LOTL) anchor matching, and ETSI TS 119 172-4 qualification evaluation run only against user-supplied trust anchors/TSLs or explicit opt-in online checks (`--check-revocation`, `--aia-fetch`, `--sync-lotl`, or explicit UI confirmation).
+- **SSRF & network isolation:** Outbound HTTPS/HTTP calls (RFC 3161 TSA, OCSP/CRL, AIA `caIssuers`, EU LOTL/TSL) are disabled by default, require explicit user consent, ignore ambient `HTTP_PROXY`/`HTTPS_PROXY` variables (honoring only user-configured proxies), resolve DNS before connecting, reject non-public/loopback/RFC 1918/link-local addresses, disable redirects, and enforce strict size and timeout bounds.
 - **Host boundary:** OS middleware, authorized PKCS#11 modules, NSS installations, privileged host inspection, and physical smart cards remain within the local machine's trust boundary.
 
 ## Reporting a Vulnerability

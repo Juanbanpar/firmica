@@ -1,13 +1,16 @@
-//! XAdES B-B / B-EPES (including Spanish AGE and FacturaE) encoding and offline verification.
+//! XAdES (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A v1.3.2`),
+//! Spanish AGE & FacturaE 3.0–3.2.2, and RFC 6283 XML Evidence Record (XMLERS) encoding
+//! and offline verification.
 //!
-//! Uses W3C XMLDSig, exclusive C14N without comments, SHA-256/384/512, `SigningTime`,
-//! `SigningCertificateV2`, and optional `SignaturePolicyIdentifier` / `SignerRole`
-//! per ETSI EN 319 132-1 §6.3. Enveloped signatures cover the canonical XML document
-//! (comments excluded) and reject existing XML signatures or ambiguous IDs; enveloping
-//! and internally detached modes cover exact binary bytes via a base64 transform.
+//! Supports enveloped, enveloping (binary & XML), externally detached, internally detached,
+//! `<ds:Manifest>`, co-signing, and recursive `<xades:CounterSignature>` using W3C XMLDSig,
+//! Exclusive and Inclusive C14N (with/without comments and `InclusiveNamespaces`), bounded
+//! XPath Filter 2.0 / XPath 1.0, `SigningTime`, `SigningCertificateV2`, extended signed
+//! properties, `SignaturePolicyStore`, `TimeStampValidationData` / `AnyValidationData`, and
+//! archive timestamps per ETSI EN 319 132-1.
 //!
-//! Scope limits: never resolves external entities, files, URLs, XPath, or XSLT.
-//! Does not perform certificate trust/revocation checks or add timestamps.
+//! Scope limits: never resolves DTDs, external entities, files, URLs, or XSLT, and does
+//! not perform certificate trust/revocation checks or network access.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
