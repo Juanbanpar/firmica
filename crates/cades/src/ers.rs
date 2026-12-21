@@ -704,13 +704,46 @@ where
     if data_objects.is_empty() || data_objects.len() > MAX_DATA_OBJECTS {
         return Err(CadesError::InvalidPolicy);
     }
+    let mut leaf_hashes: Vec<Vec<u8>> = data_objects
+        .iter()
+        .map(|bytes| new_digest_alg.digest(bytes))
+        .collect();
+    leaf_hashes.sort();
+    leaf_hashes.dedup();
+    renew_evidence_record_hash_tree_from_digests(
+        ers_der,
+        &leaf_hashes,
+        new_digest_alg,
+        nonce,
+        exchange_tsa,
+    )
+}
+
+/// Variant of [`renew_evidence_record_hash_tree`] accepting precomputed leaf digests
+/// (such as ETSI TS 119 182-3 / TS 119 122-3 / ASiC signature data group digests).
+pub fn renew_evidence_record_hash_tree_from_digests<F, E>(
+    ers_der: &[u8],
+    leaf_digests: &[Vec<u8>],
+    new_digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, CadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    if leaf_digests.is_empty() || leaf_digests.len() > MAX_DATA_OBJECTS {
+        return Err(CadesError::InvalidPolicy);
+    }
+    let expected_len = new_digest_alg.digest_len();
+    if leaf_digests.iter().any(|d| d.len() != expected_len) {
+        return Err(CadesError::InvalidPolicy);
+    }
     let parsed =
         parse_evidence_record(ers_der).map_err(|_| CadesError::InvalidExistingSignature)?;
     if parsed.chains.len() >= MAX_CHAINS {
         return Err(CadesError::InputTooLarge);
     }
 
-    // RFC 4998 §5.3: hash the DER encoding of the previous ArchiveTimeStampSequence.
     let mut prev_seq_body = Vec::new();
     for (chain_raw, _) in &parsed.chains {
         prev_seq_body.extend_from_slice(chain_raw);
@@ -718,14 +751,10 @@ where
     let prev_seq_der = wrap_tlv(0x30, &prev_seq_body);
     let prev_seq_hash = new_digest_alg.digest(&prev_seq_der);
 
-    let mut leaf_hashes: Vec<Vec<u8>> = data_objects
-        .iter()
-        .map(|bytes| new_digest_alg.digest(bytes))
-        .collect();
+    let mut leaf_hashes = leaf_digests.to_vec();
     leaf_hashes.sort();
     leaf_hashes.dedup();
 
-    // Place the data object group at level 0 and the previous sequence hash as level 1 sibling.
     let tree = vec![leaf_hashes, vec![prev_seq_hash]];
     let root =
         compute_reduced_hash_tree_root(new_digest_alg, &tree).ok_or(CadesError::InvalidPolicy)?;

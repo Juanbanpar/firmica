@@ -413,7 +413,21 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
 
     #[cfg(feature = "jades")]
     if text.starts_with(b"{") || text.starts_with(b"eyJ") {
-        return match firmica_jades::verify(bytes) {
+        let jades_res = if let Some(orig) = original {
+            match firmica_jades::verify_detached_payload(bytes, orig) {
+                Ok(sigs)
+                    if sigs.iter().any(|s| {
+                        s.status != firmica_signing::verification::Integrity::Unsupported
+                    }) =>
+                {
+                    Ok(sigs)
+                }
+                _ => firmica_jades::verify(bytes),
+            }
+        } else {
+            firmica_jades::verify(bytes)
+        };
+        return match jades_res {
             Ok(signatures) => Verification::Signatures(
                 signatures
                     .into_iter()

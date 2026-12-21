@@ -1,12 +1,13 @@
-//! ETSI TS 119 182-1 JAdES-B-B and JAdES-B-T signing and timestamp upgrade.
+//! ETSI TS 119 182-1 JAdES-B-B, JAdES-B-T, detached, co-sign, and counter-sign encoding.
 
 use crate::{
     error::JadesError,
     header::{
-        build_http_headers_payload, build_protected_header_b64,
-        build_protected_header_b64_with_sig_d, build_sig_tst_entry, FlattenedJws, GeneralJws,
-        GeneralJwsSignature, JadesDetachedDocument, JadesHttpHeader, JadesOptions, JwsJsonEnvelope,
-        SIG_D_HTTP_HEADERS, SIG_D_OBJECT_ID_BY_URI_HASH,
+        build_http_headers_payload, build_object_id_by_uri_payload, build_protected_header_b64,
+        build_protected_header_b64_extended, build_sig_tst_entry, encode_etsi_u_component,
+        jades_digest_name, FlattenedJws, GeneralJws, GeneralJwsSignature, JadesDetachedDocument,
+        JadesExtendedOptions, JadesHttpHeader, JadesOptions, JadesSerializationKind,
+        JwsJsonEnvelope, SIG_D_HTTP_HEADERS, SIG_D_OBJECT_ID_BY_URI, SIG_D_OBJECT_ID_BY_URI_HASH,
     },
     MAX_SIGNATURE_BYTES,
 };
@@ -15,8 +16,7 @@ use der::{asn1::UintRef, Decode, Reader, Sequence, SliceReader};
 use firmica_signing::{
     limits::{MAX_CERTIFICATE_BYTES, MAX_CONTENT_BYTES},
     verification::Integrity,
-    DigestAlgorithm, SignatureAlgorithm, SignatureEncoding, SigningCapability, SigningError,
-    SigningKey,
+    SignatureAlgorithm, SignatureEncoding, SigningCapability, SigningError, SigningKey,
 };
 use serde_json::{Map, Value};
 use std::time::SystemTime;
@@ -24,6 +24,45 @@ use x509_cert::Certificate;
 
 const MAX_CHAIN_CERTS: usize = 16;
 const MAX_TIMESTAMP_TOKEN_BYTES: usize = 256 * 1024;
+const MAX_ETSI_U_ITEMS: usize = 64;
+
+/// Detached input descriptor for [`cosign_detached_general_json`] and detached LTA archive timestamps.
+#[derive(Clone, Copy, Debug)]
+pub enum JadesDetachedInput<'a> {
+    /// RFC 7515 Appendix F detached JWS without `sigD`.
+    RawPayload {
+        /// Detached payload bytes.
+        payload: &'a [u8],
+        /// Whether the detached payload is Base64URL-encoded (`b64: true`/omitted) or unencoded (`b64: false`).
+        b64_encode: bool,
+    },
+    /// ETSI TS 119 182-1 §5.2.8.3.1 `sigD` `ObjectIdByURI`.
+    ObjectIdByUri {
+        /// Detached documents concatenated in order.
+        documents: &'a [JadesDetachedDocument<'a>],
+        /// Whether each document is Base64URL-encoded before concatenation.
+        b64_encode: bool,
+    },
+    /// ETSI TS 119 182-1 §5.2.8.3.2 `sigD` `ObjectIdByURIHash`.
+    ObjectIdByUriHash {
+        /// Detached documents hashed into `sigD.hashV`.
+        documents: &'a [JadesDetachedDocument<'a>],
+        /// Whether each document is Base64URL-encoded before hashing (`b64: true`/omitted) or raw (`b64: false`).
+        b64_encode: bool,
+    },
+    /// ETSI TS 119 182-1 §5.2.8.3.3 `sigD` `HttpHeaders` (`b64: false`).
+    HttpHeaders(&'a [JadesHttpHeader<'a>]),
+}
+
+/// Compute the deterministic input bytes for an ETSI TS 119 182-1 §5.2.4 `adoTst`
+/// (`AllDataObjectsTimeStamp`) content timestamp over an attached payload.
+pub fn all_data_objects_timestamp_input(payload: &[u8], b64_encode: bool) -> Vec<u8> {
+    if b64_encode {
+        B64_URL.encode(payload).into_bytes()
+    } else {
+        payload.to_vec()
+    }
+}
 
 /// Sign `payload` as a **JAdES-B-B** JWS Compact Serialization (`<protected>.<payload>.<signature>`).
 pub fn sign_compact(
@@ -54,6 +93,82 @@ pub fn sign_json(
         sign_parts(key, payload, algorithm, options, signing_time)?;
     let jws = FlattenedJws {
         payload: payload_b64,
+        protected: protected_b64,
+        header: None,
+        signature: signature_b64,
+    };
+    let json = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
+    if json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(json)
+}
+
+/// Sign `payload` with full ETSI TS 119 182-1 §5.2 [`JadesExtendedOptions`] in Compact,
+/// Flattened JSON, or General JSON serialization.
+pub fn sign_with_extended_options(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    serialization: JadesSerializationKind,
+) -> Result<String, JadesError> {
+    if payload.len() > MAX_CONTENT_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    let protected_b64 = build_protected_header_b64_extended(
+        algorithm,
+        &leaf_der,
+        &chain_der,
+        options,
+        ext,
+        signing_time,
+        None,
+        false,
+    )?;
+    let payload_b64 = B64_URL.encode(payload);
+    let signing_input = format!("{protected_b64}.{payload_b64}");
+    let signature_b64 = sign_jws_input(key, algorithm, signing_input.as_bytes())?;
+    serialize_jws(
+        protected_b64,
+        payload_b64,
+        None,
+        signature_b64,
+        serialization,
+    )
+}
+
+/// Sign an attached UTF-8 payload using RFC 7797 unencoded payload (`b64: false`) in
+/// JWS Flattened JSON Serialization.
+pub fn sign_attached_unencoded_json(
+    key: &mut dyn SigningKey,
+    payload_utf8: &str,
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    if payload_utf8.len() > MAX_CONTENT_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    let protected_b64 = build_protected_header_b64_extended(
+        algorithm,
+        &leaf_der,
+        &chain_der,
+        options,
+        ext,
+        signing_time,
+        None,
+        true,
+    )?;
+    let signing_input = format!("{protected_b64}.{payload_utf8}");
+    let signature_b64 = sign_jws_input(key, algorithm, signing_input.as_bytes())?;
+    let jws = FlattenedJws {
+        payload: payload_utf8.to_owned(),
         protected: protected_b64,
         header: None,
         signature: signature_b64,
@@ -169,11 +284,8 @@ where
     Ok(json)
 }
 
-/// Co-sign an existing JAdES Flattened JSON or General JSON document, appending a new
+/// Co-sign an existing attached JAdES Flattened JSON or General JSON document, appending a new
 /// parallel signature entry to a **JWS General JSON Serialization** (`"signatures"` array).
-///
-/// The existing payload bytes are decoded from Base64URL and re-signed verbatim so every
-/// prior signature remains intact.
 pub fn cosign_general_json(
     existing_json: &str,
     key: &mut dyn SigningKey,
@@ -198,6 +310,39 @@ pub fn cosign_general_json(
         return Err(JadesError::InvalidExistingSignature);
     }
 
+    append_cosig(env, payload_b64, protected_b64, signature_b64)
+}
+
+/// Co-sign an existing detached JAdES Flattened or General JSON document (RFC 7515 detached,
+/// `sigD` `ObjectIdByURI`, `ObjectIdByURIHash`, or `HttpHeaders`), appending a parallel
+/// signature entry into a JWS General JSON Serialization document.
+pub fn cosign_detached_general_json(
+    existing_json: &str,
+    detached: JadesDetachedInput<'_>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    if existing_json.is_empty() || existing_json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    let env = JwsJsonEnvelope::parse_str(existing_json)?;
+    if !env.payload().is_empty() {
+        return Err(JadesError::InvalidExistingSignature);
+    }
+    let (protected_b64, signature_b64) =
+        sign_detached_input_parts(key, detached, algorithm, options, ext, signing_time)?;
+    append_cosig(env, String::new(), protected_b64, signature_b64)
+}
+
+fn append_cosig(
+    env: JwsJsonEnvelope,
+    payload_b64: String,
+    protected_b64: String,
+    signature_b64: String,
+) -> Result<String, JadesError> {
     let mut signatures = match env {
         JwsJsonEnvelope::Flattened(f) => vec![GeneralJwsSignature {
             protected: f.protected,
@@ -214,7 +359,6 @@ pub fn cosign_general_json(
         header: None,
         signature: signature_b64,
     });
-
     let out = serde_json::to_string(&GeneralJws {
         payload: payload_b64,
         signatures,
@@ -226,18 +370,86 @@ pub fn cosign_general_json(
     Ok(out)
 }
 
-/// Upgrade an existing JAdES-B-B Flattened or General JSON Serialization document to
-/// **JAdES-B-T** by appending a verified RFC 3161 `TimeStampToken` as a `sigTst`
-/// component in the latest signature's `header.etsiU`.
-pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<String, JadesError> {
-    if jades_json.len() > MAX_SIGNATURE_BYTES {
+/// Add an ETSI TS 119 182-1 §5.3.2 `cSig` counter-signature over the latest signature in a
+/// JAdES Flattened or General JSON document (encoded as a Base64URL `etsiU` string).
+pub fn countersign_json(
+    jades_json: &str,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<String, JadesError> {
+    countersign_signature_at(
+        jades_json,
+        None,
+        key,
+        algorithm,
+        options,
+        &JadesExtendedOptions::default(),
+        signing_time,
+        false,
+    )
+}
+
+/// Add an ETSI TS 119 182-1 §5.3.2 `cSig` counter-signature targeting signature index
+/// `sig_index` (or the latest signature when `None`).
+///
+/// When `clear_json` is `false` (default), appends a Base64URL-encoded `etsiU` component string
+/// (`r` form) suitable for deterministic JAdES-B-LTA `arcTst`. When `clear_json` is `true`,
+/// appends a clear JSON object `{ "cSig": { ... } }` (canonicalizable via RFC 8785 JCS).
+#[allow(clippy::too_many_arguments)]
+pub fn countersign_signature_at(
+    jades_json: &str,
+    sig_index: Option<usize>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    clear_json: bool,
+) -> Result<String, JadesError> {
+    if jades_json.is_empty() || jades_json.len() > MAX_SIGNATURE_BYTES {
         return Err(JadesError::InputTooLarge);
     }
     let mut env = JwsJsonEnvelope::parse_str(jades_json)?;
-    let sig_b64 = env.latest_signature_parts()?.signature;
-    verify_sig_timestamp(token_der, sig_b64.as_bytes())?;
+    let target_sig_b64 = env.signature_parts_at(sig_index)?.signature.to_owned();
+    if target_sig_b64.is_empty() {
+        return Err(JadesError::InvalidExistingSignature);
+    }
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    // Counter-signature signs the target signature's Base64URL JWS `signature` value as a
+    // detached RFC 7515 payload (`<cs_protected>.<b64url(target_sig_b64)>`).
+    let mut cs_ext = ext.clone();
+    if cs_ext.typ.is_none() {
+        cs_ext.typ = Some("jose+json".into());
+    }
+    let cs_protected = build_protected_header_b64_extended(
+        algorithm,
+        &leaf_der,
+        &chain_der,
+        options,
+        &cs_ext,
+        signing_time,
+        None,
+        false,
+    )?;
+    let cs_payload_b64 = B64_URL.encode(target_sig_b64.as_bytes());
+    let cs_input = format!("{cs_protected}.{cs_payload_b64}");
+    let cs_sig_b64 = sign_jws_input(key, algorithm, cs_input.as_bytes())?;
 
-    let header_slot = env.latest_header_mut()?;
+    let c_sig_val = serde_json::json!({
+        "cSig": {
+            "protected": cs_protected,
+            "signature": cs_sig_b64
+        }
+    });
+    let entry = if clear_json {
+        c_sig_val
+    } else {
+        encode_etsi_u_component(&c_sig_val)?
+    };
+
+    let header_slot = env.header_mut_at(sig_index)?;
     let mut header = header_slot.take().unwrap_or_default();
     let etsi_u = header
         .entry("etsiU")
@@ -245,6 +457,51 @@ pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<Str
     let arr = etsi_u
         .as_array_mut()
         .ok_or(JadesError::InvalidExistingSignature)?;
+    if arr.len() >= MAX_ETSI_U_ITEMS {
+        return Err(JadesError::InputTooLarge);
+    }
+    arr.push(entry);
+    *header_slot = Some(header);
+
+    let out = env.to_json_string()?;
+    if out.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(out)
+}
+
+/// Upgrade an existing JAdES-B-B Flattened or General JSON Serialization document to
+/// **JAdES-B-T** by appending a verified RFC 3161 `TimeStampToken` as a `sigTst`
+/// component in the latest signature's `header.etsiU`.
+pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<String, JadesError> {
+    add_signature_timestamp_for_signature(jades_json, None, token_der)
+}
+
+/// Per-signature variant of [`add_signature_timestamp`] targeting signature `sig_index`
+/// (or the latest signature when `None`).
+pub fn add_signature_timestamp_for_signature(
+    jades_json: &str,
+    sig_index: Option<usize>,
+    token_der: &[u8],
+) -> Result<String, JadesError> {
+    if jades_json.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    let mut env = JwsJsonEnvelope::parse_str(jades_json)?;
+    let sig_b64 = env.signature_parts_at(sig_index)?.signature;
+    verify_sig_timestamp(token_der, sig_b64.as_bytes())?;
+
+    let header_slot = env.header_mut_at(sig_index)?;
+    let mut header = header_slot.take().unwrap_or_default();
+    let etsi_u = header
+        .entry("etsiU")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = etsi_u
+        .as_array_mut()
+        .ok_or(JadesError::InvalidExistingSignature)?;
+    if arr.len() >= MAX_ETSI_U_ITEMS {
+        return Err(JadesError::InputTooLarge);
+    }
     arr.push(build_sig_tst_entry(token_der)?);
     *header_slot = Some(header);
 
@@ -257,9 +514,6 @@ pub fn add_signature_timestamp(jades_json: &str, token_der: &[u8]) -> Result<Str
 
 /// Sign one or more detached documents as a **JAdES-B-B** Flattened JSON Serialization
 /// using ETSI TS 119 182-1 §5.2.8.3.2 `sigD` (`ObjectIdByURIHash`).
-///
-/// The detached document digests are committed inside `sigD.hashV` in the protected header,
-/// and the JWS `payload` member is omitted (`<protected>.` signing input).
 pub fn sign_detached_uri_hash_json(
     key: &mut dyn SigningKey,
     documents: &[JadesDetachedDocument<'_>],
@@ -267,85 +521,117 @@ pub fn sign_detached_uri_hash_json(
     options: &JadesOptions,
     signing_time: SystemTime,
 ) -> Result<String, JadesError> {
-    if documents.is_empty() || documents.len() > 64 {
-        return Err(JadesError::InvalidOptions);
-    }
-    let digest_alg = algorithm.digest();
-    let hash_m = match digest_alg {
-        DigestAlgorithm::Sha256 => "S256",
-        DigestAlgorithm::Sha384 => "S384",
-        DigestAlgorithm::Sha512 => "S512",
-        DigestAlgorithm::Sha1 => "S1",
-        DigestAlgorithm::Sha224 => "S224",
-        DigestAlgorithm::Sha3_224 => "SHA3-224",
-        DigestAlgorithm::Sha3_256 => "SHA3-256",
-        DigestAlgorithm::Sha3_384 => "SHA3-384",
-        DigestAlgorithm::Sha3_512 => "SHA3-512",
-        DigestAlgorithm::Ripemd160 => return Err(JadesError::InvalidOptions),
-    };
+    sign_detached_uri_hash_with_options(
+        key,
+        documents,
+        algorithm,
+        options,
+        &JadesExtendedOptions::default(),
+        signing_time,
+        true,
+        JadesSerializationKind::FlattenedJson,
+    )
+}
 
-    let mut pars = Vec::with_capacity(documents.len());
-    let mut hash_v = Vec::with_capacity(documents.len());
-    let mut has_any_cty = false;
-    let mut total_bytes = 0usize;
-    for doc in documents {
-        let uri = doc.uri.trim();
-        if uri.is_empty() || uri.len() > 512 || uri.chars().any(char::is_control) {
-            return Err(JadesError::InvalidOptions);
-        }
-        total_bytes = total_bytes.saturating_add(doc.bytes.len());
-        if total_bytes > MAX_CONTENT_BYTES {
-            return Err(JadesError::InputTooLarge);
-        }
-        if doc.content_type.is_some() {
-            has_any_cty = true;
-        }
-        pars.push(Value::String(uri.to_owned()));
-        // ETSI TS 119 182-1 §5.2.8.3.2: when `b64` is omitted / `true`, each `hashV` entry
-        // is the Base64URL digest of the Base64URL-encoded detached document octets.
-        let b64_doc = B64_URL.encode(doc.bytes);
-        hash_v.push(Value::String(
-            B64_URL.encode(digest_alg.digest(b64_doc.as_bytes())),
-        ));
-    }
+/// Sign one or more detached documents using ETSI TS 119 182-1 §5.2.8.3.2 `sigD`
+/// (`ObjectIdByURIHash`) with configurable `b64_encode` (`true` = hash Base64URL octets,
+/// `false` = RFC 7797 `b64: false` hashing raw octets) and Compact / Flattened / General JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_uri_hash_with_options(
+    key: &mut dyn SigningKey,
+    documents: &[JadesDetachedDocument<'_>],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    b64_encode: bool,
+    serialization: JadesSerializationKind,
+) -> Result<String, JadesError> {
+    let (protected_b64, signature_b64) = sign_detached_input_parts(
+        key,
+        JadesDetachedInput::ObjectIdByUriHash {
+            documents,
+            b64_encode,
+        },
+        algorithm,
+        options,
+        ext,
+        signing_time,
+    )?;
+    serialize_jws(
+        protected_b64,
+        String::new(),
+        None,
+        signature_b64,
+        serialization,
+    )
+}
 
-    let mut sig_d = Map::new();
-    sig_d.insert(
-        "mId".into(),
-        Value::String(SIG_D_OBJECT_ID_BY_URI_HASH.into()),
-    );
-    sig_d.insert("pars".into(), Value::Array(pars));
-    sig_d.insert("hashM".into(), Value::String(hash_m.into()));
-    sig_d.insert("hashV".into(), Value::Array(hash_v));
-    if has_any_cty {
-        let mut ctys = Vec::with_capacity(documents.len());
-        for doc in documents {
-            let ct = doc
-                .content_type
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("application/octet-stream");
-            if ct.len() > 128 || ct.chars().any(char::is_control) {
-                return Err(JadesError::InvalidOptions);
-            }
-            ctys.push(Value::String(ct.to_owned()));
-        }
-        sig_d.insert("ctys".into(), Value::Array(ctys));
-    }
+/// Sign one or more detached documents using ETSI TS 119 182-1 §5.2.8.3.1 `sigD`
+/// (`ObjectIdByURI`), concatenating detached document octets (Base64URL-encoded when
+/// `b64_encode` is `true`, raw when `false`) as the detached JWS signing payload.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_uri(
+    key: &mut dyn SigningKey,
+    documents: &[JadesDetachedDocument<'_>],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    b64_encode: bool,
+    serialization: JadesSerializationKind,
+) -> Result<String, JadesError> {
+    let (protected_b64, signature_b64) = sign_detached_input_parts(
+        key,
+        JadesDetachedInput::ObjectIdByUri {
+            documents,
+            b64_encode,
+        },
+        algorithm,
+        options,
+        ext,
+        signing_time,
+    )?;
+    serialize_jws(
+        protected_b64,
+        String::new(),
+        None,
+        signature_b64,
+        serialization,
+    )
+}
 
-    let (protected_b64, signature_b64) =
-        sign_detached_parts(key, &[], algorithm, options, signing_time, sig_d, false)?;
-    let jws = FlattenedJws {
-        payload: String::new(),
-        protected: protected_b64,
-        header: None,
-        signature: signature_b64,
-    };
-    let json = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
-    if json.len() > MAX_SIGNATURE_BYTES {
-        return Err(JadesError::InputTooLarge);
-    }
-    Ok(json)
+/// Sign a detached payload per RFC 7515 Appendix F (no `sigD`), emitting Compact
+/// (`<protected>..<signature>`), Flattened JSON, or General JSON with omitted `payload`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_rfc7515(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    b64_encode: bool,
+    serialization: JadesSerializationKind,
+) -> Result<String, JadesError> {
+    let (protected_b64, signature_b64) = sign_detached_input_parts(
+        key,
+        JadesDetachedInput::RawPayload {
+            payload,
+            b64_encode,
+        },
+        algorithm,
+        options,
+        ext,
+        signing_time,
+    )?;
+    serialize_jws(
+        protected_b64,
+        String::new(),
+        None,
+        signature_b64,
+        serialization,
+    )
 }
 
 /// Sign one or more HTTP headers as a **JAdES-B-B** Flattened JSON Serialization
@@ -358,46 +644,191 @@ pub fn sign_detached_http_headers_json(
     options: &JadesOptions,
     signing_time: SystemTime,
 ) -> Result<String, JadesError> {
-    let (pars, unencoded_payload) = build_http_headers_payload(headers)?;
-    let mut sig_d = Map::new();
-    sig_d.insert("mId".into(), Value::String(SIG_D_HTTP_HEADERS.into()));
-    sig_d.insert(
-        "pars".into(),
-        Value::Array(pars.into_iter().map(Value::String).collect()),
-    );
-
-    let (protected_b64, signature_b64) = sign_detached_parts(
+    let (protected_b64, signature_b64) = sign_detached_input_parts(
         key,
-        &unencoded_payload,
+        JadesDetachedInput::HttpHeaders(headers),
         algorithm,
         options,
+        &JadesExtendedOptions::default(),
         signing_time,
-        sig_d,
-        true,
     )?;
-    let jws = FlattenedJws {
-        payload: String::new(),
-        protected: protected_b64,
-        header: None,
-        signature: signature_b64,
-    };
-    let json = serde_json::to_string(&jws).map_err(|_| JadesError::Encoding)?;
-    if json.len() > MAX_SIGNATURE_BYTES {
-        return Err(JadesError::InputTooLarge);
-    }
-    Ok(json)
+    serialize_jws(
+        protected_b64,
+        String::new(),
+        None,
+        signature_b64,
+        JadesSerializationKind::FlattenedJson,
+    )
 }
 
-fn sign_detached_parts(
+fn sign_detached_input_parts(
     key: &mut dyn SigningKey,
-    raw_detached_payload: &[u8],
+    detached: JadesDetachedInput<'_>,
     algorithm: SignatureAlgorithm,
     options: &JadesOptions,
+    ext: &JadesExtendedOptions,
     signing_time: SystemTime,
-    sig_d: Map<String, Value>,
-    unencoded_payload: bool,
 ) -> Result<(String, String), JadesError> {
-    let identity = key.identity().clone();
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    let (sig_d, payload_bytes, unencoded) = match detached {
+        JadesDetachedInput::RawPayload {
+            payload,
+            b64_encode,
+        } => {
+            if payload.len() > MAX_CONTENT_BYTES {
+                return Err(JadesError::InputTooLarge);
+            }
+            let bytes = if b64_encode {
+                B64_URL.encode(payload).into_bytes()
+            } else {
+                payload.to_vec()
+            };
+            (None, bytes, !b64_encode)
+        }
+        JadesDetachedInput::ObjectIdByUri {
+            documents,
+            b64_encode,
+        } => {
+            let built = build_object_id_by_uri_payload(documents, b64_encode)?;
+            let mut sig_d = Map::new();
+            sig_d.insert("mId".into(), Value::String(SIG_D_OBJECT_ID_BY_URI.into()));
+            sig_d.insert(
+                "pars".into(),
+                Value::Array(built.pars.into_iter().map(Value::String).collect()),
+            );
+            if let Some(c) = built.ctys {
+                sig_d.insert(
+                    "ctys".into(),
+                    Value::Array(c.into_iter().map(Value::String).collect()),
+                );
+            }
+            (Some(sig_d), built.payload, !b64_encode)
+        }
+        JadesDetachedInput::ObjectIdByUriHash {
+            documents,
+            b64_encode,
+        } => {
+            if documents.is_empty() || documents.len() > 64 {
+                return Err(JadesError::InvalidOptions);
+            }
+            let digest_alg = algorithm.digest();
+            let hash_m = jades_digest_name(digest_alg)?;
+            let mut pars = Vec::with_capacity(documents.len());
+            let mut hash_v = Vec::with_capacity(documents.len());
+            let mut has_any_cty = false;
+            let mut total_bytes = 0usize;
+            for doc in documents {
+                let uri = doc.uri.trim();
+                if uri.is_empty() || uri.len() > 512 || uri.chars().any(char::is_control) {
+                    return Err(JadesError::InvalidOptions);
+                }
+                total_bytes = total_bytes.saturating_add(doc.bytes.len());
+                if total_bytes > MAX_CONTENT_BYTES {
+                    return Err(JadesError::InputTooLarge);
+                }
+                if doc.content_type.is_some() {
+                    has_any_cty = true;
+                }
+                pars.push(Value::String(uri.to_owned()));
+                let digest = if b64_encode {
+                    let b64_doc = B64_URL.encode(doc.bytes);
+                    digest_alg.digest(b64_doc.as_bytes())
+                } else {
+                    digest_alg.digest(doc.bytes)
+                };
+                hash_v.push(Value::String(B64_URL.encode(digest)));
+            }
+            let mut sig_d = Map::new();
+            sig_d.insert(
+                "mId".into(),
+                Value::String(SIG_D_OBJECT_ID_BY_URI_HASH.into()),
+            );
+            sig_d.insert("pars".into(), Value::Array(pars));
+            sig_d.insert("hashM".into(), Value::String(hash_m.into()));
+            sig_d.insert("hashV".into(), Value::Array(hash_v));
+            if has_any_cty {
+                let mut ctys = Vec::with_capacity(documents.len());
+                for doc in documents {
+                    let ct = doc
+                        .content_type
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("application/octet-stream");
+                    if ct.len() > 128 || ct.chars().any(char::is_control) {
+                        return Err(JadesError::InvalidOptions);
+                    }
+                    ctys.push(Value::String(ct.to_owned()));
+                }
+                sig_d.insert("ctys".into(), Value::Array(ctys));
+            }
+            (Some(sig_d), Vec::new(), !b64_encode)
+        }
+        JadesDetachedInput::HttpHeaders(headers) => {
+            let (pars, unencoded_payload) = build_http_headers_payload(headers)?;
+            let mut sig_d = Map::new();
+            sig_d.insert("mId".into(), Value::String(SIG_D_HTTP_HEADERS.into()));
+            sig_d.insert(
+                "pars".into(),
+                Value::Array(pars.into_iter().map(Value::String).collect()),
+            );
+            (Some(sig_d), unencoded_payload, true)
+        }
+    };
+
+    let protected_b64 = build_protected_header_b64_extended(
+        algorithm,
+        &leaf_der,
+        &chain_der,
+        options,
+        ext,
+        signing_time,
+        sig_d,
+        unencoded,
+    )?;
+
+    let mut signing_input = Vec::with_capacity(protected_b64.len() + 1 + payload_bytes.len());
+    signing_input.extend_from_slice(protected_b64.as_bytes());
+    signing_input.push(b'.');
+    signing_input.extend_from_slice(&payload_bytes);
+
+    let signature_b64 = sign_jws_input(key, algorithm, &signing_input)?;
+    Ok((protected_b64, signature_b64))
+}
+
+fn serialize_jws(
+    protected_b64: String,
+    payload: String,
+    header: Option<Map<String, Value>>,
+    signature_b64: String,
+    serialization: JadesSerializationKind,
+) -> Result<String, JadesError> {
+    let out = match serialization {
+        JadesSerializationKind::Compact => format!("{protected_b64}.{payload}.{signature_b64}"),
+        JadesSerializationKind::FlattenedJson => serde_json::to_string(&FlattenedJws {
+            payload,
+            protected: protected_b64,
+            header,
+            signature: signature_b64,
+        })
+        .map_err(|_| JadesError::Encoding)?,
+        JadesSerializationKind::GeneralJson => serde_json::to_string(&GeneralJws {
+            payload,
+            signatures: vec![GeneralJwsSignature {
+                protected: protected_b64,
+                header,
+                signature: signature_b64,
+            }],
+        })
+        .map_err(|_| JadesError::Encoding)?,
+    };
+    if out.len() > MAX_SIGNATURE_BYTES {
+        return Err(JadesError::InputTooLarge);
+    }
+    Ok(out)
+}
+
+fn validate_key_certs(key: &dyn SigningKey) -> Result<(Vec<u8>, Vec<Vec<u8>>), JadesError> {
+    let identity = key.identity();
     if identity.certificate_der.len() > MAX_CERTIFICATE_BYTES
         || identity.additional_certificates.len() > MAX_CHAIN_CERTS
         || identity
@@ -411,28 +842,22 @@ fn sign_detached_parts(
     for cert in &identity.additional_certificates {
         Certificate::from_der(cert).map_err(|_| JadesError::InvalidCertificate)?;
     }
+    Ok((
+        identity.certificate_der.clone(),
+        identity.additional_certificates.clone(),
+    ))
+}
 
-    let protected_b64 = build_protected_header_b64_with_sig_d(
-        algorithm,
-        &identity.certificate_der,
-        &identity.additional_certificates,
-        options,
-        signing_time,
-        Some(sig_d),
-        unencoded_payload,
-    )?;
-
-    let mut signing_input =
-        Vec::with_capacity(protected_b64.len() + 1 + raw_detached_payload.len());
-    signing_input.extend_from_slice(protected_b64.as_bytes());
-    signing_input.push(b'.');
-    signing_input.extend_from_slice(raw_detached_payload);
-
+fn sign_jws_input(
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    signing_input: &[u8],
+) -> Result<String, JadesError> {
     let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
         .ok_or(SigningError::UnsupportedOperation)?;
-    let signature = input_kind.sign_message(key, algorithm, &signing_input)?;
+    let signature = input_kind.sign_message(key, algorithm, signing_input)?;
     let jws_sig_bytes = encode_jws_signature(algorithm, &signature.value)?;
-    Ok((protected_b64, B64_URL.encode(jws_sig_bytes)))
+    Ok(B64_URL.encode(jws_sig_bytes))
 }
 
 fn verify_sig_timestamp(token_der: &[u8], signature_b64_bytes: &[u8]) -> Result<(), JadesError> {
@@ -456,37 +881,12 @@ fn sign_parts(
     if payload.len() > MAX_CONTENT_BYTES {
         return Err(JadesError::InputTooLarge);
     }
-
-    let identity = key.identity().clone();
-    if identity.certificate_der.len() > MAX_CERTIFICATE_BYTES
-        || identity.additional_certificates.len() > MAX_CHAIN_CERTS
-        || identity
-            .additional_certificates
-            .iter()
-            .any(|c| c.len() > MAX_CERTIFICATE_BYTES)
-    {
-        return Err(JadesError::InputTooLarge);
-    }
-    Certificate::from_der(&identity.certificate_der).map_err(|_| JadesError::InvalidCertificate)?;
-    for cert in &identity.additional_certificates {
-        Certificate::from_der(cert).map_err(|_| JadesError::InvalidCertificate)?;
-    }
-
-    let protected_b64 = build_protected_header_b64(
-        algorithm,
-        &identity.certificate_der,
-        &identity.additional_certificates,
-        options,
-        signing_time,
-    )?;
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    let protected_b64 =
+        build_protected_header_b64(algorithm, &leaf_der, &chain_der, options, signing_time)?;
     let payload_b64 = B64_URL.encode(payload);
     let signing_input = format!("{protected_b64}.{payload_b64}");
-
-    let input_kind = SigningCapability::preferred_input(key.capabilities(), algorithm)
-        .ok_or(SigningError::UnsupportedOperation)?;
-    let signature = input_kind.sign_message(key, algorithm, signing_input.as_bytes())?;
-    let jws_sig_bytes = encode_jws_signature(algorithm, &signature.value)?;
-    let signature_b64 = B64_URL.encode(jws_sig_bytes);
+    let signature_b64 = sign_jws_input(key, algorithm, signing_input.as_bytes())?;
     Ok((protected_b64, payload_b64, signature_b64))
 }
 
@@ -497,7 +897,7 @@ struct EcdsaSigValue<'a> {
 }
 
 /// Convert a Firmica provider signature into RFC 7518 / RFC 8037 JWS signature bytes
-/// (IEEE P1363 fixed-width `r || s` for ECDSA, raw big-endian for RSA, raw 64-byte for Ed25519).
+/// (IEEE P1363 fixed-width `r || s` for ECDSA, raw big-endian for RSA, raw 64/114-byte for EdDSA).
 fn encode_jws_signature(algorithm: SignatureAlgorithm, raw: &[u8]) -> Result<Vec<u8>, JadesError> {
     match algorithm.encoding() {
         SignatureEncoding::RsaBigEndian => {

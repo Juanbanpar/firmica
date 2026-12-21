@@ -595,6 +595,19 @@ fn signature_c14n_spec(sig: Node<'_, '_>) -> Option<C14nSpec> {
     }
 }
 
+/// Parse an RFC 6283 XML Evidence Record and verify its hash trees against caller-computed
+/// per-algorithm expected leaf digests (used by embedded XAdES / JAdES / ASiC XMLERS).
+pub fn extract_xml_evidence_record_with_digests<F>(
+    xml_ers: &[u8],
+    expected_digests_for: F,
+) -> Result<ExtractedXmlErs, XmlErsError>
+where
+    F: Fn(DigestAlgorithm) -> Vec<Vec<u8>>,
+{
+    let text = parse_utf8_xml(xml_ers).map_err(|_| XmlErsError::Invalid)?;
+    extract_xml_evidence_record_with_digest_fn(text, expected_digests_for)
+}
+
 fn extract_xml_evidence_record_with_digest_fn<F>(
     text: &str,
     expected_digests_for: F,

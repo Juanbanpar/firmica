@@ -249,6 +249,8 @@ where
         embed_asic_er(signed_document, format, digest_alg, nonce, exchange_tsa)
     } else if trimmed[0] == b'<' {
         embed_xades_er(signed_document, format, digest_alg, nonce, exchange_tsa)
+    } else if trimmed[0] == b'{' {
+        embed_jades_er(signed_document, format, digest_alg, nonce, exchange_tsa)
     } else if signed_document[0] == 0x30 {
         if format != EvidenceRecordFormat::Asn1Ers {
             return Err(ErsError::Unsupported);
@@ -285,6 +287,8 @@ pub fn verify_embedded_evidence_records(
         verify_embedded_asic_ers(signed_document)
     } else if trimmed[0] == b'<' {
         verify_embedded_xades_ers(signed_document)
+    } else if trimmed[0] == b'{' {
+        verify_embedded_jades_ers(signed_document)
     } else if signed_document[0] == 0x30 {
         verify_embedded_cades_ers(signed_document, detached_content)
     } else {
@@ -515,6 +519,166 @@ fn verify_embedded_asic_ers(
 #[cfg(not(feature = "asic"))]
 fn verify_embedded_asic_ers(
     _container_bytes: &[u8],
+) -> Result<Vec<EvidenceRecordVerification>, ErsError> {
+    Err(ErsError::FeatureDisabled)
+}
+
+#[cfg(all(feature = "cades", feature = "jades"))]
+fn embed_jades_er<F, E>(
+    jades_json: &[u8],
+    format: EvidenceRecordFormat,
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    let group_digest =
+        firmica_jades::ers::jades_sealing_evidence_record_digest(jades_json, None, digest_alg)
+            .map_err(|_| ErsError::InvalidInput)?;
+    match format {
+        EvidenceRecordFormat::Asn1Ers => {
+            let er_der = firmica_cades::ers::create_evidence_record_from_digests(
+                &[group_digest],
+                digest_alg,
+                nonce,
+                exchange_tsa,
+            )
+            .map_err(map_cades_err)?;
+            firmica_jades::ers::embed_asn1_evidence_record(jades_json, None, &er_der)
+                .map_err(|_| ErsError::InvalidInput)
+        }
+        EvidenceRecordFormat::XmlErs => {
+            #[cfg(feature = "xades")]
+            {
+                let tsq =
+                    firmica_cades::build_timestamp_request_digest(digest_alg, &group_digest, nonce)
+                        .map_err(map_cades_err)?;
+                let tsr = exchange_tsa(&tsq).map_err(|_| ErsError::TsaExchange)?;
+                let tst_der = firmica_cades::extract_verified_timestamp_token_digest(
+                    &tsr,
+                    digest_alg,
+                    &group_digest,
+                    nonce,
+                )
+                .map_err(map_cades_err)?;
+                let xml_er = firmica_xades::ers::build_xml_evidence_record_from_digests_with_token(
+                    &[group_digest],
+                    digest_alg,
+                    &tst_der,
+                )
+                .map_err(map_xades_err)?;
+                firmica_jades::ers::embed_xml_evidence_record(jades_json, None, &xml_er)
+                    .map_err(|_| ErsError::InvalidInput)
+            }
+            #[cfg(not(feature = "xades"))]
+            {
+                let _ = (nonce, exchange_tsa);
+                Err(ErsError::FeatureDisabled)
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cades", not(feature = "jades")))]
+fn embed_jades_er<F, E>(
+    _jades_json: &[u8],
+    _format: EvidenceRecordFormat,
+    _digest_alg: DigestAlgorithm,
+    _nonce: u64,
+    _exchange_tsa: F,
+) -> Result<Vec<u8>, ErsError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    Err(ErsError::FeatureDisabled)
+}
+
+#[cfg(all(feature = "cades", feature = "jades"))]
+fn verify_embedded_jades_ers(
+    jades_json: &[u8],
+) -> Result<Vec<EvidenceRecordVerification>, ErsError> {
+    let extracted = firmica_jades::ers::extract_embedded_evidence_records(jades_json)
+        .map_err(|_| ErsError::Unsupported)?;
+    let mut results = Vec::with_capacity(extracted.len());
+    for item in extracted {
+        match item {
+            firmica_jades::ers::EmbeddedJadesEvidenceRecord::Asn1 { check, .. } => {
+                results.push(EvidenceRecordVerification {
+                    format: EvidenceRecordFormat::Asn1Ers,
+                    status: check.status,
+                    chain_count: check.chain_count,
+                    timestamps: check.timestamps,
+                });
+            }
+            firmica_jades::ers::EmbeddedJadesEvidenceRecord::Xml {
+                er_xml,
+                signature_components,
+                ..
+            } => {
+                #[cfg(feature = "xades")]
+                {
+                    let xml_er = firmica_xades::ers::extract_xml_evidence_record_with_digests(
+                        &er_xml,
+                        |alg| {
+                            vec![firmica_jades::ers::compute_jades_digest_group(
+                                &signature_components,
+                                alg,
+                            )]
+                        },
+                    );
+                    match xml_er {
+                        Ok(er) => {
+                            let mut timestamps = Vec::with_capacity(er.timestamps.len());
+                            let mut all_valid = !er.timestamps.is_empty();
+                            for target in &er.timestamps {
+                                let ts = firmica_cades::verify_timestamp_token_digest(
+                                    &target.token_der,
+                                    target.digest_algorithm,
+                                    &target.expected_digest,
+                                );
+                                if ts.status != Integrity::Valid {
+                                    all_valid = false;
+                                }
+                                timestamps.push(ts);
+                            }
+                            results.push(EvidenceRecordVerification {
+                                format: EvidenceRecordFormat::XmlErs,
+                                status: if all_valid {
+                                    Integrity::Valid
+                                } else {
+                                    Integrity::Invalid
+                                },
+                                chain_count: er.chain_count,
+                                timestamps,
+                            });
+                        }
+                        Err(firmica_xades::ers::XmlErsError::DigestMismatch) => {
+                            results.push(EvidenceRecordVerification {
+                                format: EvidenceRecordFormat::XmlErs,
+                                status: Integrity::Invalid,
+                                chain_count: 0,
+                                timestamps: Vec::new(),
+                            });
+                        }
+                        Err(_) => return Err(ErsError::Unsupported),
+                    }
+                }
+                #[cfg(not(feature = "xades"))]
+                {
+                    let _ = (er_xml, signature_components);
+                    return Err(ErsError::FeatureDisabled);
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(not(all(feature = "cades", feature = "jades")))]
+fn verify_embedded_jades_ers(
+    _jades_json: &[u8],
 ) -> Result<Vec<EvidenceRecordVerification>, ErsError> {
     Err(ErsError::FeatureDisabled)
 }

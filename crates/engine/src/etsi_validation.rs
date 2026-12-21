@@ -395,13 +395,38 @@ fn extract_container_evidence(
         }
         #[cfg(feature = "jades")]
         SignatureFormat::Jades => firmica_jades::extract_validation_data(bytes)
-            .map(|(data, archive_timestamps)| ExtractedContainerEvidence {
-                certificates: data.certificates,
-                crls: data.crls,
-                ocsps: data.ocsps,
-                container_archive_timestamps: archive_timestamps,
-                per_signature_archive_timestamps: None,
-                per_signature_extra_timestamps: None,
+            .map(|(data, archive_timestamps)| {
+                let per_signature_extra_timestamps =
+                    firmica_jades::extract_signature_details(bytes)
+                        .ok()
+                        .map(|all| {
+                            all.into_iter()
+                                .map(|details| {
+                                    let mut extra = Vec::new();
+                                    for ts in details.signature_timestamps.into_iter().skip(1) {
+                                        extra.push(TimestampValidationInput {
+                                            kind: PoeKind::SignatureTimestamp,
+                                            check: ts,
+                                        });
+                                    }
+                                    for ts in details.legacy.x_timestamps {
+                                        extra.push(TimestampValidationInput {
+                                            kind: PoeKind::SignatureTimestamp,
+                                            check: ts,
+                                        });
+                                    }
+                                    extra
+                                })
+                                .collect()
+                        });
+                ExtractedContainerEvidence {
+                    certificates: data.certificates,
+                    crls: data.crls,
+                    ocsps: data.ocsps,
+                    container_archive_timestamps: archive_timestamps,
+                    per_signature_archive_timestamps: None,
+                    per_signature_extra_timestamps,
+                }
             })
             .unwrap_or_default(),
         #[allow(unreachable_patterns)]
