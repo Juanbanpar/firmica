@@ -935,6 +935,7 @@ impl SigningConfig {
                     allow_certified: self.pades.allow_certified.then_some(true),
                     certification_level: None,
                     field_lock: None,
+                    ..PdfOptions::default()
                 })
             }
             FileFormatChoice::Cades => Format::Cades(CadesOptions {

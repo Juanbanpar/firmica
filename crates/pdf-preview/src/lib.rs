@@ -34,6 +34,16 @@ impl Preview {
         Ok(Self { pdf })
     }
 
+    /// Parse a user-password encrypted PDF in the worker.
+    pub fn new_with_password(bytes: &[u8], password: &str) -> Result<Preview, JsValue> {
+        if bytes.len() > firmica_signing::limits::MAX_CONTENT_BYTES + 5 * 1024 * 1024 {
+            return Err("PDF exceeds the preview limit".into());
+        }
+        let pdf = Pdf::new_with_password(bytes.to_vec(), password)
+            .map_err(|_| "Cannot open the PDF with the provided password")?;
+        Ok(Self { pdf })
+    }
+
     /// The number of selectable pages.
     pub fn pages(&self) -> usize {
         self.pdf.pages().len()

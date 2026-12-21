@@ -1,7 +1,9 @@
 use crate::PadesError;
+use firmica_cades::{CadesExtendedOptions, CadesPolicyStoreInput};
 use firmica_signing::{
-    format::SignaturePolicy, verification::Integrity, DigestAlgorithm, SignatureAlgorithm,
-    SigningKey,
+    format::{PdfPolicyStore, SignaturePolicy},
+    verification::Integrity,
+    DigestAlgorithm, SignatureAlgorithm, SigningKey,
 };
 
 const RANGE: &[u8] = b"[0 9999999999 9999999999 9999999999]";
@@ -16,6 +18,8 @@ pub(super) fn embed<F>(
     reserve: usize,
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
+    ext: &CadesExtendedOptions,
+    policy_store: Option<&PdfPolicyStore>,
     timestamp_fn: Option<F>,
 ) -> Result<Vec<u8>, PadesError>
 where
@@ -26,13 +30,25 @@ where
     let digest = algorithm
         .digest()
         .digest_slices(&[&output[..start], &output[end..]]);
-    let mut cms = firmica_cades::sign_pdf_digest_with_options(
+    let mut cms = firmica_cades::sign_pdf_digest_extended(
         key,
         &digest,
         algorithm,
         policy,
         claimed_roles,
+        ext,
     )?;
+    if let Some(store) = policy_store {
+        let input = if let Some(doc_bytes) = &store.policy_document {
+            CadesPolicyStoreInput::PolicyDocument(doc_bytes.clone())
+        } else if let Some(uri) = &store.local_uri {
+            CadesPolicyStoreInput::LocalUri(uri.clone())
+        } else {
+            return Err(PadesError::InvalidAppearance);
+        };
+        cms =
+            firmica_cades::add_signature_policy_store(&cms, &store.sp_doc_spec_oid, &input, None)?;
+    }
     if let Some(fetch_timestamp) = timestamp_fn {
         let sig_value = firmica_cades::latest_signature_value(&cms)?;
         let token_der = fetch_timestamp(&sig_value)?;
@@ -68,7 +84,7 @@ where
     Ok(output)
 }
 
-fn locate_and_fill_byte_range(
+pub(crate) fn locate_and_fill_byte_range(
     output: &mut [u8],
     previous_length: usize,
     signature_object: u32,
@@ -109,7 +125,7 @@ fn locate_and_fill_byte_range(
     Ok((start, end))
 }
 
-fn write_hex_contents(
+pub(crate) fn write_hex_contents(
     output: &mut [u8],
     start: usize,
     end: usize,

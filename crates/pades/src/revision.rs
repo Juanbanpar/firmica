@@ -1,17 +1,22 @@
 use crate::{
     appearance::{self, add_font, add_rubric_image, normalized_rotate},
     byte_range::{embed, embed_doc_timestamp},
+    external::resolve_reserved_bytes,
+    font::LoadedTrueTypeFont,
+    pdfa::{inspect_pdfa_document, PdfAProfile},
     preflight::{
-        appended_page_media_box, dictionary_value, find_signature_field, has_field_name, parse,
-        parse_for_timestamp, resolve_placements, resolve_rotate,
+        appended_page_media_box, dictionary_value, find_signature_field, has_field_name,
+        parse_for_timestamp_with_password, parse_with_password, resolve_placements, resolve_rotate,
     },
     PadesError, PdfFieldLock, PdfOptions, MAX_SIGNATURE_BYTES,
 };
+use firmica_cades::CadesExtendedOptions;
 use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningKey};
 use lopdf::{
     dictionary, encryption, Dictionary, Document, IncrementalDocument, Object, ObjectId,
     StringFormat,
 };
+use secrecy::SecretString;
 use std::{collections::BTreeMap, time::SystemTime};
 
 /// Sign a PDF in an incremental update, preserving the original document bytes.
@@ -29,12 +34,25 @@ pub fn sign(
     options: &PdfOptions,
     signing_time: SystemTime,
 ) -> Result<Vec<u8>, PadesError> {
+    sign_with_password(key, pdf, algorithm, options, signing_time, None)
+}
+
+/// Password-aware variant of [`sign`] supporting user- or owner-password encrypted PDFs.
+pub fn sign_with_password(
+    key: &mut dyn SigningKey,
+    pdf: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &PdfOptions,
+    signing_time: SystemTime,
+    password: Option<&SecretString>,
+) -> Result<Vec<u8>, PadesError> {
     sign_inner(
         key,
         pdf,
         algorithm,
         options,
         signing_time,
+        password,
         None::<fn(&[u8]) -> Result<Vec<u8>, PadesError>>,
     )
 }
@@ -53,12 +71,37 @@ pub fn sign_with_timestamp<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
+    sign_with_timestamp_and_password(
+        key,
+        pdf,
+        algorithm,
+        options,
+        signing_time,
+        None,
+        timestamp_fn,
+    )
+}
+
+/// Password-aware variant of [`sign_with_timestamp`].
+pub fn sign_with_timestamp_and_password<F>(
+    key: &mut dyn SigningKey,
+    pdf: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &PdfOptions,
+    signing_time: SystemTime,
+    password: Option<&SecretString>,
+    timestamp_fn: F,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
     sign_inner(
         key,
         pdf,
         algorithm,
         options,
         signing_time,
+        password,
         Some(timestamp_fn),
     )
 }
@@ -70,7 +113,26 @@ pub fn timestamp_pdf<F>(pdf: &[u8], nonce: u64, exchange_tsa: F) -> Result<Vec<u
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
-    timestamp_pdf_with_digest(pdf, DigestAlgorithm::Sha256, nonce, exchange_tsa)
+    timestamp_pdf_with_digest_and_password(pdf, DigestAlgorithm::Sha256, nonce, None, exchange_tsa)
+}
+
+/// Password-aware variant of [`timestamp_pdf`].
+pub fn timestamp_pdf_with_password<F>(
+    pdf: &[u8],
+    nonce: u64,
+    password: Option<&SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
+    timestamp_pdf_with_digest_and_password(
+        pdf,
+        DigestAlgorithm::Sha256,
+        nonce,
+        password,
+        exchange_tsa,
+    )
 }
 
 /// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
@@ -84,10 +146,26 @@ pub fn timestamp_pdf_with_digest<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
+    timestamp_pdf_with_digest_and_password(pdf, digest_alg, nonce, None, exchange_tsa)
+}
+
+/// Password-aware variant of [`timestamp_pdf_with_digest`].
+pub fn timestamp_pdf_with_digest_and_password<F>(
+    pdf: &[u8],
+    digest_alg: DigestAlgorithm,
+    nonce: u64,
+    password: Option<&SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, PadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
+{
     if nonce == 0 {
         return Err(PadesError::Encoding);
     }
-    let mut doc = parse_for_timestamp(pdf)?;
+    let mut doc = parse_for_timestamp_with_password(pdf, password)?;
+    let forbid_version_bump =
+        inspect_pdfa_document(&doc).is_some_and(|p: PdfAProfile| p.forbids_version_bump());
     let reserve: usize = 64 * 1024;
     let root = doc.trailer.get(b"Root")?.as_reference()?;
     let mut catalog = doc.catalog()?.clone();
@@ -138,7 +216,7 @@ where
     acroform.set("Fields", fields);
     acroform.set("SigFlags", flags | 3);
     catalog.set("AcroForm", update.new_document.add_object(acroform));
-    if update.get_prev_documents().version != "2.0" {
+    if !forbid_version_bump && update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
         let mut extensions =
             dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
@@ -207,12 +285,12 @@ fn sign_inner<F>(
     algorithm: SignatureAlgorithm,
     options: &PdfOptions,
     signing_time: SystemTime,
+    password: Option<&SecretString>,
     timestamp_fn: Option<F>,
 ) -> Result<Vec<u8>, PadesError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
 {
-    let mut doc = parse(pdf, options)?;
     let identity = key.identity();
     if !identity.within_limits() {
         return Err(PadesError::InputTooLarge);
@@ -223,11 +301,55 @@ where
     } else {
         128 * 1024
     };
-    let reserve = std::iter::once(&identity.certificate_der)
+    let policy_store_extra = options
+        .policy_store
+        .as_ref()
+        .and_then(|s| s.policy_document.as_ref())
+        .map_or(0, Vec::len);
+    let default_reserve = std::iter::once(&identity.certificate_der)
         .chain(&identity.additional_certificates)
         .map(Vec::len)
         .sum::<usize>()
-        + extra_reserve;
+        + extra_reserve
+        + policy_store_extra;
+    let reserve = resolve_reserved_bytes(options.reserved_contents_bytes, default_reserve)?;
+
+    let (output, sig_obj_num) =
+        prepare_signature_revision(pdf, options, signing_time, reserve, password)?;
+    let ext = CadesExtendedOptions {
+        commitments: options.commitments.clone(),
+        production_place: options.production_place.clone(),
+        ..CadesExtendedOptions::default()
+    };
+    embed(
+        key,
+        algorithm,
+        output,
+        pdf.len(),
+        sig_obj_num,
+        reserve,
+        options.policy.as_ref(),
+        &options.claimed_roles,
+        &ext,
+        options.policy_store.as_ref(),
+        timestamp_fn,
+    )
+}
+
+/// Build an incremental PDF signature revision with zero-padded `/Contents` of `reserve` bytes
+/// and return `(prepared_pdf_bytes, signature_object_number)`.
+pub(crate) fn prepare_signature_revision(
+    pdf: &[u8],
+    options: &PdfOptions,
+    signing_time: SystemTime,
+    reserve: usize,
+    password: Option<&SecretString>,
+) -> Result<(Vec<u8>, u32), PadesError> {
+    let mut doc = parse_with_password(pdf, options, password)?;
+    let pdfa = inspect_pdfa_document(&doc);
+    let forbid_transparency = pdfa.as_ref().is_some_and(PdfAProfile::forbids_transparency);
+    let forbid_version_bump = pdfa.as_ref().is_some_and(PdfAProfile::forbids_version_bump);
+
     let time =
         der::DateTime::from_system_time(signing_time).map_err(|_| PadesError::InvalidTime)?;
     let date = format!(
@@ -250,6 +372,14 @@ where
         .as_deref()
         .map(|name| find_signature_field(&doc, &page_map, name))
         .transpose()?;
+
+    // Automatically honor any pre-existing `/Lock` dictionary on an existing empty signature field
+    // when the caller did not specify an explicit `options.field_lock`.
+    let effective_field_lock: Option<PdfFieldLock> = options.field_lock.clone().or_else(|| {
+        existing_field
+            .as_ref()
+            .and_then(|field| field.existing_lock.clone())
+    });
 
     let (placements, appended) = if let Some(field) = &existing_field {
         let placements = match &options.appearance {
@@ -327,14 +457,33 @@ where
         page_rotations.insert(new_page_id, 0);
     }
 
+    let subfilter = if options.legacy_adbe_pkcs7_detached {
+        "adbe.pkcs7.detached"
+    } else {
+        "ETSI.CAdES.detached"
+    };
+
     let sig = {
         let new = &mut update.new_document;
         let mut sig_dict = dictionary! {
-            "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => "ETSI.CAdES.detached",
+            "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => subfilter,
             "M" => Object::string_literal(date),
             "ByteRange" => vec![0_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into(), 9_999_999_999_i64.into()],
             "Contents" => Object::String(vec![0; reserve], StringFormat::Hexadecimal),
         };
+        if let Some(name) = &options.signer_name {
+            sig_dict.set("Name", pdf_text_string(name));
+        }
+        if let Some(app_name) = &options.prop_build_app {
+            sig_dict.set(
+                "Prop_Build",
+                dictionary! {
+                    "App" => dictionary! {
+                        "Name" => Object::Name(app_name.as_bytes().to_vec()),
+                    },
+                },
+            );
+        }
         if let Some(reason) = &options.reason {
             sig_dict.set("Reason", pdf_text_string(reason));
         }
@@ -357,7 +506,7 @@ where
                 "Data" => root,
             }));
         }
-        if let Some(lock) = &options.field_lock {
+        if let Some(lock) = &effective_field_lock {
             let params = build_field_mdp_params(lock)?;
             references.push(Object::Dictionary(dictionary! {
                 "Type" => "SigRef",
@@ -380,26 +529,45 @@ where
         None => None,
     };
 
-    let (font, rubric) = match &options.appearance {
+    let (font, loaded_ttf, rubric) = match &options.appearance {
         Some(appearance) => {
             let new = &mut update.new_document;
-            let font = (!appearance.text.trim().is_empty()).then(|| {
-                add_font(
-                    new,
-                    appearance.style.font_family,
-                    appearance.style.font_style,
-                )
-            });
+            let loaded_ttf = if !appearance.text.trim().is_empty() {
+                appearance
+                    .embedded_font
+                    .as_ref()
+                    .map(|f| LoadedTrueTypeFont::parse_for_text(f, &appearance.text))
+                    .transpose()?
+            } else {
+                None
+            };
+            let font = if !appearance.text.trim().is_empty() {
+                if let Some(ttf) = &loaded_ttf {
+                    Some(ttf.embed_in_pdf(new)?)
+                } else {
+                    Some(add_font(
+                        new,
+                        appearance.style.font_family,
+                        appearance.style.font_style,
+                    ))
+                }
+            } else {
+                None
+            };
             let rubric = appearance
                 .rubric_image
                 .as_ref()
                 .map(|img| {
-                    Ok::<_, PadesError>((add_rubric_image(new, img)?, img.width, img.height))
+                    Ok::<_, PadesError>((
+                        add_rubric_image(new, img, forbid_transparency)?,
+                        img.width,
+                        img.height,
+                    ))
                 })
                 .transpose()?;
-            (font, rubric)
+            (font, loaded_ttf, rubric)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
     if let Some(field) = existing_field {
@@ -422,6 +590,8 @@ where
                 rubric,
                 appearance.style,
                 font,
+                loaded_ttf.as_ref(),
+                forbid_transparency,
             )),
             _ => None,
         };
@@ -485,6 +655,8 @@ where
                 rubric,
                 appearance.style,
                 font,
+                loaded_ttf.as_ref(),
+                forbid_transparency,
             );
             widget.set(
                 "Rect",
@@ -517,6 +689,8 @@ where
                     rubric,
                     appearance.style,
                     font,
+                    loaded_ttf.as_ref(),
+                    forbid_transparency,
                 );
                 let stamp = update.new_document.add_object(dictionary! {
                     "Type" => "Annot",
@@ -549,7 +723,7 @@ where
         acroform.remove(b"NeedAppearances");
     }
     catalog.set("AcroForm", update.new_document.add_object(acroform));
-    if update.get_prev_documents().version != "2.0" {
+    if !forbid_version_bump && update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
         let mut extensions =
             dictionary_value(update.get_prev_documents(), &catalog, b"Extensions")?;
@@ -579,8 +753,6 @@ where
 
     // ISO 32000-1 §7.6.1: In encrypted PDFs, every new/updated string and stream
     // must be encrypted EXCEPT `/Contents` of the `/Type /Sig` dictionary.
-    // lopdf 0.45's `IncrementalDocument::save_to` encrypts `/Sig /Contents`, so we
-    // took `encryption_state` out before `create_from` and encrypt explicitly here.
     if let Some(state) = encryption_state {
         let encrypt_id = state
             .encrypt_object_id()
@@ -612,17 +784,7 @@ where
     if output.len() > MAX_SIGNATURE_BYTES {
         return Err(PadesError::InputTooLarge);
     }
-    embed(
-        key,
-        algorithm,
-        output,
-        pdf.len(),
-        sig.0,
-        reserve,
-        options.policy.as_ref(),
-        &options.claimed_roles,
-        timestamp_fn,
-    )
+    Ok((output, sig.0))
 }
 
 /// Append a new blank page directly under the root `/Pages` tree node in an incremental update.
@@ -669,7 +831,7 @@ pub(super) fn array_value(
 
 /// Encode a PDF text string: ASCII stays a plain literal string; non-ASCII
 /// (such as Spanish accents or Unicode) uses UTF-16BE with BOM per ISO 32000-1 §7.9.2.2.
-fn pdf_text_string(value: &str) -> Object {
+pub(crate) fn pdf_text_string(value: &str) -> Object {
     if value.is_ascii() {
         return Object::string_literal(value);
     }
@@ -717,7 +879,7 @@ fn build_field_mdp_params(lock: &PdfFieldLock) -> Result<Dictionary, PadesError>
     Ok(dict)
 }
 
-fn build_sig_field_lock_dict(lock: &PdfFieldLock) -> Result<Dictionary, PadesError> {
+pub(crate) fn build_sig_field_lock_dict(lock: &PdfFieldLock) -> Result<Dictionary, PadesError> {
     let mut dict = dictionary! {
         "Type" => "SigFieldLock",
     };

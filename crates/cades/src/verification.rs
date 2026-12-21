@@ -272,6 +272,82 @@ pub fn verify_pdf_slices(
     ))
 }
 
+/// Verify a legacy ISO 32000-1 §12.8.3.2 `adbe.pkcs7.sha1` PDF signature (read-only).
+///
+/// In `adbe.pkcs7.sha1`, the CMS `SignedData.encapContentInfo.eContent` carries the
+/// raw 20-byte SHA-1 digest of the PDF `/ByteRange` slices rather than being detached.
+pub fn verify_pdf_pkcs7_sha1(
+    contents: &[u8],
+    slices: &[&[u8]],
+) -> Result<Vec<SignatureCheck>, VerificationError> {
+    let data = decode(contents, true)?;
+    if data.signer_infos.0.len() != 1 {
+        return Err(VerificationError::Invalid);
+    }
+    let Some(econtent) = &data.encap_content_info.econtent else {
+        return Err(VerificationError::Invalid);
+    };
+    let embedded = econtent
+        .decode_as::<der::asn1::OctetStringRef<'_>>()
+        .map_err(|_| VerificationError::Invalid)?
+        .as_bytes()
+        .to_vec();
+    let expected_sha1 = DigestAlgorithm::Sha1.digest_slices(slices);
+    let mut checks = check(
+        &data,
+        Some(&embedded),
+        &|alg| Ok(alg.digest(&embedded)),
+        false,
+    );
+    if embedded != expected_sha1 {
+        for sig in &mut checks {
+            if sig.status == Integrity::Valid {
+                sig.status = Integrity::Invalid;
+            }
+        }
+    }
+    Ok(checks)
+}
+
+/// Verify a legacy ISO 32000-1 §12.8.3.2 `adbe.x509.rsa_sha1` PDF signature (read-only).
+///
+/// `/Contents` holds a DER `OCTET STRING` wrapping the raw PKCS#1 v1.5 RSA signature
+/// (optionally zero-padded), and `/Cert` holds the signer's DER X.509 certificate.
+pub fn verify_pdf_x509_rsa_sha1(
+    contents: &[u8],
+    cert_der: &[u8],
+    slices: &[&[u8]],
+) -> Result<SignatureCheck, VerificationError> {
+    let cert = Certificate::from_der(cert_der).map_err(|_| VerificationError::Invalid)?;
+    let mut reader = SliceReader::new(contents).map_err(|_| VerificationError::Invalid)?;
+    let sig_octet = OctetString::decode(&mut reader).map_err(|_| VerificationError::Invalid)?;
+    let remaining =
+        &contents[usize::try_from(reader.position()).map_err(|_| VerificationError::Invalid)?..];
+    if !remaining.iter().all(|&b| b == 0) {
+        return Err(VerificationError::Invalid);
+    }
+    let mut signed_bytes = Vec::with_capacity(slices.iter().map(|s| s.len()).sum());
+    for slice in slices {
+        signed_bytes.extend_from_slice(slice);
+    }
+    let candidates = [
+        SignatureAlgorithm::RsaPkcs1v15Sha1,
+        SignatureAlgorithm::RsaPkcs1v15Sha256,
+        SignatureAlgorithm::RsaPkcs1v15Sha384,
+        SignatureAlgorithm::RsaPkcs1v15Sha512,
+    ];
+    let mut last = None;
+    for alg in candidates {
+        let mut check = check_signature(&cert, alg, &signed_bytes, sig_octet.as_bytes(), false);
+        check.certificate_der = Some(cert_der.to_vec());
+        if check.status == Integrity::Valid {
+            return Ok(check);
+        }
+        last = Some(check);
+    }
+    Ok(last.unwrap_or_else(|| Integrity::Invalid.into()))
+}
+
 fn decode(encoded: &[u8], padded: bool) -> Result<SignedData, VerificationError> {
     let max_len = MAX_CONTENT_BYTES + 5 * 1024 * 1024;
     if encoded.len() > max_len {

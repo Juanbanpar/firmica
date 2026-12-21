@@ -57,6 +57,7 @@ pub(super) enum PageScope {
 }
 
 /// Result of projecting a [`PdfPlacementBlueprint`] onto concrete PDF pages.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PlacementBuild {
     Ready(Appearance),
     TooManyPlacements,
@@ -143,6 +144,7 @@ impl PdfPlacementBlueprint {
             template: self.template.clone(),
             drawing: self.drawing.clone(),
             rubric_image: None,
+            embedded_font: None,
             style: self.style,
         })
     }

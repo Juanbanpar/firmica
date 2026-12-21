@@ -365,6 +365,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
                 }),
                 drawing: Vec::new(),
                 rubric_image: None,
+                embedded_font: None,
                 style: AppearanceStyle::default(),
             }),
             deferred_pages: vec![PageTarget::FromEnd(1)],
@@ -405,6 +406,7 @@ fn decodes_java_escapes_spanish_layer2_templates_last_page_and_pades_metadata() 
                 template: None,
                 drawing: Vec::new(),
                 rubric_image: None,
+                embedded_font: None,
                 style: AppearanceStyle {
                     font_family: AppearanceFont::Times,
                     font_style: AppearanceFontStyle::BoldItalic,

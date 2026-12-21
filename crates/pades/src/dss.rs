@@ -2,13 +2,17 @@
 //! Information (`/VRI`) incremental updates per ETSI EN 319 142-1 §5.4 and
 //! ISO 32000-2 §12.8.4.3.
 
-use crate::{PadesError, VerificationError, MAX_SIGNATURE_BYTES};
-use der::{Any, Decode, Reader, SliceReader, Tag, Tagged};
-use firmica_signing::{limits::MAX_CONTENT_BYTES, verification::legacy_sha1_digest};
-use lopdf::{
-    dictionary, encryption, Dictionary, Document, IncrementalDocument, LoadOptions, Object,
-    ObjectId, Stream,
+use crate::{
+    pdfa::{inspect_pdfa_document, PdfAProfile},
+    preflight::load_pdf_document_with_limit,
+    PadesError, VerificationError, MAX_SIGNATURE_BYTES,
 };
+use der::{Any, Decode, Reader, SliceReader, Tag, Tagged};
+use firmica_signing::verification::legacy_sha1_digest;
+use lopdf::{
+    dictionary, encryption, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream,
+};
+use secrecy::SecretString;
 use std::collections::BTreeSet;
 
 const MAX_DSS_ITEMS_PER_KIND: usize = 256;
@@ -85,7 +89,16 @@ pub struct DssSummary {
 /// and ISO 32000-2 §12.8.4.3).
 /// Composing this with [`crate::timestamp_pdf_with_digest`] produces a PAdES-B-LTA PDF.
 pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, PadesError> {
-    add_dss_inner(pdf, validation, None)
+    add_dss_inner(pdf, validation, None, None)
+}
+
+/// Password-aware variant of [`add_dss`].
+pub fn add_dss_with_password(
+    pdf: &[u8],
+    validation: &ValidationData,
+    password: Option<&SecretString>,
+) -> Result<Vec<u8>, PadesError> {
+    add_dss_inner(pdf, validation, None, password)
 }
 
 /// Append an incremental PAdES-B-LT `/DSS` update targeting explicit uppercase SHA-1 hex
@@ -95,38 +108,34 @@ pub fn add_dss_for_vri_keys(
     validation: &ValidationData,
     target_vri_keys: &[String],
 ) -> Result<Vec<u8>, PadesError> {
-    add_dss_inner(pdf, validation, Some(target_vri_keys))
+    add_dss_inner(pdf, validation, Some(target_vri_keys), None)
+}
+
+/// Password-aware variant of [`add_dss_for_vri_keys`].
+pub fn add_dss_for_vri_keys_with_password(
+    pdf: &[u8],
+    validation: &ValidationData,
+    target_vri_keys: &[String],
+    password: Option<&SecretString>,
+) -> Result<Vec<u8>, PadesError> {
+    add_dss_inner(pdf, validation, Some(target_vri_keys), password)
 }
 
 fn add_dss_inner(
     pdf: &[u8],
     validation: &ValidationData,
     explicit_vri_keys: Option<&[String]>,
+    password: Option<&SecretString>,
 ) -> Result<Vec<u8>, PadesError> {
     validation.validate()?;
-    if pdf.len() > MAX_SIGNATURE_BYTES {
-        return Err(PadesError::InputTooLarge);
-    }
-    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
-        return Err(PadesError::InvalidPdf);
-    }
-    let mut doc = Document::load_mem_with_options(
-        pdf,
-        LoadOptions {
-            strict: true,
-            max_decompressed_size: Some(MAX_CONTENT_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(|_| PadesError::InvalidPdf)?;
-    if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(PadesError::UnsupportedPdf);
-    }
+    let mut doc = load_pdf_document_with_limit(pdf, password, MAX_SIGNATURE_BYTES)?;
     if let Some(state) = doc.encryption_state.as_ref() {
         if state.encrypt_object_id().is_none() {
             return Err(PadesError::UnsupportedPdf);
         }
     }
+    let forbid_version_bump =
+        inspect_pdfa_document(&doc).is_some_and(|p: PdfAProfile| p.forbids_version_bump());
 
     let root_id = doc
         .trailer
@@ -211,7 +220,7 @@ fn add_dss_inner(
     let dss_id = update.new_document.add_object(existing_dss);
     catalog.set("DSS", Object::Reference(dss_id));
 
-    if update.get_prev_documents().version != "2.0" {
+    if !forbid_version_bump && update.get_prev_documents().version != "2.0" {
         catalog.set("Version", Object::Name(b"1.7".to_vec()));
         let mut extensions = match catalog.get(b"Extensions") {
             Ok(obj) => update
@@ -266,24 +275,18 @@ fn add_dss_inner(
 ///
 /// Returns `Ok(None)` when the PDF does not contain a `/DSS` dictionary.
 pub fn inspect_dss(pdf: &[u8]) -> Result<Option<DssSummary>, VerificationError> {
+    inspect_dss_with_password(pdf, None)
+}
+
+/// Password-aware variant of [`inspect_dss`].
+pub fn inspect_dss_with_password(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Option<DssSummary>, VerificationError> {
     if pdf.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
-    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
-        return Err(VerificationError::Invalid);
-    }
-    let doc = Document::load_mem_with_options(
-        pdf,
-        LoadOptions {
-            strict: true,
-            max_decompressed_size: Some(MAX_CONTENT_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(|_| VerificationError::Invalid)?;
-    if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(VerificationError::Unsupported);
-    }
+    let doc = crate::verification::load_with_password(pdf, password)?;
     inspect_dss_document(&doc)
 }
 
@@ -349,24 +352,18 @@ pub(crate) fn inspect_dss_document(
 ///
 /// Returns an empty [`ValidationData`] when the PDF has no `/DSS` dictionary.
 pub fn extract_dss(pdf: &[u8]) -> Result<ValidationData, VerificationError> {
+    extract_dss_with_password(pdf, None)
+}
+
+/// Password-aware variant of [`extract_dss`].
+pub fn extract_dss_with_password(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<ValidationData, VerificationError> {
     if pdf.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
-    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
-        return Err(VerificationError::Invalid);
-    }
-    let doc = Document::load_mem_with_options(
-        pdf,
-        LoadOptions {
-            strict: true,
-            max_decompressed_size: Some(MAX_CONTENT_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(|_| VerificationError::Invalid)?;
-    if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(VerificationError::Unsupported);
-    }
+    let doc = crate::verification::load_with_password(pdf, password)?;
     let root = doc.catalog().map_err(|_| VerificationError::Invalid)?;
     let Ok(dss_obj) = root.get(b"DSS") else {
         return Ok(ValidationData::default());

@@ -239,6 +239,7 @@ fn verification_distinguishes_signed_revisions_and_rejects_tampering() {
             template: None,
             drawing: vec![vec![[10, 800], [150, 100], [999, 300]]],
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle::default(),
         }),
         ..Default::default()
@@ -332,6 +333,7 @@ fn rejects_malformed_restricted_and_invalid_appearance_inputs() {
             template: None,
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle::default(),
         },
         Appearance::single(0, [1., 1., 2., 2.], "test".into()),
@@ -526,6 +528,7 @@ fn signs_and_previews_multiple_pages_and_coordinates_with_valid_transforms() {
             template: None,
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
@@ -609,6 +612,7 @@ fn poppler_verifies_multipage_multicoordinate_styled_appearance() {
             template: None,
             drawing: vec![vec![[50, 800], [300, 180], [650, 720], [940, 260]]],
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle {
                 drawing_position: DrawingPosition::BesideText,
                 border: true,
@@ -711,6 +715,7 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
             template: None,
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle {
                 font_family: AppearanceFont::Courier,
                 font_style: AppearanceFontStyle::Bold,
@@ -779,6 +784,7 @@ fn last_page_resolution_and_spanish_pdf_metadata_round_trip() {
                     template: None,
                     drawing: Vec::new(),
                     rubric_image: None,
+                    embedded_font: None,
                     style: AppearanceStyle {
                         font_size: Some(2),
                         ..AppearanceStyle::default()
@@ -899,6 +905,7 @@ fn append_page_rubric_image_and_existing_signature_field_sign_and_verify() {
             template: None,
             drawing: Vec::new(),
             rubric_image: Some(png_rubric),
+            embedded_font: None,
             style: AppearanceStyle::default(),
         }),
         deferred_pages: vec![PageTarget::Append],
@@ -1305,9 +1312,21 @@ fn pades_compensates_rotated_pages_and_supports_signature_rotation() {
     assert_eq!(bbox, vec![0.0, 0.0, 60.0, 200.0]);
     assert_eq!(matrix, None);
 
-    // 4. Invalid rotation angle fails closed in preflight.
+    // 4. Arbitrary rotation angles (0..360) are supported; >= 360 fails closed in preflight.
+    let mut arbitrary_app = Appearance::single(1, rect, "Angled".into());
+    arbitrary_app.style.rotation = 45;
+    assert_eq!(
+        preflight(
+            &base,
+            &PdfOptions {
+                appearance: Some(arbitrary_app),
+                ..Default::default()
+            }
+        ),
+        Ok(())
+    );
     let mut bad_app = Appearance::single(1, rect, "Bad".into());
-    bad_app.style.rotation = 45;
+    bad_app.style.rotation = 360;
     assert_eq!(
         preflight(
             &base,

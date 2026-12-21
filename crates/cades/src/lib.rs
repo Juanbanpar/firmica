@@ -52,8 +52,8 @@ pub use encoding::{
     cosign, cosign_detached, cosign_detached_with_signature_value, cosign_with_signature_value,
     countersign, countersign_signer, countersign_with_signature_values, countersign_with_target,
     preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_pdf_digest,
-    sign_pdf_digest_with_options, sign_with_extended_options, sign_with_location,
-    CadesExtendedOptions, SigningOptions,
+    sign_pdf_digest_extended, sign_pdf_digest_with_options, sign_with_extended_options,
+    sign_with_location, CadesExtendedOptions, SigningOptions,
 };
 pub use error::CadesError;
 pub use firmica_signing::format::{
@@ -76,8 +76,8 @@ pub use timestamp::{
     verify_timestamp_token, verify_timestamp_token_digest, MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
-    extract_signature_details, verify, verify_pdf_digest, verify_pdf_slices, CadesSignatureDetails,
-    Verification, VerificationError,
+    extract_signature_details, verify, verify_pdf_digest, verify_pdf_pkcs7_sha1, verify_pdf_slices,
+    verify_pdf_x509_rsa_sha1, CadesSignatureDetails, Verification, VerificationError,
 };
 
 const DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");

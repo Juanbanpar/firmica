@@ -332,6 +332,7 @@ fn pdf_review_resolves_last_page_and_expands_metadata_placeholders() {
             }),
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle::default(),
         }),
         deferred_pages: vec![PageTarget::FromEnd(1)],

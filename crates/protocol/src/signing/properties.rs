@@ -785,6 +785,7 @@ pub(super) fn decode_format(
                         template,
                         drawing: Vec::new(),
                         rubric_image,
+                        embedded_font: None,
                         style,
                     }),
                     deferred_pages,
@@ -805,6 +806,7 @@ pub(super) fn decode_format(
                 allow_certified,
                 certification_level: None,
                 field_lock: None,
+                ..PdfOptions::default()
             })
         }
         "facturae" | "facturae30" | "facturae 3.0" | "facturae31" | "facturae 3.1"

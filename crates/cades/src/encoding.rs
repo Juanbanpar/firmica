@@ -583,6 +583,26 @@ pub fn sign_pdf_digest_with_options(
     policy: Option<&SignaturePolicy>,
     claimed_roles: &[String],
 ) -> Result<Vec<u8>, CadesError> {
+    sign_pdf_digest_extended(
+        key,
+        digest,
+        algorithm,
+        policy,
+        claimed_roles,
+        &CadesExtendedOptions::default(),
+    )
+}
+
+/// Encode the detached CMS value for a PDF signature's ByteRange digest with full
+/// [`CadesExtendedOptions`] (commitments, production place, etc.).
+pub fn sign_pdf_digest_extended(
+    key: &mut dyn SigningKey,
+    digest: &[u8],
+    algorithm: SignatureAlgorithm,
+    policy: Option<&SignaturePolicy>,
+    claimed_roles: &[String],
+    ext: &CadesExtendedOptions,
+) -> Result<Vec<u8>, CadesError> {
     if digest.len() != algorithm.digest().digest_len() {
         return Err(SigningError::UnsupportedOperation.into());
     }
@@ -595,7 +615,7 @@ pub fn sign_pdf_digest_with_options(
         None,
         policy,
         claimed_roles,
-        &CadesExtendedOptions::default(),
+        ext,
     )
 }
 

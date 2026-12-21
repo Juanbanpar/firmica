@@ -398,14 +398,98 @@ impl AppearanceFont {
     }
 }
 
+/// Maximum byte size of an embedded TrueType/OpenType font for visible PDF stamps.
+pub const MAX_EMBEDDED_FONT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum configurable line count for visible PDF appearance text.
+pub const MAX_APPEARANCE_LINES: u16 = 64;
+
+/// Caller-supplied TrueType/OpenType font bytes for Unicode & PDF/A visible stamps.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmbeddedFontData {
+    /// PostScript / display base name (ASCII printable, no spaces; sanitized on embed).
+    pub name: String,
+    /// Raw `.ttf` / `.otf` TrueType-outline font bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl EmbeddedFontData {
+    /// Check basic size and name bounds before full font table parsing.
+    pub fn is_valid(&self) -> bool {
+        !self.name.trim().is_empty()
+            && self.name.len() <= 64
+            && !self.name.chars().any(char::is_control)
+            && !self.bytes.is_empty()
+            && self.bytes.len() <= MAX_EMBEDDED_FONT_BYTES
+    }
+}
+
+/// Relative placement of an image/drawing with respect to visible signature text
+/// (DSS `SignerTextPosition` / `ImageAndText` layout parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageTextLayout {
+    /// Place the graphic above the text block.
+    #[default]
+    Above,
+    /// Place the graphic below the text block.
+    Below,
+    /// Place the graphic on the left of the text block.
+    Left,
+    /// Place the graphic on the right of the text block.
+    Right,
+    /// Render the graphic behind the text block as a watermark.
+    BehindWatermark,
+}
+
+/// Horizontal text alignment within the visible signature text box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextHorizontalAlign {
+    /// Align lines flush left.
+    #[default]
+    Left,
+    /// Center each line horizontally.
+    Center,
+    /// Align lines flush right.
+    Right,
+}
+
+/// Vertical text alignment within the visible signature text box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextVerticalAlign {
+    /// Align the text block near the top of the box.
+    #[default]
+    Top,
+    /// Center the text block vertically.
+    Middle,
+    /// Align the text block near the bottom of the box.
+    Bottom,
+}
+
+/// Image scaling mode within the visible signature graphic area
+/// (DSS `ImageScaling` parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageScaling {
+    /// Preserve aspect ratio and fit completely inside the target box.
+    #[default]
+    Fit,
+    /// Stretch image independently in X and Y to fill the target box.
+    Stretch,
+    /// Preserve aspect ratio, fill the entire box, and center-crop overflow.
+    ZoomAndCenter,
+    /// Render at native 1:1 point scale centered inside the box (clipped to box).
+    Center,
+}
+
 /// Visual layout styling for a PDF signature appearance box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppearanceStyle {
-    /// How the freehand drawing is positioned relative to the text.
+    /// How the freehand drawing is positioned relative to the text (used when
+    /// [`Self::image_text_layout`] is `None`).
     pub drawing_position: DrawingPosition,
-    /// Draw a thin border around the signature box.
+    /// Draw a border around the signature box.
     pub border: bool,
-    /// PDF Standard 14 font family for visible signature text.
+    /// PDF Standard 14 font family for visible signature text (ignored when
+    /// `Appearance::embedded_font` is provided).
     pub font_family: AppearanceFont,
     /// PDF Standard 14 font style for visible signature text.
     pub font_style: AppearanceFontStyle,
@@ -414,8 +498,26 @@ pub struct AppearanceStyle {
     /// Optional RGB text color (`layer2FontColor`, 0..=255 per channel); defaults to black.
     pub font_color: Option<[u8; 3]>,
     /// Counter-clockwise visual rotation in degrees relative to the displayed page
-    /// (`signatureRotation`: `0`, `90`, `180`, or `270`). Defaults to `0`.
+    /// (`0..360`, e.g. `0`, `90`, `180`, `270`, or arbitrary angles). Defaults to `0`.
     pub rotation: u16,
+    /// Optional RGB background fill color (`0..=255` per channel); `None` is transparent.
+    pub background_color: Option<[u8; 3]>,
+    /// Optional RGB border color (`0..=255` per channel); defaults to mid-gray when `border` is true.
+    pub border_color: Option<[u8; 3]>,
+    /// Optional border width in tenths of a point (`1..=100`, e.g. `10` = `1.0 pt`).
+    pub border_width_tenths: Option<u16>,
+    /// Optional box opacity percentage (`1..=100`); `None` or `Some(100)` is fully opaque.
+    pub opacity_percent: Option<u8>,
+    /// Explicit image/graphic vs. text layout; overrides [`Self::drawing_position`] when set.
+    pub image_text_layout: Option<ImageTextLayout>,
+    /// Horizontal text alignment inside the text area.
+    pub horizontal_align: TextHorizontalAlign,
+    /// Vertical text alignment inside the text area.
+    pub vertical_align: TextVerticalAlign,
+    /// Image scaling mode inside the graphic area.
+    pub image_scaling: ImageScaling,
+    /// Optional maximum line count (`1..=64`); `None` preserves the default 8-line bound.
+    pub max_lines: Option<u16>,
 }
 
 /// Deferred page selection for browser PAdES `signaturePage` / `signaturePages`
@@ -435,7 +537,7 @@ pub enum PageTarget {
 }
 
 /// Optional PDF signature appearance in page user-space coordinates.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Appearance {
     /// Visual placements across one or more PDF pages.
     ///
@@ -450,6 +552,8 @@ pub struct Appearance {
     pub drawing: Vec<Vec<[u16; 2]>>,
     /// Optional validated raster rubric image (`signatureRubricImage`).
     pub rubric_image: Option<RubricImage>,
+    /// Optional embedded TrueType/OpenType font for full Unicode rendering and PDF/A compliance.
+    pub embedded_font: Option<EmbeddedFontData>,
     /// Layout and border styling for each placement box.
     pub style: AppearanceStyle,
 }
@@ -463,6 +567,7 @@ impl Appearance {
             template: None,
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle::default(),
         }
     }
@@ -962,6 +1067,20 @@ pub enum PdfFieldLock {
     Exclude(Vec<String>),
 }
 
+/// ETSI `SignaturePolicyStore` metadata for embedding inside a PAdES CMS unsigned attribute
+/// (`id-aa-ets-sigPolicyStore`, `0.4.0.19122.1.3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PdfPolicyStore {
+    /// Policy technical specification OID (`SPDocSpecification.spDSpecOID`).
+    pub sp_doc_spec_oid: String,
+    /// Optional human-readable description.
+    pub sp_doc_spec_description: Option<String>,
+    /// Optional raw signature policy document bytes embedded in `sigPolDocSpecification`.
+    pub policy_document: Option<Vec<u8>>,
+    /// Optional local URI (`sigPolDocLocalURI`) when `policy_document` is omitted.
+    pub local_uri: Option<String>,
+}
+
 /// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfOptions {
@@ -971,6 +1090,10 @@ pub struct PdfOptions {
     /// `signaturePages=all`) resolved against the PDF's page count during review
     /// preparation or signing. Empty once resolved to concrete placements.
     pub deferred_pages: Vec<PageTarget>,
+    /// Optional `/Name` entry in the PDF signature dictionary (signer display name).
+    pub signer_name: Option<String>,
+    /// Optional `/Prop_Build /App /Name` application identifier in the PDF signature dictionary.
+    pub prop_build_app: Option<String>,
     /// Optional `/Reason` entry in the PDF signature dictionary.
     pub reason: Option<String>,
     /// Optional `/Location` entry in the PDF signature dictionary.
@@ -981,6 +1104,14 @@ pub struct PdfOptions {
     pub policy: Option<SignaturePolicy>,
     /// Optional claimed signer roles embedded in the detached CMS signature.
     pub claimed_roles: Vec<String>,
+    /// Optional ETSI commitment type indications embedded in the detached CMS signature.
+    pub commitments: Vec<CommitmentType>,
+    /// Optional claimed signing production place embedded in the detached CMS signature
+    /// (`id-aa-ets-signerLocation`).
+    pub production_place: Option<SignatureProductionPlace>,
+    /// Optional ETSI `SignaturePolicyStore` embedded in the detached CMS signature's
+    /// unsigned attributes (`id-aa-ets-sigPolicyStore`).
+    pub policy_store: Option<PdfPolicyStore>,
     /// Optional existing empty `/FT /Sig` AcroForm field name (`signatureField`) to fill.
     pub signature_field: Option<String>,
     /// Append a new blank page at the end of the PDF for the signature placement (`signaturePage=append`).
@@ -993,6 +1124,12 @@ pub struct PdfOptions {
     pub certification_level: Option<DocMdpPermission>,
     /// Optional ISO 32000 §12.8.2.3 `/FieldMDP` + `/Lock` dictionary locking form fields.
     pub field_lock: Option<PdfFieldLock>,
+    /// Strictly opt-in legacy `/SubFilter /adbe.pkcs7.detached` instead of `ETSI.CAdES.detached`.
+    /// Defaults to `false`.
+    pub legacy_adbe_pkcs7_detached: bool,
+    /// Optional explicit byte size reserved for the `/Contents` hexadecimal placeholder
+    /// (`4096..=2_097_152`). Defaults to automatic sizing.
+    pub reserved_contents_bytes: Option<usize>,
 }
 
 /// Placement of content relative to an XML Signature.
@@ -1402,6 +1539,7 @@ mod tests {
             template: None,
             drawing: Vec::new(),
             rubric_image: None,
+            embedded_font: None,
             style: AppearanceStyle::default(),
         };
         assert_eq!(appearance.primary_page(), Some(3));

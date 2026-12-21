@@ -1,6 +1,13 @@
-use crate::{PadesError, PageTarget, PdfOptions, SignaturePlacement, MAX_CONTENT_BYTES};
+use crate::{
+    external::resolve_reserved_bytes, font::LoadedTrueTypeFont, pdfa::inspect_pdfa_document,
+    PadesError, PageTarget, PdfFieldLock, PdfOptions, SignaturePlacement, MAX_CONTENT_BYTES,
+};
 use firmica_signing::format::MAX_APPEARANCE_PLACEMENTS;
-use lopdf::{encryption::Permissions, Dictionary, Document, LoadOptions, Object, ObjectId};
+use lopdf::{
+    encryption::{EncryptionState, Permissions},
+    Dictionary, Document, LoadOptions, Object, ObjectId,
+};
+use secrecy::{ExposeSecret, SecretString};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DEFAULT_APPEND_MEDIA_BOX: [f32; 4] = [0.0, 0.0, 595.0, 842.0];
@@ -20,6 +27,8 @@ pub(super) struct ExistingSignatureField {
     pub(super) rect: [f32; 4],
     /// Fully qualified AcroForm field name (`Parent.Child`) per ISO 32000-1 §12.7.3.2.
     pub(super) qualified_name: String,
+    /// Pre-configured `/Lock` dictionary attached to this empty field, if any.
+    pub(super) existing_lock: Option<PdfFieldLock>,
 }
 
 /// Validate the PDF and appearance without accessing a private key.
@@ -28,13 +37,31 @@ pub(super) struct ExistingSignatureField {
 /// rejects more than 100,000 loaded objects. These are parser limits, not a
 /// process memory/CPU sandbox. No streams containing page graphics are decoded.
 pub fn preflight(pdf: &[u8], options: &PdfOptions) -> Result<(), PadesError> {
-    parse(pdf, options).map(|_| ())
+    parse_with_password(pdf, options, None).map(|_| ())
+}
+
+/// Password-aware variant of [`preflight`] supporting user- or owner-password encrypted PDFs.
+pub fn preflight_with_password(
+    pdf: &[u8],
+    options: &PdfOptions,
+    password: Option<&SecretString>,
+) -> Result<(), PadesError> {
+    parse_with_password(pdf, options, password).map(|_| ())
 }
 
 /// Resolve `options.deferred_pages` (AutoFirma `signaturePage=-1` / `append` / `signaturePages`)
 /// and placeholder `signatureField` placements into concrete 1-based page placements
 /// using the PDF's structure.
 pub fn resolve_pages(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesError> {
+    resolve_pages_with_password(pdf, options, None)
+}
+
+/// Password-aware variant of [`resolve_pages`].
+pub fn resolve_pages_with_password(
+    pdf: &[u8],
+    options: &mut PdfOptions,
+    password: Option<&SecretString>,
+) -> Result<(), PadesError> {
     let has_field_placeholder = options.signature_field.is_some()
         && options.appearance.as_ref().is_some_and(|a| {
             a.placements.len() == 1 && a.placements[0].rectangle == [0.0, 0.0, 0.0, 0.0]
@@ -42,7 +69,7 @@ pub fn resolve_pages(pdf: &[u8], options: &mut PdfOptions) -> Result<(), PadesEr
     if options.deferred_pages.is_empty() && !has_field_placeholder {
         return Ok(());
     }
-    let doc = parse(pdf, options)?;
+    let doc = parse_with_password(pdf, options, password)?;
     let pages = doc.get_pages();
     if has_field_placeholder {
         let field_name = options
@@ -169,13 +196,20 @@ pub(super) fn appended_page_media_box(
     Ok(DEFAULT_APPEND_MEDIA_BOX)
 }
 
-/// Parse a PDF strictly for appending an LTV `/DocTimeStamp` incremental revision.
-///
-/// Unlike [`parse`], this does not reject certified `/DocMDP /P 1` or `/Lock /All`
-/// PDFs, because ISO 32000-2 §12.8.5 and ETSI EN 319 142-1 explicitly permit
-/// appending document timestamps and `/DSS` updates without invalidating prior locks.
-pub(super) fn parse_for_timestamp(pdf: &[u8]) -> Result<Document, PadesError> {
-    if pdf.len() > MAX_CONTENT_BYTES {
+/// Load and decrypt (when `password` is provided) a PDF strictly within size/object limits.
+pub(crate) fn load_pdf_document(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Document, PadesError> {
+    load_pdf_document_with_limit(pdf, password, MAX_CONTENT_BYTES)
+}
+
+pub(crate) fn load_pdf_document_with_limit(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+    max_len: usize,
+) -> Result<Document, PadesError> {
+    if pdf.len() > max_len {
         return Err(PadesError::InputTooLarge);
     }
     if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
@@ -186,18 +220,57 @@ pub(super) fn parse_for_timestamp(pdf: &[u8]) -> Result<Document, PadesError> {
         LoadOptions {
             strict: true,
             max_decompressed_size: Some(MAX_CONTENT_BYTES),
+            password: password.map(|pw| pw.expose_secret().to_owned()),
             ..Default::default()
         },
-    )?;
+    )
+    .map_err(|err| match err {
+        lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_) => PadesError::UnsupportedPdf,
+        _ => PadesError::InvalidPdf,
+    })?;
     if doc.objects.len() > 100_000 {
         return Err(PadesError::InputTooLarge);
     }
     if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
         return Err(PadesError::UnsupportedPdf);
     }
+    Ok(doc)
+}
+
+/// Check whether `password` authenticates as the PDF's owner password, which lifts user
+/// permission restrictions such as `!Permissions::FILLABLE` per ISO 32000-1 §7.6.3.2.
+pub(crate) fn is_owner_password_authenticated(
+    doc: &Document,
+    state: &EncryptionState,
+    password: &SecretString,
+) -> bool {
+    let Ok(encrypt_dict) = state.encode() else {
+        return false;
+    };
+    let mut stub = Document::new();
+    let enc_id = stub.add_object(encrypt_dict);
+    stub.trailer.set(b"Encrypt", Object::Reference(enc_id));
+    if let Ok(id_obj) = doc.trailer.get(b"ID") {
+        stub.trailer.set(b"ID", id_obj.clone());
+    }
+    stub.authenticate_owner_password(password.expose_secret())
+        .is_ok()
+}
+
+/// Parse a PDF strictly for appending an LTV `/DocTimeStamp` incremental revision.
+///
+/// Unlike [`parse`], this does not reject certified `/DocMDP /P 1` or `/Lock /All`
+/// PDFs, because ISO 32000-2 §12.8.5 and ETSI EN 319 142-1 explicitly permit
+/// appending document timestamps and `/DSS` updates without invalidating prior locks.
+pub(super) fn parse_for_timestamp_with_password(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Document, PadesError> {
+    let doc = load_pdf_document(pdf, password)?;
     if let Some(state) = doc.encryption_state.as_ref() {
+        let is_owner = password.is_some_and(|pw| is_owner_password_authenticated(&doc, state, pw));
         if state.encrypt_object_id().is_none()
-            || !state.permissions().contains(Permissions::FILLABLE)
+            || (!is_owner && !state.permissions().contains(Permissions::FILLABLE))
         {
             return Err(PadesError::UnsupportedPdf);
         }
@@ -218,33 +291,16 @@ pub(super) fn parse_for_timestamp(pdf: &[u8]) -> Result<Document, PadesError> {
     Ok(doc)
 }
 
-pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesError> {
-    if pdf.len() > MAX_CONTENT_BYTES {
-        return Err(PadesError::InputTooLarge);
-    }
-    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
-        return Err(PadesError::InvalidPdf);
-    }
-    let doc = Document::load_mem_with_options(
-        pdf,
-        LoadOptions {
-            strict: true,
-            max_decompressed_size: Some(MAX_CONTENT_BYTES),
-            ..Default::default()
-        },
-    )?;
-    if doc.objects.len() > 100_000 {
-        return Err(PadesError::InputTooLarge);
-    }
-    // lopdf auto-decrypts owner-password-only PDFs (empty user password "") during load
-    // and stores `encryption_state` while removing `/Encrypt` from the trailer.
-    // A remaining `/Encrypt` entry means a non-empty user password is required.
-    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(PadesError::UnsupportedPdf);
-    }
+pub(super) fn parse_with_password(
+    pdf: &[u8],
+    options: &PdfOptions,
+    password: Option<&SecretString>,
+) -> Result<Document, PadesError> {
+    let doc = load_pdf_document(pdf, password)?;
     if let Some(state) = doc.encryption_state.as_ref() {
+        let is_owner = password.is_some_and(|pw| is_owner_password_authenticated(&doc, state, pw));
         if state.encrypt_object_id().is_none()
-            || !state.permissions().contains(Permissions::FILLABLE)
+            || (!is_owner && !state.permissions().contains(Permissions::FILLABLE))
         {
             return Err(PadesError::UnsupportedPdf);
         }
@@ -281,13 +337,37 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     }
     let target_refs: Vec<&str> = target_field_names.iter().map(String::as_str).collect();
     inspect_objects(&doc, doc_mdp_level, &target_refs)?;
-    for value in [&options.reason, &options.location, &options.contact_info]
-        .into_iter()
-        .flatten()
+    for value in [
+        &options.signer_name,
+        &options.prop_build_app,
+        &options.reason,
+        &options.location,
+        &options.contact_info,
+    ]
+    .into_iter()
+    .flatten()
     {
         if !firmica_signing::format::is_valid_pdf_metadata(value) {
             return Err(PadesError::InvalidAppearance);
         }
+    }
+    if options.commitments.len() > 8 || options.commitments.iter().any(|c| !c.is_valid()) {
+        return Err(PadesError::InvalidAppearance);
+    }
+    if let Some(place) = &options.production_place {
+        if !place.is_valid() {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    if let Some(store) = &options.policy_store {
+        if !firmica_signing::format::is_valid_oid(&store.sp_doc_spec_oid)
+            || (store.policy_document.is_none() && store.local_uri.is_none())
+        {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    if let Some(reserved) = options.reserved_contents_bytes {
+        resolve_reserved_bytes(Some(reserved), reserved)?;
     }
     if let Some(field_name) = &options.signature_field {
         if !firmica_signing::format::is_valid_pdf_metadata(field_name) {
@@ -312,6 +392,22 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     }
     if !options.deferred_pages.is_empty() && options.appearance.is_none() {
         return Err(PadesError::InvalidAppearance);
+    }
+    if let Some(appearance) = &options.appearance {
+        if let Some(font_data) = &appearance.embedded_font {
+            if !appearance.text.trim().is_empty() {
+                LoadedTrueTypeFont::parse_for_text(font_data, &appearance.text)?;
+            } else if !font_data.is_valid() {
+                return Err(PadesError::InvalidAppearance);
+            }
+        }
+        // PDF/A (ISO 19005) mandates that every font used in visible appearance text is embedded.
+        if inspect_pdfa_document(&doc).is_some()
+            && !appearance.text.trim().is_empty()
+            && appearance.embedded_font.is_none()
+        {
+            return Err(PadesError::InvalidAppearance);
+        }
     }
 
     let mut will_append = options.append_page;
@@ -393,7 +489,7 @@ pub(super) fn parse(pdf: &[u8], options: &PdfOptions) -> Result<Document, PadesE
     Ok(doc)
 }
 
-fn validate_rect_in_page(
+pub(crate) fn validate_rect_in_page(
     doc: &Document,
     page: ObjectId,
     rectangle: [f32; 4],
@@ -529,7 +625,9 @@ fn has_existing_signature_value(doc: &Document, catalog: &Dictionary) -> Result<
     Ok(false)
 }
 
-/// Locate an existing empty `/FT /Sig` field by exact or qualified (`Parent.Child`) name.
+/// Locate an existing empty `/FT /Sig` field by exact qualified (`Parent.Child`) or
+/// unambiguous local name. If multiple fields share the same local name, callers must
+/// supply the full qualified name to disambiguate.
 pub(super) fn find_signature_field(
     doc: &Document,
     pages: &BTreeMap<u32, ObjectId>,
@@ -553,6 +651,9 @@ pub(super) fn find_signature_field(
         }
     }
     let mut visited = BTreeSet::new();
+    let mut exact_qualified_matches: Vec<(ObjectId, String)> = Vec::new();
+    let mut local_matches: Vec<(ObjectId, String)> = Vec::new();
+
     while let Some((id, prefix, inherited_ft)) = stack.pop() {
         if !visited.insert(id) || visited.len() > 10_000 {
             return Err(PadesError::InvalidPdf);
@@ -563,7 +664,7 @@ pub(super) fn find_signature_field(
             .ok()
             .and_then(|v| doc.dereference(v).ok())
             .and_then(|(_, v)| lopdf::decode_text_string(v).ok());
-        let qualified = match (&prefix.is_empty(), &local_name) {
+        let qualified = match (prefix.is_empty(), &local_name) {
             (true, Some(name)) => name.clone(),
             (false, Some(name)) => format!("{prefix}.{name}"),
             (_, None) => prefix.clone(),
@@ -575,54 +676,12 @@ pub(super) fn find_signature_field(
             .map(|n| n.to_vec())
             .or(inherited_ft);
 
-        let name_matches = local_name.as_deref() == Some(target) || qualified == target;
-        if name_matches && ft.as_deref() == Some(b"Sig") {
-            // Reject already-signed fields.
-            if let Ok(v) = dict.get(b"V") {
-                if !matches!(doc.dereference(v)?.1, Object::Null) {
-                    return Err(PadesError::InvalidAppearance);
-                }
+        if ft.as_deref() == Some(b"Sig") {
+            if qualified == target {
+                exact_qualified_matches.push((id, qualified.clone()));
+            } else if local_name.as_deref() == Some(target) {
+                local_matches.push((id, qualified.clone()));
             }
-            // Locate the widget annotation (either merged with the field or its single Widget kid).
-            let widget_id =
-                if dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") {
-                    id
-                } else if let Ok(kids_obj) = dict.get(b"Kids") {
-                    let kids = doc.dereference(kids_obj)?.1.as_array()?;
-                    let mut found = None;
-                    for kid in kids {
-                        if let Ok(kid_id) = kid.as_reference() {
-                            let kid_dict = doc.get_dictionary(kid_id)?;
-                            if kid_dict.get(b"Subtype").and_then(Object::as_name).ok()
-                                == Some(b"Widget")
-                            {
-                                found = Some(kid_id);
-                                break;
-                            }
-                        }
-                    }
-                    found.ok_or(PadesError::InvalidAppearance)?
-                } else {
-                    id
-                };
-            let widget = doc.get_dictionary(widget_id)?;
-            let page_id = widget
-                .get(b"P")
-                .and_then(Object::as_reference)
-                .ok()
-                .filter(|pid| page_by_id.contains_key(pid))
-                .or_else(|| find_widget_page(doc, pages, widget_id))
-                .ok_or(PadesError::InvalidAppearance)?;
-            let page_number = *page_by_id.get(&page_id).ok_or(PadesError::InvalidPdf)?;
-            let rect = parse_rect(doc, widget).unwrap_or([0.0, 0.0, 0.0, 0.0]);
-            return Ok(ExistingSignatureField {
-                field_id: id,
-                widget_id,
-                page_number,
-                page_id,
-                rect,
-                qualified_name: qualified,
-            });
         }
 
         if let Ok(kids_obj) = dict.get(b"Kids") {
@@ -635,7 +694,92 @@ pub(super) fn find_signature_field(
             }
         }
     }
-    Err(PadesError::InvalidAppearance)
+
+    let (id, qualified) = if exact_qualified_matches.len() == 1 {
+        exact_qualified_matches.pop().unwrap()
+    } else if exact_qualified_matches.is_empty() && local_matches.len() == 1 {
+        local_matches.pop().unwrap()
+    } else {
+        // Missing or ambiguous duplicate field name.
+        return Err(PadesError::InvalidAppearance);
+    };
+
+    let dict = doc.get_dictionary(id)?;
+    // Reject already-signed fields.
+    if let Ok(v) = dict.get(b"V") {
+        if !matches!(doc.dereference(v)?.1, Object::Null) {
+            return Err(PadesError::InvalidAppearance);
+        }
+    }
+    // Locate the widget annotation (either merged with the field or its single Widget kid).
+    let widget_id = if dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") {
+        id
+    } else if let Ok(kids_obj) = dict.get(b"Kids") {
+        let kids = doc.dereference(kids_obj)?.1.as_array()?;
+        let mut found = None;
+        for kid in kids {
+            if let Ok(kid_id) = kid.as_reference() {
+                let kid_dict = doc.get_dictionary(kid_id)?;
+                if kid_dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") {
+                    found = Some(kid_id);
+                    break;
+                }
+            }
+        }
+        found.ok_or(PadesError::InvalidAppearance)?
+    } else {
+        id
+    };
+    let widget = doc.get_dictionary(widget_id)?;
+    let page_id = widget
+        .get(b"P")
+        .and_then(Object::as_reference)
+        .ok()
+        .filter(|pid| page_by_id.contains_key(pid))
+        .or_else(|| find_widget_page(doc, pages, widget_id))
+        .ok_or(PadesError::InvalidAppearance)?;
+    let page_number = *page_by_id.get(&page_id).ok_or(PadesError::InvalidPdf)?;
+    let rect = parse_rect(doc, widget).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+    let existing_lock = dict
+        .get(b"Lock")
+        .ok()
+        .and_then(|lock_obj| parse_lock_dict(doc, lock_obj));
+    Ok(ExistingSignatureField {
+        field_id: id,
+        widget_id,
+        page_number,
+        page_id,
+        rect,
+        qualified_name: qualified,
+        existing_lock,
+    })
+}
+
+pub(crate) fn parse_lock_dict(doc: &Document, lock_obj: &Object) -> Option<PdfFieldLock> {
+    let lock = doc.dereference(lock_obj).ok()?.1.as_dict().ok()?;
+    let action = lock.get(b"Action").and_then(Object::as_name).ok()?;
+    match action {
+        b"All" => Some(PdfFieldLock::All),
+        b"Include" | b"Exclude" => {
+            let fields_arr = doc
+                .dereference(lock.get(b"Fields").ok()?)
+                .ok()?
+                .1
+                .as_array()
+                .ok()?;
+            let mut names = Vec::with_capacity(fields_arr.len());
+            for item in fields_arr {
+                let obj = doc.dereference(item).ok()?.1;
+                names.push(lopdf::decode_text_string(obj).ok()?);
+            }
+            if action == b"Include" {
+                Some(PdfFieldLock::Include(names))
+            } else {
+                Some(PdfFieldLock::Exclude(names))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn find_widget_page(
@@ -663,7 +807,7 @@ fn find_widget_page(
     None
 }
 
-fn parse_rect(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
+pub(crate) fn parse_rect(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
     let rect_obj = dict.get(b"Rect").ok()?;
     let values = doc.dereference(rect_obj).ok()?.1.as_array().ok()?;
     if values.len() != 4 {

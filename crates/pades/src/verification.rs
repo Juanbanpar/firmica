@@ -1,10 +1,15 @@
-use crate::{dss::inspect_dss_document, DocMdpPermission, PdfFieldLock, MAX_SIGNATURE_BYTES};
+use crate::{
+    dss::inspect_dss_document,
+    pdfa::{inspect_pdfa_document, PdfAProfile},
+    DocMdpPermission, PdfFieldLock, MAX_SIGNATURE_BYTES,
+};
 use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
-    verification::{Integrity, SignatureCheck},
+    verification::{legacy_sha1_digest, Integrity, SignatureCheck},
 };
 use lopdf::{encryption, Dictionary, Document, LoadOptions, Object, ObjectId, StringFormat};
-use std::collections::BTreeSet;
+use secrecy::{ExposeSecret, SecretString};
+use std::{collections::BTreeSet, fmt::Write as _};
 
 const MAX_REVISIONS: usize = 32;
 const MAX_SIGNATURES: usize = 32;
@@ -37,6 +42,16 @@ pub struct PdfSignatureCheck {
     pub later_revision_kind: LaterRevisionKind,
     /// True when the final PDF catalog contains a Document Security Store (`/DSS`).
     pub has_dss: bool,
+    /// Optional `/Name` claimed in the PDF `/Sig` dictionary (signer display name).
+    pub signer_name: Option<String>,
+    /// Optional `/Prop_Build /App /Name` application identifier from the PDF `/Sig` dictionary.
+    pub prop_build_app: Option<String>,
+    /// Optional `/Filter` name (e.g. `"Adobe.PPKLite"`).
+    pub filter: Option<String>,
+    /// Optional `/SubFilter` name (e.g. `"ETSI.CAdES.detached"`, `"ETSI.RFC3161"`, `"adbe.pkcs7.detached"`).
+    pub subfilter: Option<String>,
+    /// Uppercase SHA-1 hex key of raw `/Contents` matching `/DSS /VRI` entries.
+    pub vri_key: Option<String>,
     /// Optional `/Reason` claimed in the PDF `/Sig` dictionary.
     pub reason: Option<String>,
     /// Optional `/Location` claimed in the PDF `/Sig` dictionary.
@@ -47,6 +62,8 @@ pub struct PdfSignatureCheck {
     pub doc_mdp_permission: Option<DocMdpPermission>,
     /// Optional ISO 32000 §12.8.2.3 `/FieldMDP` form-field lock action, when present.
     pub field_lock: Option<PdfFieldLock>,
+    /// Detected PDF/A profile of the document, when present.
+    pub pdfa_profile: Option<PdfAProfile>,
 }
 
 /// Failure to inspect the PDF for signatures.
@@ -65,11 +82,20 @@ pub enum VerificationError {
 /// revision. Later revisions are reported separately and are not classified as safe edits.
 /// This operation does not render PDF content or check certificate trust or permissions.
 pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
+    verify_with_password(pdf, None)
+}
+
+/// Password-aware variant of [`verify`] supporting user- or owner-password encrypted PDFs.
+pub fn verify_with_password(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
     if pdf.len() > MAX_SIGNATURE_BYTES {
         return Err(VerificationError::Unsupported);
     }
-    let final_document = load(pdf)?;
+    let final_document = load_with_password(pdf, password)?;
     let has_dss = inspect_dss_document(&final_document)?.is_some();
+    let pdfa_profile = inspect_pdfa_document(&final_document);
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     let mut revisions = 0;
@@ -94,7 +120,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
         } else {
             // Content streams can contain footer-like text. Require a strict parse of
             // the candidate prefix with its actual cross reference at the footer offset.
-            historical = match load(revision) {
+            historical = match load_with_password(revision, password) {
                 Ok(doc) if doc.xref_start == xref => doc,
                 _ => continue,
             };
@@ -125,6 +151,7 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                     id,
                     signature,
                     document.encryption_state.as_ref(),
+                    password,
                     start,
                     end,
                     size,
@@ -132,35 +159,24 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 (Some(_), None) => Err(Integrity::Invalid),
                 (None, _) => Err(Integrity::Unsupported),
             };
-            let (
-                check_result,
-                later_revision,
-                later_revision_kind,
-                reason,
-                location,
-                contact_info,
-                doc_mdp_permission,
-                field_lock,
-            ) = match check {
-                Ok((sig, later, kind, meta)) => (
-                    sig,
-                    later,
-                    kind,
-                    meta.reason,
-                    meta.location,
-                    meta.contact_info,
-                    meta.doc_mdp_permission,
-                    meta.field_lock,
-                ),
+            let (check_result, later_revision, later_revision_kind, meta) = match check {
+                Ok((sig, later, kind, meta)) => (sig, later, kind, meta),
                 Err(status) => (
                     status.into(),
                     false,
                     LaterRevisionKind::None,
-                    None,
-                    None,
-                    None,
-                    extract_doc_mdp_permission(document, signature),
-                    extract_field_lock(document, signature),
+                    SignedPdfMetadata {
+                        signer_name: None,
+                        prop_build_app: None,
+                        filter: pdf_name_field(document, signature, b"Filter"),
+                        subfilter: pdf_name_field(document, signature, b"SubFilter"),
+                        vri_key: None,
+                        reason: None,
+                        location: None,
+                        contact_info: None,
+                        doc_mdp_permission: extract_doc_mdp_permission(document, signature),
+                        field_lock: extract_field_lock(document, signature),
+                    },
                 ),
             };
             result.push(PdfSignatureCheck {
@@ -168,11 +184,17 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
                 later_revision,
                 later_revision_kind,
                 has_dss,
-                reason,
-                location,
-                contact_info,
-                doc_mdp_permission,
-                field_lock,
+                signer_name: meta.signer_name,
+                prop_build_app: meta.prop_build_app,
+                filter: meta.filter,
+                subfilter: meta.subfilter,
+                vri_key: meta.vri_key,
+                reason: meta.reason,
+                location: meta.location,
+                contact_info: meta.contact_info,
+                doc_mdp_permission: meta.doc_mdp_permission,
+                field_lock: meta.field_lock,
+                pdfa_profile: pdfa_profile.clone(),
             });
         }
     }
@@ -182,7 +204,10 @@ pub fn verify(pdf: &[u8]) -> Result<Vec<PdfSignatureCheck>, VerificationError> {
     Ok(result)
 }
 
-fn extract_doc_mdp_permission(doc: &Document, signature: &Dictionary) -> Option<DocMdpPermission> {
+pub(crate) fn extract_doc_mdp_permission(
+    doc: &Document,
+    signature: &Dictionary,
+) -> Option<DocMdpPermission> {
     let refs = doc
         .dereference(signature.get(b"Reference").ok()?)
         .ok()?
@@ -210,7 +235,7 @@ fn extract_doc_mdp_permission(doc: &Document, signature: &Dictionary) -> Option<
     None
 }
 
-fn extract_field_lock(doc: &Document, signature: &Dictionary) -> Option<PdfFieldLock> {
+pub(crate) fn extract_field_lock(doc: &Document, signature: &Dictionary) -> Option<PdfFieldLock> {
     let refs = doc
         .dereference(signature.get(b"Reference").ok()?)
         .ok()?
@@ -255,7 +280,10 @@ fn extract_field_lock(doc: &Document, signature: &Dictionary) -> Option<PdfField
     None
 }
 
-fn load(pdf: &[u8]) -> Result<Document, VerificationError> {
+pub(crate) fn load_with_password(
+    pdf: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Document, VerificationError> {
     if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
         return Err(VerificationError::Invalid);
     }
@@ -264,17 +292,23 @@ fn load(pdf: &[u8]) -> Result<Document, VerificationError> {
         LoadOptions {
             strict: true,
             max_decompressed_size: Some(MAX_CONTENT_BYTES),
+            password: password.map(|pw| pw.expose_secret().to_owned()),
             ..Default::default()
         },
     )
-    .map_err(|_| VerificationError::Invalid)?;
+    .map_err(|err| match err {
+        lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_) => {
+            VerificationError::Unsupported
+        }
+        _ => VerificationError::Invalid,
+    })?;
     if doc.objects.len() > 100_000 || doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
         return Err(VerificationError::Unsupported);
     }
     Ok(doc)
 }
 
-fn footer_xref(prefix: &[u8]) -> Option<usize> {
+pub(crate) fn footer_xref(prefix: &[u8]) -> Option<usize> {
     let footer = prefix.trim_ascii_end();
     let digits = footer
         .iter()
@@ -286,7 +320,7 @@ fn footer_xref(prefix: &[u8]) -> Option<usize> {
     (offset < prefix.len() && leading.trim_ascii_end().ends_with(b"startxref")).then_some(offset)
 }
 
-fn signature_values(doc: &Document) -> Result<Vec<&Object>, VerificationError> {
+pub(crate) fn signature_values(doc: &Document) -> Result<Vec<&Object>, VerificationError> {
     let root = doc.catalog().map_err(|_| VerificationError::Invalid)?;
     let Ok(form) = root.get(b"AcroForm") else {
         return Ok(Vec::new());
@@ -346,7 +380,7 @@ fn signature_values(doc: &Document) -> Result<Vec<&Object>, VerificationError> {
     Ok(values)
 }
 
-fn range(signature: &Dictionary) -> Result<[usize; 3], Integrity> {
+pub(crate) fn range(signature: &Dictionary) -> Result<[usize; 3], Integrity> {
     let fields = signature
         .get(b"ByteRange")
         .and_then(Object::as_array)
@@ -373,6 +407,11 @@ fn range(signature: &Dictionary) -> Result<[usize; 3], Integrity> {
 }
 
 struct SignedPdfMetadata {
+    signer_name: Option<String>,
+    prop_build_app: Option<String>,
+    filter: Option<String>,
+    subfilter: Option<String>,
+    vri_key: Option<String>,
     reason: Option<String>,
     location: Option<String>,
     contact_info: Option<String>,
@@ -387,6 +426,7 @@ fn check_pdf(
     id: lopdf::ObjectId,
     signature: &Dictionary,
     encryption_state: Option<&encryption::EncryptionState>,
+    password: Option<&SecretString>,
     start: usize,
     end: usize,
     size: usize,
@@ -397,7 +437,11 @@ fn check_pdf(
         .map_err(|_| Integrity::Unsupported)?;
     if !matches!(
         subfilter,
-        b"ETSI.CAdES.detached" | b"adbe.pkcs7.detached" | b"ETSI.RFC3161"
+        b"ETSI.CAdES.detached"
+            | b"adbe.pkcs7.detached"
+            | b"adbe.pkcs7.sha1"
+            | b"adbe.x509.rsa_sha1"
+            | b"ETSI.RFC3161"
     ) {
         return Err(Integrity::Unsupported);
     }
@@ -458,7 +502,7 @@ fn check_pdf(
         .filter(|_| gap.len() >= 2)
         .ok_or(Integrity::Invalid)?
         .copy_from_slice(marker);
-    let doc = load(&proof).map_err(|_| Integrity::Invalid)?;
+    let doc = load_with_password(&proof, password).map_err(|_| Integrity::Invalid)?;
     if doc.xref_start != xref
         || !signature_values(&doc)
             .map_err(|_| Integrity::Invalid)?
@@ -505,6 +549,23 @@ fn check_pdf(
             certificate_der: ts.certificate_der.clone(),
             timestamp: Some(ts),
         }
+    } else if subfilter == b"adbe.pkcs7.sha1" {
+        let checks = firmica_cades::verify_pdf_pkcs7_sha1(
+            &raw_contents,
+            &[&revision[..start], &revision[end..]],
+        )
+        .map_err(|error| match error {
+            firmica_cades::VerificationError::Invalid => Integrity::Invalid,
+            firmica_cades::VerificationError::Unsupported => Integrity::Unsupported,
+        })?;
+        checks.into_iter().next().ok_or(Integrity::Invalid)?
+    } else if subfilter == b"adbe.x509.rsa_sha1" {
+        verify_x509_rsa_sha1(
+            &doc,
+            dict,
+            &raw_contents,
+            &[&revision[..start], &revision[end..]],
+        )?
     } else {
         let is_etsi_cades = subfilter == b"ETSI.CAdES.detached";
         let checks = firmica_cades::verify_pdf_slices(
@@ -523,16 +584,24 @@ fn check_pdf(
         }
         check
     };
+    let vri_key = Some(upper_hex(&legacy_sha1_digest(&raw_contents)));
+    let filter = pdf_name_field(&doc, dict, b"Filter");
+    let subfilter_str = std::str::from_utf8(subfilter).ok().map(str::to_owned);
     let doc_mdp_permission = extract_doc_mdp_permission(&doc, dict);
     let field_lock = extract_field_lock(&doc, dict);
     let metadata = if signature.status == Integrity::Valid {
-        // Read /M, /Reason, /Location, /ContactInfo, /DocMDP, and /FieldMDP exclusively
-        // from the verified signed revision (`doc`, `dict`), never from an untrusted later update.
+        // Read /M, /Name, /Prop_Build, /Reason, /Location, /ContactInfo, /DocMDP, and /FieldMDP
+        // exclusively from the verified signed revision (`doc`, `dict`), never from an untrusted update.
         if !signature.is_document_timestamp && signature.claimed_signing_time.is_none() {
             signature.claimed_signing_time =
                 pdf_text_field(&doc, dict, b"M").and_then(parse_pdf_date);
         }
         SignedPdfMetadata {
+            signer_name: pdf_text_field(&doc, dict, b"Name"),
+            prop_build_app: extract_prop_build_app(&doc, dict),
+            filter,
+            subfilter: subfilter_str,
+            vri_key,
             reason: pdf_text_field(&doc, dict, b"Reason"),
             location: pdf_text_field(&doc, dict, b"Location"),
             contact_info: pdf_text_field(&doc, dict, b"ContactInfo"),
@@ -541,6 +610,11 @@ fn check_pdf(
         }
     } else {
         SignedPdfMetadata {
+            signer_name: None,
+            prop_build_app: None,
+            filter,
+            subfilter: subfilter_str,
+            vri_key,
             reason: None,
             location: None,
             contact_info: None,
@@ -675,9 +749,18 @@ fn classify_later_revisions(
                 let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
                     return LaterRevisionKind::SuspiciousContentChange;
                 };
+                let expected_final_contents =
+                    if let Some(state) = final_doc.encryption_state.as_ref() {
+                        let mut obj =
+                            Object::String(sig_raw_contents.to_vec(), StringFormat::Hexadecimal);
+                        let _ = encryption::decrypt_object(state, sig_id, &mut obj);
+                        obj.as_str().ok().map(ToOwned::to_owned)
+                    } else {
+                        Some(sig_raw_contents.to_vec())
+                    };
                 if only_allowed_dict_changes(old_d, new_d, &[b"Contents"])
                     && new_d.get(b"Contents").and_then(Object::as_str).ok()
-                        == Some(sig_raw_contents)
+                        == expected_final_contents.as_deref()
                 {
                     continue;
                 }
@@ -927,6 +1010,73 @@ fn pdf_text_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Strin
         .take(firmica_signing::format::MAX_PDF_METADATA_BYTES)
         .collect();
     (!clean.is_empty()).then_some(clean)
+}
+
+fn pdf_name_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
+    let value = doc.dereference(dict.get(key).ok()?).ok()?.1;
+    let raw = value.as_name().ok()?;
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    (!s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)).then(|| s.to_owned())
+}
+
+fn extract_prop_build_app(doc: &Document, dict: &Dictionary) -> Option<String> {
+    let pb = doc
+        .dereference(dict.get(b"Prop_Build").ok()?)
+        .ok()?
+        .1
+        .as_dict()
+        .ok()?;
+    let app = doc
+        .dereference(pb.get(b"App").ok()?)
+        .ok()?
+        .1
+        .as_dict()
+        .ok()?;
+    pdf_name_field(doc, app, b"Name").or_else(|| pdf_text_field(doc, app, b"Name"))
+}
+
+fn upper_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
+/// Read-only verification of legacy ISO 32000-1 §12.8.3.2 `adbe.x509.rsa_sha1` signatures.
+///
+/// `/Contents` holds a DER `OCTET STRING` wrapping the raw PKCS#1 v1.5 RSA signature
+/// (zero-padded to the `/Contents` reservation), and `/Cert` holds either the signer's
+/// X.509 DER certificate string or an array whose first element is the signer certificate.
+fn verify_x509_rsa_sha1(
+    doc: &Document,
+    dict: &Dictionary,
+    raw_contents: &[u8],
+    slices: &[&[u8]],
+) -> Result<SignatureCheck, Integrity> {
+    let cert_obj = doc
+        .dereference(dict.get(b"Cert").map_err(|_| Integrity::Invalid)?)
+        .map_err(|_| Integrity::Invalid)?
+        .1;
+    let cert_der = match cert_obj {
+        Object::String(bytes, _) => bytes.clone(),
+        Object::Array(items) => {
+            let first = items.first().ok_or(Integrity::Invalid)?;
+            doc.dereference(first)
+                .map_err(|_| Integrity::Invalid)?
+                .1
+                .as_str()
+                .map_err(|_| Integrity::Invalid)?
+                .to_vec()
+        }
+        _ => return Err(Integrity::Invalid),
+    };
+    firmica_cades::verify_pdf_x509_rsa_sha1(raw_contents, &cert_der, slices).map_err(|error| {
+        match error {
+            firmica_cades::VerificationError::Invalid => Integrity::Invalid,
+            firmica_cades::VerificationError::Unsupported => Integrity::Unsupported,
+        }
+    })
 }
 
 /// Convert a PDF date string (`D:YYYYMMDDHHmmSS[Z|±HH'mm']`) to ISO-8601.
