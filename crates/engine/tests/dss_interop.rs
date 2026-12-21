@@ -2917,12 +2917,15 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     );
 
     // PAdES: Unicode TTF visible stamp, pre-existing AcroForm field, advanced layout (border/opacity/rotation), commitments + policy store, opt-in adbe.pkcs7.detached
-    let ttf_path = Path::new("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf");
-    let ttf_bytes = if ttf_path.exists() {
-        Some(fs::read(ttf_path).unwrap())
-    } else {
-        None
-    };
+    let ttf_bytes = [
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    .iter()
+    .map(Path::new)
+    .find(|p| p.exists())
+    .map(|p| fs::read(p).unwrap());
     if let Some(ref font_bytes) = ttf_bytes {
         let pades_ttf = sign(
             "doc.pdf",
@@ -3147,8 +3150,15 @@ fn firmica_cross_validates_eu_dss_6_5_2_generated_signatures() {
     fs::write(run_dir.join("input.xml"), XML_DOC).unwrap();
     fs::write(run_dir.join("input.json"), JSON_DOC).unwrap();
 
-    let sys_ttf = Path::new("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf");
-    if sys_ttf.exists() {
+    if let Some(sys_ttf) = [
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    .iter()
+    .map(Path::new)
+    .find(|p| p.exists())
+    {
         fs::copy(sys_ttf, run_dir.join("font.ttf")).unwrap();
     }
 

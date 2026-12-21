@@ -1,3 +1,5 @@
+#![cfg(feature = "cades")]
+
 use firmica_engine::{
     validate_document, validate_document_with_evidence_records, DigestAlgorithm,
     EtsiValidationPolicy, PoeKind, SignatureAlgorithm, TrustAnchor, ValidationIndication,

@@ -46,15 +46,15 @@ pub(super) fn capabilities_for_identity(
     identity: &SecIdentity,
 ) -> Vec<SigningCapability> {
     let Ok(key) = identity.private_key() else {
-        return SigningCapability::for_key(algorithm);
+        return SigningCapability::for_key_algorithms(algorithm.supported_sha2_for_key());
     };
-    let supported: Vec<SignatureAlgorithm> = SignatureAlgorithm::supported_for_key(algorithm)
+    let supported: Vec<SignatureAlgorithm> = SignatureAlgorithm::supported_sha2_for_key(algorithm)
         .iter()
         .copied()
         .filter(|&alg| native_algorithm(alg).is_some_and(|na| native::supports_signing(&key, na)))
         .collect();
     if supported.is_empty() {
-        SigningCapability::for_key(algorithm)
+        SigningCapability::for_key_algorithms(algorithm.supported_sha2_for_key())
     } else {
         SigningCapability::for_key_algorithms(&supported)
     }

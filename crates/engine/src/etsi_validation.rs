@@ -16,12 +16,15 @@ use firmica_validation::{
     export_etsi_validation_report_with_context_json,
     export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml,
     validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi,
-    validate_timestamp_etsi, CertificateValidationInput, CertificateValidationReport,
-    DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput,
-    PoeKind, ReportError, ReportExportOptions, SignatureValidationInput,
-    StandaloneEvidenceRecordInput, StandaloneEvidenceRecordReport,
-    StandaloneTimestampValidationInput, StandaloneTimestampValidationReport,
-    TimestampValidationInput, ValidationReportContext,
+    CertificateValidationInput, CertificateValidationReport, DssReportContext,
+    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
+    ReportError, ReportExportOptions, SignatureValidationInput, StandaloneEvidenceRecordInput,
+    StandaloneEvidenceRecordReport, TimestampValidationInput, ValidationReportContext,
+};
+#[cfg(feature = "cades")]
+use firmica_validation::{
+    validate_timestamp_etsi, StandaloneTimestampValidationInput,
+    StandaloneTimestampValidationReport,
 };
 use std::time::SystemTime;
 

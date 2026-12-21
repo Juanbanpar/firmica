@@ -306,7 +306,7 @@ impl Database<'_> {
                     SignatureAlgorithm::supported_rsa_pkcs1v15_only(),
                 )
             } else {
-                SigningCapability::for_key(algorithm)
+                SigningCapability::for_key_algorithms(algorithm.supported_sha2_for_key())
             };
             Ok(Some(NssKey {
                 profile: self.profile,

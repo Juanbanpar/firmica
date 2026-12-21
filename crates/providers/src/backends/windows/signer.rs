@@ -50,7 +50,7 @@ impl Profile {
         if self.algorithm.is_rsa() && !self.cng {
             SigningCapability::for_key_algorithms(SignatureAlgorithm::supported_rsa_pkcs1v15_only())
         } else {
-            SigningCapability::for_key(self.algorithm)
+            SigningCapability::for_key_algorithms(self.algorithm.supported_sha2_for_key())
         }
     }
 }

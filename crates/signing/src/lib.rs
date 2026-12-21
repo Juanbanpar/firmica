@@ -580,6 +580,39 @@ impl SignatureAlgorithm {
         ]
     }
 
+    /// SHA-2 subset of [`Self::supported_for_key`] for native OS/token backends
+    /// (Windows CNG, macOS Security.framework, NSS Softoken) that do not support SHA-3.
+    pub const fn supported_sha2_for_key(self) -> &'static [Self] {
+        match self {
+            Self::RsaPkcs1v15Sha1
+            | Self::RsaPkcs1v15Sha256
+            | Self::RsaPkcs1v15Sha384
+            | Self::RsaPkcs1v15Sha512
+            | Self::RsaPkcs1v15Sha3_256
+            | Self::RsaPkcs1v15Sha3_384
+            | Self::RsaPkcs1v15Sha3_512
+            | Self::RsaPssSha256
+            | Self::RsaPssSha384
+            | Self::RsaPssSha512
+            | Self::RsaPssSha3_256
+            | Self::RsaPssSha3_384
+            | Self::RsaPssSha3_512 => &[
+                Self::RsaPkcs1v15Sha256,
+                Self::RsaPkcs1v15Sha384,
+                Self::RsaPkcs1v15Sha512,
+                Self::RsaPssSha256,
+                Self::RsaPssSha384,
+                Self::RsaPssSha512,
+            ],
+            Self::EcdsaP256Sha1 | Self::EcdsaP256Sha256 | Self::EcdsaP256Sha3_256 => {
+                &[Self::EcdsaP256Sha256]
+            }
+            Self::EcdsaP384Sha384 | Self::EcdsaP384Sha3_384 => &[Self::EcdsaP384Sha384],
+            Self::EcdsaP521Sha512 | Self::EcdsaP521Sha3_512 => &[Self::EcdsaP521Sha512],
+            other => other.supported_for_key(),
+        }
+    }
+
     /// All modern signature algorithms usable with a key whose default profile is `self`.
     pub const fn supported_for_key(self) -> &'static [Self] {
         match self {

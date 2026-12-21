@@ -198,7 +198,7 @@ fn isolated_sql_profiles_support_primary_password_and_read_only_signing() {
             let mut key = open(path, &cert.locator, password).unwrap();
             assert_eq!(key.identity().certificate_der, cert.der);
             let public = parsed.public_key().unwrap();
-            for &sign_algorithm in cert.algorithm.supported_for_key() {
+            for &sign_algorithm in cert.algorithm.supported_sha2_for_key() {
                 let digest = sign_algorithm.digest().digest(document);
                 let md = match sign_algorithm.digest() {
                     DigestAlgorithm::Sha256 => MessageDigest::sha256(),
