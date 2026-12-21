@@ -52,17 +52,23 @@ mod test_tls;
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
 pub use revocation::{
-    fetch_crl, fetch_crl_blocking, fetch_crl_blocking_with_proxy, fetch_crl_with_proxy, fetch_ocsp,
-    fetch_ocsp_blocking, fetch_ocsp_blocking_with_proxy, fetch_ocsp_with_proxy,
-    validate_revocation_url, RevocationError,
+    build_ocsp_get_url, decode_aia_certificates, fetch_aia_certificates,
+    fetch_aia_certificates_blocking, fetch_aia_certificates_blocking_with_proxy,
+    fetch_aia_certificates_with_proxy, fetch_crl, fetch_crl_blocking,
+    fetch_crl_blocking_with_proxy, fetch_crl_with_proxy, fetch_ocsp, fetch_ocsp_blocking,
+    fetch_ocsp_blocking_with_proxy, fetch_ocsp_get, fetch_ocsp_get_blocking,
+    fetch_ocsp_get_blocking_with_proxy, fetch_ocsp_get_with_proxy, fetch_ocsp_with_proxy,
+    validate_revocation_url, RevocationError, MAX_AIA_CERTIFICATES, MAX_AIA_RESPONSE_BYTES,
+    MAX_OCSP_GET_REQUEST_BYTES,
 };
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,
     request_timestamp_with_proxy, validate_tsa_url, TsaError,
 };
 pub use tsl::{
-    fetch_member_state_tsl_via_lotl, fetch_tsl_xml, fetch_verified_trusted_list,
-    fetch_verified_trusted_list_blocking, resolve_lotl_pivot_chain, validate_tsl_url, TslDiskCache,
-    TslFetchError, TslFetchOptions, EU_LOTL_URL, MAX_PIVOT_HOPS, MAX_TSL_DOWNLOAD_BYTES,
-    MAX_TSL_URL_LEN,
+    discover_lotl_pivot_urls, fetch_member_state_tsl_via_lotl, fetch_tsl_xml,
+    fetch_verified_trusted_list, fetch_verified_trusted_list_blocking, resolve_lotl_pivot_chain,
+    run_tl_validation_job, validate_tsl_url, LotlJobInfo, TlJobInfo, TlValidationJobConfig,
+    TlValidationJobSummary, TslDiskCache, TslFetchError, TslFetchOptions, EU_LOTL_URL,
+    MAX_PIVOT_HOPS, MAX_TSL_DOWNLOAD_BYTES, MAX_TSL_URL_LEN,
 };

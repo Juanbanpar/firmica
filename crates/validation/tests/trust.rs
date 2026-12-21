@@ -790,6 +790,7 @@ fn verifies_signed_eu_lotl_to_member_state_tsl_and_rejects_tampering() {
         &TslVerificationPolicy {
             enforce_next_update: false,
             allow_sha1_reference_digest: false,
+            ..TslVerificationPolicy::default()
         },
     )
     .unwrap();

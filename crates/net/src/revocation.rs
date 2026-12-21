@@ -14,6 +14,8 @@
 //! - Bounds OCSP requests (16 KiB), OCSP responses (64 KiB), and CRL downloads (8 MiB).
 
 use crate::{proxy::ProxyConfig, public_ip::is_public};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
 use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
     redirect::Policy,
@@ -29,10 +31,18 @@ use url::{Host, Url};
 pub const MAX_REVOCATION_URL_LEN: usize = 512;
 /// Maximum accepted DER size of an outbound RFC 6960 `OCSPRequest` (16 KiB).
 pub const MAX_OCSP_REQUEST_BYTES: usize = 16 * 1024;
+/// Maximum accepted DER size of an RFC 6960 Appendix A.1.1 HTTP GET `OCSPRequest` (255 bytes).
+pub const MAX_OCSP_GET_REQUEST_BYTES: usize = 255;
 /// Maximum accepted DER size of an inbound RFC 6960 `OCSPResponse` (64 KiB).
 pub const MAX_OCSP_RESPONSE_BYTES: usize = 64 * 1024;
 /// Maximum accepted DER size of a downloaded RFC 5280 `CertificateList` CRL (8 MiB).
 pub const MAX_CRL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted size of an AIA `caIssuers` response (DER cert, PEM bundle, or PKCS#7 `.p7c`, 2 MiB).
+pub const MAX_AIA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of X.509 certificates extracted from one AIA `caIssuers` bundle.
+pub const MAX_AIA_CERTIFICATES: usize = 32;
+
+const OID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 
 const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,6 +183,198 @@ pub fn fetch_crl_blocking_with_proxy(
     run_blocking(fetch_crl_with_proxy(endpoint, proxy))
 }
 
+/// Send an RFC 6960 Appendix A.1.1 HTTP **GET** OCSP request (`<endpoint>/<url-encoded-base64-der>`)
+/// directly to a validated public OCSP responder URL.
+pub async fn fetch_ocsp_get(
+    endpoint: &Url,
+    request_der: &[u8],
+) -> Result<Vec<u8>, RevocationError> {
+    fetch_ocsp_get_with_proxy(endpoint, request_der, None).await
+}
+
+/// Send an RFC 6960 Appendix A.1.1 HTTP **GET** OCSP request, optionally via [`ProxyConfig`].
+pub async fn fetch_ocsp_get_with_proxy(
+    endpoint: &Url,
+    request_der: &[u8],
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<u8>, RevocationError> {
+    let endpoint = validate_revocation_url(endpoint.as_str())?;
+    let full_url = build_ocsp_get_url(&endpoint, request_der)?;
+    let client = build_client(&full_url, proxy).await?;
+    get_ocsp(&client, &full_url).await
+}
+
+/// Blocking wrapper around [`fetch_ocsp_get`].
+pub fn fetch_ocsp_get_blocking(
+    endpoint: &Url,
+    request_der: &[u8],
+) -> Result<Vec<u8>, RevocationError> {
+    fetch_ocsp_get_blocking_with_proxy(endpoint, request_der, None)
+}
+
+/// Blocking wrapper around [`fetch_ocsp_get_with_proxy`].
+pub fn fetch_ocsp_get_blocking_with_proxy(
+    endpoint: &Url,
+    request_der: &[u8],
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<u8>, RevocationError> {
+    run_blocking(fetch_ocsp_get_with_proxy(endpoint, request_der, proxy))
+}
+
+/// Build the RFC 6960 Appendix A.1.1 HTTP GET OCSP URL by appending percent-encoded
+/// standard Base64 DER to `endpoint`.
+pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, RevocationError> {
+    if request_der.is_empty() || request_der.len() > MAX_OCSP_GET_REQUEST_BYTES {
+        return Err(RevocationError::RequestTooLarge);
+    }
+    let b64 = B64.encode(request_der);
+    let mut encoded = String::with_capacity(b64.len() + 16);
+    for ch in b64.chars() {
+        match ch {
+            '+' => encoded.push_str("%2B"),
+            '/' => encoded.push_str("%2F"),
+            '=' => encoded.push_str("%3D"),
+            other => encoded.push(other),
+        }
+    }
+    let base = endpoint.as_str().trim_end_matches('/');
+    let combined = format!("{base}/{encoded}");
+    validate_revocation_url(&combined)
+}
+
+/// Fetch intermediate CA certificates from a validated public X.509 AIA `caIssuers` URL.
+///
+/// Supports single DER certificates (`.cer`/`.crt`), PEM bundles, and PKCS#7 certs-only
+/// DER bundles (`.p7c`, `ContentInfo { SignedData { certificates } }`), bounded to
+/// [`MAX_AIA_RESPONSE_BYTES`] and [`MAX_AIA_CERTIFICATES`].
+pub async fn fetch_aia_certificates(endpoint: &Url) -> Result<Vec<Vec<u8>>, RevocationError> {
+    fetch_aia_certificates_with_proxy(endpoint, None).await
+}
+
+/// Proxy-aware variant of [`fetch_aia_certificates`].
+pub async fn fetch_aia_certificates_with_proxy(
+    endpoint: &Url,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<Vec<u8>>, RevocationError> {
+    let endpoint = validate_revocation_url(endpoint.as_str())?;
+    let client = build_client(&endpoint, proxy).await?;
+    let body = get_aia(&client, &endpoint).await?;
+    decode_aia_certificates(&body)
+}
+
+/// Blocking wrapper around [`fetch_aia_certificates`].
+pub fn fetch_aia_certificates_blocking(endpoint: &Url) -> Result<Vec<Vec<u8>>, RevocationError> {
+    fetch_aia_certificates_blocking_with_proxy(endpoint, None)
+}
+
+/// Blocking wrapper around [`fetch_aia_certificates_with_proxy`].
+pub fn fetch_aia_certificates_blocking_with_proxy(
+    endpoint: &Url,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<Vec<u8>>, RevocationError> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(fetch_aia_certificates_with_proxy(endpoint, proxy))
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| RevocationError::Connection)?;
+        runtime.block_on(fetch_aia_certificates_with_proxy(endpoint, proxy))
+    }
+}
+
+/// Decode one or more X.509 DER certificates from an AIA `caIssuers` payload
+/// (single DER cert, PEM bundle, or PKCS#7 `.p7c` certs-only `SignedData`).
+pub fn decode_aia_certificates(body: &[u8]) -> Result<Vec<Vec<u8>>, RevocationError> {
+    if body.is_empty() || body.len() > MAX_AIA_RESPONSE_BYTES {
+        return Err(RevocationError::InvalidResponse);
+    }
+    // 1. PEM bundle (`-----BEGIN CERTIFICATE-----`).
+    if let Ok(text) = std::str::from_utf8(body) {
+        if text.contains("-----BEGIN CERTIFICATE-----") {
+            let anchors = firmica_validation::TrustAnchor::from_pem_bundle(body);
+            let certs: Vec<Vec<u8>> = anchors
+                .into_iter()
+                .take(MAX_AIA_CERTIFICATES)
+                .map(|a| a.certificate_der)
+                .collect();
+            return if certs.is_empty() {
+                Err(RevocationError::InvalidResponse)
+            } else {
+                Ok(certs)
+            };
+        }
+    }
+    // 2. Single DER X.509 certificate.
+    if let Some(anchor) = firmica_validation::TrustAnchor::from_der(body.to_vec()) {
+        return Ok(vec![anchor.certificate_der]);
+    }
+    // 3. PKCS#7 / CMS certs-only bundle (`.p7c`: ContentInfo { id-signedData, SignedData { certificates [0] IMPLICIT } }).
+    if let Some(certs) = extract_pkcs7_certificates(body) {
+        if !certs.is_empty() {
+            return Ok(certs);
+        }
+    }
+    Err(RevocationError::InvalidResponse)
+}
+
+fn extract_pkcs7_certificates(der_bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let ci = Any::from_der(der_bytes).ok()?;
+    if ci.tag() != Tag::Sequence {
+        return None;
+    }
+    let mut r = SliceReader::new(ci.value()).ok()?;
+    let oid = ObjectIdentifier::decode(&mut r).ok()?;
+    if oid != OID_SIGNED_DATA {
+        return None;
+    }
+    let content = Any::decode(&mut r).ok()?;
+    if content.tag()
+        != (Tag::ContextSpecific {
+            number: der::TagNumber::N0,
+            constructed: true,
+        })
+    {
+        return None;
+    }
+    let sd = Any::from_der(content.value()).ok()?;
+    if sd.tag() != Tag::Sequence {
+        return None;
+    }
+    let mut sdr = SliceReader::new(sd.value()).ok()?;
+    // version, digestAlgorithms, encapContentInfo
+    let _version = Any::decode(&mut sdr).ok()?;
+    let _digest_algs = Any::decode(&mut sdr).ok()?;
+    let _encap = Any::decode(&mut sdr).ok()?;
+
+    let mut certs = Vec::new();
+    while !sdr.is_finished() {
+        let field = Any::decode(&mut sdr).ok()?;
+        if field.tag()
+            == (Tag::ContextSpecific {
+                number: der::TagNumber::N0,
+                constructed: true,
+            })
+        {
+            let mut cr = SliceReader::new(field.value()).ok()?;
+            while !cr.is_finished() && certs.len() < MAX_AIA_CERTIFICATES {
+                let item = Any::decode(&mut cr).ok()?;
+                if item.tag() == Tag::Sequence {
+                    if let Ok(raw) = item.to_der() {
+                        if let Some(anchor) = firmica_validation::TrustAnchor::from_der(raw) {
+                            if !certs.contains(&anchor.certificate_der) {
+                                certs.push(anchor.certificate_der);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    Some(certs)
+}
+
 fn run_blocking<F>(future: F) -> Result<Vec<u8>, RevocationError>
 where
     F: std::future::Future<Output = Result<Vec<u8>, RevocationError>>,
@@ -212,6 +414,29 @@ async fn get_crl(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationE
         .await
         .map_err(map_reqwest_error)?;
     read_bounded_response(&mut response, MAX_CRL_RESPONSE_BYTES).await
+}
+
+async fn get_ocsp(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
+    let mut response = client
+        .get(endpoint.clone())
+        .header(ACCEPT, MIME_OCSP_RESPONSE)
+        .send()
+        .await
+        .map_err(map_reqwest_error)?;
+    read_bounded_response(&mut response, MAX_OCSP_RESPONSE_BYTES).await
+}
+
+async fn get_aia(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
+    let mut response = client
+        .get(endpoint.clone())
+        .header(
+            ACCEPT,
+            "application/pkix-cert, application/pkcs7-mime, application/x-x509-ca-cert, application/octet-stream",
+        )
+        .send()
+        .await
+        .map_err(map_reqwest_error)?;
+    read_bounded_response(&mut response, MAX_AIA_RESPONSE_BYTES).await
 }
 
 fn base_client_builder() -> reqwest::ClientBuilder {

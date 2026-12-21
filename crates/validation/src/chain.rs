@@ -1,26 +1,35 @@
 //! RFC 5280 X.509 certificate path building and cryptographic chain verification.
 //!
 //! Performs offline verification of certificate chains against caller-supplied
-//! [`TrustAnchor`]s at a supplied reference time. Does not access OS trust
-//! stores or the network.
+//! [`TrustAnchor`]s under configurable [`ValidationModel`] (`Shell`, `Chain`, `Hybrid`),
+//! with backtracking across bridge/cross-certified CAs and RFC 5280 enforcement of
+//! `BasicConstraints`, `KeyUsage`, `NameConstraints`, `CertificatePolicies` /
+//! `PolicyMappings` / `PolicyConstraints` / `InhibitAnyPolicy`, and critical CA extensions.
+//!
+//! Does not access OS trust stores or the network.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use der::{asn1::ObjectIdentifier, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
 use firmica_signing::{
     limits::MAX_CERTIFICATE_BYTES,
     verification::{check_ecdsa_with_digest, check_signature, Integrity},
     DigestAlgorithm, SignatureAlgorithm,
 };
-use std::time::SystemTime;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
 use x509_cert::{
     ext::pkix::{
         AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages, SubjectKeyIdentifier,
     },
+    name::Name,
     spki::AlgorithmIdentifierOwned,
     Certificate,
 };
 
 const MAX_CHAIN_DEPTH: usize = 8;
+const MAX_SEARCH_NODES: usize = 256;
 const MAX_PEM_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PEM_ANCHORS: usize = 512;
 
@@ -67,6 +76,40 @@ const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const ED448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.113");
 const DSA_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.3");
 const DSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.2");
+
+// RFC 5280 extension OIDs
+const OID_SKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
+const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const OID_SAN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
+const OID_IAN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.18");
+const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const OID_NAME_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.30");
+const OID_CRL_DP: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+const OID_CERT_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
+const OID_ANY_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32.0");
+const OID_POLICY_MAPPINGS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.33");
+const OID_AKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
+const OID_POLICY_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.36");
+const OID_EKU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+const OID_FRESHEST_CRL: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.46");
+const OID_INHIBIT_ANY_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.54");
+const OID_AIA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+const OID_QC_STATEMENTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3");
+const OID_OCSP_NOCHECK: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.5");
+
+/// Certificate chain temporal validation model (ETSI EN 319 102-1 / EU DSS `Model`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ValidationModel {
+    /// **Shell model** (default): every certificate in the path must be valid at `at_time`.
+    #[default]
+    Shell,
+    /// **Chain model**: leaf certificate must be valid at `at_time`, and each issuer CA
+    /// must be valid at the issuance (`notBefore`) of its immediate child certificate.
+    Chain,
+    /// **Hybrid model**: Shell model for the end-entity certificate (valid at `at_time`),
+    /// Chain model for every CA certificate above it (valid at its child's `notBefore`).
+    Hybrid,
+}
 
 /// A caller-supplied X.509 trust anchor (root or directly trusted CA certificate).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,12 +192,13 @@ pub enum ChainStatus {
     IncompleteChain,
     /// At least one certificate in the path is expired or not yet valid at the reference time.
     ExpiredOrNotYetValid,
-    /// A CA certificate in the path violates `BasicConstraints` (`cA=true` / `pathLenConstraint`)
-    /// or `KeyUsage` (`keyCertSign`).
+    /// A CA certificate in the path violates RFC 5280 constraints (`BasicConstraints`,
+    /// `pathLenConstraint`, `KeyUsage`, `NameConstraints`, `CertificatePolicies`, or an
+    /// unrecognized critical CA extension).
     ConstraintViolation,
     /// Cryptographic signature verification failed on a certificate link.
     InvalidSignature,
-    /// A certificate link uses an unsupported signature algorithm (e.g. SHA-1/MD5).
+    /// A certificate link uses an unsupported signature algorithm.
     UnsupportedAlgorithm,
     /// Leaf certificate DER is malformed or exceeds bounds.
     InvalidCertificate,
@@ -174,12 +218,30 @@ pub struct ChainVerification {
 }
 
 /// Verify an X.509 certificate chain from `leaf_der` through `intermediates_der`
-/// up to `trust_anchors` at `at_time`.
+/// up to `trust_anchors` at `at_time` using [`ValidationModel::Shell`].
 pub fn verify_certificate_chain(
     leaf_der: &[u8],
     intermediates_der: &[Vec<u8>],
     trust_anchors: &[TrustAnchor],
     at_time: SystemTime,
+) -> ChainVerification {
+    verify_certificate_chain_with_model(
+        leaf_der,
+        intermediates_der,
+        trust_anchors,
+        at_time,
+        ValidationModel::Shell,
+    )
+}
+
+/// Verify an X.509 certificate chain under an explicit [`ValidationModel`] (`Shell`, `Chain`,
+/// or `Hybrid`) using backtracking path building and full RFC 5280 path validation.
+pub fn verify_certificate_chain_with_model(
+    leaf_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    trust_anchors: &[TrustAnchor],
+    at_time: SystemTime,
+    model: ValidationModel,
 ) -> ChainVerification {
     let invalid = |status| ChainVerification {
         status,
@@ -194,7 +256,6 @@ pub fn verify_certificate_chain(
         return invalid(ChainStatus::InvalidCertificate);
     };
 
-    // Parse candidate intermediates and trust anchors up front.
     let parsed_anchors: Vec<(&TrustAnchor, Certificate)> = trust_anchors
         .iter()
         .filter(|a| a.certificate_der.len() <= MAX_CERTIFICATE_BYTES)
@@ -226,137 +287,895 @@ pub fn verify_certificate_chain(
         };
     }
 
-    let mut path_der = vec![leaf_der.to_vec()];
-    let mut current = leaf;
-    let mut immediate_issuer_der: Option<Vec<u8>> = None;
-    let mut intermediate_ca_count: usize = 0;
-
-    for depth in 0..MAX_CHAIN_DEPTH {
-        // 1. Check trust anchors first as direct issuer of `current`.
-        if let Some((anchor, anchor_cert)) =
-            find_verified_issuer(&current, parsed_anchors.iter().map(|(a, c)| (*a, c)))
-        {
-            match verify_cert_link(&current, anchor_cert) {
-                Ok(()) => {}
-                Err(status) => {
-                    return ChainVerification {
-                        status,
-                        issuer_der: immediate_issuer_der,
-                        matched_anchor: None,
-                        verified_chain_der: path_der,
-                    };
-                }
-            }
-            if !is_valid_at(anchor_cert, at_time) {
-                return ChainVerification {
-                    status: ChainStatus::ExpiredOrNotYetValid,
-                    issuer_der: immediate_issuer_der,
-                    matched_anchor: None,
-                    verified_chain_der: path_der,
-                };
-            }
-            if !check_ca_constraints(anchor_cert, intermediate_ca_count) {
-                return ChainVerification {
-                    status: ChainStatus::ConstraintViolation,
-                    issuer_der: immediate_issuer_der,
-                    matched_anchor: None,
-                    verified_chain_der: path_der,
-                };
-            }
-            if depth == 0 {
-                immediate_issuer_der = Some(anchor.certificate_der.clone());
-            }
-            path_der.push(anchor.certificate_der.clone());
-            return ChainVerification {
-                status: ChainStatus::Trusted {
-                    anchor_subject: anchor_cert.tbs_certificate.subject.to_string(),
-                    chain_len: path_der.len(),
-                },
-                issuer_der: immediate_issuer_der,
-                matched_anchor: Some(anchor.clone()),
-                verified_chain_der: path_der,
-            };
-        }
-
-        // 2. Check if `current` is self-issued and self-signed (untrusted root).
-        if current.tbs_certificate.issuer == current.tbs_certificate.subject
-            && verify_cert_link(&current, &current).is_ok()
-        {
-            if depth == 0 {
-                immediate_issuer_der = Some(path_der[0].clone());
-            }
-            return ChainVerification {
-                status: ChainStatus::UntrustedRoot {
-                    chain_len: path_der.len(),
-                },
-                issuer_der: immediate_issuer_der,
-                matched_anchor: None,
-                verified_chain_der: path_der,
-            };
-        }
-
-        // 3. Look for a verified intermediate issuer not already in `path_der`.
-        let next = find_verified_issuer(
-            &current,
-            parsed_intermediates
-                .iter()
-                .filter(|(raw, _)| !path_der.iter().any(|seen| seen.as_slice() == *raw))
-                .map(|(raw, c)| (*raw, c)),
-        );
-        let Some((issuer_raw, issuer_cert)) = next else {
-            return ChainVerification {
-                status: ChainStatus::IncompleteChain,
-                issuer_der: immediate_issuer_der,
-                matched_anchor: None,
-                verified_chain_der: path_der,
-            };
-        };
-
-        if let Err(status) = verify_cert_link(&current, issuer_cert) {
-            return ChainVerification {
-                status,
-                issuer_der: immediate_issuer_der,
-                matched_anchor: None,
-                verified_chain_der: path_der,
-            };
-        }
-        if !is_valid_at(issuer_cert, at_time) {
-            return ChainVerification {
-                status: ChainStatus::ExpiredOrNotYetValid,
-                issuer_der: immediate_issuer_der,
-                matched_anchor: None,
-                verified_chain_der: path_der,
-            };
-        }
-        if !check_ca_constraints(issuer_cert, intermediate_ca_count) {
-            return ChainVerification {
-                status: ChainStatus::ConstraintViolation,
-                issuer_der: immediate_issuer_der,
-                matched_anchor: None,
-                verified_chain_der: path_der,
-            };
-        }
-
-        if depth == 0 {
-            immediate_issuer_der = Some(issuer_raw.to_vec());
-        }
-        path_der.push(issuer_raw.to_vec());
-        if issuer_cert.tbs_certificate.issuer != issuer_cert.tbs_certificate.subject {
-            intermediate_ca_count += 1;
-        }
-        current = issuer_cert.clone();
+    let mut ctx = SearchContext {
+        anchors: &parsed_anchors,
+        intermediates: &parsed_intermediates,
+        at_time,
+        model,
+        visited_nodes: 0,
+        best_failure: None,
+    };
+    let mut path: Vec<(Vec<u8>, Certificate)> = vec![(leaf_der.to_vec(), leaf)];
+    if let Some(trusted) = dfs_build_path(&mut ctx, &mut path) {
+        return trusted;
     }
 
-    ChainVerification {
-        status: ChainStatus::ConstraintViolation,
-        issuer_der: immediate_issuer_der,
+    ctx.best_failure.unwrap_or(ChainVerification {
+        status: ChainStatus::IncompleteChain,
+        issuer_der: None,
         matched_anchor: None,
-        verified_chain_der: path_der,
+        verified_chain_der: vec![leaf_der.to_vec()],
+    })
+}
+
+struct SearchContext<'a> {
+    anchors: &'a [(&'a TrustAnchor, Certificate)],
+    intermediates: &'a [(&'a [u8], Certificate)],
+    at_time: SystemTime,
+    model: ValidationModel,
+    visited_nodes: usize,
+    best_failure: Option<ChainVerification>,
+}
+
+impl SearchContext<'_> {
+    fn record_failure(&mut self, candidate: ChainVerification) {
+        let rank = |s: &ChainStatus| -> u8 {
+            match s {
+                ChainStatus::Trusted { .. } => 100,
+                ChainStatus::ConstraintViolation => 80,
+                ChainStatus::InvalidSignature => 75,
+                ChainStatus::UnsupportedAlgorithm => 70,
+                ChainStatus::ExpiredOrNotYetValid => 65,
+                ChainStatus::UntrustedRoot { .. } => 50,
+                ChainStatus::IncompleteChain => 20,
+                ChainStatus::InvalidCertificate => 10,
+            }
+        };
+        let replace = self
+            .best_failure
+            .as_ref()
+            .is_none_or(|prev| rank(&candidate.status) > rank(&prev.status));
+        if replace {
+            self.best_failure = Some(candidate);
+        }
     }
 }
 
+fn issuer_check_time(
+    child: &Certificate,
+    at_time: SystemTime,
+    model: ValidationModel,
+) -> SystemTime {
+    match model {
+        ValidationModel::Shell => at_time,
+        ValidationModel::Chain | ValidationModel::Hybrid => {
+            child.tbs_certificate.validity.not_before.to_system_time()
+        }
+    }
+}
+
+fn dfs_build_path(
+    ctx: &mut SearchContext<'_>,
+    path: &mut Vec<(Vec<u8>, Certificate)>,
+) -> Option<ChainVerification> {
+    ctx.visited_nodes += 1;
+    if ctx.visited_nodes > MAX_SEARCH_NODES {
+        return None;
+    }
+    let depth = path.len() - 1;
+    if depth >= MAX_CHAIN_DEPTH {
+        ctx.record_failure(ChainVerification {
+            status: ChainStatus::ConstraintViolation,
+            issuer_der: path.get(1).map(|(d, _)| d.clone()),
+            matched_anchor: None,
+            verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+        });
+        return None;
+    }
+
+    let current = path.last().unwrap().1.clone();
+    let check_t = issuer_check_time(&current, ctx.at_time, ctx.model);
+
+    // 1. Try all matching trust anchors first (ordered by SKI==AKI match).
+    let anchor_candidates = rank_candidates(&current, ctx.anchors.iter().map(|(a, c)| (*a, c)));
+    for (anchor, anchor_cert) in anchor_candidates {
+        match verify_cert_link(&current, anchor_cert) {
+            Ok(()) => {}
+            Err(status) => {
+                ctx.record_failure(ChainVerification {
+                    status,
+                    issuer_der: path.get(1).map(|(d, _)| d.clone()),
+                    matched_anchor: None,
+                    verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+                });
+                continue;
+            }
+        }
+        if !is_valid_at(anchor_cert, check_t) {
+            ctx.record_failure(ChainVerification {
+                status: ChainStatus::ExpiredOrNotYetValid,
+                issuer_der: path.get(1).map(|(d, _)| d.clone()),
+                matched_anchor: None,
+                verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+            });
+            continue;
+        }
+        path.push((anchor.certificate_der.clone(), anchor_cert.clone()));
+        let path_ok = validate_full_path_constraints(path);
+        if path_ok {
+            let chain_der: Vec<Vec<u8>> = path.iter().map(|(d, _)| d.clone()).collect();
+            let immediate_issuer = chain_der.get(1).cloned();
+            return Some(ChainVerification {
+                status: ChainStatus::Trusted {
+                    anchor_subject: anchor_cert.tbs_certificate.subject.to_string(),
+                    chain_len: chain_der.len(),
+                },
+                issuer_der: immediate_issuer,
+                matched_anchor: Some(anchor.clone()),
+                verified_chain_der: chain_der,
+            });
+        }
+        path.pop();
+        ctx.record_failure(ChainVerification {
+            status: ChainStatus::ConstraintViolation,
+            issuer_der: path.get(1).map(|(d, _)| d.clone()),
+            matched_anchor: None,
+            verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+        });
+    }
+
+    // 2. If `current` is self-issued and self-signed, record `UntrustedRoot` and backtrack.
+    if current.tbs_certificate.issuer == current.tbs_certificate.subject
+        && verify_cert_link(&current, &current).is_ok()
+    {
+        let chain_der: Vec<Vec<u8>> = path.iter().map(|(d, _)| d.clone()).collect();
+        let immediate_issuer = if depth == 0 {
+            Some(chain_der[0].clone())
+        } else {
+            chain_der.get(1).cloned()
+        };
+        ctx.record_failure(ChainVerification {
+            status: ChainStatus::UntrustedRoot {
+                chain_len: chain_der.len(),
+            },
+            issuer_der: immediate_issuer,
+            matched_anchor: None,
+            verified_chain_der: chain_der,
+        });
+        return None;
+    }
+
+    // 3. Backtracking DFS across all matching intermediate CA candidates not already in `path`.
+    let inter_candidates = rank_candidates(
+        &current,
+        ctx.intermediates
+            .iter()
+            .filter(|(raw, _)| !path.iter().any(|(seen, _)| seen.as_slice() == *raw))
+            .map(|(raw, c)| (*raw, c)),
+    );
+    if inter_candidates.is_empty() {
+        ctx.record_failure(ChainVerification {
+            status: ChainStatus::IncompleteChain,
+            issuer_der: path.get(1).map(|(d, _)| d.clone()),
+            matched_anchor: None,
+            verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+        });
+        return None;
+    }
+
+    for (issuer_raw, issuer_cert) in inter_candidates {
+        if let Err(status) = verify_cert_link(&current, issuer_cert) {
+            ctx.record_failure(ChainVerification {
+                status,
+                issuer_der: path.get(1).map(|(d, _)| d.clone()),
+                matched_anchor: None,
+                verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+            });
+            continue;
+        }
+        if !is_valid_at(issuer_cert, check_t) {
+            ctx.record_failure(ChainVerification {
+                status: ChainStatus::ExpiredOrNotYetValid,
+                issuer_der: path.get(1).map(|(d, _)| d.clone()),
+                matched_anchor: None,
+                verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+            });
+            continue;
+        }
+        if !check_single_ca_basic_and_critical_extensions(issuer_cert) {
+            ctx.record_failure(ChainVerification {
+                status: ChainStatus::ConstraintViolation,
+                issuer_der: path.get(1).map(|(d, _)| d.clone()),
+                matched_anchor: None,
+                verified_chain_der: path.iter().map(|(d, _)| d.clone()).collect(),
+            });
+            continue;
+        }
+        path.push((issuer_raw.to_vec(), issuer_cert.clone()));
+        if let Some(trusted) = dfs_build_path(ctx, path) {
+            return Some(trusted);
+        }
+        path.pop();
+    }
+
+    None
+}
+
+fn rank_candidates<'a, T: Copy>(
+    subject: &Certificate,
+    candidates: impl Iterator<Item = (T, &'a Certificate)>,
+) -> Vec<(T, &'a Certificate)> {
+    let subject_aki = extract_aki_key_id(subject);
+    let mut matches: Vec<(T, &'a Certificate, bool)> = candidates
+        .filter(|(_, cand)| cand.tbs_certificate.subject == subject.tbs_certificate.issuer)
+        .map(|(tag, cand)| {
+            let ski_match = match (&subject_aki, extract_ski_key_id(cand)) {
+                (Some(aki), Some(ski)) => aki == &ski,
+                _ => false,
+            };
+            (tag, cand, ski_match)
+        })
+        .collect();
+    matches.sort_by_key(|(_, _, ski_match)| !*ski_match);
+    matches
+        .into_iter()
+        .map(|(tag, cand, _)| (tag, cand))
+        .collect()
+}
+
+/// Validate RFC 5280 §6.1 path-level constraints top-down from root (`path.last()`) to leaf (`path[0]`):
+/// - `BasicConstraints` (`cA=true`, `pathLenConstraint`) & `KeyUsage` (`keyCertSign`)
+/// - Unrecognized critical extensions on CA certificates
+/// - `NameConstraints` (`permittedSubtrees`, `excludedSubtrees`)
+/// - `CertificatePolicies`, `PolicyMappings`, `PolicyConstraints`, `InhibitAnyPolicy`
+fn validate_full_path_constraints(path: &[(Vec<u8>, Certificate)]) -> bool {
+    if path.len() < 2 {
+        return true;
+    }
+
+    // 1. Check CA BasicConstraints, pathLenConstraint, KeyUsage, and critical CA extensions.
+    // `path` is [leaf, inter_1, ..., inter_k, root].
+    let mut non_self_issued_sub_cas = 0usize;
+    for idx in 1..path.len() {
+        let ca = &path[idx].1;
+        if !check_ca_constraints(ca, non_self_issued_sub_cas) {
+            return false;
+        }
+        if idx + 1 < path.len() && ca.tbs_certificate.issuer != ca.tbs_certificate.subject {
+            non_self_issued_sub_cas += 1;
+        }
+    }
+
+    // 2. Top-down NameConstraints validation (root -> ... -> leaf).
+    let mut permitted: Vec<GeneralSubtree> = Vec::new();
+    let mut excluded: Vec<GeneralSubtree> = Vec::new();
+    for idx in (0..path.len()).rev() {
+        let cert = &path[idx].1;
+        let is_root = idx == path.len() - 1;
+        let is_self_issued_intermediate =
+            !is_root && idx > 0 && cert.tbs_certificate.issuer == cert.tbs_certificate.subject;
+
+        // Check `cert` against accumulated ancestor NameConstraints (RFC 5280 §6.1.3(b-c)).
+        if !is_root
+            && !is_self_issued_intermediate
+            && (!permitted.is_empty() || !excluded.is_empty())
+            && !check_cert_against_name_constraints(cert, &permitted, &excluded)
+        {
+            return false;
+        }
+        // Accumulate NameConstraints from CA certificates.
+        if idx > 0 {
+            if let Some(nc) = parse_name_constraints(cert) {
+                let Ok((perm, excl)) = nc else {
+                    return false;
+                };
+                permitted.extend(perm);
+                excluded.extend(excl);
+            }
+        }
+    }
+
+    // 3. Top-down RFC 5280 §6.1 CertificatePolicies / PolicyMappings / PolicyConstraints / InhibitAnyPolicy.
+    validate_policy_chain(path)
+}
+
+fn check_single_ca_basic_and_critical_extensions(ca: &Certificate) -> bool {
+    let Some(exts) = &ca.tbs_certificate.extensions else {
+        return false;
+    };
+    let mut is_ca = false;
+    for ext in exts {
+        if ext.critical && !is_recognized_ca_extension(ext.extn_id) {
+            return false;
+        }
+        if ext.extn_id == OID_BASIC_CONSTRAINTS {
+            let Ok(bc) = BasicConstraints::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            if !bc.ca {
+                return false;
+            }
+            is_ca = true;
+        } else if ext.extn_id == OID_KEY_USAGE {
+            let Ok(ku) = KeyUsage::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            if !ku.0.contains(KeyUsages::KeyCertSign) {
+                return false;
+            }
+        }
+    }
+    is_ca
+}
+
+fn is_recognized_ca_extension(oid: ObjectIdentifier) -> bool {
+    oid == OID_BASIC_CONSTRAINTS
+        || oid == OID_KEY_USAGE
+        || oid == OID_EKU
+        || oid == OID_SKI
+        || oid == OID_AKI
+        || oid == OID_NAME_CONSTRAINTS
+        || oid == OID_CERT_POLICIES
+        || oid == OID_POLICY_MAPPINGS
+        || oid == OID_POLICY_CONSTRAINTS
+        || oid == OID_INHIBIT_ANY_POLICY
+        || oid == OID_SAN
+        || oid == OID_IAN
+        || oid == OID_CRL_DP
+        || oid == OID_FRESHEST_CRL
+        || oid == OID_AIA
+        || oid == OID_QC_STATEMENTS
+        || oid == OID_OCSP_NOCHECK
+}
+
+fn check_ca_constraints(ca: &Certificate, sub_ca_count: usize) -> bool {
+    let Some(exts) = &ca.tbs_certificate.extensions else {
+        return false;
+    };
+    let mut is_ca = false;
+    for ext in exts {
+        if ext.critical && !is_recognized_ca_extension(ext.extn_id) {
+            return false;
+        }
+        if ext.extn_id == OID_BASIC_CONSTRAINTS {
+            let Ok(bc) = BasicConstraints::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            if !bc.ca {
+                return false;
+            }
+            if let Some(max_len) = bc.path_len_constraint {
+                if sub_ca_count > usize::from(max_len) {
+                    return false;
+                }
+            }
+            is_ca = true;
+        } else if ext.extn_id == OID_KEY_USAGE {
+            let Ok(ku) = KeyUsage::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            if !ku.0.contains(KeyUsages::KeyCertSign) {
+                return false;
+            }
+        }
+    }
+    is_ca
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5280 §4.2.1.10 NameConstraints
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum GeneralSubtree {
+    Rfc822(String),
+    Dns(String),
+    DirectoryName(Vec<u8>),
+    Uri(String),
+    IpAddress(Vec<u8>),
+}
+
+impl GeneralSubtree {
+    fn kind_tag(&self) -> u8 {
+        match self {
+            Self::Rfc822(_) => 1,
+            Self::Dns(_) => 2,
+            Self::DirectoryName(_) => 4,
+            Self::Uri(_) => 6,
+            Self::IpAddress(_) => 7,
+        }
+    }
+}
+
+type NameConstraintsPair = (Vec<GeneralSubtree>, Vec<GeneralSubtree>);
+
+fn parse_name_constraints(cert: &Certificate) -> Option<Result<NameConstraintsPair, ()>> {
+    let ext = cert
+        .tbs_certificate
+        .extensions
+        .as_ref()?
+        .iter()
+        .find(|e| e.extn_id == OID_NAME_CONSTRAINTS)?;
+    Some(decode_name_constraints(ext.extn_value.as_bytes()))
+}
+
+fn decode_name_constraints(
+    der_bytes: &[u8],
+) -> Result<(Vec<GeneralSubtree>, Vec<GeneralSubtree>), ()> {
+    let seq = Any::from_der(der_bytes).map_err(|_| ())?;
+    if seq.tag() != Tag::Sequence {
+        return Err(());
+    }
+    let mut reader = SliceReader::new(seq.value()).map_err(|_| ())?;
+    let mut permitted = Vec::new();
+    let mut excluded = Vec::new();
+    while !reader.is_finished() {
+        let field = Any::decode(&mut reader).map_err(|_| ())?;
+        match field.tag() {
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 0 => {
+                permitted.extend(decode_general_subtrees(field.value())?);
+            }
+            Tag::ContextSpecific {
+                number,
+                constructed: true,
+            } if number.value() == 1 => {
+                excluded.extend(decode_general_subtrees(field.value())?);
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok((permitted, excluded))
+}
+
+fn decode_general_subtrees(body: &[u8]) -> Result<Vec<GeneralSubtree>, ()> {
+    let mut reader = SliceReader::new(body).map_err(|_| ())?;
+    let mut out = Vec::new();
+    while !reader.is_finished() && out.len() < 128 {
+        let subtree = Any::decode(&mut reader).map_err(|_| ())?;
+        if subtree.tag() != Tag::Sequence {
+            return Err(());
+        }
+        let mut inner = SliceReader::new(subtree.value()).map_err(|_| ())?;
+        let base = Any::decode(&mut inner).map_err(|_| ())?;
+        if let Some(parsed) = decode_general_name(&base)? {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_general_name(gn: &Any) -> Result<Option<GeneralSubtree>, ()> {
+    match gn.tag() {
+        Tag::ContextSpecific {
+            number,
+            constructed: false,
+        } if number.value() == 1 => {
+            let s = std::str::from_utf8(gn.value()).map_err(|_| ())?;
+            Ok(Some(GeneralSubtree::Rfc822(s.to_ascii_lowercase())))
+        }
+        Tag::ContextSpecific {
+            number,
+            constructed: false,
+        } if number.value() == 2 => {
+            let s = std::str::from_utf8(gn.value()).map_err(|_| ())?;
+            Ok(Some(GeneralSubtree::Dns(s.to_ascii_lowercase())))
+        }
+        Tag::ContextSpecific {
+            number,
+            constructed: true,
+        } if number.value() == 4 => {
+            // Validate as X.509 Name and store DER bytes for prefix comparison.
+            let name = Name::from_der(gn.value()).map_err(|_| ())?;
+            Ok(Some(GeneralSubtree::DirectoryName(
+                name.to_der().map_err(|_| ())?,
+            )))
+        }
+        Tag::ContextSpecific {
+            number,
+            constructed: false,
+        } if number.value() == 6 => {
+            let s = std::str::from_utf8(gn.value()).map_err(|_| ())?;
+            Ok(Some(GeneralSubtree::Uri(s.to_ascii_lowercase())))
+        }
+        Tag::ContextSpecific {
+            number,
+            constructed: false,
+        } if number.value() == 7 => Ok(Some(GeneralSubtree::IpAddress(gn.value().to_vec()))),
+        _ => Ok(None),
+    }
+}
+
+fn check_cert_against_name_constraints(
+    cert: &Certificate,
+    permitted: &[GeneralSubtree],
+    excluded: &[GeneralSubtree],
+) -> bool {
+    let mut names: Vec<GeneralSubtree> = Vec::new();
+    // Always include Subject DN when non-empty.
+    if !cert.tbs_certificate.subject.0.is_empty() {
+        if let Ok(dn_der) = cert.tbs_certificate.subject.to_der() {
+            names.push(GeneralSubtree::DirectoryName(dn_der));
+        }
+    }
+    // Extract SubjectAltName entries.
+    if let Some(exts) = &cert.tbs_certificate.extensions {
+        if let Some(san_ext) = exts.iter().find(|e| e.extn_id == OID_SAN) {
+            if let Ok(seq) = Any::from_der(san_ext.extn_value.as_bytes()) {
+                if seq.tag() == Tag::Sequence {
+                    if let Ok(mut reader) = SliceReader::new(seq.value()) {
+                        while !reader.is_finished() {
+                            let Ok(gn) = Any::decode(&mut reader) else {
+                                return false;
+                            };
+                            let Ok(parsed) = decode_general_name(&gn) else {
+                                return false;
+                            };
+                            if let Some(item) = parsed {
+                                names.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for name in &names {
+        let kind = name.kind_tag();
+        // If any excluded subtree of the same type matches, reject.
+        if excluded
+            .iter()
+            .filter(|e| e.kind_tag() == kind)
+            .any(|e| name_matches_subtree(name, e))
+        {
+            return false;
+        }
+        // If there is at least one permitted subtree of the same type, at least one must match.
+        let perm_of_kind: Vec<&GeneralSubtree> =
+            permitted.iter().filter(|p| p.kind_tag() == kind).collect();
+        if !perm_of_kind.is_empty() && !perm_of_kind.iter().any(|p| name_matches_subtree(name, p)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn name_matches_subtree(name: &GeneralSubtree, subtree: &GeneralSubtree) -> bool {
+    match (name, subtree) {
+        (GeneralSubtree::Dns(actual), GeneralSubtree::Dns(constraint)) => {
+            dns_matches(actual, constraint)
+        }
+        (GeneralSubtree::Rfc822(actual), GeneralSubtree::Rfc822(constraint)) => {
+            if constraint.contains('@') {
+                actual == constraint
+            } else if let Some((_, host)) = actual.split_once('@') {
+                if let Some(dot_domain) = constraint.strip_prefix('.') {
+                    host.ends_with(&format!(".{dot_domain}"))
+                } else {
+                    host == constraint
+                }
+            } else {
+                false
+            }
+        }
+        (GeneralSubtree::Uri(actual), GeneralSubtree::Uri(constraint)) => {
+            let host = actual
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(actual)
+                .split(['/', ':', '?'])
+                .next()
+                .unwrap_or("");
+            if let Some(dot_domain) = constraint.strip_prefix('.') {
+                host.ends_with(&format!(".{dot_domain}"))
+            } else {
+                host == constraint
+            }
+        }
+        (
+            GeneralSubtree::DirectoryName(actual_der),
+            GeneralSubtree::DirectoryName(constraint_der),
+        ) => {
+            let (Ok(actual), Ok(constraint)) =
+                (Name::from_der(actual_der), Name::from_der(constraint_der))
+            else {
+                return false;
+            };
+            actual.0.len() >= constraint.0.len()
+                && actual.0[..constraint.0.len()] == constraint.0[..]
+        }
+        (GeneralSubtree::IpAddress(addr), GeneralSubtree::IpAddress(cidr)) => {
+            if addr.len() == 4 && cidr.len() == 8 {
+                (0..4).all(|i| (addr[i] & cidr[i + 4]) == (cidr[i] & cidr[i + 4]))
+            } else if addr.len() == 16 && cidr.len() == 32 {
+                (0..16).all(|i| (addr[i] & cidr[i + 16]) == (cidr[i] & cidr[i + 16]))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn dns_matches(actual: &str, constraint: &str) -> bool {
+    if constraint.is_empty() {
+        return true;
+    }
+    if let Some(suffix) = constraint.strip_prefix('.') {
+        actual.ends_with(&format!(".{suffix}"))
+    } else {
+        actual == constraint || actual.ends_with(&format!(".{constraint}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5280 §6.1 CertificatePolicies / PolicyMappings / PolicyConstraints / InhibitAnyPolicy
+// ---------------------------------------------------------------------------
+
+fn validate_policy_chain(path: &[(Vec<u8>, Certificate)]) -> bool {
+    let n = path.len().saturating_sub(1); // number of certs below the root
+    if n == 0 {
+        return true;
+    }
+
+    // Track current valid policy set (`None` means `anyPolicy` wildcard is still active).
+    let mut active_policies: Option<BTreeSet<ObjectIdentifier>> = None;
+    let mut explicit_policy: usize = n + 1;
+    let mut inhibit_any_policy: usize = n + 1;
+    let mut policy_mapping: usize = n + 1;
+
+    // Walk top-down from the certificate directly below the root down to the leaf.
+    // Root anchor constraints (if present) initialize counters first.
+    let root = &path[path.len() - 1].1;
+    if !apply_ca_policy_constraints(
+        root,
+        &mut explicit_policy,
+        &mut inhibit_any_policy,
+        &mut policy_mapping,
+    ) {
+        return false;
+    }
+
+    for idx in (0..path.len() - 1).rev() {
+        let cert = &path[idx].1;
+        let is_leaf = idx == 0;
+        let is_self_issued = cert.tbs_certificate.issuer == cert.tbs_certificate.subject;
+
+        let cert_policies = match parse_certificate_policies(cert) {
+            Ok(p) => p,
+            Err(()) => return false,
+        };
+
+        if let Some(mut cp) = cert_policies {
+            let has_any = cp.remove(&OID_ANY_POLICY);
+            let allow_any = has_any && (inhibit_any_policy > 0 || (!is_leaf && is_self_issued));
+            match (&mut active_policies, allow_any) {
+                (None, true) => {
+                    // Wildcard remains open.
+                }
+                (None, false) => {
+                    active_policies = Some(cp);
+                }
+                (Some(current), true) => {
+                    // Existing policy set passes through unchanged when cert asserts anyPolicy.
+                    let _ = current;
+                }
+                (Some(current), false) => {
+                    current.retain(|oid| cp.contains(oid));
+                }
+            }
+        } else {
+            // Certificate omits CertificatePolicies: valid policy tree becomes empty.
+            active_policies = Some(BTreeSet::new());
+        }
+
+        if !is_leaf {
+            // Apply PolicyMappings if permitted.
+            match parse_policy_mappings(cert) {
+                Ok(mappings) if !mappings.is_empty() => {
+                    // RFC 5280 §6.1.4(a): anyPolicy cannot appear in PolicyMappings.
+                    if mappings
+                        .iter()
+                        .any(|(iss, sub)| *iss == OID_ANY_POLICY || *sub == OID_ANY_POLICY)
+                    {
+                        return false;
+                    }
+                    if policy_mapping > 0 {
+                        if let Some(current) = &mut active_policies {
+                            let mut map_by_issuer: BTreeMap<
+                                ObjectIdentifier,
+                                Vec<ObjectIdentifier>,
+                            > = BTreeMap::new();
+                            for (iss, sub) in mappings {
+                                map_by_issuer.entry(iss).or_default().push(sub);
+                            }
+                            let mut next = BTreeSet::new();
+                            for oid in current.iter() {
+                                if let Some(targets) = map_by_issuer.get(oid) {
+                                    for t in targets {
+                                        next.insert(*t);
+                                    }
+                                } else {
+                                    next.insert(*oid);
+                                }
+                            }
+                            *current = next;
+                        }
+                    } else if let Some(current) = &mut active_policies {
+                        // RFC 5280 §6.1.4(b)(2): when policy_mapping == 0, delete mapped issuer policies.
+                        let mapped_issuers: BTreeSet<ObjectIdentifier> =
+                            mappings.into_iter().map(|(iss, _)| iss).collect();
+                        current.retain(|oid| !mapped_issuers.contains(oid));
+                    }
+                }
+                Ok(_) => {}
+                Err(()) => return false,
+            }
+
+            if !is_self_issued {
+                explicit_policy = explicit_policy.saturating_sub(1);
+                inhibit_any_policy = inhibit_any_policy.saturating_sub(1);
+                policy_mapping = policy_mapping.saturating_sub(1);
+            }
+
+            if !apply_ca_policy_constraints(
+                cert,
+                &mut explicit_policy,
+                &mut inhibit_any_policy,
+                &mut policy_mapping,
+            ) {
+                return false;
+            }
+        } else if !is_self_issued {
+            explicit_policy = explicit_policy.saturating_sub(1);
+        }
+    }
+
+    if explicit_policy == 0 {
+        if let Some(current) = &active_policies {
+            if current.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn apply_ca_policy_constraints(
+    cert: &Certificate,
+    explicit_policy: &mut usize,
+    inhibit_any_policy: &mut usize,
+    policy_mapping: &mut usize,
+) -> bool {
+    let Some(exts) = &cert.tbs_certificate.extensions else {
+        return true;
+    };
+    for ext in exts {
+        if ext.extn_id == OID_POLICY_CONSTRAINTS {
+            let Ok(seq) = Any::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            if seq.tag() != Tag::Sequence {
+                return false;
+            }
+            let Ok(mut reader) = SliceReader::new(seq.value()) else {
+                return false;
+            };
+            while !reader.is_finished() {
+                let Ok(field) = Any::decode(&mut reader) else {
+                    return false;
+                };
+                match field.tag() {
+                    Tag::ContextSpecific {
+                        number,
+                        constructed: false,
+                    } if number.value() == 0 => {
+                        let Ok(skip) = parse_non_negative_uint(field.value()) else {
+                            return false;
+                        };
+                        *explicit_policy = (*explicit_policy).min(skip);
+                    }
+                    Tag::ContextSpecific {
+                        number,
+                        constructed: false,
+                    } if number.value() == 1 => {
+                        let Ok(skip) = parse_non_negative_uint(field.value()) else {
+                            return false;
+                        };
+                        *policy_mapping = (*policy_mapping).min(skip);
+                    }
+                    _ => return false,
+                }
+            }
+        } else if ext.extn_id == OID_INHIBIT_ANY_POLICY {
+            let Ok(val) = u32::from_der(ext.extn_value.as_bytes()) else {
+                return false;
+            };
+            *inhibit_any_policy = (*inhibit_any_policy).min(val as usize);
+        }
+    }
+    true
+}
+
+fn parse_non_negative_uint(bytes: &[u8]) -> Result<usize, ()> {
+    if bytes.is_empty() || bytes.len() > 4 || (bytes[0] & 0x80) != 0 {
+        return Err(());
+    }
+    let mut acc = 0usize;
+    for &b in bytes {
+        acc = (acc << 8) | usize::from(b);
+    }
+    Ok(acc)
+}
+
+fn parse_certificate_policies(
+    cert: &Certificate,
+) -> Result<Option<BTreeSet<ObjectIdentifier>>, ()> {
+    let Some(ext) = cert
+        .tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|exts| exts.iter().find(|e| e.extn_id == OID_CERT_POLICIES))
+    else {
+        return Ok(None);
+    };
+    let seq = Any::from_der(ext.extn_value.as_bytes()).map_err(|_| ())?;
+    if seq.tag() != Tag::Sequence {
+        return Err(());
+    }
+    let mut reader = SliceReader::new(seq.value()).map_err(|_| ())?;
+    let mut oids = BTreeSet::new();
+    while !reader.is_finished() && oids.len() < 128 {
+        let info = Any::decode(&mut reader).map_err(|_| ())?;
+        if info.tag() != Tag::Sequence {
+            return Err(());
+        }
+        let mut inner = SliceReader::new(info.value()).map_err(|_| ())?;
+        let oid = ObjectIdentifier::decode(&mut inner).map_err(|_| ())?;
+        oids.insert(oid);
+    }
+    Ok(Some(oids))
+}
+
+fn parse_policy_mappings(
+    cert: &Certificate,
+) -> Result<Vec<(ObjectIdentifier, ObjectIdentifier)>, ()> {
+    let Some(ext) = cert
+        .tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|exts| exts.iter().find(|e| e.extn_id == OID_POLICY_MAPPINGS))
+    else {
+        return Ok(Vec::new());
+    };
+    let seq = Any::from_der(ext.extn_value.as_bytes()).map_err(|_| ())?;
+    if seq.tag() != Tag::Sequence {
+        return Err(());
+    }
+    let mut reader = SliceReader::new(seq.value()).map_err(|_| ())?;
+    let mut pairs = Vec::new();
+    while !reader.is_finished() && pairs.len() < 128 {
+        let pair = Any::decode(&mut reader).map_err(|_| ())?;
+        if pair.tag() != Tag::Sequence {
+            return Err(());
+        }
+        let mut inner = SliceReader::new(pair.value()).map_err(|_| ())?;
+        let issuer_pol = ObjectIdentifier::decode(&mut inner).map_err(|_| ())?;
+        let subject_pol = ObjectIdentifier::decode(&mut inner).map_err(|_| ())?;
+        pairs.push((issuer_pol, subject_pol));
+    }
+    Ok(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// Cryptographic Signature & Extension Helpers
+// ---------------------------------------------------------------------------
+
 /// Verify an arbitrary ASN.1 `TBS` payload signature under `issuer` using
-/// `signature_algorithm` and `signature_bytes` (DER ECDSA, big-endian RSA, or raw Ed25519).
+/// `signature_algorithm` and `signature_bytes` (DER ECDSA, big-endian RSA, or raw Ed25519/Ed448).
 pub(crate) fn verify_x509_signature(
     issuer: &Certificate,
     signature_algorithm: &AlgorithmIdentifierOwned,
@@ -523,84 +1342,21 @@ pub(crate) fn is_valid_at(cert: &Certificate, at_time: SystemTime) -> bool {
     at_time >= not_before && at_time <= not_after
 }
 
-fn find_verified_issuer<'a, T: Copy>(
-    subject: &Certificate,
-    candidates: impl Iterator<Item = (T, &'a Certificate)>,
-) -> Option<(T, &'a Certificate)> {
-    let subject_aki = extract_aki_key_id(subject);
-    let mut name_matches: Vec<(T, &'a Certificate, bool)> = candidates
-        .filter(|(_, cand)| cand.tbs_certificate.subject == subject.tbs_certificate.issuer)
-        .map(|(tag, cand)| {
-            let ski_match = match (&subject_aki, extract_ski_key_id(cand)) {
-                (Some(aki), Some(ski)) => aki == &ski,
-                _ => false,
-            };
-            (tag, cand, ski_match)
-        })
-        .collect();
-    // Prefer candidates whose SKI matches the child's AKI.
-    name_matches.sort_by_key(|(_, _, ski_match)| !*ski_match);
-    // Prefer a candidate whose signature verifies cleanly, falling back to first name match so
-    // an invalid signature is reported as InvalidSignature rather than IncompleteChain.
-    if let Some((tag, cand, _)) = name_matches
-        .iter()
-        .find(|(_, cand, _)| verify_cert_link(subject, cand).is_ok())
-    {
-        return Some((*tag, *cand));
-    }
-    name_matches.first().map(|(tag, cand, _)| (*tag, *cand))
-}
-
-fn check_ca_constraints(ca: &Certificate, sub_ca_count: usize) -> bool {
-    let Some(exts) = &ca.tbs_certificate.extensions else {
-        return false;
-    };
-    let mut is_ca = false;
-    for ext in exts {
-        if ext.extn_id == ObjectIdentifier::new_unwrap("2.5.29.19") {
-            let Ok(bc) = BasicConstraints::from_der(ext.extn_value.as_bytes()) else {
-                return false;
-            };
-            if !bc.ca {
-                return false;
-            }
-            if let Some(max_len) = bc.path_len_constraint {
-                if sub_ca_count > usize::from(max_len) {
-                    return false;
-                }
-            }
-            is_ca = true;
-        } else if ext.extn_id == ObjectIdentifier::new_unwrap("2.5.29.15") {
-            let Ok(ku) = KeyUsage::from_der(ext.extn_value.as_bytes()) else {
-                return false;
-            };
-            if !ku.0.contains(KeyUsages::KeyCertSign) {
-                return false;
-            }
-        }
-    }
-    is_ca
-}
-
-fn extract_aki_key_id(cert: &Certificate) -> Option<Vec<u8>> {
+pub(crate) fn extract_aki_key_id(cert: &Certificate) -> Option<Vec<u8>> {
     let exts = cert.tbs_certificate.extensions.as_ref()?;
-    let ext = exts
-        .iter()
-        .find(|e| e.extn_id == ObjectIdentifier::new_unwrap("2.5.29.35"))?;
+    let ext = exts.iter().find(|e| e.extn_id == OID_AKI)?;
     let aki = AuthorityKeyIdentifier::from_der(ext.extn_value.as_bytes()).ok()?;
     aki.key_identifier.map(|id| id.as_bytes().to_vec())
 }
 
-fn extract_ski_key_id(cert: &Certificate) -> Option<Vec<u8>> {
+pub(crate) fn extract_ski_key_id(cert: &Certificate) -> Option<Vec<u8>> {
     let exts = cert.tbs_certificate.extensions.as_ref()?;
-    let ext = exts
-        .iter()
-        .find(|e| e.extn_id == ObjectIdentifier::new_unwrap("2.5.29.14"))?;
+    let ext = exts.iter().find(|e| e.extn_id == OID_SKI)?;
     let ski = SubjectKeyIdentifier::from_der(ext.extn_value.as_bytes()).ok()?;
     Some(ski.0.as_bytes().to_vec())
 }
 
-fn oid_to_digest(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
+pub(crate) fn oid_to_digest(oid: ObjectIdentifier) -> Option<DigestAlgorithm> {
     if oid == SHA1 {
         Some(DigestAlgorithm::Sha1)
     } else if oid == SHA224 {

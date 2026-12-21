@@ -261,7 +261,9 @@ fn etsi_engine_rejects_sha1_signed_crl_under_modern_crypto_policy() {
             embedded_crls_der: vec![sha256_crl],
             embedded_ocsps_der: Vec::new(),
             timestamps: Vec::new(),
+            evidence_records: Vec::new(),
             suspicious_later_modification: false,
+            is_ades: true,
         },
         &policy,
     );
@@ -294,7 +296,9 @@ fn etsi_engine_rejects_sha1_signed_crl_under_modern_crypto_policy() {
             embedded_crls_der: vec![sha1_crl],
             embedded_ocsps_der: Vec::new(),
             timestamps: Vec::new(),
+            evidence_records: Vec::new(),
             suspicious_later_modification: false,
+            is_ades: true,
         },
         &policy,
     );

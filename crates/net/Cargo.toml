@@ -11,6 +11,8 @@ keywords = ["rfc3161", "tsa", "ocsp", "crl", "eidas"]
 categories = ["network-programming", "cryptography"]
 
 [dependencies]
+base64.workspace = true
+der.workspace = true
 firmica-validation.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 sha2.workspace = true
@@ -19,7 +21,6 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 bergshamra-c14n = "0.11.0"
 openssl.workspace = true
 tempfile.workspace = true

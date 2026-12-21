@@ -7,6 +7,7 @@
 
 use crate::{
     chain::{is_valid_at, verify_certificate_chain, ChainStatus, TrustAnchor},
+    revocation::{verify_crl, verify_ocsp_response, RevocationStatus},
     tsl::{parse_trusted_list_doc, TrustedListSummary, TslError, MAX_TSL_BYTES},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -19,7 +20,10 @@ use firmica_signing::{
     DigestAlgorithm, SignatureAlgorithm,
 };
 use roxmltree::{Document, Node, ParsingOptions};
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 use x509_cert::Certificate;
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
@@ -49,12 +53,22 @@ const MAX_XML_DEPTH: usize = 128;
 const MAX_REFERENCES: usize = 32;
 
 /// Policy controlling signed ETSI TS 119 612 Trusted List verification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TslVerificationPolicy {
     /// Reject Trusted Lists whose `NextUpdate` instant precedes the verification clock.
     pub enforce_next_update: bool,
     /// Permit legacy SHA-1 `<ds:Reference>` digests when verifying historical TSL snapshots.
     pub allow_sha1_reference_digest: bool,
+    /// Optional `TLFreshness` maximum age since `ListIssueDateTime` (rejects with [`TslError::Stale`]).
+    pub max_freshness: Option<Duration>,
+    /// Optional CRLs used to check revocation of the TSL signing certificate.
+    pub signer_crls_der: Vec<Vec<u8>>,
+    /// Optional OCSP responses used to check revocation of the TSL signing certificate.
+    pub signer_ocsps_der: Vec<Vec<u8>>,
+    /// Optional intermediate issuer certificates for TSL signer chain & revocation checks.
+    pub signer_intermediates_der: Vec<Vec<u8>>,
+    /// When `true`, reject a TSL whose signing certificate has no valid `Good` revocation status.
+    pub require_signer_revocation: bool,
 }
 
 impl Default for TslVerificationPolicy {
@@ -62,6 +76,11 @@ impl Default for TslVerificationPolicy {
         Self {
             enforce_next_update: true,
             allow_sha1_reference_digest: false,
+            max_freshness: None,
+            signer_crls_der: Vec::new(),
+            signer_ocsps_der: Vec::new(),
+            signer_intermediates_der: Vec::new(),
+            require_signer_revocation: false,
         }
     }
 }
@@ -161,6 +180,13 @@ pub fn parse_verified_trusted_list_with_policy(
             }
         }
     }
+    if let Some(max_age) = policy.max_freshness {
+        if let Some(issued) = summary.list_issue_time {
+            if at_time > issued + max_age {
+                return Err(TslError::Stale);
+            }
+        }
+    }
     summary.signature_verified = true;
     Ok(summary)
 }
@@ -254,13 +280,14 @@ fn verify_enveloped_tsl_signature(
     }
     let (signer_der, signer_cert) = matched_signer.ok_or(TslError::InvalidSignature)?;
 
-    // Verify signer trust against `trusted_signers` (direct pin OR RFC 5280 chain).
+    // Verify signer trust against `trusted_signers` (direct pin OR RFC 5280 chain) and revocation.
     authorize_tsl_signer(
         &signer_der,
         &signer_cert,
         &embedded_certs_der,
         trusted_signers,
         at_time,
+        policy,
     )?;
 
     // Verify every <ds:Reference> in <ds:SignedInfo>.
@@ -346,33 +373,88 @@ fn authorize_tsl_signer(
     embedded_certs: &[Vec<u8>],
     trusted_signers: &[TrustAnchor],
     at_time: SystemTime,
+    policy: &TslVerificationPolicy,
 ) -> Result<(), TslError> {
     if trusted_signers.is_empty() {
         return Err(TslError::UntrustedSigner);
     }
+    let mut intermediates: Vec<Vec<u8>> = embedded_certs
+        .iter()
+        .filter(|c| c.as_slice() != signer_der)
+        .cloned()
+        .collect();
+    for extra in &policy.signer_intermediates_der {
+        if extra.as_slice() != signer_der && !intermediates.contains(extra) {
+            intermediates.push(extra.clone());
+        }
+    }
+
     // 1. Direct pinned signer certificate match (standard ETSI TS 119 612 LOTL/TSL model).
-    if trusted_signers
+    let issuer_der: Option<Vec<u8>> = if trusted_signers
         .iter()
         .any(|anchor| anchor.certificate_der.as_slice() == signer_der)
     {
         if !is_valid_at(signer_cert, at_time) {
             return Err(TslError::SignerExpired);
         }
-        return Ok(());
+        // Still locate issuer if revocation data is supplied.
+        let chain = verify_certificate_chain(signer_der, &intermediates, trusted_signers, at_time);
+        chain.issuer_der.or_else(|| {
+            intermediates
+                .iter()
+                .find(|cand| {
+                    Certificate::from_der(cand).ok().is_some_and(|c| {
+                        c.tbs_certificate.subject == signer_cert.tbs_certificate.issuer
+                    })
+                })
+                .cloned()
+        })
+    } else {
+        // 2. Chain verification against caller-supplied trust anchors.
+        let chain = verify_certificate_chain(signer_der, &intermediates, trusted_signers, at_time);
+        match chain.status {
+            ChainStatus::Trusted { .. } => chain.issuer_der,
+            ChainStatus::ExpiredOrNotYetValid => return Err(TslError::SignerExpired),
+            _ => return Err(TslError::UntrustedSigner),
+        }
+    };
+
+    // 3. Optional TSL signer revocation check when CRL/OCSP data is supplied or required.
+    if policy.require_signer_revocation
+        || !policy.signer_ocsps_der.is_empty()
+        || !policy.signer_crls_der.is_empty()
+    {
+        let mut saw_good = false;
+        if let Some(iss_der) = issuer_der.as_deref() {
+            for ocsp in &policy.signer_ocsps_der {
+                match verify_ocsp_response(ocsp, signer_der, iss_der, at_time) {
+                    RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
+                        return Err(TslError::SignerRevoked);
+                    }
+                    RevocationStatus::Good { .. } => {
+                        saw_good = true;
+                    }
+                    _ => {}
+                }
+            }
+            for crl in &policy.signer_crls_der {
+                match verify_crl(crl, signer_der, iss_der, at_time) {
+                    RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
+                        return Err(TslError::SignerRevoked);
+                    }
+                    RevocationStatus::Good { .. } => {
+                        saw_good = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if policy.require_signer_revocation && !saw_good {
+            return Err(TslError::SignerRevoked);
+        }
     }
 
-    // 2. Chain verification against caller-supplied trust anchors.
-    let intermediates: Vec<Vec<u8>> = embedded_certs
-        .iter()
-        .filter(|c| c.as_slice() != signer_der)
-        .cloned()
-        .collect();
-    let chain = verify_certificate_chain(signer_der, &intermediates, trusted_signers, at_time);
-    match chain.status {
-        ChainStatus::Trusted { .. } => Ok(()),
-        ChainStatus::ExpiredOrNotYetValid => Err(TslError::SignerExpired),
-        _ => Err(TslError::UntrustedSigner),
-    }
+    Ok(())
 }
 
 fn parse_c14n_mode(uri: &str) -> Option<C14nMode> {

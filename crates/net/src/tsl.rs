@@ -18,7 +18,7 @@
 use crate::{proxy::ProxyConfig, public_ip::is_public};
 use firmica_validation::{
     parse_verified_trusted_list_with_policy, TrustAnchor, TrustedListSummary, TslError,
-    TslVerificationPolicy, TSL_TYPE_EU_LOTL,
+    TslVerificationPolicy, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
 use sha2::{Digest, Sha256};
@@ -426,6 +426,7 @@ pub fn resolve_lotl_pivot_chain(
     let pivot_policy = TslVerificationPolicy {
         enforce_next_update: false,
         allow_sha1_reference_digest: false,
+        ..TslVerificationPolicy::default()
     };
     let mut active_signers: Vec<TrustAnchor> = initial_signers.to_vec();
     for pivot_xml in pivot_xmls {
@@ -438,6 +439,353 @@ pub fn resolve_lotl_pivot_chain(
         active_signers = extract_next_lotl_signers(&summary)?;
     }
     Ok(active_signers)
+}
+
+/// Discover candidate pivot-LOTL XML URLs advertised inside a parsed LOTL's
+/// `SchemeInformationURI` entries (ETSI TS 119 612 pivot-LOTL mechanism).
+pub fn discover_lotl_pivot_urls(lotl: &TrustedListSummary) -> Vec<Url> {
+    let mut urls = Vec::new();
+    for raw in &lotl.scheme_information_uris {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.ends_with(".xml") || (!lower.contains("lotl") && !lower.contains("pivot")) {
+            continue;
+        }
+        if let Ok(url) = validate_tsl_url(raw, false) {
+            if !urls.contains(&url) {
+                urls.push(url);
+                if urls.len() >= MAX_PIVOT_HOPS {
+                    break;
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Configuration for [`run_tl_validation_job`] (concurrent multi-territory LOTL + TSL sync).
+#[derive(Clone, Debug)]
+pub struct TlValidationJobConfig {
+    /// EU LOTL XML endpoint URL (defaults to [`EU_LOTL_URL`]).
+    pub lotl_url: Url,
+    /// Pinned Official Journal LOTL signing certificates (initial trust anchors).
+    pub lotl_signers: Vec<TrustAnchor>,
+    /// Optional ordered pivot LOTL URLs traversed before verifying `lotl_url`.
+    pub pivot_urls: Vec<Url>,
+    /// Specific two-letter territories to synchronize (e.g. `["ES", "FR", "DE"]`).
+    /// When empty, synchronizes all `EUgeneric` (or MRA-equipped) pointers in the LOTL.
+    pub territories: Vec<String>,
+    /// Maximum number of concurrent Member State TSL downloads (clamped to `1..=16`).
+    pub max_concurrency: usize,
+    /// Reference clock instant for XMLDSig & `NextUpdate` verification.
+    pub validation_time: SystemTime,
+    /// SSRF/proxy/HTTP/verification options for downloads.
+    pub fetch_options: TslFetchOptions,
+    /// Optional `NextUpdate`-aware disk cache directory.
+    pub cache: Option<TslDiskCache>,
+}
+
+/// Per-TSL execution record within a [`TlValidationJobSummary`].
+#[derive(Clone, Debug)]
+pub struct TlJobInfo {
+    /// Two-letter territory code (e.g. `"ES"`).
+    pub territory: String,
+    /// Target TSL URL from the LOTL pointer.
+    pub url: String,
+    /// True when the TSL XML downloaded/loaded, parsed, and verified cleanly.
+    pub verified: bool,
+    /// True when served from disk cache without a network round-trip.
+    pub from_cache: bool,
+    /// True when the LOTL pointer carried an eIDAS Art. 14 Mutual Recognition Agreement.
+    pub has_mra: bool,
+    /// Parsed TSL sequence number, when verified.
+    pub sequence_number: Option<u64>,
+    /// Number of granted trust anchors extracted (post-MRA translation when applicable).
+    pub anchor_count: usize,
+    /// Verified [`TrustedListSummary`], when successful.
+    pub summary: Option<TrustedListSummary>,
+    /// Error encountered, if download/parse/verification failed.
+    pub error: Option<TslFetchError>,
+}
+
+/// LOTL-level execution record within a [`TlValidationJobSummary`].
+#[derive(Clone, Debug)]
+pub struct LotlJobInfo {
+    /// LOTL endpoint URL.
+    pub url: String,
+    /// Number of OJ pivot LOTLs verified before the current LOTL.
+    pub pivots_verified: usize,
+    /// Pivot URLs discovered inside the LOTL's `SchemeInformationURI`.
+    pub discovered_pivot_urls: Vec<Url>,
+    /// True when the LOTL verified cleanly.
+    pub verified: bool,
+    /// Parsed LOTL sequence number, when verified.
+    pub sequence_number: Option<u64>,
+    /// Number of `OtherTSLPointer` entries parsed.
+    pub pointer_count: usize,
+    /// Verified LOTL summary, when successful.
+    pub summary: Option<TrustedListSummary>,
+    /// Error encountered, if LOTL verification failed.
+    pub error: Option<TslFetchError>,
+}
+
+/// Structured result of [`run_tl_validation_job`] (mirroring EU DSS `TLValidationJobSummary`).
+#[derive(Clone, Debug)]
+pub struct TlValidationJobSummary {
+    /// LOTL synchronization status and discovered pivots.
+    pub lotl: LotlJobInfo,
+    /// Per-territory Member State / MRA TSL synchronization results.
+    pub trusted_lists: Vec<TlJobInfo>,
+}
+
+impl TlValidationJobSummary {
+    /// Collect all verified [`TrustedListSummary`] entries across all territories.
+    pub fn verified_trusted_lists(&self) -> Vec<TrustedListSummary> {
+        self.trusted_lists
+            .iter()
+            .filter_map(|tl| tl.summary.clone())
+            .collect()
+    }
+}
+
+/// Execute a concurrent multi-territory **LOTL → Member State / MRA TSL** synchronization job
+/// (matching EU DSS `TLValidationJob`), honoring disk caching, pivot rotation, bounded
+/// concurrency, and automatic MRA equivalence translation.
+pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidationJobSummary {
+    let mut lotl_info = LotlJobInfo {
+        url: config.lotl_url.as_str().to_owned(),
+        pivots_verified: 0,
+        discovered_pivot_urls: Vec::new(),
+        verified: false,
+        sequence_number: None,
+        pointer_count: 0,
+        summary: None,
+        error: None,
+    };
+
+    if config.lotl_signers.is_empty() || config.pivot_urls.len() > MAX_PIVOT_HOPS {
+        lotl_info.error = Some(TslFetchError::Verification(TslError::UntrustedSigner));
+        return TlValidationJobSummary {
+            lotl: lotl_info,
+            trusted_lists: Vec::new(),
+        };
+    }
+
+    // 1. Traverse any configured OJ pivot URLs first.
+    let mut active_signers = config.lotl_signers.clone();
+    let mut pivot_opts = config.fetch_options.clone();
+    pivot_opts.verification_policy.enforce_next_update = false;
+
+    for pivot_url in &config.pivot_urls {
+        let pivot_res = match &config.cache {
+            Some(cache) => {
+                cache
+                    .load_or_fetch_verified(
+                        pivot_url,
+                        &active_signers,
+                        config.validation_time,
+                        &pivot_opts,
+                    )
+                    .await
+            }
+            None => fetch_verified_trusted_list(
+                pivot_url,
+                &active_signers,
+                config.validation_time,
+                &pivot_opts,
+            )
+            .await
+            .map(|(s, _)| s),
+        };
+        match pivot_res.and_then(|s| extract_next_lotl_signers(&s)) {
+            Ok(next) => {
+                active_signers = next;
+                lotl_info.pivots_verified += 1;
+            }
+            Err(err) => {
+                lotl_info.error = Some(err);
+                return TlValidationJobSummary {
+                    lotl: lotl_info,
+                    trusted_lists: Vec::new(),
+                };
+            }
+        }
+    }
+
+    // 2. Load/fetch & verify the main LOTL.
+    let lotl_res = match &config.cache {
+        Some(cache) => {
+            cache
+                .load_or_fetch_verified(
+                    &config.lotl_url,
+                    &active_signers,
+                    config.validation_time,
+                    &config.fetch_options,
+                )
+                .await
+        }
+        None => fetch_verified_trusted_list(
+            &config.lotl_url,
+            &active_signers,
+            config.validation_time,
+            &config.fetch_options,
+        )
+        .await
+        .map(|(s, _)| s),
+    };
+    let lotl = match lotl_res {
+        Ok(sum) => sum,
+        Err(err) => {
+            lotl_info.error = Some(err);
+            return TlValidationJobSummary {
+                lotl: lotl_info,
+                trusted_lists: Vec::new(),
+            };
+        }
+    };
+
+    lotl_info.verified = true;
+    lotl_info.sequence_number = lotl.sequence_number;
+    lotl_info.pointer_count = lotl.pointers.len();
+    lotl_info.discovered_pivot_urls = discover_lotl_pivot_urls(&lotl);
+
+    // 3. Select target pointers and synchronize concurrently with bounded semaphore.
+    let target_pointers: Vec<_> = lotl
+        .pointers
+        .iter()
+        .filter(|ptr| {
+            let Some(territory) = ptr.scheme_territory.as_deref() else {
+                return false;
+            };
+            if !config.territories.is_empty() {
+                config
+                    .territories
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(territory))
+            } else {
+                ptr.tsl_type.as_deref() == Some(TSL_TYPE_EU_GENERIC) || ptr.mra.is_some()
+            }
+        })
+        .cloned()
+        .collect();
+
+    lotl_info.summary = Some(lotl);
+
+    let max_conc = config.max_concurrency.clamp(1, 16);
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conc));
+    let mut handles = Vec::with_capacity(target_pointers.len());
+
+    for ptr in target_pointers {
+        let sem = semaphore.clone();
+        let cache = config.cache.clone();
+        let fetch_options = config.fetch_options.clone();
+        let validation_time = config.validation_time;
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let territory = ptr.scheme_territory.clone().unwrap_or_default();
+            let has_mra = ptr.mra.is_some();
+            if ptr.signing_certificates.is_empty() {
+                return TlJobInfo {
+                    territory,
+                    url: ptr.tsl_location,
+                    verified: false,
+                    from_cache: false,
+                    has_mra,
+                    sequence_number: None,
+                    anchor_count: 0,
+                    summary: None,
+                    error: Some(TslFetchError::Verification(TslError::UntrustedSigner)),
+                };
+            }
+            let url = match validate_tsl_url(&ptr.tsl_location, fetch_options.allow_http) {
+                Ok(u) => u,
+                Err(err) => {
+                    return TlJobInfo {
+                        territory,
+                        url: ptr.tsl_location,
+                        verified: false,
+                        from_cache: false,
+                        has_mra,
+                        sequence_number: None,
+                        anchor_count: 0,
+                        summary: None,
+                        error: Some(err),
+                    };
+                }
+            };
+            let mut from_cache = false;
+            let fetched = if let Some(c) = &cache {
+                if let Some(hit) = c.get_verified(
+                    &url,
+                    &ptr.signing_certificates,
+                    validation_time,
+                    &fetch_options.verification_policy,
+                ) {
+                    from_cache = true;
+                    Ok(hit)
+                } else {
+                    c.load_or_fetch_verified(
+                        &url,
+                        &ptr.signing_certificates,
+                        validation_time,
+                        &fetch_options,
+                    )
+                    .await
+                }
+            } else {
+                fetch_verified_trusted_list(
+                    &url,
+                    &ptr.signing_certificates,
+                    validation_time,
+                    &fetch_options,
+                )
+                .await
+                .map(|(s, _)| s)
+            };
+            match fetched {
+                Ok(mut summary) => {
+                    if let Some(mra) = &ptr.mra {
+                        summary = summary.apply_mra(mra, validation_time);
+                    }
+                    let seq = summary.sequence_number;
+                    let anchor_count = summary.anchors.len();
+                    TlJobInfo {
+                        territory,
+                        url: ptr.tsl_location,
+                        verified: true,
+                        from_cache,
+                        has_mra,
+                        sequence_number: seq,
+                        anchor_count,
+                        summary: Some(summary),
+                        error: None,
+                    }
+                }
+                Err(err) => TlJobInfo {
+                    territory,
+                    url: ptr.tsl_location,
+                    verified: false,
+                    from_cache,
+                    has_mra,
+                    sequence_number: None,
+                    anchor_count: 0,
+                    summary: None,
+                    error: Some(err),
+                },
+            }
+        }));
+    }
+
+    let mut trusted_lists = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(info) = handle.await {
+            trusted_lists.push(info);
+        }
+    }
+
+    TlValidationJobSummary {
+        lotl: lotl_info,
+        trusted_lists,
+    }
 }
 
 fn extract_next_lotl_signers(

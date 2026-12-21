@@ -574,6 +574,17 @@ impl From<&RevocationStatus> for JsonRevocation {
                 revocation_time: Some(revocation_time.clone()),
                 reason: reason.clone(),
             },
+            RevocationStatus::OnHold {
+                source,
+                revocation_time,
+            } => Self {
+                status: "ON_HOLD".into(),
+                source: Some(src_str(*source)),
+                this_update: None,
+                next_update: None,
+                revocation_time: Some(revocation_time.clone()),
+                reason: Some("certificateHold".into()),
+            },
             RevocationStatus::Unknown => Self {
                 status: "UNKNOWN".into(),
                 source: None,
@@ -640,7 +651,7 @@ fn validation_process_urn(sig: &EtsiSignatureValidation) -> &'static str {
     let has_archive = sig.timestamps.iter().any(|t| {
         matches!(
             t.kind,
-            PoeKind::ArchiveTimestamp | PoeKind::DocumentTimestamp
+            PoeKind::ArchiveTimestamp | PoeKind::DocumentTimestamp | PoeKind::EvidenceRecord
         )
     });
     if has_archive {

@@ -12,12 +12,13 @@
 use crate::{
     assessment::{CertificateAssessment, KeyUsageFlags},
     chain::TrustAnchor,
+    mra::{apply_mra_equivalence, parse_mra_from_node, MutualRecognitionAgreement},
     time::parse_iso8601_time,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use firmica_signing::limits::MAX_CERTIFICATE_BYTES;
 use roxmltree::{Document, Node, ParsingOptions};
-use std::time::SystemTime;
+use std::{collections::BTreeMap, time::SystemTime};
 
 pub(crate) const MAX_TSL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TSL_ANCHORS: usize = 2048;
@@ -104,6 +105,14 @@ pub const QUALIFIER_QC_FOR_ESEAL: &str =
 pub const QUALIFIER_QC_FOR_WSA: &str =
     "http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCForWSA";
 
+/// ETSI TS 119 612 qualifier URI: private key resides in a QSCD managed on behalf of the signer.
+pub const QUALIFIER_QC_QSCD_MANAGED_ON_BEHALF: &str =
+    "http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCQSCDManagedOnBehalf";
+
+/// ETSI TS 119 612 qualifier URI: QSCD status is taken strictly from the certificate's QCStatement.
+pub const QUALIFIER_QC_QSCD_STATUS_AS_IN_CERT: &str =
+    "http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCQSCDStatusAsInCert";
+
 /// ETSI TS 119 612 qualifier URI: matching certificates are **not** qualified.
 pub const QUALIFIER_NOT_QUALIFIED: &str =
     "http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/NotQualified";
@@ -121,6 +130,8 @@ pub struct OtherTslPointer {
     pub mime_type: Option<String>,
     /// Pinned X.509 certificates authorized to sign the pointed-to Trusted List.
     pub signing_certificates: Vec<TrustAnchor>,
+    /// Optional eIDAS Article 14 Mutual Recognition Agreement equivalence mappings.
+    pub mra: Option<MutualRecognitionAgreement>,
 }
 
 /// Logical combination rule for an ETSI TS 119 612 `CriteriaList`.
@@ -155,6 +166,9 @@ pub struct CriteriaList {
     pub policy_sets: Vec<Vec<String>>,
     /// Extended key usage sets; each set matches when the certificate carries every listed EKU OID.
     pub extended_key_usage_sets: Vec<Vec<String>>,
+    /// `OtherCriteriaList/CertSubjectDNAttribute` OID sets; each set matches when the certificate's
+    /// subject DN contains every listed attribute OID.
+    pub cert_subject_dn_attributes: Vec<Vec<String>>,
     /// Nested child `CriteriaList` expressions.
     pub sub_criteria: Vec<CriteriaList>,
 }
@@ -183,6 +197,15 @@ impl CriteriaList {
                 && eku_set
                     .iter()
                     .all(|oid| cert.extended_key_usages().iter().any(|e| e == oid));
+            results.push(matched);
+        }
+        for dn_attr_set in &self.cert_subject_dn_attributes {
+            let matched = !dn_attr_set.is_empty()
+                && dn_attr_set.iter().all(|oid| {
+                    cert.subject_attributes()
+                        .iter()
+                        .any(|(attr_oid, _)| attr_oid == oid)
+                });
             results.push(matched);
         }
         for sub in &self.sub_criteria {
@@ -224,6 +247,9 @@ pub struct ServiceStatusInterval {
     pub additional_service_info: Vec<String>,
     /// `QualificationElement` overrules active during this interval.
     pub qualifications: Vec<QualificationElement>,
+    /// Optional ETSI TS 119 612 `ExpiredCertsRevocationInfo` (ECRI) instant from which
+    /// this CA continues publishing revocation status for expired certificates.
+    pub expired_certs_revocation_info: Option<SystemTime>,
 }
 
 impl ServiceStatusInterval {
@@ -254,6 +280,20 @@ pub struct TrustService {
     pub current: ServiceStatusInterval,
     /// Historical intervals from `ServiceHistory`, sorted chronologically oldest-first.
     pub history: Vec<ServiceStatusInterval>,
+    /// Multi-language `TSPTradeName` map (`lang -> name`).
+    pub tsp_trade_name: BTreeMap<String, String>,
+    /// Formatted TSP postal/electronic address summary, when present.
+    pub tsp_address: Option<String>,
+    /// `TSPInformationURI` endpoints.
+    pub tsp_information_uris: Vec<String>,
+    /// `ServiceSupplyPoints` URLs.
+    pub service_supply_points: Vec<String>,
+    /// Decoded `X509SKI` digital identities.
+    pub x509_skis: Vec<Vec<u8>>,
+    /// Decoded `X509SubjectName` digital identities.
+    pub x509_subject_names: Vec<String>,
+    /// True when the service declares a `<ds:KeyValue>` digital identity.
+    pub has_key_value_identity: bool,
 }
 
 impl TrustService {
@@ -309,9 +349,45 @@ pub struct TrustedListSummary {
     /// True only when parsed via [`crate::parse_verified_trusted_list`] and the TSL XMLDSig
     /// signature verified against a caller-supplied trusted signer certificate.
     pub signature_verified: bool,
+    /// `TSLVersionIdentifier` (e.g. `5` or `6`), when present.
+    pub tsl_version_identifier: Option<u32>,
+    /// Multi-language `SchemeOperatorName` map (`lang -> name`).
+    pub scheme_operator_name: BTreeMap<String, String>,
+    /// Formatted `SchemeOperatorAddress` summary, when present.
+    pub scheme_operator_address: Option<String>,
+    /// Multi-language `SchemeName` map (`lang -> name`).
+    pub scheme_name: BTreeMap<String, String>,
+    /// `SchemeInformationURI` URLs (including EU LOTL pivot XML references).
+    pub scheme_information_uris: Vec<String>,
+    /// `StatusDeterminationApproach` URI, when present.
+    pub status_determination_approach: Option<String>,
+    /// `SchemeTypeCommunityRules` URIs.
+    pub scheme_type_community_rules: Vec<String>,
+    /// Multi-language `PolicyOrLegalNotice` map (`lang -> text`).
+    pub policy_or_legal_notice: BTreeMap<String, String>,
+    /// `HistoricalInformationPeriod` (in days), when present.
+    pub historical_information_period: Option<u32>,
+    /// `DistributionPoints` URLs.
+    pub distribution_points: Vec<String>,
 }
 
 impl TrustedListSummary {
+    /// Translate all services in this third-country Trusted List using an enacted eIDAS Art. 14
+    /// [`MutualRecognitionAgreement`] at `at_time`, returning an EU-equivalent [`TrustedListSummary`].
+    pub fn apply_mra(
+        &self,
+        mra: &MutualRecognitionAgreement,
+        at_time: SystemTime,
+    ) -> TrustedListSummary {
+        let mut translated = self.clone();
+        translated.services = self
+            .services
+            .iter()
+            .filter_map(|svc| apply_mra_equivalence(mra, svc, at_time))
+            .collect();
+        translated.anchors = translated.anchors_at(at_time);
+        translated
+    }
     /// Locate the first [`TrustService`] matching `anchor_der`.
     pub fn find_service_for_anchor(&self, anchor_der: &[u8]) -> Option<&TrustService> {
         self.services
@@ -385,6 +461,12 @@ pub enum TslError {
     /// The Trusted List's `NextUpdate` instant has passed at the verification time.
     #[error("Trusted List has expired past its NextUpdate")]
     Expired,
+    /// The Trusted List exceeds the configured `TLFreshness` window since `ListIssueDateTime`.
+    #[error("Trusted List exceeds maximum freshness age")]
+    Stale,
+    /// The Trusted List signing certificate was confirmed revoked.
+    #[error("Trusted List signing certificate is revoked")]
+    SignerRevoked,
 }
 
 /// Parse an offline ETSI TS 119 612 Trusted List XML document without verifying its
@@ -421,6 +503,8 @@ pub(crate) fn parse_trusted_list_doc(doc: &Document<'_>) -> Result<TrustedListSu
     let mut summary = TrustedListSummary::default();
 
     if let Some(info) = find_child(root, "SchemeInformation") {
+        summary.tsl_version_identifier =
+            child_text(info, "TSLVersionIdentifier", 16).and_then(|s| s.parse::<u32>().ok());
         summary.tsl_type = child_text(info, "TSLType", 256);
         summary.scheme_territory = child_text(info, "SchemeTerritory", 16);
         summary.sequence_number =
@@ -430,6 +514,30 @@ pub(crate) fn parse_trusted_list_doc(doc: &Document<'_>) -> Result<TrustedListSu
         summary.next_update =
             find_child(info, "NextUpdate").and_then(|nu| child_text(nu, "dateTime", 64));
         summary.next_update_time = summary.next_update.as_deref().and_then(parse_iso8601_time);
+        summary.scheme_operator_name = find_child(info, "SchemeOperatorName")
+            .map(|n| parse_multi_lang_map(n, "Name", 256))
+            .unwrap_or_default();
+        summary.scheme_operator_address =
+            find_child(info, "SchemeOperatorAddress").and_then(parse_address_summary);
+        summary.scheme_name = find_child(info, "SchemeName")
+            .map(|n| parse_multi_lang_map(n, "Name", 256))
+            .unwrap_or_default();
+        summary.scheme_information_uris = find_child(info, "SchemeInformationURI")
+            .map(|n| collect_child_texts(n, "URI", 1024))
+            .unwrap_or_default();
+        summary.status_determination_approach =
+            child_text(info, "StatusDeterminationApproach", 256);
+        summary.scheme_type_community_rules = find_child(info, "SchemeTypeCommunityRules")
+            .map(|n| collect_child_texts(n, "URI", 256))
+            .unwrap_or_default();
+        summary.policy_or_legal_notice = find_child(info, "PolicyOrLegalNotice")
+            .map(|n| parse_multi_lang_map(n, "TSLLegalNotice", 1024))
+            .unwrap_or_default();
+        summary.historical_information_period =
+            child_text(info, "HistoricalInformationPeriod", 16).and_then(|s| s.parse::<u32>().ok());
+        summary.distribution_points = find_child(info, "DistributionPoints")
+            .map(|n| collect_child_texts(n, "URI", 1024))
+            .unwrap_or_default();
 
         if let Some(pointers_node) = find_child(info, "PointersToOtherTSL") {
             summary.pointers = parse_pointers(pointers_node);
@@ -444,9 +552,21 @@ pub(crate) fn parse_trusted_list_doc(doc: &Document<'_>) -> Result<TrustedListSu
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "TrustServiceProvider")
     {
-        let provider_name = find_child(tsp, "TSPInformation")
+        let tsp_info = find_child(tsp, "TSPInformation");
+        let provider_name = tsp_info
             .and_then(|info| find_child(info, "TSPName"))
             .and_then(|name| child_text(name, "Name", 160));
+        let tsp_trade_name = tsp_info
+            .and_then(|info| find_child(info, "TSPTradeName"))
+            .map(|n| parse_multi_lang_map(n, "Name", 160))
+            .unwrap_or_default();
+        let tsp_address = tsp_info
+            .and_then(|info| find_child(info, "TSPAddress"))
+            .and_then(parse_address_summary);
+        let tsp_information_uris = tsp_info
+            .and_then(|info| find_child(info, "TSPInformationURI"))
+            .map(|n| collect_child_texts(n, "URI", 512))
+            .unwrap_or_default();
 
         let Some(services_node) = find_child(tsp, "TSPServices") else {
             continue;
@@ -459,9 +579,12 @@ pub(crate) fn parse_trusted_list_doc(doc: &Document<'_>) -> Result<TrustedListSu
             if summary.services.len() >= MAX_TSL_SERVICES {
                 break;
             }
-            let Some(service) = parse_trust_service(svc_node, provider_name.as_deref()) else {
+            let Some(mut service) = parse_trust_service(svc_node, provider_name.as_deref()) else {
                 continue;
             };
+            service.tsp_trade_name = tsp_trade_name.clone();
+            service.tsp_address = tsp_address.clone();
+            service.tsp_information_uris = tsp_information_uris.clone();
             if service.current.is_granted() {
                 for der in &service.certificates_der {
                     if summary.anchors.len() >= MAX_TSL_ANCHORS {
@@ -523,6 +646,7 @@ fn parse_pointers(pointers_node: Node<'_, '_>) -> Vec<OtherTslPointer> {
         let mut scheme_territory = None;
         let mut tsl_type = None;
         let mut mime_type = None;
+        let mut mra = None;
         if let Some(add_info) = find_child(ptr, "AdditionalInformation") {
             for other in add_info
                 .children()
@@ -537,6 +661,9 @@ fn parse_pointers(pointers_node: Node<'_, '_>) -> Vec<OtherTslPointer> {
                 if mime_type.is_none() {
                     mime_type = child_text(other, "MimeType", 128);
                 }
+                if mra.is_none() {
+                    mra = parse_mra_from_node(other);
+                }
             }
         }
 
@@ -546,6 +673,7 @@ fn parse_pointers(pointers_node: Node<'_, '_>) -> Vec<OtherTslPointer> {
             tsl_type,
             mime_type,
             signing_certificates,
+            mra,
         });
     }
     pointers
@@ -562,11 +690,15 @@ fn parse_trust_service(
         child_text(svc_info, "StatusStartingTime", 64).and_then(|s| parse_iso8601_time(&s));
     let service_name =
         find_child(svc_info, "ServiceName").and_then(|sn| child_text(sn, "Name", 160));
-    let mut certificates_der = find_child(svc_info, "ServiceDigitalIdentity")
-        .map(extract_x509_certs)
+    let sdi_node = find_child(svc_info, "ServiceDigitalIdentity");
+    let mut certificates_der = sdi_node.map(extract_x509_certs).unwrap_or_default();
+    let (x509_skis, x509_subject_names, has_key_value_identity) =
+        sdi_node.map(extract_extra_digital_ids).unwrap_or_default();
+    let service_supply_points = find_child(svc_info, "ServiceSupplyPoints")
+        .map(|n| collect_child_texts(n, "ServiceSupplyPoint", 512))
         .unwrap_or_default();
 
-    let (additional_service_info, qualifications) =
+    let (additional_service_info, qualifications, expired_certs_revocation_info) =
         find_child(svc_info, "ServiceInformationExtensions")
             .map(parse_service_extensions)
             .unwrap_or_default();
@@ -578,6 +710,7 @@ fn parse_trust_service(
         end_time: None,
         additional_service_info,
         qualifications,
+        expired_certs_revocation_info,
     };
 
     let mut history = Vec::new();
@@ -602,7 +735,7 @@ fn parse_trust_service(
                     }
                 }
             }
-            let (h_asi, h_quals) = find_child(inst, "ServiceInformationExtensions")
+            let (h_asi, h_quals, h_ecri) = find_child(inst, "ServiceInformationExtensions")
                 .map(parse_service_extensions)
                 .unwrap_or_default();
             history.push(ServiceStatusInterval {
@@ -612,6 +745,7 @@ fn parse_trust_service(
                 end_time: None,
                 additional_service_info: h_asi,
                 qualifications: h_quals,
+                expired_certs_revocation_info: h_ecri,
             });
         }
     }
@@ -634,14 +768,22 @@ fn parse_trust_service(
         certificates_der,
         current,
         history,
+        tsp_trade_name: BTreeMap::new(),
+        tsp_address: None,
+        tsp_information_uris: Vec::new(),
+        service_supply_points,
+        x509_skis,
+        x509_subject_names,
+        has_key_value_identity,
     })
 }
 
 fn parse_service_extensions(
     extensions_node: Node<'_, '_>,
-) -> (Vec<String>, Vec<QualificationElement>) {
+) -> (Vec<String>, Vec<QualificationElement>, Option<SystemTime>) {
     let mut asi = Vec::new();
     let mut qualifications = Vec::new();
+    let mut ecri: Option<SystemTime> = None;
     for ext in extensions_node
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "Extension")
@@ -665,11 +807,14 @@ fn parse_service_extensions(
                         }
                     }
                 }
+                "ExpiredCertsRevocationInfo" if ecri.is_none() => {
+                    ecri = child.text().map(str::trim).and_then(parse_iso8601_time);
+                }
                 _ => {}
             }
         }
     }
-    (asi, qualifications)
+    (asi, qualifications, ecri)
 }
 
 fn parse_qualification_element(qe: Node<'_, '_>) -> Option<QualificationElement> {
@@ -763,6 +908,19 @@ fn parse_criteria_list(node: Node<'_, '_>, depth: usize) -> Option<CriteriaList>
                         if !oids.is_empty() {
                             list.extended_key_usage_sets.push(oids);
                         }
+                    } else if other.tag_name().name() == "CertSubjectDNAttribute" {
+                        let mut oids = Vec::new();
+                        for attr_id in other
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "AttributeOID")
+                        {
+                            if let Some(id) = child_text(attr_id, "Identifier", 128) {
+                                oids.push(strip_urn_oid(&id));
+                            }
+                        }
+                        if !oids.is_empty() {
+                            list.cert_subject_dn_attributes.push(oids);
+                        }
                     }
                 }
             }
@@ -823,6 +981,122 @@ fn extract_x509_certs(sdi: Node<'_, '_>) -> Vec<Vec<u8>> {
         }
     }
     certs
+}
+
+fn extract_extra_digital_ids(sdi: Node<'_, '_>) -> (Vec<Vec<u8>>, Vec<String>, bool) {
+    let mut skis = Vec::new();
+    let mut subjects = Vec::new();
+    let mut has_kv = false;
+    for did in sdi
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "DigitalId")
+    {
+        for child in did.children().filter(Node::is_element) {
+            match child.tag_name().name() {
+                "X509SKI" => {
+                    if let Some(raw) = child.text() {
+                        let b64: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                        if let Ok(bytes) = B64.decode(&b64) {
+                            if !bytes.is_empty() && bytes.len() <= 256 && !skis.contains(&bytes) {
+                                skis.push(bytes);
+                            }
+                        }
+                    }
+                }
+                "X509SubjectName" => {
+                    if let Some(raw) = child.text() {
+                        let clean: String = raw
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
+                        if !clean.is_empty() && !subjects.contains(&clean) {
+                            subjects.push(clean);
+                        }
+                    }
+                }
+                "KeyValue" => {
+                    has_kv = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    (skis, subjects, has_kv)
+}
+
+fn parse_multi_lang_map(
+    parent: Node<'_, '_>,
+    child_name: &str,
+    max_chars: usize,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for child in parent
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == child_name)
+    {
+        let lang = child
+            .attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
+            .or_else(|| child.attribute("lang"))
+            .unwrap_or("und")
+            .trim()
+            .to_owned();
+        if let Some(raw) = child.text() {
+            let clean: String = raw
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_chars)
+                .collect();
+            if !clean.is_empty() {
+                map.entry(lang).or_insert(clean);
+            }
+        }
+    }
+    map
+}
+
+fn collect_child_texts(parent: Node<'_, '_>, child_name: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for child in parent
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == child_name)
+    {
+        if let Some(raw) = child.text() {
+            let clean: String = raw
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_chars)
+                .collect();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn parse_address_summary(addr_node: Node<'_, '_>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(postal) = find_child(addr_node, "PostalAddresses") {
+        if let Some(first) = find_child(postal, "PostalAddress") {
+            for field in ["StreetAddress", "Locality", "PostalCode", "CountryName"] {
+                if let Some(v) = child_text(first, field, 128) {
+                    parts.push(v);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(elec) = find_child(addr_node, "ElectronicAddress") {
+            if let Some(uri) = child_text(elec, "URI", 256) {
+                parts.push(uri);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 fn find_child<'a, 'i>(parent: Node<'a, 'i>, local_name: &str) -> Option<Node<'a, 'i>> {

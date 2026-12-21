@@ -8,11 +8,11 @@
 use crate::verification::{
     verify, DocumentSignature, PdfLaterRevisionKind, SignatureFormat, Verification,
 };
-use firmica_signing::verification::TimestampCheck;
+use firmica_signing::verification::{Integrity, TimestampCheck};
 use firmica_validation::{
     export_etsi_validation_report_json, export_etsi_validation_report_xml, validate_signature_etsi,
-    EtsiSignatureValidation, EtsiValidationPolicy, PoeKind, ReportError, ReportExportOptions,
-    SignatureValidationInput, TimestampValidationInput,
+    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
+    ReportError, ReportExportOptions, SignatureValidationInput, TimestampValidationInput,
 };
 use std::time::SystemTime;
 
@@ -111,6 +111,8 @@ struct ExtractedContainerEvidence {
     per_signature_archive_timestamps: Option<Vec<Vec<TimestampCheck>>>,
     /// Optional per-signature extra timestamps (multiple sigTst, legacy CAdES-X) aligned with top-level signatures.
     per_signature_extra_timestamps: Option<Vec<Vec<TimestampValidationInput>>>,
+    /// Embedded RFC 4998 / RFC 6283 Evidence Records extracted from the container.
+    embedded_evidence_records: Vec<EvidenceRecordValidationInput>,
 }
 
 /// Extract all embedded DER X.509 certificates (signer chains, intermediates, DSS `/Certs`,
@@ -154,6 +156,18 @@ pub fn validate_document(
     original: Option<&[u8]>,
     policy: &EtsiValidationPolicy,
 ) -> DocumentValidationReport {
+    validate_document_with_evidence_records(bytes, original, &[], policy)
+}
+
+/// Validate a signed document offline according to **ETSI EN 319 102-1**, **ETSI TS 119 312**,
+/// and **ETSI TS 119 172-4**, integrating both embedded AND caller-supplied external detached
+/// RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Records as Proofs of Existence (POEs).
+pub fn validate_document_with_evidence_records(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    external_evidence_records: &[&[u8]],
+    policy: &EtsiValidationPolicy,
+) -> DocumentValidationReport {
     let mut report = DocumentValidationReport {
         format: None,
         validation_time: policy.validation_time,
@@ -186,6 +200,30 @@ pub fn validate_document(
     let evidence = format
         .map(|fmt| extract_container_evidence(fmt, bytes, original))
         .unwrap_or_default();
+
+    // Verify any external detached RFC 4998 / RFC 6283 Evidence Records covering `bytes`
+    // (and `original`, if detached) and convert them into ETSI EN 319 102-1 POE inputs.
+    let mut external_er_inputs: Vec<EvidenceRecordValidationInput> = Vec::new();
+    if !external_evidence_records.is_empty() {
+        let mut targets: Vec<&[u8]> = vec![bytes];
+        if let Some(orig) = original {
+            targets.push(orig);
+        }
+        for er_bytes in external_evidence_records {
+            if let Ok(er_ver) = crate::ers::verify_evidence_record(er_bytes, &targets) {
+                let label = match er_ver.format {
+                    crate::ers::EvidenceRecordFormat::Asn1Ers => "ERS-ASN1",
+                    crate::ers::EvidenceRecordFormat::XmlErs => "XMLERS",
+                };
+                external_er_inputs.push(EvidenceRecordValidationInput {
+                    format_label: label.to_owned(),
+                    hash_chain_valid: er_ver.status == Integrity::Valid,
+                    covers_signature: er_ver.status == Integrity::Valid,
+                    archive_timestamps: er_ver.timestamps,
+                });
+            }
+        }
+    }
 
     // For PAdES, `firmica_pades::verify` returns revisions newest-first (descending `%%EOF`),
     // so any `/DocTimeStamp` appended *after* a signature appears at a strictly smaller index
@@ -247,6 +285,9 @@ pub fn validate_document(
             });
         }
 
+        let mut evidence_records = evidence.embedded_evidence_records.clone();
+        evidence_records.extend(external_er_inputs.iter().cloned());
+
         let suspicious_later_modification = matches!(
             doc_sig.pdf_later_revision_kind,
             Some(PdfLaterRevisionKind::SuspiciousContentChange)
@@ -259,7 +300,9 @@ pub fn validate_document(
             embedded_crls_der: evidence.crls.clone(),
             embedded_ocsps_der: evidence.ocsps.clone(),
             timestamps,
+            evidence_records,
             suspicious_later_modification,
+            is_ades: true,
         };
 
         report
@@ -270,13 +313,37 @@ pub fn validate_document(
     report
 }
 
+fn extract_embedded_ers_inputs(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+) -> Vec<EvidenceRecordValidationInput> {
+    let Ok(list) = crate::ers::verify_embedded_evidence_records(bytes, original) else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .map(|er| {
+            let label = match er.format {
+                crate::ers::EvidenceRecordFormat::Asn1Ers => "ERS-ASN1",
+                crate::ers::EvidenceRecordFormat::XmlErs => "XMLERS",
+            };
+            EvidenceRecordValidationInput {
+                format_label: label.to_owned(),
+                hash_chain_valid: er.status == Integrity::Valid,
+                covers_signature: er.status == Integrity::Valid,
+                archive_timestamps: er.timestamps,
+            }
+        })
+        .collect()
+}
+
 fn extract_container_evidence(
     format: SignatureFormat,
     bytes: &[u8],
     original: Option<&[u8]>,
 ) -> ExtractedContainerEvidence {
     let _ = (bytes, original);
-    match format {
+    let embedded_evidence_records = extract_embedded_ers_inputs(bytes, original);
+    let mut ev = match format {
         #[cfg(feature = "cades")]
         SignatureFormat::Cades => {
             let per_sig_extra = firmica_cades::extract_all_timestamps(bytes, original)
@@ -309,6 +376,7 @@ fn extract_container_evidence(
                     container_archive_timestamps: Vec::new(),
                     per_signature_archive_timestamps: Some(per_signer_ats),
                     per_signature_extra_timestamps: per_sig_extra,
+                    embedded_evidence_records: Vec::new(),
                 })
                 .unwrap_or_default()
         }
@@ -321,6 +389,7 @@ fn extract_container_evidence(
                 container_archive_timestamps: Vec::new(),
                 per_signature_archive_timestamps: None,
                 per_signature_extra_timestamps: None,
+                embedded_evidence_records: Vec::new(),
             })
             .unwrap_or_default(),
         #[cfg(feature = "xades")]
@@ -377,6 +446,7 @@ fn extract_container_evidence(
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
                     per_signature_extra_timestamps,
+                    embedded_evidence_records: Vec::new(),
                 }
             })
             .unwrap_or_default(),
@@ -390,6 +460,7 @@ fn extract_container_evidence(
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
                     per_signature_extra_timestamps: None,
+                    embedded_evidence_records: Vec::new(),
                 })
                 .unwrap_or_default()
         }
@@ -426,10 +497,13 @@ fn extract_container_evidence(
                     container_archive_timestamps: archive_timestamps,
                     per_signature_archive_timestamps: None,
                     per_signature_extra_timestamps,
+                    embedded_evidence_records: Vec::new(),
                 }
             })
             .unwrap_or_default(),
         #[allow(unreachable_patterns)]
         _ => ExtractedContainerEvidence::default(),
-    }
+    };
+    ev.embedded_evidence_records = embedded_evidence_records;
+    ev
 }

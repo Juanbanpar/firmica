@@ -1,6 +1,6 @@
 //! Offline X.509 leaf constraints, RFC 5280 chain validation, RFC 6960 OCSP / RFC 5280 CRL
-//! verification, and ETSI TS 119 612 EU eIDAS Trusted List (TSL & LOTL) parsing and
-//! XMLDSig verification.
+//! verification, eIDAS Art. 14 MRA equivalence, and ETSI TS 119 612 EU eIDAS Trusted List
+//! (TSL & LOTL) parsing and XMLDSig verification.
 //!
 //! Pure offline assessment: accesses no files, network, native crypto
 //! libraries, or system trust stores, and does not authorize private-key use.
@@ -12,6 +12,7 @@ mod assessment;
 mod chain;
 mod crypto_policy;
 mod etsi_engine;
+mod mra;
 mod policy_xml;
 mod qualification;
 mod report;
@@ -25,29 +26,38 @@ pub use assessment::{
     assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
     Restriction, UncheckedCheck,
 };
-pub use chain::{verify_certificate_chain, ChainStatus, ChainVerification, TrustAnchor};
+pub use chain::{
+    verify_certificate_chain, verify_certificate_chain_with_model, ChainStatus, ChainVerification,
+    TrustAnchor, ValidationModel,
+};
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
 pub use etsi_engine::{
     validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
-    EtsiValidationPolicy, PoeKind, ProofOfExistence, SignatureValidationInput,
-    TimestampValidationInput, TimestampValidationResult, ValidationConstraintLevels,
-    ValidationIndication, ValidationSubIndication,
+    EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
+    SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
+    ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
+};
+pub use mra::{
+    apply_mra_equivalence, MutualRecognitionAgreement, QualifierMapping, ServiceStatusMapping,
+    ServiceTypeMapping, TrustServiceEquivalence, MRA_EQUIVALENCE_ENACTED,
 };
 pub use policy_xml::{
     parse_validation_policy_xml, ParsedValidationPolicy, ValidationPolicyXmlError, DSS_POLICY_NS,
     MAX_POLICY_XML_BYTES,
 };
 pub use qualification::{
-    evaluate_certificate_qualification, evaluate_signature_qualification, CertificateQualification,
-    SignatureQualification,
+    evaluate_certificate_qualification, evaluate_signature_qualification,
+    evaluate_signature_qualification_with_ades, evaluate_timestamp_qualification,
+    CertificateQualification, SignatureQualification, TimestampQualification,
 };
 pub use report::{
     export_etsi_validation_report_json, export_etsi_validation_report_xml, ReportError,
     ReportExportOptions, ETSI_VALIDATION_REPORT_NS,
 };
 pub use revocation::{
-    build_ocsp_request, build_ocsp_request_sha1, verify_crl, verify_ocsp_response, RevocationError,
-    RevocationSource, RevocationStatus,
+    build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce, verify_crl,
+    verify_crl_detailed, verify_ocsp_response, verify_ocsp_response_detailed,
+    RevocationCheckOptions, RevocationDetails, RevocationError, RevocationSource, RevocationStatus,
 };
 pub use time::{format_iso8601_time, parse_iso8601_time};
 pub use tsl::{
@@ -55,7 +65,8 @@ pub use tsl::{
     QualificationElement, ServiceStatusInterval, TrustService, TrustedListSummary, TslError,
     ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES, ASI_FOR_WSA, QUALIFIER_NOT_QUALIFIED,
     QUALIFIER_QC_FOR_ESEAL, QUALIFIER_QC_FOR_ESIG, QUALIFIER_QC_FOR_WSA, QUALIFIER_QC_NO_QSCD,
-    QUALIFIER_QC_NO_SSCD, QUALIFIER_QC_STATEMENT, QUALIFIER_QC_WITH_QSCD, QUALIFIER_QC_WITH_SSCD,
+    QUALIFIER_QC_NO_SSCD, QUALIFIER_QC_QSCD_MANAGED_ON_BEHALF, QUALIFIER_QC_QSCD_STATUS_AS_IN_CERT,
+    QUALIFIER_QC_STATEMENT, QUALIFIER_QC_WITH_QSCD, QUALIFIER_QC_WITH_SSCD,
     SERVICE_STATUS_DEPRECATED, SERVICE_STATUS_GRANTED, SERVICE_STATUS_RECOGNISED,
     SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC, SERVICE_TYPE_OCSP_QC,
     SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,

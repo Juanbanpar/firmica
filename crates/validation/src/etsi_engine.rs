@@ -12,18 +12,22 @@
 
 use crate::{
     assessment::{assess_document_signing, Restriction},
-    chain::{verify_certificate_chain, ChainStatus, TrustAnchor},
+    chain::{verify_certificate_chain_with_model, ChainStatus, TrustAnchor, ValidationModel},
     crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy},
     qualification::{
-        evaluate_certificate_qualification, evaluate_signature_qualification,
-        CertificateQualification, SignatureQualification,
+        evaluate_certificate_qualification, evaluate_signature_qualification_with_ades,
+        evaluate_timestamp_qualification, CertificateQualification, SignatureQualification,
+        TimestampQualification,
     },
-    revocation::{verify_crl, verify_ocsp_response, RevocationStatus},
+    revocation::{
+        verify_crl_detailed, verify_ocsp_response_detailed, RevocationCheckOptions,
+        RevocationDetails, RevocationSource, RevocationStatus,
+    },
     time::parse_iso8601_time,
     tsl::{TrustService, TrustedListSummary, SERVICE_TYPE_QTST},
 };
 use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// ETSI EN 319 102-1 §5.1.2 main validation indication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,6 +196,8 @@ pub enum PoeKind {
     ArchiveTimestamp,
     /// PDF document time-stamp (`/SubFilter /ETSI.RFC3161`) covering a prior signature revision.
     DocumentTimestamp,
+    /// RFC 4998 ASN.1 or RFC 6283 XML Evidence Record archive timestamp chain covering the signature.
+    EvidenceRecord,
     /// Validation clock instant itself (default fallback POE when no trusted timestamp exists).
     ValidationTime,
     /// Caller-provided external POE.
@@ -222,6 +228,19 @@ pub struct TimestampValidationInput {
     pub check: TimestampCheck,
 }
 
+/// Pre-extracted RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Record covering a signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceRecordValidationInput {
+    /// Format label (e.g. `"ERS-ASN1"` or `"XMLERS"`).
+    pub format_label: String,
+    /// True when the evidence record's Merkle hash-tree & renewal chain verified cleanly.
+    pub hash_chain_valid: bool,
+    /// True when the evidence record's first archive hash tree covers the signature (or signed data).
+    pub covers_signature: bool,
+    /// Chronological archive timestamps from the evidence record's `ArchiveTimeStampSequence` (oldest first).
+    pub archive_timestamps: Vec<TimestampCheck>,
+}
+
 /// Validation result for an individual embedded RFC 3161 timestamp.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TimestampValidationResult {
@@ -237,6 +256,8 @@ pub struct TimestampValidationResult {
     pub tsa_chain_status: Option<ChainStatus>,
     /// True when the TSA certificate chained to a granted `TSA/QTST` service in a TSL at `genTime`.
     pub tsa_qualified: bool,
+    /// eIDAS timestamp qualification (`QTSA`, `TSA`, or `NotApplicable`).
+    pub timestamp_qualification: TimestampQualification,
 }
 
 /// Format-independent input for validating a single signature under ETSI EN 319 102-1.
@@ -254,8 +275,13 @@ pub struct SignatureValidationInput {
     pub embedded_ocsps_der: Vec<Vec<u8>>,
     /// Embedded signature, document, and archive timestamps covering this signature.
     pub timestamps: Vec<TimestampValidationInput>,
+    /// Embedded or external detached RFC 4998 / RFC 6283 Evidence Records covering this signature.
+    pub evidence_records: Vec<EvidenceRecordValidationInput>,
     /// True when container analysis detected unauthorized post-signature modification (e.g. PDF shadow attack).
     pub suspicious_later_modification: bool,
+    /// True when the signature conforms to an AdES format (CAdES/XAdES/PAdES/JAdES/ASiC) for
+    /// ETSI TS 119 172-4 Annex B `isAdES` qualification gating.
+    pub is_ades: bool,
 }
 
 /// Enforcement severity for an individual ETSI EN 319 102-1 validation constraint
@@ -325,6 +351,22 @@ pub struct EtsiValidationPolicy {
     pub constraint_levels: ValidationConstraintLevels,
     /// Optional expected signature policy OID or URI (ETSI EN 319 102-1 §5.2.4 VCI check).
     pub expected_signature_policy: Option<String>,
+    /// Certificate path temporal validation model (`Shell`, `Chain`, or `Hybrid`).
+    pub validation_model: ValidationModel,
+    /// Optional maximum age (`RevocationFreshness`) of revocation `thisUpdate` relative to control time.
+    pub revocation_freshness: Option<Duration>,
+    /// When `true` and [`Self::revocation_freshness`] is `None`, require `nextUpdate` to be present
+    /// and not yet expired at the control time (`RevocationFreshnessNextUpdate`).
+    pub revocation_freshness_next_update: bool,
+    /// When `true`, require revocation `thisUpdate >= best_signature_time` so pre-signing revocation
+    /// responses are not accepted as post-signing proof of non-revocation.
+    pub require_revocation_after_best_signature_time: bool,
+    /// Enforcement level when revocation data for an intermediate CA is missing.
+    pub intermediate_ca_revocation_level: ConstraintLevel,
+    /// Enforcement level when revocation data for a TSA certificate is missing.
+    pub tsa_revocation_level: ConstraintLevel,
+    /// When `true`, gate ETSI TS 119 172-4 signature qualification on `input.is_ades` (Annex B).
+    pub enforce_ades_for_qualification: bool,
 }
 
 impl Default for EtsiValidationPolicy {
@@ -341,6 +383,13 @@ impl Default for EtsiValidationPolicy {
             crypto_policy: CryptoValidationPolicy::default_etsi_119_312(),
             constraint_levels: ValidationConstraintLevels::default(),
             expected_signature_policy: None,
+            validation_model: ValidationModel::Shell,
+            revocation_freshness: None,
+            revocation_freshness_next_update: false,
+            require_revocation_after_best_signature_time: false,
+            intermediate_ca_revocation_level: ConstraintLevel::Ignore,
+            tsa_revocation_level: ConstraintLevel::Ignore,
+            enforce_ades_for_qualification: false,
         }
     }
 }
@@ -570,6 +619,72 @@ pub fn validate_signature_etsi(
         result.timestamps.push(ts_res);
     }
 
+    // 3b. Evidence Record (RFC 4998 ASN.1 / RFC 6283 XMLERS) POE chain integration.
+    // Per RFC 4998 §5.3, validate archive timestamps newest-to-oldest so each newer trusted ER
+    // archive timestamp provides a covering POE that preserves older ER timestamps even if their
+    // hash algorithm later reached sunset.
+    for er in &input.evidence_records {
+        if !er.hash_chain_valid || !er.covers_signature || er.archive_timestamps.is_empty() {
+            warnings.push(format!(
+                "evidence record ({}) failed hash-chain or coverage check and did not establish POE",
+                er.format_label
+            ));
+            continue;
+        }
+        let mut covering_poe: Option<SystemTime> = None;
+        let mut er_results_rev: Vec<TimestampValidationResult> =
+            Vec::with_capacity(er.archive_timestamps.len());
+        let mut er_poes_rev: Vec<ProofOfExistence> = Vec::new();
+        for ts_check in er.archive_timestamps.iter().rev() {
+            let ts_in = TimestampValidationInput {
+                kind: PoeKind::EvidenceRecord,
+                check: ts_check.clone(),
+            };
+            let ts_res = validate_timestamp_with_poe(
+                &ts_in,
+                &all_certs,
+                &all_crls,
+                &all_ocsps,
+                policy,
+                covering_poe,
+            );
+            if ts_res.indication == ValidationIndication::TotalPassed {
+                if let Some(gen_time) = ts_res.gen_time {
+                    covering_poe = Some(match covering_poe {
+                        Some(prev) => prev.min(gen_time),
+                        None => gen_time,
+                    });
+                    er_poes_rev.push(ProofOfExistence {
+                        time: gen_time,
+                        kind: PoeKind::EvidenceRecord,
+                        tsa_subject: ts_check.tsa_subject.clone(),
+                        tsa_trusted: true,
+                        tsa_qualified: ts_res.tsa_qualified,
+                    });
+                }
+            } else {
+                warnings.push(format!(
+                    "evidence record ({}) archive timestamp failed validation ({:?})",
+                    er.format_label, ts_res.sub_indication
+                ));
+                er_results_rev.push(ts_res);
+                break;
+            }
+            er_results_rev.push(ts_res);
+        }
+        for res in er_results_rev.into_iter().rev() {
+            result.timestamps.push(res);
+        }
+        for poe in er_poes_rev.into_iter().rev() {
+            earliest_arc_ts = Some(match earliest_arc_ts {
+                Some(prev) => prev.min(poe.time),
+                None => poe.time,
+            });
+            trusted_poes.push(poe.clone());
+            result.poes.push(poe);
+        }
+    }
+
     // Sort POEs chronologically earliest-first.
     result.poes.sort_by_key(|p| p.time);
 
@@ -732,8 +847,13 @@ pub fn validate_signature_etsi(
 
     // 5. X.509 Certificate Validation (XCV) at Best Signature Time
     let anchors_at_bst = collect_anchors_at(policy, best_signature_time);
-    let chain =
-        verify_certificate_chain(leaf_der, &all_certs, &anchors_at_bst, best_signature_time);
+    let chain = verify_certificate_chain_with_model(
+        leaf_der,
+        &all_certs,
+        &anchors_at_bst,
+        best_signature_time,
+        policy.validation_model,
+    );
     result.chain_status = Some(chain.status.clone());
     result.verified_chain_der = chain.verified_chain_der.clone();
 
@@ -746,10 +866,11 @@ pub fn validate_signature_etsi(
     }
 
     let enforce_rev_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
+    let rev_opts = build_revocation_options(&all_certs, &all_ocsps, &all_crls, &anchors_at_bst);
 
     let (mut final_indication, mut final_sub_indication, matched_anchor) = match &chain.status {
         ChainStatus::Trusted { .. } => {
-            // Check leaf revocation.
+            // Check leaf revocation with freshness, post-BST, and smart selector.
             let (leaf_rev, leaf_rev_crypto_fail) = chain
                 .issuer_der
                 .as_deref()
@@ -760,7 +881,9 @@ pub fn validate_signature_etsi(
                         &all_ocsps,
                         &all_crls,
                         &rev_probe_times,
-                        &policy.crypto_policy,
+                        &rev_opts,
+                        policy,
+                        best_signature_time,
                         enforce_rev_crypto,
                     )
                 })
@@ -783,14 +906,15 @@ pub fn validate_signature_etsi(
                 &mut errors,
             );
 
-            // If leaf passed, also check intermediate CA revocation if revocation data exists.
+            // If leaf passed, also check intermediate CA revocation per `intermediate_ca_revocation_level`.
             let xcv_outcome = if xcv_outcome.0 == ValidationIndication::TotalPassed {
                 check_intermediate_revocation(
                     &chain.verified_chain_der,
                     &all_ocsps,
                     &all_crls,
                     &rev_probe_times,
-                    &policy.crypto_policy,
+                    &rev_opts,
+                    policy,
                     enforce_rev_crypto,
                     best_signature_time,
                     has_trusted_poe,
@@ -813,8 +937,13 @@ pub fn validate_signature_etsi(
             // Probe chain at leaf `notBefore` to distinguish untrusted chain from out-of-bounds.
             let probe_time = leaf_at_bst.not_before();
             let probe_anchors = collect_anchors_at(policy, probe_time);
-            let probe_chain =
-                verify_certificate_chain(leaf_der, &all_certs, &probe_anchors, probe_time);
+            let probe_chain = verify_certificate_chain_with_model(
+                leaf_der,
+                &all_certs,
+                &probe_anchors,
+                probe_time,
+                policy.validation_model,
+            );
             let probe_matched = probe_chain.matched_anchor.clone();
             if !probe_chain.verified_chain_der.is_empty() {
                 result.verified_chain_der = probe_chain.verified_chain_der.clone();
@@ -833,11 +962,14 @@ pub fn validate_signature_etsi(
                     "signing certificate is not yet valid at validation time",
                 )
             } else {
-                // Check revocation even when expired (ETSI EN 319 102-1 §5.2.6.4):
-                // revoked without POE -> REVOKED_NO_POE; confirmed not revoked -> OUT_OF_BOUNDS_NOT_REVOKED;
+                // Check revocation even when expired (ETSI EN 319 102-1 §5.2.6.4 + ECRI):
+                // revoked without POE -> REVOKED_NO_POE; confirmed not revoked after expiry
+                // (or covered by TSL ExpiredCertsRevocationInfo) -> OUT_OF_BOUNDS_NOT_REVOKED;
                 // otherwise -> OUT_OF_BOUNDS_NO_POE.
                 let mut expired_probe_times = rev_probe_times.clone();
                 expired_probe_times.push(leaf_at_bst.not_after());
+                let probe_rev_opts =
+                    build_revocation_options(&all_certs, &all_ocsps, &all_crls, &probe_anchors);
                 let leaf_rev = probe_chain.issuer_der.as_deref().and_then(|issuer_der| {
                     evaluate_cert_revocation(
                         leaf_der,
@@ -845,14 +977,23 @@ pub fn validate_signature_etsi(
                         &all_ocsps,
                         &all_crls,
                         &expired_probe_times,
-                        &policy.crypto_policy,
+                        &probe_rev_opts,
+                        policy,
+                        leaf_at_bst.not_after(),
                         enforce_rev_crypto,
                     )
                     .0
                 });
+                let has_ecri_continuity = probe_matched.as_ref().is_some_and(|anchor| {
+                    find_tsl_service(policy, &anchor.certificate_der).is_some_and(|svc| {
+                        svc.interval_at(leaf_at_bst.not_after())
+                            .and_then(|iv| iv.expired_certs_revocation_info)
+                            .is_some_and(|ecri| ecri <= leaf_at_bst.not_after())
+                    })
+                });
                 result.leaf_revocation = leaf_rev.clone();
                 match leaf_rev {
-                    Some(RevocationStatus::Revoked { .. }) => (
+                    Some(RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. }) => (
                         ValidationIndication::Indeterminate,
                         Some(ValidationSubIndication::RevokedNoPoe),
                         "signing certificate is expired and revoked with no trusted POE",
@@ -864,6 +1005,12 @@ pub fn validate_signature_etsi(
                         .and_then(parse_iso8601_time)
                         .is_some_and(|tu| tu >= leaf_at_bst.not_after()) =>
                     {
+                        if has_ecri_continuity {
+                            warnings.push(
+                                "CA declares ExpiredCertsRevocationInfo covering post-expiry check"
+                                    .into(),
+                            );
+                        }
                         (
                             ValidationIndication::Indeterminate,
                             Some(ValidationSubIndication::OutOfBoundsNotRevoked),
@@ -1011,13 +1158,15 @@ pub fn validate_signature_etsi(
         }
     }
 
-    // 7. ETSI TS 119 172-4 Certificate & Signature Qualification
+    // 7. ETSI TS 119 172-4 Certificate & Signature Qualification (with optional Annex B isAdES gating)
     let matched_service = matched_anchor
         .as_ref()
         .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
     let cert_qual =
         evaluate_certificate_qualification(&leaf_at_bst, matched_service, leaf_at_bst.not_before());
-    let sig_qual = evaluate_signature_qualification(final_indication, cert_qual);
+    let is_ades_ok = !policy.enforce_ades_for_qualification || input.is_ades;
+    let sig_qual =
+        evaluate_signature_qualification_with_ades(final_indication, cert_qual, is_ades_ok);
 
     result.indication = final_indication;
     result.sub_indication = final_sub_indication;
@@ -1035,6 +1184,17 @@ fn validate_timestamp(
     all_crls: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     policy: &EtsiValidationPolicy,
+) -> TimestampValidationResult {
+    validate_timestamp_with_poe(ts, all_certs, all_crls, all_ocsps, policy, None)
+}
+
+fn validate_timestamp_with_poe(
+    ts: &TimestampValidationInput,
+    all_certs: &[Vec<u8>],
+    all_crls: &[Vec<u8>],
+    all_ocsps: &[Vec<u8>],
+    policy: &EtsiValidationPolicy,
+    covering_poe: Option<SystemTime>,
 ) -> TimestampValidationResult {
     let gen_time = ts.check.gen_time.as_deref().and_then(parse_iso8601_time);
     if ts.check.status != Integrity::Valid {
@@ -1054,6 +1214,7 @@ fn validate_timestamp(
             sub_indication: Some(sub),
             tsa_chain_status: None,
             tsa_qualified: false,
+            timestamp_qualification: TimestampQualification::NotApplicable,
         };
     }
 
@@ -1065,12 +1226,38 @@ fn validate_timestamp(
             sub_indication: Some(ValidationSubIndication::NoSigningCertificateFound),
             tsa_chain_status: None,
             tsa_qualified: false,
+            timestamp_qualification: TimestampQualification::NotApplicable,
         };
     };
 
-    // Check TSA digest & certificate key against ETSI TS 119 312 crypto policy at genTime.
-    if let Some(hash_alg) = ts.check.hash_algorithm {
-        if policy.crypto_policy.check_digest_algorithm(hash_alg, gen_t)
+    // Crypto evaluation instant: when a newer ER/archive POE protects this timestamp (RFC 4998 §5.3),
+    // evaluate crypto constraints at the earliest covering POE or genTime.
+    let crypto_eval_time = match covering_poe {
+        Some(poe_t) => poe_t.min(policy.validation_time),
+        None => gen_t,
+    };
+
+    if policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore {
+        if let Some(hash_alg) = ts.check.hash_algorithm {
+            if policy
+                .crypto_policy
+                .check_digest_algorithm(hash_alg, crypto_eval_time)
+                != CryptoAlgorithmStatus::Accepted
+            {
+                return TimestampValidationResult {
+                    kind: ts.kind,
+                    gen_time: Some(gen_t),
+                    indication: ValidationIndication::Indeterminate,
+                    sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
+                    tsa_chain_status: None,
+                    tsa_qualified: false,
+                    timestamp_qualification: TimestampQualification::NotApplicable,
+                };
+            }
+        }
+        if policy
+            .crypto_policy
+            .check_certificate_crypto(tsa_cert_der, crypto_eval_time)
             != CryptoAlgorithmStatus::Accepted
         {
             return TimestampValidationResult {
@@ -1080,26 +1267,19 @@ fn validate_timestamp(
                 sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
                 tsa_chain_status: None,
                 tsa_qualified: false,
+                timestamp_qualification: TimestampQualification::NotApplicable,
             };
         }
     }
-    if policy
-        .crypto_policy
-        .check_certificate_crypto(tsa_cert_der, gen_t)
-        != CryptoAlgorithmStatus::Accepted
-    {
-        return TimestampValidationResult {
-            kind: ts.kind,
-            gen_time: Some(gen_t),
-            indication: ValidationIndication::Indeterminate,
-            sub_indication: Some(ValidationSubIndication::CryptoConstraintsFailureNoPoe),
-            tsa_chain_status: None,
-            tsa_qualified: false,
-        };
-    }
 
     let anchors_at_gen = collect_anchors_at(policy, gen_t);
-    let tsa_chain = verify_certificate_chain(tsa_cert_der, all_certs, &anchors_at_gen, gen_t);
+    let tsa_chain = verify_certificate_chain_with_model(
+        tsa_cert_der,
+        all_certs,
+        &anchors_at_gen,
+        gen_t,
+        policy.validation_model,
+    );
     let ChainStatus::Trusted { .. } = &tsa_chain.status else {
         let sub = match tsa_chain.status {
             ChainStatus::ExpiredOrNotYetValid => ValidationSubIndication::OutOfBoundsNoPoe,
@@ -1114,30 +1294,32 @@ fn validate_timestamp(
             sub_indication: Some(sub),
             tsa_chain_status: Some(tsa_chain.status),
             tsa_qualified: false,
+            timestamp_qualification: TimestampQualification::NotApplicable,
         };
     };
 
-    // If revocation evidence for the TSA certificate is supplied and shows revocation <= genTime,
-    // reject the timestamp as a trusted POE.
+    // Check TSA certificate revocation (mandatory revocation check when `policy.tsa_revocation_level == Fail`).
     if let Some(issuer_der) = tsa_chain.issuer_der.as_deref() {
         let probe = [policy.validation_time, gen_t];
         let enforce_rev_crypto =
             policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
-        if let (
-            Some(RevocationStatus::Revoked {
-                revocation_time, ..
-            }),
-            _,
-        ) = evaluate_cert_revocation(
+        let tsa_rev_opts =
+            build_revocation_options(all_certs, all_ocsps, all_crls, &anchors_at_gen);
+        let (tsa_rev, _) = evaluate_cert_revocation(
             tsa_cert_der,
             issuer_der,
             all_ocsps,
             all_crls,
             &probe,
-            &policy.crypto_policy,
+            &tsa_rev_opts,
+            policy,
+            gen_t,
             enforce_rev_crypto,
-        ) {
-            if parse_iso8601_time(&revocation_time).is_none_or(|rev_t| rev_t <= gen_t) {
+        );
+        match tsa_rev {
+            Some(RevocationStatus::Revoked {
+                revocation_time, ..
+            }) if parse_iso8601_time(&revocation_time).is_none_or(|rev_t| rev_t <= gen_t) => {
                 return TimestampValidationResult {
                     kind: ts.kind,
                     gen_time: Some(gen_t),
@@ -1145,17 +1327,50 @@ fn validate_timestamp(
                     sub_indication: Some(ValidationSubIndication::Revoked),
                     tsa_chain_status: Some(tsa_chain.status),
                     tsa_qualified: false,
+                    timestamp_qualification: TimestampQualification::NotApplicable,
                 };
             }
+            Some(RevocationStatus::OnHold { .. }) => {
+                return TimestampValidationResult {
+                    kind: ts.kind,
+                    gen_time: Some(gen_t),
+                    indication: ValidationIndication::Indeterminate,
+                    sub_indication: Some(ValidationSubIndication::TryLater),
+                    tsa_chain_status: Some(tsa_chain.status),
+                    tsa_qualified: false,
+                    timestamp_qualification: TimestampQualification::NotApplicable,
+                };
+            }
+            Some(RevocationStatus::Good { .. }) => {}
+            _ if policy.tsa_revocation_level == ConstraintLevel::Fail => {
+                return TimestampValidationResult {
+                    kind: ts.kind,
+                    gen_time: Some(gen_t),
+                    indication: ValidationIndication::Indeterminate,
+                    sub_indication: Some(ValidationSubIndication::CertificateChainGeneralFailure),
+                    tsa_chain_status: Some(tsa_chain.status),
+                    tsa_qualified: false,
+                    timestamp_qualification: TimestampQualification::NotApplicable,
+                };
+            }
+            _ => {}
         }
     }
 
-    let tsa_qualified = tsa_chain.matched_anchor.as_ref().is_some_and(|anchor| {
-        find_tsl_service(policy, &anchor.certificate_der).is_some_and(|svc| {
-            svc.interval_at(gen_t)
-                .is_some_and(|iv| iv.is_granted() && iv.service_type == SERVICE_TYPE_QTST)
-        }) || anchor.qualified_service_type.as_deref() == Some(SERVICE_TYPE_QTST)
-    });
+    let matched_tsl_svc = tsa_chain
+        .matched_anchor
+        .as_ref()
+        .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
+    let mut timestamp_qualification = evaluate_timestamp_qualification(matched_tsl_svc, gen_t);
+    if timestamp_qualification == TimestampQualification::NotApplicable
+        && tsa_chain
+            .matched_anchor
+            .as_ref()
+            .is_some_and(|a| a.qualified_service_type.as_deref() == Some(SERVICE_TYPE_QTST))
+    {
+        timestamp_qualification = TimestampQualification::Qtsa;
+    }
+    let tsa_qualified = timestamp_qualification == TimestampQualification::Qtsa;
 
     TimestampValidationResult {
         kind: ts.kind,
@@ -1164,6 +1379,7 @@ fn validate_timestamp(
         sub_indication: None,
         tsa_chain_status: Some(tsa_chain.status),
         tsa_qualified,
+        timestamp_qualification,
     }
 }
 
@@ -1218,86 +1434,181 @@ fn check_all_crypto_constraints(
     Ok(())
 }
 
+fn build_revocation_options(
+    all_certs: &[Vec<u8>],
+    all_ocsps: &[Vec<u8>],
+    all_crls: &[Vec<u8>],
+    trust_anchors: &[TrustAnchor],
+) -> RevocationCheckOptions {
+    RevocationCheckOptions {
+        extra_certs_der: all_certs.to_vec(),
+        trust_anchors: trust_anchors.to_vec(),
+        responder_ocsps_der: all_ocsps.to_vec(),
+        responder_crls_der: all_crls.to_vec(),
+        delta_crls_der: all_crls.to_vec(),
+        trusted_crl_issuers_der: all_certs.to_vec(),
+        ..RevocationCheckOptions::default()
+    }
+}
+
+/// Smart revocation selector (ETSI EN 319 102-1 §5.2.5.4): evaluates OCSP & CRL artifacts,
+/// checks crypto policy, freshness, nextUpdate, and post-BST proof, immediately returns
+/// definitive `Revoked`/`OnHold`, and otherwise selects the freshest valid `Good` evidence
+/// (preferring post-BST over pre-BST and OCSP over CRL at equal freshness).
+#[allow(clippy::too_many_arguments)]
 fn evaluate_cert_revocation(
     cert_der: &[u8],
     issuer_der: &[u8],
     ocsps: &[Vec<u8>],
     crls: &[Vec<u8>],
     probe_times: &[SystemTime],
-    crypto_policy: &CryptoValidationPolicy,
+    rev_opts: &RevocationCheckOptions,
+    policy: &EtsiValidationPolicy,
+    best_signature_time: SystemTime,
     enforce_crypto: bool,
 ) -> (Option<RevocationStatus>, Option<CryptoAlgorithmStatus>) {
     if ocsps.is_empty() && crls.is_empty() {
         return (None, None);
     }
-    let mut best: Option<RevocationStatus> = None;
+    let mut best_good: Option<(RevocationDetails, bool)> = None;
+    let mut best_on_hold: Option<RevocationStatus> = None;
+    let mut fallback: Option<RevocationStatus> = None;
     let mut crypto_failure: Option<CryptoAlgorithmStatus> = None;
+
+    let check_freshness = |details: &RevocationDetails, control_time: SystemTime| -> bool {
+        let Some(this_up) = details.this_update else {
+            return true;
+        };
+        if policy.require_revocation_after_best_signature_time && this_up < best_signature_time {
+            return false;
+        }
+        if let Some(max_age) = policy.revocation_freshness {
+            if control_time > this_up + max_age {
+                return false;
+            }
+        } else if policy.revocation_freshness_next_update {
+            let Some(next_up) = details.next_update else {
+                return false;
+            };
+            if control_time > next_up {
+                return false;
+            }
+        }
+        true
+    };
+
+    let consider_good = |best: &mut Option<(RevocationDetails, bool)>,
+                         details: RevocationDetails| {
+        let post_bst = details
+            .this_update
+            .is_some_and(|tu| tu >= best_signature_time);
+        let replace = match best {
+            None => true,
+            Some((prev, prev_post)) => {
+                if post_bst != *prev_post {
+                    post_bst
+                } else {
+                    let prev_t = prev.this_update.unwrap_or(SystemTime::UNIX_EPOCH);
+                    let cur_t = details.this_update.unwrap_or(SystemTime::UNIX_EPOCH);
+                    if cur_t != prev_t {
+                        cur_t > prev_t
+                    } else {
+                        matches!(
+                            details.status,
+                            RevocationStatus::Good {
+                                source: RevocationSource::Ocsp,
+                                ..
+                            }
+                        )
+                    }
+                }
+            }
+        };
+        if replace {
+            *best = Some((details, post_bst));
+        }
+    };
 
     for &t in probe_times {
         for ocsp in ocsps {
             if enforce_crypto {
-                let status = crypto_policy.check_ocsp_crypto(ocsp, t);
+                let status = policy.crypto_policy.check_ocsp_crypto(ocsp, t);
                 if status != CryptoAlgorithmStatus::Accepted {
                     if crypto_failure.is_none() {
                         crypto_failure = Some(status);
                     }
-                    if best.is_none() {
-                        best = Some(RevocationStatus::Invalid);
+                    if fallback.is_none() {
+                        fallback = Some(RevocationStatus::Invalid);
                     }
                     continue;
                 }
             }
-            let st = verify_ocsp_response(ocsp, cert_der, issuer_der, t);
-            match &st {
-                RevocationStatus::Revoked { .. } => return (Some(st), None),
+            let details = verify_ocsp_response_detailed(ocsp, cert_der, issuer_der, t, rev_opts);
+            match &details.status {
+                RevocationStatus::Revoked { .. } => return (Some(details.status), None),
+                RevocationStatus::OnHold { .. } => {
+                    if best_on_hold.is_none() {
+                        best_on_hold = Some(details.status);
+                    }
+                }
                 RevocationStatus::Good { .. } => {
-                    best = Some(st);
+                    if check_freshness(&details, t) {
+                        consider_good(&mut best_good, details);
+                    } else if fallback.is_none() {
+                        fallback = Some(RevocationStatus::Invalid);
+                    }
                 }
                 _ => {
-                    if best.is_none() {
-                        best = Some(st);
+                    if fallback.is_none() {
+                        fallback = Some(details.status);
                     }
                 }
             }
         }
-        if matches!(best, Some(RevocationStatus::Good { .. })) {
-            return (best, None);
-        }
-    }
-
-    for &t in probe_times {
         for crl in crls {
             if enforce_crypto {
-                let status = crypto_policy.check_crl_crypto(crl, t);
+                let status = policy.crypto_policy.check_crl_crypto(crl, t);
                 if status != CryptoAlgorithmStatus::Accepted {
                     if crypto_failure.is_none() {
                         crypto_failure = Some(status);
                     }
-                    if best.is_none() {
-                        best = Some(RevocationStatus::Invalid);
+                    if fallback.is_none() {
+                        fallback = Some(RevocationStatus::Invalid);
                     }
                     continue;
                 }
             }
-            let st = verify_crl(crl, cert_der, issuer_der, t);
-            match &st {
-                RevocationStatus::Revoked { .. } => return (Some(st), None),
+            let details = verify_crl_detailed(crl, cert_der, issuer_der, t, rev_opts);
+            match &details.status {
+                RevocationStatus::Revoked { .. } => return (Some(details.status), None),
+                RevocationStatus::OnHold { .. } => {
+                    if best_on_hold.is_none() {
+                        best_on_hold = Some(details.status);
+                    }
+                }
                 RevocationStatus::Good { .. } => {
-                    best = Some(st);
+                    if check_freshness(&details, t) {
+                        consider_good(&mut best_good, details);
+                    } else if fallback.is_none() {
+                        fallback = Some(RevocationStatus::Invalid);
+                    }
                 }
                 _ => {
-                    if best.is_none() {
-                        best = Some(st);
+                    if fallback.is_none() {
+                        fallback = Some(details.status);
                     }
                 }
             }
         }
-        if matches!(best, Some(RevocationStatus::Good { .. })) {
-            return (best, None);
-        }
     }
 
-    (best, crypto_failure)
+    if let Some(on_hold) = best_on_hold {
+        return (Some(on_hold), None);
+    }
+    if let Some((details, _)) = best_good {
+        return (Some(details.status), None);
+    }
+    (fallback, crypto_failure)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1313,6 +1624,20 @@ fn evaluate_revocation_outcome(
 ) -> (ValidationIndication, Option<ValidationSubIndication>) {
     match status {
         Some(RevocationStatus::Good { .. }) => (ValidationIndication::TotalPassed, None),
+        Some(RevocationStatus::OnHold {
+            revocation_time, ..
+        }) => {
+            let rev_t = parse_iso8601_time(revocation_time);
+            if has_trusted_poe && rev_t.is_some_and(|rt| rt > best_signature_time) {
+                (ValidationIndication::TotalPassed, None)
+            } else {
+                errors.push("certificate is currently on hold (certificateHold)".into());
+                (
+                    ValidationIndication::Indeterminate,
+                    Some(ValidationSubIndication::TryLater),
+                )
+            }
+        }
         Some(RevocationStatus::Revoked {
             revocation_time, ..
         }) => {
@@ -1375,18 +1700,24 @@ fn evaluate_revocation_outcome(
                             CryptoAlgorithmStatus::Accepted => {}
                         }
                     }
-                    errors.push(
-                        "no valid revocation evidence available for signing certificate".into(),
-                    );
+                    errors.push(if is_ca {
+                        "no valid revocation evidence available for intermediate CA certificate"
+                            .into()
+                    } else {
+                        "no valid revocation evidence available for signing certificate".into()
+                    });
                     (
                         ValidationIndication::Indeterminate,
                         Some(ValidationSubIndication::CertificateChainGeneralFailure),
                     )
                 }
                 ConstraintLevel::Warn | ConstraintLevel::Inform => {
-                    warnings.push(
-                        "no valid revocation evidence available for signing certificate".into(),
-                    );
+                    warnings.push(if is_ca {
+                        "no valid revocation evidence available for intermediate CA certificate"
+                            .into()
+                    } else {
+                        "no valid revocation evidence available for signing certificate".into()
+                    });
                     (ValidationIndication::TotalPassed, None)
                 }
                 ConstraintLevel::Ignore => (ValidationIndication::TotalPassed, None),
@@ -1401,7 +1732,8 @@ fn check_intermediate_revocation(
     ocsps: &[Vec<u8>],
     crls: &[Vec<u8>],
     probe_times: &[SystemTime],
-    crypto_policy: &CryptoValidationPolicy,
+    rev_opts: &RevocationCheckOptions,
+    policy: &EtsiValidationPolicy,
     enforce_crypto: bool,
     best_signature_time: SystemTime,
     has_trusted_poe: bool,
@@ -1414,27 +1746,29 @@ fn check_intermediate_revocation(
     for idx in 1..verified_chain_der.len() - 1 {
         let cert_der = &verified_chain_der[idx];
         let issuer_der = &verified_chain_der[idx + 1];
-        if let (Some(status), crypto_fail) = evaluate_cert_revocation(
+        let (status, crypto_fail) = evaluate_cert_revocation(
             cert_der,
             issuer_der,
             ocsps,
             crls,
             probe_times,
-            crypto_policy,
+            rev_opts,
+            policy,
+            best_signature_time,
             enforce_crypto,
-        ) {
-            if matches!(status, RevocationStatus::Revoked { .. }) {
-                return evaluate_revocation_outcome(
-                    Some(&status),
-                    crypto_fail.as_ref(),
-                    best_signature_time,
-                    has_trusted_poe,
-                    ConstraintLevel::Ignore,
-                    true,
-                    warnings,
-                    errors,
-                );
-            }
+        );
+        let outcome = evaluate_revocation_outcome(
+            status.as_ref(),
+            crypto_fail.as_ref(),
+            best_signature_time,
+            has_trusted_poe,
+            policy.intermediate_ca_revocation_level,
+            true,
+            warnings,
+            errors,
+        );
+        if outcome.0 != ValidationIndication::TotalPassed {
+            return outcome;
         }
     }
     (ValidationIndication::TotalPassed, None)
