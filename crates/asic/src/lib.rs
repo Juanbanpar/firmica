@@ -1,18 +1,15 @@
-//! ETSI EN 319 162-1 ASiC-S (`.asics`) and ASiC-E (`.asice`) signature container
-//! encoding and offline cryptographic verification.
+//! ETSI EN 319 162-1 ASiC-S (`.asics`) and ASiC-E (`.asice`) signature, timestamp,
+//! and Evidence Record container encoding and offline cryptographic verification.
 //!
 //! Supports:
 //! - **ASiC-S (Simple)**: uncompressed `mimetype` (`application/vnd.etsi.asic-s+zip`)
-//!   as the first ZIP entry, one root payload file, and either `META-INF/signature.p7s`
-//!   (detached CAdES) or `META-INF/signatures.xml` (`<asic:XAdESSignatures>`).
-//! - **ASiC-E (Extended)**: uncompressed `mimetype` (`application/vnd.etsi.asic-e+zip`)
-//!   as the first ZIP entry, multiple payload files, and either
-//!   `META-INF/ASiCManifest001.xml` + `META-INF/signature001.p7s` (CAdES) or
-//!   `META-INF/signatures001.xml` (`<asic:XAdESSignatures>`).
-//!
-//! Enforces strict ZIP container bounds (no symlinks, no path traversal, bounded entry
-//! count and streaming decompressed byte total) and performs offline cryptographic
-//! integrity checks without certificate-chain, revocation, or legal-qualification claims.
+//!   as the first ZIP entry (or ZIP comment / `META-INF/` fallback on verify), one root
+//!   payload file, and `META-INF/signature.p7s` (CAdES), `META-INF/signatures.xml`
+//!   (`<asic:XAdESSignatures>`), `META-INF/timestamp.tst`, or `META-INF/evidencerecord.{ers,xml}`.
+//! - **ASiC-E (Extended)**: uncompressed `mimetype` (`application/vnd.etsi.asic-e+zip`),
+//!   multiple payload files, CAdES manifests + signatures, XAdES `<asic:XAdESSignatures>`,
+//!   standalone timestamp/archive-timestamp manifests, co-signing, counter-signing,
+//!   per-entry LTV upgrades, and embedded ASN.1 / XML Evidence Records with in-place renewal.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -27,14 +24,18 @@ mod xades_container;
 mod zip_io;
 
 pub use encoding::{
-    sign_asic_e, sign_asic_s, AsicKind, AsicPayload, AsicSignatureKind, AsicSigningOptions,
+    cosign_asic_e, cosign_asic_s, countersign_asic, create_asic_e_archive_timestamp,
+    create_asic_e_timestamp, create_asic_s_timestamp, sign_asic_e, sign_asic_s, AsicKind,
+    AsicPayload, AsicSignatureKind, AsicSigningOptions,
 };
 pub use error::AsicError;
 pub use ltv::{
-    add_archive_timestamp, add_signature_timestamp, add_validation_data, extract_validation_data,
-    inspect_ltv, signature_timestamp_input, AsicLtvSummary, AsicValidationData,
+    add_archive_timestamp, add_archive_timestamp_for_entry, add_signature_timestamp,
+    add_signature_timestamp_for_entry, add_validation_data, add_validation_data_for_entry,
+    extract_validation_data, inspect_ltv, signature_timestamp_input,
+    signature_timestamp_input_for_entry, AsicLtvSummary, AsicValidationData,
 };
-pub use verification::{verify, AsicSignatureCheck, AsicVerification};
+pub use verification::{verify, AsicSignatureCheck, AsicTimestampCheck, AsicVerification};
 
 /// ETSI EN 319 162-1 ASiC-S MIME type (`application/vnd.etsi.asic-s+zip`).
 pub const ASIC_S_MIMETYPE: &str = "application/vnd.etsi.asic-s+zip";

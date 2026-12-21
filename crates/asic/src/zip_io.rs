@@ -47,6 +47,12 @@ pub(crate) fn validate_entry_name(
 }
 
 /// Read and strictly validate an ASiC-S or ASiC-E ZIP archive within memory and entry bounds.
+///
+/// Follows ETSI EN 319 162-1 §4.2.1 container identification precedence:
+/// 1. Uncompressed first-entry `mimetype` (rejecting compressed, misplaced, or unknown `mimetype`).
+/// 2. ZIP archive comment (`mimetype=application/vnd.etsi.asic-s+zip` / `asic-e+zip`) when
+///    no `mimetype` entry exists.
+/// 3. `META-INF/` structure heuristics fallback when neither `mimetype` entry nor comment is present.
 pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError> {
     if bytes.len() > MAX_CONTAINER_BYTES {
         return Err(AsicError::InputTooLarge);
@@ -60,6 +66,11 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
     if entry_count > MAX_ENTRIES {
         return Err(AsicError::InputTooLarge);
     }
+
+    let archive_comment = std::str::from_utf8(archive.comment())
+        .ok()
+        .map(str::trim)
+        .map(str::to_owned);
 
     let mut total_decompressed = 0usize;
     let mut kind = None;
@@ -81,7 +92,6 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
             .map_err(|_| AsicError::InvalidContainer)?
             .into_owned();
         if entry.is_dir() {
-            // Validate directory entry path without reading data.
             let trimmed = name.trim_end_matches('/');
             if !trimmed.is_empty() {
                 validate_entry_name(trimmed, false, false)
@@ -103,12 +113,15 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
         }
         total_decompressed = total_decompressed.saturating_add(buf.len());
 
-        // ETSI EN 319 162-1 §4.2.1: `mimetype` MUST be the first entry (index 0) and Stored.
-        if idx == 0 {
+        // ETSI EN 319 162-1 §4.2.1: if `mimetype` exists, it MUST be entry 0 and Stored.
+        if name == "mimetype" {
+            if idx != 0 {
+                return Err(AsicError::InvalidContainer);
+            }
             let entry_meta = archive
                 .by_index(0)
                 .map_err(|_| AsicError::InvalidContainer)?;
-            if name != "mimetype" || entry_meta.compression() != CompressionMethod::Stored {
+            if entry_meta.compression() != CompressionMethod::Stored {
                 return Err(AsicError::InvalidContainer);
             }
             let mime = std::str::from_utf8(&buf).map_err(|_| AsicError::InvalidContainer)?;
@@ -124,10 +137,78 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
         }
     }
 
+    // Fallback 2: ZIP archive comment `mimetype=...` (ETSI EN 319 162-1 §4.2.1).
+    if kind.is_none() {
+        if let Some(comment) = archive_comment.as_deref() {
+            if let Some(mime) = comment.strip_prefix("mimetype=") {
+                kind = match mime.trim() {
+                    ASIC_S_MIMETYPE => Some(AsicKind::Simple),
+                    ASIC_E_MIMETYPE => Some(AsicKind::Extended),
+                    _ => return Err(AsicError::UnsupportedContainer),
+                };
+            }
+        }
+    }
+
+    // Fallback 3: `META-INF/` heuristics when neither `mimetype` entry nor comment is present.
+    if kind.is_none() {
+        kind = infer_asic_kind_from_entries(&entries);
+    }
+
     let Some(kind) = kind else {
         return Err(AsicError::InvalidContainer);
     };
     Ok(ParsedContainer { kind, entries })
+}
+
+fn infer_asic_kind_from_entries(entries: &BTreeMap<String, Vec<u8>>) -> Option<AsicKind> {
+    let mut has_asic_e_marker = false;
+    let mut has_asic_s_marker = false;
+    let mut root_payload_count = 0usize;
+    let mut nested_payload = false;
+
+    for name in entries.keys() {
+        if let Some(leaf) = name.strip_prefix("META-INF/") {
+            if !leaf.contains('/') {
+                if leaf == "manifest.xml"
+                    || (leaf.contains("ASiCManifest") && leaf.ends_with(".xml"))
+                    || (leaf.starts_with("ASiCArchiveManifest") && leaf.ends_with(".xml"))
+                    || (leaf.contains("ASiCEvidenceRecordManifest") && leaf.ends_with(".xml"))
+                    || (leaf.starts_with("signatures")
+                        && leaf != "signatures.xml"
+                        && leaf.ends_with(".xml"))
+                    || (leaf.starts_with("signature")
+                        && leaf != "signature.p7s"
+                        && leaf.ends_with(".p7s"))
+                {
+                    has_asic_e_marker = true;
+                } else if matches!(
+                    leaf,
+                    "signature.p7s"
+                        | "signatures.xml"
+                        | "timestamp.tst"
+                        | "evidencerecord.ers"
+                        | "evidencerecord.xml"
+                ) {
+                    has_asic_s_marker = true;
+                }
+            }
+        } else if name != "mimetype" {
+            if name.contains('/') {
+                nested_payload = true;
+            } else {
+                root_payload_count += 1;
+            }
+        }
+    }
+
+    if has_asic_e_marker {
+        Some(AsicKind::Extended)
+    } else if has_asic_s_marker && root_payload_count == 1 && !nested_payload {
+        Some(AsicKind::Simple)
+    } else {
+        None
+    }
 }
 
 /// Write an ASiC ZIP container with uncompressed `mimetype` as entry 0 followed by entries.
@@ -146,7 +227,6 @@ pub(crate) fn write_container(
     let mut out = Cursor::new(Vec::with_capacity(total.min(64 * 1024) + 512));
     {
         let mut writer = ZipWriter::new(&mut out);
-        // ETSI EN 319 162-1 §4.2.1: `mimetype` must be first and stored uncompressed.
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         writer
             .start_file("mimetype", stored)

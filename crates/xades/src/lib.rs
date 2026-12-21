@@ -48,7 +48,7 @@ pub use preflight::{
 };
 pub use verification::{
     extract_signature_details, verify, verify_all, verify_all_with_timestamps, verify_detached,
-    ExtractedTimestamp, VerificationError, XadesSignatureDetails,
+    verify_detached_with_timestamps, ExtractedTimestamp, VerificationError, XadesSignatureDetails,
 };
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";

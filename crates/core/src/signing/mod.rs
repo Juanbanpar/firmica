@@ -10,7 +10,7 @@ mod filters;
 
 pub use filters::matches_certificate_filters;
 pub use firmica_engine::signing::{
-    sign, sign_with_timestamp, sign_with_timestamp_digest, template_fields_from_assessment,
-    template_fields_from_der, timestamp_pdf, timestamp_pdf_with_digest, ApprovalError,
-    ApprovedSignature, SigningReview,
+    sign, sign_asic_e_multi_file, sign_asic_e_multi_file_with_timestamp, sign_with_timestamp,
+    sign_with_timestamp_digest, template_fields_from_assessment, template_fields_from_der,
+    timestamp_pdf, timestamp_pdf_with_digest, ApprovalError, ApprovedSignature, SigningReview,
 };

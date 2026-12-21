@@ -685,6 +685,7 @@ fn cli_sign_fails_closed_without_password_or_with_invalid_tsa() {
             algorithm: None,
             tsa: None,
             certification_level: None,
+            extra_files: Vec::new(),
         },
         &dir.path().join("worker"),
     )
@@ -703,6 +704,7 @@ fn cli_sign_fails_closed_without_password_or_with_invalid_tsa() {
             algorithm: None,
             tsa: Some("http://127.0.0.1/tsa".into()),
             certification_level: None,
+            extra_files: Vec::new(),
         },
         &dir.path().join("worker"),
     )
@@ -740,6 +742,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             algorithm: Some("ecdsa_p256_sha256".into()),
             tsa: None,
             certification_level: None,
+            extra_files: Vec::new(),
         },
         &worker,
     )
@@ -778,6 +781,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
             algorithm: None,
             tsa: None,
             certification_level: None,
+            extra_files: Vec::new(),
         },
         &worker,
     )
@@ -805,6 +809,7 @@ fn cli_sign_uses_key_worker_publishes_privately_and_never_overwrites() {
                 algorithm: None,
                 tsa: None,
                 certification_level: None,
+                extra_files: Vec::new(),
             },
             &worker,
         )

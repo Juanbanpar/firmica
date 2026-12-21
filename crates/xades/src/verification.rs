@@ -112,6 +112,15 @@ pub fn verify_detached(
         .map(|items| items.into_iter().map(|(check, _)| check).collect())
 }
 
+/// Check all XAdES signatures (1..=32) against caller-supplied external detached documents
+/// and also extract the first `<xades:SignatureTimeStamp>` per signature.
+pub fn verify_detached_with_timestamps(
+    bytes: &[u8],
+    external_documents: &[XadesExternalDocument<'_>],
+) -> Result<Vec<(SignatureCheck, Option<ExtractedTimestamp>)>, VerificationError> {
+    verify_all_inner(bytes, external_documents)
+}
+
 /// Check all XAdES signatures (1..=32) and also extract the first `<xades:SignatureTimeStamp>`
 /// per signature alongside its canonicalized `<ds:SignatureValue>` target bytes.
 pub fn verify_all_with_timestamps(

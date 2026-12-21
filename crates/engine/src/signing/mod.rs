@@ -9,6 +9,10 @@ mod approval;
 mod error;
 mod review;
 
+#[cfg(feature = "asic")]
+pub use approval::sign_asic_e_multi_file;
+#[cfg(all(feature = "asic", feature = "cades"))]
+pub use approval::sign_asic_e_multi_file_with_timestamp;
 pub use approval::{sign, sign_with_timestamp, sign_with_timestamp_digest, ApprovedSignature};
 #[cfg(feature = "pades")]
 pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};

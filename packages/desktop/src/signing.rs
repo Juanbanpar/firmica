@@ -303,6 +303,94 @@ impl Prepared {
         save_new(path, &signature, cancelled)
     }
 
+    /// Sign `all_files` (whose first entry must match the reviewed primary document hash)
+    /// into one multi-file ETSI ASiC-E container, confirm worker cleanup before publication,
+    /// and save atomically without overwriting existing files.
+    pub fn sign_asic_e_multi_file_and_save(
+        mut self,
+        all_files: Vec<(String, Vec<u8>)>,
+        path: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        if self.reviews.len() != 1 || all_files.is_empty() {
+            self.cancel()?;
+            return Err(Error::Save);
+        }
+        let destination = match path.try_exists() {
+            Ok(true) => Err(Error::DestinationExists),
+            Err(_) => Err(Error::Save),
+            Ok(false) => Ok(()),
+        };
+        if let Err(error) = destination {
+            self.cancel()?;
+            return Err(error);
+        }
+        let review = self.reviews.pop().expect("single review");
+        let Format::Asic(asic_opts) = review.format().clone() else {
+            self.cancel()?;
+            return Err(Error::Approval(ApprovalError::UnsupportedFormat));
+        };
+        if firmica_signing::DigestAlgorithm::Sha256.digest(&all_files[0].1)
+            != review.document_hash()
+        {
+            self.cancel()?;
+            return Err(Error::Save);
+        }
+        let algorithm = review.algorithm();
+
+        let inactive = || cancelled.load(Ordering::Acquire);
+        let mut session = self.session.take().expect("live session");
+        let tsa_endpoint = match self.tsa_url.as_deref() {
+            Some(url) => match firmica_transport::tsa::validate_tsa_url(url) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => {
+                    session.close_if_active(&inactive)?;
+                    return Err(Error::Timestamp);
+                }
+            },
+            None => None,
+        };
+        let signed = if inactive() {
+            Err(Error::Cancelled)
+        } else if let Some(endpoint) = tsa_endpoint.as_ref() {
+            match random_tsa_nonce() {
+                Ok(nonce) => firmica_core::signing::sign_asic_e_multi_file_with_timestamp(
+                    &all_files,
+                    &mut session.cancellable_with(inactive),
+                    algorithm,
+                    asic_opts,
+                    self.tsa_digest,
+                    nonce,
+                    |request_der| {
+                        if inactive() {
+                            return Err(ApprovalError::TimestampFailed);
+                        }
+                        firmica_transport::tsa::request_timestamp_blocking_with_proxy(
+                            endpoint,
+                            request_der,
+                            self.proxy.as_ref(),
+                        )
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                    },
+                )
+                .map_err(Error::Approval),
+                Err(error) => Err(error),
+            }
+        } else {
+            firmica_core::signing::sign_asic_e_multi_file(
+                &all_files,
+                &mut session.cancellable_with(inactive),
+                algorithm,
+                asic_opts,
+            )
+            .map_err(Error::Approval)
+        };
+        let cleanup = session.close().map_err(Error::Provider);
+        cleanup?;
+        let container = signed?;
+        save_new(path, &container, cancelled)
+    }
+
     /// Checks whether `path` is free to receive a new output file without
     /// consuming this prepared session (allowing non-destructive Save retries).
     /// Atomic no-clobber checks still run during final publication.

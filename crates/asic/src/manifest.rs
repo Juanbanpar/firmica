@@ -25,9 +25,10 @@ const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'/');
 
-/// Parsed `<asic:ASiCManifest>` entry linking one signature file to its covered data objects.
+/// Parsed `<asic:ASiCManifest>` entry linking one signature or timestamp file to its covered data objects.
 pub(crate) struct ParsedManifest {
     pub(crate) sig_uri: String,
+    pub(crate) sig_mime_type: Option<String>,
     pub(crate) covered_files: Vec<String>,
 }
 
@@ -126,6 +127,30 @@ pub(crate) fn build_asic_manifest(
     payloads: &[AsicPayload<'_>],
     digest: DigestAlgorithm,
 ) -> Vec<u8> {
+    build_asic_manifest_with_sig_mime(sig_uri, "application/pkcs7-signature", payloads, digest)
+}
+
+/// Build an ETSI EN 319 162-1 §A.4 `<asic:ASiCManifest>` XML document for a standalone
+/// ASiC-E timestamp token (`META-INF/timestampNNN.tst`).
+pub(crate) fn build_timestamp_manifest(
+    tst_uri: &str,
+    payloads: &[AsicPayload<'_>],
+    digest: DigestAlgorithm,
+) -> Vec<u8> {
+    build_asic_manifest_with_sig_mime(
+        tst_uri,
+        "application/vnd.etsi.timestamp-token",
+        payloads,
+        digest,
+    )
+}
+
+fn build_asic_manifest_with_sig_mime(
+    sig_uri: &str,
+    sig_mime_type: &str,
+    payloads: &[AsicPayload<'_>],
+    digest: DigestAlgorithm,
+) -> Vec<u8> {
     let digest_uri = digest_method_uri(digest);
     let mut xml = String::with_capacity(512 + payloads.len() * 192);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -133,8 +158,9 @@ pub(crate) fn build_asic_manifest(
         "<asic:ASiCManifest xmlns:asic=\"{ASIC_NS}\" xmlns:ds=\"{DS}\">"
     ));
     xml.push_str(&format!(
-        "<asic:SigReference URI=\"{}\" MimeType=\"application/pkcs7-signature\"/>",
-        escape_xml_attr(&encode_zip_uri(sig_uri))
+        "<asic:SigReference URI=\"{}\" MimeType=\"{}\"/>",
+        escape_xml_attr(&encode_zip_uri(sig_uri)),
+        escape_xml_attr(sig_mime_type)
     ));
     for payload in payloads {
         let mime = payload.mime_type.unwrap_or("application/octet-stream");
@@ -170,6 +196,7 @@ pub(crate) fn parse_and_verify_manifest(
     }
 
     let mut sig_uri = None;
+    let mut sig_mime_type = None;
     let mut covered_files = Vec::new();
 
     for child in root.children().filter(Node::is_element) {
@@ -179,6 +206,7 @@ pub(crate) fn parse_and_verify_manifest(
             if !decoded.starts_with("META-INF/") || sig_uri.replace(decoded).is_some() {
                 return Err(AsicError::InvalidContainer);
             }
+            sig_mime_type = child.attribute("MimeType").map(str::to_owned);
         } else if child.has_tag_name((ASIC_NS, "DataObjectReference")) {
             let raw_uri = child.attribute("URI").ok_or(AsicError::InvalidContainer)?;
             let decoded = decode_zip_uri(raw_uri)?;
@@ -220,6 +248,7 @@ pub(crate) fn parse_and_verify_manifest(
     }
     Ok(ParsedManifest {
         sig_uri,
+        sig_mime_type,
         covered_files,
     })
 }

@@ -75,8 +75,18 @@ enum TargetSignature {
 /// container to **B-T** (raw CMS signature value for CAdES, or canonicalized
 /// `<ds:SignatureValue>` for XAdES).
 pub fn signature_timestamp_input(container_bytes: &[u8]) -> Result<Vec<u8>, AsicError> {
+    signature_timestamp_input_for_entry(container_bytes, None)
+}
+
+/// Per-entry variant of [`signature_timestamp_input`] targeting a specific signature ZIP
+/// path (e.g. `"META-INF/signature001.p7s"` or `"META-INF/signatures001.xml"`), or the
+/// latest signature when `target_entry` is `None`.
+pub fn signature_timestamp_input_for_entry(
+    container_bytes: &[u8],
+    target_entry: Option<&str>,
+) -> Result<Vec<u8>, AsicError> {
     let container = read_container(container_bytes)?;
-    match find_latest_signature(&container)? {
+    match resolve_target_signature(&container, target_entry)? {
         TargetSignature::Cades { sig_entry, .. } => {
             let p7s = container
                 .entries
@@ -101,8 +111,18 @@ pub fn add_signature_timestamp(
     container_bytes: &[u8],
     token_der: &[u8],
 ) -> Result<Vec<u8>, AsicError> {
+    add_signature_timestamp_for_entry(container_bytes, None, token_der)
+}
+
+/// Per-entry variant of [`add_signature_timestamp`] targeting a specific signature ZIP path
+/// in multi-signature or mixed CAdES+XAdES containers.
+pub fn add_signature_timestamp_for_entry(
+    container_bytes: &[u8],
+    target_entry: Option<&str>,
+    token_der: &[u8],
+) -> Result<Vec<u8>, AsicError> {
     let mut container = read_container(container_bytes)?;
-    match find_latest_signature(&container)? {
+    match resolve_target_signature(&container, target_entry)? {
         TargetSignature::Cades { sig_entry, .. } => {
             let p7s = container
                 .entries
@@ -137,14 +157,21 @@ pub fn add_validation_data(
     container_bytes: &[u8],
     data: &AsicValidationData,
 ) -> Result<Vec<u8>, AsicError> {
+    add_validation_data_for_entry(container_bytes, None, data)
+}
+
+/// Per-entry variant of [`add_validation_data`] targeting a specific signature ZIP path
+/// in multi-signature or mixed CAdES+XAdES containers.
+pub fn add_validation_data_for_entry(
+    container_bytes: &[u8],
+    target_entry: Option<&str>,
+    data: &AsicValidationData,
+) -> Result<Vec<u8>, AsicError> {
     let mut container = read_container(container_bytes)?;
-    match find_latest_signature(&container)? {
+    match resolve_target_signature(&container, target_entry)? {
         TargetSignature::Cades { sig_entry, .. } => {
-            // ETSI EN 319 162-1 §5.4: if an ASiC-E CAdES container already carries an
-            // `ASiCArchiveManifest.xml`, never mutate an already-archived `.p7s` file
-            // (which would break the manifest digest). Embed renewal validation data into
-            // the unarchived latest archive timestamp CMS (`META-INF/timestampNNN.tst`) instead.
-            let target_cms_entry = if container.kind == AsicKind::Extended {
+            let target_cms_entry = if container.kind == AsicKind::Extended && target_entry.is_none()
+            {
                 container
                     .entries
                     .get("META-INF/ASiCArchiveManifest.xml")
@@ -192,17 +219,7 @@ pub fn add_validation_data(
 
 /// Upgrade an ASiC-S or ASiC-E container to **B-LTA** using a caller-supplied sans-IO
 /// RFC 3161 timestamp callback (`timestamp_fn` receives the exact raw message-imprint
-/// input bytes and returns a verified DER `TimeStampToken`):
-///
-/// - **ASiC-S with CAdES**: embeds `id-aa-ets-archiveTimestampV3` (`ATSHashIndexV3`)
-///   inside `META-INF/signature.p7s`.
-/// - **ASiC-E with CAdES**: builds `META-INF/ASiCArchiveManifest.xml` covering all
-///   payloads, signatures, manifests, and prior archive manifests/timestamps, and stores
-///   the RFC 3161 token over `ASiCArchiveManifest.xml` in `META-INF/timestamp*.tst`
-///   per ETSI EN 319 162-1 §5.4.
-/// - **ASiC-S & ASiC-E with XAdES**: embeds `<xades141:ArchiveTimeStamp>` inside
-///   `META-INF/signatures*.xml` covering the referenced ZIP payload bytes and signature
-///   elements per ETSI EN 319 132-1 §5.5.2.2.
+/// input bytes and returns a verified DER `TimeStampToken`).
 pub fn add_archive_timestamp<F, E>(
     container_bytes: &[u8],
     digest_alg: DigestAlgorithm,
@@ -211,8 +228,22 @@ pub fn add_archive_timestamp<F, E>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
 {
+    add_archive_timestamp_for_entry(container_bytes, None, digest_alg, timestamp_fn)
+}
+
+/// Per-entry variant of [`add_archive_timestamp`] targeting a specific signature ZIP path
+/// (or the latest signature when `target_entry` is `None`).
+pub fn add_archive_timestamp_for_entry<F, E>(
+    container_bytes: &[u8],
+    target_entry: Option<&str>,
+    digest_alg: DigestAlgorithm,
+    timestamp_fn: F,
+) -> Result<Vec<u8>, AsicError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
     let mut container = read_container(container_bytes)?;
-    match find_latest_signature(&container)? {
+    match resolve_target_signature(&container, target_entry)? {
         TargetSignature::Cades {
             sig_entry,
             detached_entry,
@@ -779,6 +810,56 @@ fn compute_asic_xades_archive_input(
     }
 
     Ok(out)
+}
+
+fn resolve_target_signature(
+    container: &ParsedContainer,
+    target_entry: Option<&str>,
+) -> Result<TargetSignature, AsicError> {
+    if let Some(entry_name) = target_entry {
+        if !container.entries.contains_key(entry_name) {
+            return Err(AsicError::InvalidContainer);
+        }
+        if entry_name.ends_with(".xml") {
+            return Ok(TargetSignature::Xades {
+                sig_entry: entry_name.to_owned(),
+            });
+        }
+        if entry_name.ends_with(".p7s") {
+            if container.kind == AsicKind::Simple {
+                let payload_entry = container
+                    .entries
+                    .keys()
+                    .find(|name| *name != "mimetype" && !name.starts_with("META-INF/"))
+                    .ok_or(AsicError::InvalidContainer)?
+                    .clone();
+                return Ok(TargetSignature::Cades {
+                    sig_entry: entry_name.to_owned(),
+                    detached_entry: payload_entry,
+                });
+            }
+            for (manifest_name, manifest_bytes) in &container.entries {
+                if manifest_name.strip_prefix("META-INF/").is_some_and(|leaf| {
+                    !leaf.contains('/') && leaf.contains("ASiCManifest") && leaf.ends_with(".xml")
+                }) {
+                    if let Ok(parsed) = crate::manifest::parse_and_verify_manifest(
+                        manifest_bytes,
+                        &container.entries,
+                    ) {
+                        if parsed.sig_uri == entry_name {
+                            return Ok(TargetSignature::Cades {
+                                sig_entry: entry_name.to_owned(),
+                                detached_entry: manifest_name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            return Err(AsicError::InvalidContainer);
+        }
+        return Err(AsicError::UnsupportedContainer);
+    }
+    find_latest_signature(container)
 }
 
 fn find_latest_signature(container: &ParsedContainer) -> Result<TargetSignature, AsicError> {

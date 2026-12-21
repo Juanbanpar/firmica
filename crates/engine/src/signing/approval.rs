@@ -612,3 +612,118 @@ where
         other => ApprovalError::Pades(other),
     })
 }
+
+/// Sign 1..=32 payload files into a single ETSI EN 319 162-1 **ASiC-E** container
+/// (CAdES or XAdES), enforcing the same local certificate assessment and capability
+/// checks as [`sign`].
+#[cfg(feature = "asic")]
+pub fn sign_asic_e_multi_file(
+    files: &[(String, Vec<u8>)],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::AsicFormatOptions,
+) -> Result<Vec<u8>, ApprovalError> {
+    sign_asic_e_multi_file_inner(
+        files,
+        key,
+        algorithm,
+        options,
+        None::<(
+            DigestAlgorithm,
+            u64,
+            fn(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+        )>,
+    )
+}
+
+/// Timestamped (**B-T**) variant of [`sign_asic_e_multi_file`].
+#[cfg(all(feature = "asic", feature = "cades"))]
+pub fn sign_asic_e_multi_file_with_timestamp<F>(
+    files: &[(String, Vec<u8>)],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::AsicFormatOptions,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    if nonce == 0 {
+        return Err(ApprovalError::TimestampFailed);
+    }
+    sign_asic_e_multi_file_inner(
+        files,
+        key,
+        algorithm,
+        options,
+        Some((tsa_digest, nonce, exchange_tsa)),
+    )
+}
+
+#[cfg(feature = "asic")]
+fn sign_asic_e_multi_file_inner<F>(
+    files: &[(String, Vec<u8>)],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::AsicFormatOptions,
+    tsa: Option<(DigestAlgorithm, u64, F)>,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    if files.is_empty() || options.kind != AsicContainerKind::Extended {
+        return Err(ApprovalError::UnsupportedFormat);
+    }
+    require_capability(key.capabilities(), algorithm)?;
+    let now = SystemTime::now();
+    let assessment = permitted_assessment(&key.identity().certificate_der, now)?;
+    let mut sanitized_names = Vec::with_capacity(files.len());
+    let mut seen = std::collections::HashSet::with_capacity(files.len());
+    for (name, _) in files {
+        let clean = sanitize_asic_entry_name(name);
+        if !seen.insert(clean.clone()) {
+            return Err(firmica_asic::AsicError::InvalidName.into());
+        }
+        sanitized_names.push(clean);
+    }
+    let payloads: Vec<AsicPayload<'_>> = sanitized_names
+        .iter()
+        .zip(files.iter())
+        .map(|(name, (_, bytes))| AsicPayload {
+            name: name.as_str(),
+            mime_type: None,
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    let asic_opts = AsicSigningOptions {
+        signature_kind: match options.signature_format {
+            AsicSignatureFormat::Cades => AsicSignatureKind::Cades,
+            AsicSignatureFormat::Xades => AsicSignatureKind::Xades,
+        },
+        algorithm,
+        signing_time: assessment.assessed_at(),
+        policy: options.policy,
+        claimed_roles: options.claimed_roles,
+    };
+    let container = firmica_asic::sign_asic_e(key, &payloads, asic_opts)?;
+    match tsa {
+        None => Ok(container),
+        Some((tsa_digest, nonce, exchange_tsa)) => {
+            #[cfg(feature = "cades")]
+            {
+                let target = firmica_asic::signature_timestamp_input(&container)
+                    .map_err(|_| ApprovalError::TimestampFailed)?;
+                let token = fetch_verified_token(tsa_digest, &target, nonce, exchange_tsa)?;
+                firmica_asic::add_signature_timestamp(&container, &token)
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            }
+            #[cfg(not(feature = "cades"))]
+            {
+                let _ = (tsa_digest, nonce, exchange_tsa);
+                Err(ApprovalError::TimestampFailed)
+            }
+        }
+    }
+}

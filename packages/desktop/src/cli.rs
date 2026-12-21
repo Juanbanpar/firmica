@@ -201,6 +201,9 @@ pub struct SignArgs {
     /// Optional PAdES DocMDP certification permission level (only applies to PDF/PAdES).
     #[arg(long, value_enum)]
     pub certification_level: Option<CliCertificationLevel>,
+    /// Additional payload files to include in a multi-file ASiC-E container (`--format asice` / `asice-xades`).
+    #[arg(long = "extra-file")]
+    pub extra_files: Vec<PathBuf>,
 }
 
 /// Arguments for `firmica verify`.
@@ -388,6 +391,22 @@ pub fn execute_sign_with_worker(args: SignArgs, worker: &Path) -> Result<String,
         pdf_opts.certification_level = Some(level.into());
     }
     let format_label = format.label();
+    let is_asic_e = matches!(
+        format,
+        Format::Asic(ref o) if o.kind == AsicContainerKind::Extended
+    );
+    let mut all_asic_files = Vec::new();
+    if !args.extra_files.is_empty() {
+        if !is_asic_e {
+            return Err(CliError::Signing(
+                "--extra-file is only supported with --format asice or --format asice-xades",
+            ));
+        }
+        all_asic_files.push((doc_name.clone(), doc_bytes.clone()));
+        for path in &args.extra_files {
+            all_asic_files.push(signing::read_document(path).map_err(map_signing_error)?);
+        }
+    }
 
     let selection = KeyStoreSelection::load(
         worker,
@@ -424,9 +443,15 @@ pub fn execute_sign_with_worker(args: SignArgs, worker: &Path) -> Result<String,
     }
 
     let cancelled = AtomicBool::new(false);
-    prepared
-        .sign_and_save(&args.output, &cancelled)
-        .map_err(map_signing_error)?;
+    if all_asic_files.is_empty() {
+        prepared
+            .sign_and_save(&args.output, &cancelled)
+            .map_err(map_signing_error)?;
+    } else {
+        prepared
+            .sign_asic_e_multi_file_and_save(all_asic_files, &args.output, &cancelled)
+            .map_err(map_signing_error)?;
+    }
 
     Ok(format!(
         "Signed {} -> {} ({format_label}, {chosen_alg})",

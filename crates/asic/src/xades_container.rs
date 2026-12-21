@@ -1,7 +1,8 @@
+//! ASiC `<asic:XAdESSignatures>` creation, co-signature appending, and unified verification
+//! delegated to `firmica-xades`.
+
 use crate::{
-    manifest::{
-        decode_zip_uri, digest_method_uri, encode_zip_uri, escape_xml_attr, parse_digest_method_uri,
-    },
+    manifest::{decode_zip_uri, digest_method_uri, encode_zip_uri, escape_xml_attr},
     AsicError, AsicPayload, AsicSigningOptions, ASIC_NS,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -10,18 +11,17 @@ use bergshamra_xml::{NodeSet, XmlDocument};
 use der::{asn1::UintRef, DateTime, Decode, Encode, Sequence};
 use firmica_signing::{
     format::{is_valid_claimed_role, PolicyDigestAlgorithm, MAX_CLAIMED_ROLES},
-    verification::{check_signature, legacy_sha1_digest, Integrity, SignatureCheck},
+    verification::{Integrity, SignatureCheck},
     DigestAlgorithm, SignatureAlgorithm, SigningCapability, SigningError, SigningKey,
 };
+use firmica_xades::XadesExternalDocument;
 use roxmltree::{Document, Node};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use x509_cert::Certificate;
 
 const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const XADES: &str = "http://uri.etsi.org/01903/v1.3.2#";
 const XADES_TYPE: &str = "http://uri.etsi.org/01903#SignedProperties";
-const C14N_10: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
-const C14N_11: &str = "http://www.w3.org/2006/12/xml-c14n11";
 const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const SHA1_URI: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const RSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
@@ -41,9 +41,9 @@ const ECDSA_SHA1: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
 const ECDSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512";
-const ECDSA_SHA3_256: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-256";
-const ECDSA_SHA3_384: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-384";
-const ECDSA_SHA3_512: &str = "http://www.w3.org/2007/05/xmldsig-more#ecdsa-sha3-512";
+const ECDSA_SHA3_256: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-256";
+const ECDSA_SHA3_384: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-384";
+const ECDSA_SHA3_512: &str = "http://www.w3.org/2021/04/xmldsig-more#ecdsa-sha3-512";
 const EDDSA_ED25519: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed25519";
 const EDDSA_ED448: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448";
 const DSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
@@ -58,6 +58,74 @@ pub(crate) fn build_xades_signatures(
     payloads: &[AsicPayload<'_>],
     options: &AsicSigningOptions,
 ) -> Result<Vec<u8>, AsicError> {
+    let empty_ids = HashSet::new();
+    let sig_xml = build_single_xades_signature(key, payloads, options, &empty_ids, None)?;
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><asic:XAdESSignatures xmlns:asic=\"{ASIC_NS}\">{sig_xml}</asic:XAdESSignatures>"
+    )
+    .into_bytes())
+}
+
+/// Append a parallel `<ds:Signature>` with collision-free IDs inside an existing
+/// `<asic:XAdESSignatures>` XML document (used by ASiC-S and ASiC-E co-signing).
+pub(crate) fn append_xades_signature(
+    existing_xml: &[u8],
+    key: &mut dyn SigningKey,
+    payloads: &[AsicPayload<'_>],
+    options: &AsicSigningOptions,
+) -> Result<Vec<u8>, AsicError> {
+    let text = std::str::from_utf8(existing_xml).map_err(|_| AsicError::InvalidContainer)?;
+    let doc = Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+        },
+    )
+    .map_err(|_| AsicError::InvalidContainer)?;
+    let root = doc.root_element();
+    if !root.has_tag_name((ASIC_NS, "XAdESSignatures")) {
+        return Err(AsicError::InvalidContainer);
+    }
+
+    let mut existing_ids = HashSet::new();
+    let mut existing_sig_count = 0usize;
+    for node in doc.descendants().filter(Node::is_element) {
+        for attr in node.attributes() {
+            if matches!(attr.name(), "Id" | "ID" | "id") {
+                existing_ids.insert(attr.value().to_owned());
+            }
+        }
+        if node.has_tag_name((DS, "Signature")) {
+            existing_sig_count += 1;
+        }
+    }
+    if existing_sig_count >= MAX_XML_SIGNATURES {
+        return Err(AsicError::InputTooLarge);
+    }
+
+    let close_pos = text.rfind("</").ok_or(AsicError::InvalidContainer)?;
+    let sig_xml = build_single_xades_signature(
+        key,
+        payloads,
+        options,
+        &existing_ids,
+        Some(existing_sig_count + 1),
+    )?;
+    let mut out = String::with_capacity(text.len() + sig_xml.len());
+    out.push_str(&text[..close_pos]);
+    out.push_str(&sig_xml);
+    out.push_str(&text[close_pos..]);
+    Ok(out.into_bytes())
+}
+
+fn build_single_xades_signature(
+    key: &mut dyn SigningKey,
+    payloads: &[AsicPayload<'_>],
+    options: &AsicSigningOptions,
+    existing_ids: &HashSet<String>,
+    ordinal_hint: Option<usize>,
+) -> Result<String, AsicError> {
     if payloads.is_empty() {
         return Err(AsicError::InvalidContainer);
     }
@@ -86,6 +154,30 @@ pub(crate) fn build_xades_signatures(
             B64.encode(cert)
         ));
     }
+
+    let (sig_id, sig_val_id, props_id, ref_prefix) = if let Some(mut ord) = ordinal_hint {
+        loop {
+            let s = format!("Firmica-Signature-{ord}");
+            let sv = format!("Firmica-SignatureValue-{ord}");
+            let sp = format!("Firmica-Properties-{ord}");
+            let rp = format!("Firmica-Ref-{ord}-");
+            let conflict = existing_ids.contains(&s)
+                || existing_ids.contains(&sv)
+                || existing_ids.contains(&sp)
+                || (0..payloads.len()).any(|i| existing_ids.contains(&format!("{rp}{i}")));
+            if !conflict {
+                break (s, sv, sp, rp);
+            }
+            ord += 1;
+        }
+    } else {
+        (
+            "Firmica-Signature".to_owned(),
+            "Firmica-SignatureValue".to_owned(),
+            "Firmica-Properties".to_owned(),
+            "Firmica-Ref-".to_owned(),
+        )
+    };
 
     let dt = DateTime::from_system_time(options.signing_time)
         .map_err(|_| AsicError::InvalidContainer)?;
@@ -162,14 +254,14 @@ pub(crate) fn build_xades_signatures(
         .map(|(idx, payload)| {
             let mime = payload.mime_type.unwrap_or("application/octet-stream");
             format!(
-                "<xades:DataObjectFormat ObjectReference=\"#Firmica-Ref-{idx}\"><xades:MimeType>{}</xades:MimeType></xades:DataObjectFormat>",
+                "<xades:DataObjectFormat ObjectReference=\"#{ref_prefix}{idx}\"><xades:MimeType>{}</xades:MimeType></xades:DataObjectFormat>",
                 escape_xml_attr(mime)
             )
         })
         .collect();
 
     let signed_properties = format!(
-        "<xades:SignedProperties Id=\"Firmica-Properties\"><xades:SignedSignatureProperties><xades:SigningTime>{signing_time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{cert_hash}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_formats}</xades:SignedDataObjectProperties></xades:SignedProperties>"
+        "<xades:SignedProperties Id=\"{props_id}\"><xades:SignedSignatureProperties><xades:SigningTime>{signing_time}</xades:SigningTime><xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{cert_hash}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>{policy_xml}{roles_xml}</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{data_object_formats}</xades:SignedDataObjectProperties></xades:SignedProperties>"
     );
 
     let payload_refs: String = payloads
@@ -178,7 +270,7 @@ pub(crate) fn build_xades_signatures(
         .map(|(idx, payload)| {
             let hash = B64.encode(digest_alg.digest(payload.bytes));
             format!(
-                "<ds:Reference Id=\"Firmica-Ref-{idx}\" URI=\"{}\"><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>",
+                "<ds:Reference Id=\"{ref_prefix}{idx}\" URI=\"{}\"><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{hash}</ds:DigestValue></ds:Reference>",
                 escape_xml_attr(&encode_zip_uri(payload.name))
             )
         })
@@ -187,10 +279,10 @@ pub(crate) fn build_xades_signatures(
     let method = signature_method_uri(algorithm);
     let build = |props_hash: &str, sig_value: &str| -> String {
         let signed_info = format!(
-            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{payload_refs}<ds:Reference Type=\"{XADES_TYPE}\" URI=\"#Firmica-Properties\"><ds:Transforms><ds:Transform Algorithm=\"{EXC}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{props_hash}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
+            "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{EXC}\"/><ds:SignatureMethod Algorithm=\"{method}\"/>{payload_refs}<ds:Reference Type=\"{XADES_TYPE}\" URI=\"#{props_id}\"><ds:Transforms><ds:Transform Algorithm=\"{EXC}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{props_hash}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
         );
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><asic:XAdESSignatures xmlns:asic=\"{ASIC_NS}\"><ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"Firmica-Signature\">{signed_info}<ds:SignatureValue Id=\"Firmica-SignatureValue\">{sig_value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo><ds:Object><xades:QualifyingProperties Target=\"#Firmica-Signature\">{signed_properties}</xades:QualifyingProperties></ds:Object></ds:Signature></asic:XAdESSignatures>"
+            "<ds:Signature xmlns:ds=\"{DS}\" xmlns:xades=\"{XADES}\" Id=\"{sig_id}\">{signed_info}<ds:SignatureValue Id=\"{sig_val_id}\">{sig_value}</ds:SignatureValue><ds:KeyInfo><ds:X509Data>{certificates}</ds:X509Data></ds:KeyInfo><ds:Object><xades:QualifyingProperties Target=\"#{sig_id}\">{signed_properties}</xades:QualifyingProperties></ds:Object></ds:Signature>"
         )
     };
 
@@ -208,10 +300,14 @@ pub(crate) fn build_xades_signatures(
         return Err(SigningError::InvalidSignature.into());
     }
     let encoded_sig = B64.encode(xml_signature_bytes(algorithm, &signature.value)?);
-    Ok(build(&props_hash, &encoded_sig).into_bytes())
+    Ok(build(&props_hash, &encoded_sig))
 }
 
-/// Verify an `<asic:XAdESSignatures>` XML entry against the payload files in `entries`.
+/// Verify an `<asic:XAdESSignatures>` XML entry against the payload files in `entries`
+/// by delegating full XMLDSig/XAdES cryptographic & structural verification (including
+/// RFC 9231 RSA-PSS, decoupled ECDSA, `#WithComments`, `InclusiveNamespaces`, signed
+/// `<ds:KeyInfo>`, `SignatureProductionPlace`, `QualifyingProperties/@Target`,
+/// `IssuerSerialV2`, and recursive `<xades:CounterSignature>`) to `firmica-xades`.
 pub(crate) fn verify_xades_signatures(
     xml_bytes: &[u8],
     entries: &BTreeMap<String, Vec<u8>>,
@@ -230,334 +326,126 @@ pub(crate) fn verify_xades_signatures(
         return Err(AsicError::InvalidContainer);
     }
 
-    let mut ids = BTreeMap::new();
-    let mut signatures = Vec::new();
-    let mut signed_infos = Vec::new();
-    let mut signed_props = Vec::new();
-    let mut sig_values = Vec::new();
-    for node in doc.descendants().filter(Node::is_element) {
-        for attr in node.attributes() {
-            if matches!(attr.name(), "Id" | "ID" | "id") && ids.insert(attr.value(), node).is_some()
+    // Collect per-signature ASiC covered ZIP payload lists and enforce ASiC URI rules
+    // in exact document order (matching `firmica_xades::verify_detached_with_timestamps`).
+    let mut sig_covered_lists: Vec<Result<Vec<String>, Integrity>> = Vec::new();
+    let mut external_uri_bindings: Vec<(String, &[u8])> = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
+
+    for sig in doc
+        .descendants()
+        .filter(|n| n.has_tag_name((DS, "Signature")))
+    {
+        let is_nested = sig
+            .ancestors()
+            .skip(1)
+            .any(|a| a.has_tag_name((DS, "Signature")));
+        if is_nested {
+            // Countersignature covers its parent signature's <ds:SignatureValue>, not container payloads.
+            sig_covered_lists.push(Ok(Vec::new()));
+            continue;
+        }
+        let mut covered = Vec::new();
+        let mut bad_status = None;
+        if let Some(info) = sig.children().find(|n| n.has_tag_name((DS, "SignedInfo"))) {
+            for reference in info
+                .children()
+                .filter(|n| n.has_tag_name((DS, "Reference")))
             {
-                return Err(AsicError::InvalidContainer);
+                if reference.attribute("Type") == Some(XADES_TYPE) {
+                    continue;
+                }
+                let Some(raw_uri) = reference.attribute("URI") else {
+                    bad_status = Some(Integrity::Unsupported);
+                    break;
+                };
+                // Skip same-document fragment references (e.g. signed <ds:KeyInfo> or <ds:Manifest>).
+                if raw_uri.starts_with('#') {
+                    continue;
+                }
+                let Ok(decoded) = decode_zip_uri(raw_uri) else {
+                    bad_status = Some(Integrity::Invalid);
+                    break;
+                };
+                if decoded == "mimetype" || decoded.starts_with("META-INF/") {
+                    bad_status = Some(Integrity::Invalid);
+                    break;
+                }
+                if covered.contains(&decoded) {
+                    bad_status = Some(Integrity::Invalid);
+                    break;
+                }
+                if reference
+                    .children()
+                    .any(|n| n.has_tag_name((DS, "Transforms")))
+                {
+                    bad_status = Some(Integrity::Unsupported);
+                    break;
+                }
+                if let Some(entry_bytes) = entries.get(&decoded) {
+                    if seen_uris.insert(raw_uri.to_owned()) {
+                        external_uri_bindings.push((raw_uri.to_owned(), entry_bytes.as_slice()));
+                    }
+                    covered.push(decoded);
+                } else {
+                    bad_status = Some(Integrity::Invalid);
+                    break;
+                }
             }
         }
-        if node.has_tag_name((DS, "Signature")) {
-            // Only top-level direct children of <asic:XAdESSignatures> are verified here.
-            if node.parent_element() == Some(root) {
-                signatures.push(node);
-            }
-        } else if node.has_tag_name((DS, "SignedInfo")) {
-            signed_infos.push(node.id());
-        } else if node.has_tag_name((XADES, "SignedProperties")) {
-            signed_props.push(node.id());
-        } else if node.has_tag_name((DS, "SignatureValue")) {
-            sig_values.push(node.id());
+        if let Some(err) = bad_status {
+            sig_covered_lists.push(Err(err));
+        } else if covered.is_empty() {
+            sig_covered_lists.push(Err(Integrity::Invalid));
+        } else {
+            sig_covered_lists.push(Ok(covered));
         }
     }
-    if signatures.is_empty() {
+
+    if sig_covered_lists.is_empty() {
         return Err(AsicError::InvalidContainer);
     }
-    if signatures.len() > MAX_XML_SIGNATURES {
+    if sig_covered_lists.len() > MAX_XML_SIGNATURES {
         return Err(AsicError::UnsupportedContainer);
     }
 
-    let mut results = Vec::with_capacity(signatures.len());
-    for sig in signatures {
-        let outcome = verify_single_signature(
-            xml,
-            sig,
-            &ids,
-            &signed_infos,
-            &signed_props,
-            &sig_values,
-            entries,
-        )
-        .unwrap_or_else(|status| (SignatureCheck::from(status), Vec::new()));
-        results.push(outcome);
+    let external_docs: Vec<XadesExternalDocument<'_>> = external_uri_bindings
+        .iter()
+        .map(|(uri, bytes)| XadesExternalDocument {
+            uri: uri.as_str(),
+            bytes,
+            mime_type: None,
+        })
+        .collect();
+
+    let xades_checks = firmica_xades::verify_detached_with_timestamps(xml_bytes, &external_docs)
+        .map_err(|e| match e {
+            firmica_xades::VerificationError::Invalid => AsicError::InvalidContainer,
+            firmica_xades::VerificationError::Unsupported => AsicError::UnsupportedContainer,
+        })?;
+
+    if xades_checks.len() != sig_covered_lists.len() {
+        return Err(AsicError::InvalidContainer);
+    }
+
+    let mut results = Vec::with_capacity(xades_checks.len());
+    for ((mut check, raw_ts), covered_res) in xades_checks.into_iter().zip(sig_covered_lists) {
+        if let Some(ts) = raw_ts {
+            check.timestamp = Some(firmica_cades::verify_timestamp_token(
+                &ts.token_der,
+                &[&ts.target_bytes],
+            ));
+        }
+        match covered_res {
+            Ok(covered) => results.push((check, covered)),
+            Err(status) => {
+                let mut failed = SignatureCheck::from(status);
+                failed.is_countersignature = check.is_countersignature;
+                results.push((failed, Vec::new()));
+            }
+        }
     }
     Ok(results)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_single_signature<'a, 'i>(
-    xml: &str,
-    signature: Node<'a, 'i>,
-    ids: &BTreeMap<&str, Node<'a, 'i>>,
-    signed_infos: &[roxmltree::NodeId],
-    signed_props: &[roxmltree::NodeId],
-    sig_values: &[roxmltree::NodeId],
-    entries: &BTreeMap<String, Vec<u8>>,
-) -> Result<(SignatureCheck, Vec<String>), Integrity> {
-    let info = single_child(signature, DS, "SignedInfo")?;
-    let c14n_node = single_child(info, DS, "CanonicalizationMethod")?;
-    let signed_info_c14n = c14n_node
-        .attribute("Algorithm")
-        .and_then(parse_c14n_mode)
-        .ok_or(Integrity::Unsupported)?;
-    let method_node = single_child(info, DS, "SignatureMethod")?;
-    if method_node.children().any(|n| n.is_element()) {
-        return Err(Integrity::Unsupported);
-    }
-    let algorithm = match method_node.attribute("Algorithm") {
-        Some(RSA_SHA1) => SignatureAlgorithm::RsaPkcs1v15Sha1,
-        Some(RSA_SHA256) => SignatureAlgorithm::RsaPkcs1v15Sha256,
-        Some(RSA_SHA384) => SignatureAlgorithm::RsaPkcs1v15Sha384,
-        Some(RSA_SHA512) => SignatureAlgorithm::RsaPkcs1v15Sha512,
-        Some(RSA_SHA3_256) => SignatureAlgorithm::RsaPkcs1v15Sha3_256,
-        Some(RSA_SHA3_384) => SignatureAlgorithm::RsaPkcs1v15Sha3_384,
-        Some(RSA_SHA3_512) => SignatureAlgorithm::RsaPkcs1v15Sha3_512,
-        Some(RSA_PSS_SHA256) => SignatureAlgorithm::RsaPssSha256,
-        Some(RSA_PSS_SHA384) => SignatureAlgorithm::RsaPssSha384,
-        Some(RSA_PSS_SHA512) => SignatureAlgorithm::RsaPssSha512,
-        Some(RSA_PSS_SHA3_256) => SignatureAlgorithm::RsaPssSha3_256,
-        Some(RSA_PSS_SHA3_384) => SignatureAlgorithm::RsaPssSha3_384,
-        Some(RSA_PSS_SHA3_512) => SignatureAlgorithm::RsaPssSha3_512,
-        Some(ECDSA_SHA1) => SignatureAlgorithm::EcdsaP256Sha1,
-        Some(ECDSA_SHA256) => SignatureAlgorithm::EcdsaP256Sha256,
-        Some(ECDSA_SHA384) => SignatureAlgorithm::EcdsaP384Sha384,
-        Some(ECDSA_SHA512) => SignatureAlgorithm::EcdsaP521Sha512,
-        Some(ECDSA_SHA3_256) => SignatureAlgorithm::EcdsaP256Sha3_256,
-        Some(ECDSA_SHA3_384) => SignatureAlgorithm::EcdsaP384Sha3_384,
-        Some(ECDSA_SHA3_512) => SignatureAlgorithm::EcdsaP521Sha3_512,
-        Some(EDDSA_ED25519) => SignatureAlgorithm::Ed25519,
-        Some(EDDSA_ED448) => SignatureAlgorithm::Ed448,
-        Some(DSA_SHA1) => SignatureAlgorithm::DsaSha1,
-        Some(DSA_SHA256) => SignatureAlgorithm::DsaSha256,
-        _ => return Err(Integrity::Unsupported),
-    };
-
-    let mut props_ref = None;
-    let mut covered_files = Vec::new();
-    for reference in info
-        .children()
-        .filter(|n| n.has_tag_name((DS, "Reference")))
-    {
-        if reference.attribute("Type") == Some(XADES_TYPE) {
-            if props_ref.replace(reference).is_some() {
-                return Err(Integrity::Unsupported);
-            }
-            continue;
-        }
-        let raw_uri = reference.attribute("URI").ok_or(Integrity::Unsupported)?;
-        let decoded = decode_zip_uri(raw_uri).map_err(|_| Integrity::Invalid)?;
-        if decoded == "mimetype" || decoded.starts_with("META-INF/") {
-            return Err(Integrity::Invalid);
-        }
-        if covered_files.contains(&decoded) {
-            return Err(Integrity::Invalid);
-        }
-        // Container payload references must not carry arbitrary transforms.
-        if reference
-            .children()
-            .any(|n| n.has_tag_name((DS, "Transforms")))
-        {
-            return Err(Integrity::Unsupported);
-        }
-        let entry_bytes = entries.get(&decoded).ok_or(Integrity::Invalid)?;
-        verify_reference_digest(reference, entry_bytes)?;
-        covered_files.push(decoded);
-    }
-
-    let props_ref = props_ref.ok_or(Integrity::Unsupported)?;
-    if covered_files.is_empty() {
-        return Err(Integrity::Invalid);
-    }
-    let props_id = props_ref
-        .attribute("URI")
-        .and_then(|u| u.strip_prefix('#'))
-        .ok_or(Integrity::Unsupported)?;
-    let properties = *ids.get(props_id).ok_or(Integrity::Invalid)?;
-    if !properties.has_tag_name((XADES, "SignedProperties")) {
-        return Err(Integrity::Invalid);
-    }
-    let props_c14n = optional_single_c14n_transform(props_ref)?;
-    let props_idx = signed_props
-        .iter()
-        .position(|&id| id == properties.id())
-        .ok_or(Integrity::Unsupported)?;
-    let props_bytes = subtree_c14n(xml, XADES, "SignedProperties", props_idx, props_c14n)
-        .map_err(|_| Integrity::Invalid)?;
-    verify_reference_digest(props_ref, &props_bytes)?;
-
-    let key_info = single_child(signature, DS, "KeyInfo")?;
-    let mut cert_ders = Vec::new();
-    for x509_data in key_info
-        .children()
-        .filter(|n| n.has_tag_name((DS, "X509Data")))
-    {
-        for cert_node in x509_data
-            .children()
-            .filter(|n| n.has_tag_name((DS, "X509Certificate")))
-        {
-            let b64 = clean_text(cert_node)?;
-            let der = B64.decode(b64).map_err(|_| Integrity::Invalid)?;
-            cert_ders.push(der);
-        }
-    }
-    if cert_ders.is_empty() {
-        return Err(Integrity::Unsupported);
-    }
-
-    let signed_sig_props = single_child(properties, XADES, "SignedSignatureProperties")?;
-    let leaf_der = match_signing_certificate(signed_sig_props, &cert_ders)?;
-    let leaf_cert = Certificate::from_der(leaf_der).map_err(|_| Integrity::Invalid)?;
-
-    let info_idx = signed_infos
-        .iter()
-        .position(|&id| id == info.id())
-        .ok_or(Integrity::Unsupported)?;
-    let signed_info_bytes = subtree_c14n(xml, DS, "SignedInfo", info_idx, signed_info_c14n)
-        .map_err(|_| Integrity::Invalid)?;
-    let sig_val_node = single_child(signature, DS, "SignatureValue")?;
-    let sig_val_b64 = clean_text(sig_val_node)?;
-    let sig_bytes = B64.decode(sig_val_b64).map_err(|_| Integrity::Invalid)?;
-
-    let mut check = check_signature(&leaf_cert, algorithm, &signed_info_bytes, &sig_bytes, true);
-    if check.status == Integrity::Valid {
-        if let Ok(time_node) = single_child(signed_sig_props, XADES, "SigningTime") {
-            check.claimed_signing_time = time_node.text().map(|s| s.trim().to_owned());
-        }
-        if let Ok(pol) = single_child(signed_sig_props, XADES, "SignaturePolicyIdentifier") {
-            if let Ok(pol_id) = single_child(pol, XADES, "SignaturePolicyId") {
-                if let Ok(sig_pol) = single_child(pol_id, XADES, "SigPolicyId") {
-                    if let Ok(ident) = single_child(sig_pol, XADES, "Identifier") {
-                        check.policy = ident.text().map(|s| s.trim().to_owned());
-                    }
-                }
-            }
-        }
-        for container in ["SignerRoleV2", "SignerRole"] {
-            if let Ok(role_node) = single_child(signed_sig_props, XADES, container) {
-                if let Ok(claimed) = single_child(role_node, XADES, "ClaimedRoles") {
-                    for role in claimed
-                        .children()
-                        .filter(|n| n.has_tag_name((XADES, "ClaimedRole")))
-                    {
-                        if let Some(text) = role.text().map(str::trim).filter(|s| !s.is_empty()) {
-                            if !check.claimed_roles.iter().any(|r| r == text) {
-                                check.claimed_roles.push(text.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Check optional <xades:SignatureTimeStamp> against canonicalized <ds:SignatureValue>.
-        if let Some((ts_der, c14n_mode)) = extract_signature_timestamp(signature) {
-            if let Some(val_idx) = sig_values.iter().position(|&id| id == sig_val_node.id()) {
-                if let Ok(val_c14n) = subtree_c14n(xml, DS, "SignatureValue", val_idx, c14n_mode) {
-                    check.timestamp =
-                        Some(firmica_cades::verify_timestamp_token(&ts_der, &[&val_c14n]));
-                }
-            }
-        }
-    }
-    Ok((check, covered_files))
-}
-
-fn match_signing_certificate<'a>(
-    signed_sig_props: Node<'_, '_>,
-    cert_ders: &'a [Vec<u8>],
-) -> Result<&'a [u8], Integrity> {
-    let cert_container = single_child(signed_sig_props, XADES, "SigningCertificateV2")
-        .or_else(|_| single_child(signed_sig_props, XADES, "SigningCertificate"))?;
-    let first_cert = cert_container
-        .children()
-        .find(|n| n.has_tag_name((XADES, "Cert")))
-        .ok_or(Integrity::Invalid)?;
-    let cert_digest = single_child(first_cert, XADES, "CertDigest")?;
-    let method = single_child(cert_digest, DS, "DigestMethod")?
-        .attribute("Algorithm")
-        .ok_or(Integrity::Invalid)?;
-    let expected = B64
-        .decode(clean_text(single_child(cert_digest, DS, "DigestValue")?)?)
-        .map_err(|_| Integrity::Invalid)?;
-    for der in cert_ders {
-        let actual: Vec<u8> = if method == SHA1_URI {
-            legacy_sha1_digest(der).to_vec()
-        } else if let Some(alg) = parse_digest_method_uri(method) {
-            alg.digest(der)
-        } else {
-            return Err(Integrity::Unsupported);
-        };
-        if actual == expected {
-            return Ok(der.as_slice());
-        }
-    }
-    Err(Integrity::Invalid)
-}
-
-fn extract_signature_timestamp(signature: Node<'_, '_>) -> Option<(Vec<u8>, C14nMode)> {
-    let ts = signature
-        .descendants()
-        .find(|n| n.has_tag_name((XADES, "SignatureTimeStamp")))?;
-    let c14n_mode = match ts
-        .children()
-        .find(|c| c.has_tag_name((DS, "CanonicalizationMethod")))
-    {
-        Some(cm) => cm.attribute("Algorithm").and_then(parse_c14n_mode)?,
-        None => C14nMode::Inclusive,
-    };
-    let enc = ts
-        .children()
-        .find(|n| n.has_tag_name((XADES, "EncapsulatedTimeStamp")))?;
-    let b64 = clean_text(enc).ok()?;
-    Some((B64.decode(b64).ok()?, c14n_mode))
-}
-
-fn verify_reference_digest(reference: Node<'_, '_>, data: &[u8]) -> Result<(), Integrity> {
-    let method = single_child(reference, DS, "DigestMethod")?
-        .attribute("Algorithm")
-        .ok_or(Integrity::Unsupported)?;
-    let alg = parse_digest_method_uri(method).ok_or(Integrity::Unsupported)?;
-    let expected = B64
-        .decode(clean_text(single_child(reference, DS, "DigestValue")?)?)
-        .map_err(|_| Integrity::Invalid)?;
-    if alg.digest(data) != expected {
-        return Err(Integrity::Invalid);
-    }
-    Ok(())
-}
-
-fn optional_single_c14n_transform(reference: Node<'_, '_>) -> Result<C14nMode, Integrity> {
-    let Ok(transforms) = single_child(reference, DS, "Transforms") else {
-        return Ok(C14nMode::Inclusive);
-    };
-    let list: Vec<Node<'_, '_>> = transforms.children().filter(Node::is_element).collect();
-    if list.len() != 1 || !list[0].has_tag_name((DS, "Transform")) {
-        return Err(Integrity::Unsupported);
-    }
-    list[0]
-        .attribute("Algorithm")
-        .and_then(parse_c14n_mode)
-        .ok_or(Integrity::Unsupported)
-}
-
-fn parse_c14n_mode(uri: &str) -> Option<C14nMode> {
-    match uri {
-        C14N_10 => Some(C14nMode::Inclusive),
-        C14N_11 => Some(C14nMode::Inclusive11),
-        EXC => Some(C14nMode::Exclusive),
-        _ => None,
-    }
-}
-
-fn single_child<'a, 'i>(
-    node: Node<'a, 'i>,
-    ns: &str,
-    name: &str,
-) -> Result<Node<'a, 'i>, Integrity> {
-    let mut iter = node.children().filter(|n| n.has_tag_name((ns, name)));
-    match (iter.next(), iter.next()) {
-        (Some(child), None) => Ok(child),
-        _ => Err(Integrity::Invalid),
-    }
-}
-
-fn clean_text(node: Node<'_, '_>) -> Result<String, Integrity> {
-    let text = node.text().ok_or(Integrity::Invalid)?;
-    Ok(text.chars().filter(|c| !c.is_whitespace()).collect())
 }
 
 fn subtree_c14n(
