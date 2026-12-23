@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod lote;
 pub mod proxy;
 mod public_ip;
 pub mod revocation;
@@ -49,6 +50,12 @@ pub mod tsl;
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 
+pub use lote::{
+    fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
+    validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,
+    LoTEValidationJobConfig, LoTEValidationJobSummary, MAX_JOB_POINTERS, MAX_LOTE_DOWNLOAD_BYTES,
+    MAX_LOTE_URL_LEN,
+};
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
 pub use revocation::{

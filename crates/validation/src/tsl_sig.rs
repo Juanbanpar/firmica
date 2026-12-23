@@ -191,6 +191,58 @@ pub fn parse_verified_trusted_list_with_policy(
     Ok(summary)
 }
 
+/// Verify an enveloped XMLDSig signature on an already-parsed XML document (used by
+/// ETSI TS 119 602 XML LoTE verification as well as TSLs).
+pub(crate) fn verify_enveloped_xml_root(
+    xml: &str,
+    doc: &Document<'_>,
+    trusted_signers: &[TrustAnchor],
+    at_time: SystemTime,
+    policy: &TslVerificationPolicy,
+) -> Result<(), TslError> {
+    let root = doc.root_element();
+    let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
+    let mut top_signatures = Vec::new();
+    for node in doc.descendants().filter(Node::is_element) {
+        if node.ancestors().take(MAX_XML_DEPTH + 2).count() > MAX_XML_DEPTH + 1 {
+            return Err(TslError::Unsupported);
+        }
+        for attr in node.attributes() {
+            if attr.namespace() == Some("http://www.w3.org/XML/1998/namespace")
+                && attr.name() == "base"
+            {
+                return Err(TslError::Unsupported);
+            }
+            if matches!(attr.name(), "Id" | "ID" | "id") && ids.insert(attr.value(), node).is_some()
+            {
+                return Err(TslError::Invalid);
+            }
+        }
+        if node.has_tag_name((DS, "Signature")) {
+            if node.parent() == Some(root) {
+                top_signatures.push(node);
+            } else {
+                return Err(TslError::InvalidSignature);
+            }
+        }
+    }
+    if top_signatures.is_empty() {
+        return Err(TslError::Unsigned);
+    }
+    if top_signatures.len() != 1 {
+        return Err(TslError::InvalidSignature);
+    }
+    verify_enveloped_tsl_signature(
+        xml,
+        root,
+        top_signatures[0],
+        &ids,
+        trusted_signers,
+        at_time,
+        policy,
+    )
+}
+
 enum VerifierAlg {
     Standard(SignatureAlgorithm),
     Ecdsa(DigestAlgorithm),

@@ -14,6 +14,7 @@ mod crypto_policy;
 mod crypto_suite;
 mod dss_reports;
 mod etsi_engine;
+pub mod lote;
 mod mra;
 mod policy_xml;
 mod qualification;
@@ -52,6 +53,21 @@ pub use etsi_engine::{
     EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
     SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
     ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
+};
+pub use lote::{
+    export_dss_lote_analysis_json, export_dss_lote_analysis_xml, match_trusted_entity_at_time,
+    parse_lote, parse_lote_json, parse_lote_xml, parse_verified_lote,
+    parse_verified_lote_with_policy, LoTEAnalysisRecord, LoTEDigitalIdentity, LoTEEntityService,
+    LoTEError, LoTEFormat, LoTEMatchResult, LoTEOtherPointer, LoTEServiceHistoryEntry,
+    LoTEServiceStatus, LoTEServiceType, LoTESummary, LoTETrustedEntity, LoTEType,
+    LoTEVerificationPolicy, LOTE_SVC_STATUS_NOTIFIED, LOTE_SVC_STATUS_WITHDRAWN,
+    LOTE_SVC_TYPE_PID_ISSUANCE, LOTE_SVC_TYPE_PID_REVOCATION, LOTE_SVC_TYPE_PUB_EAA_ISSUANCE,
+    LOTE_SVC_TYPE_PUB_EAA_REVOCATION, LOTE_SVC_TYPE_REGISTER, LOTE_SVC_TYPE_WALLET_ISSUANCE,
+    LOTE_SVC_TYPE_WALLET_REVOCATION, LOTE_SVC_TYPE_WRPAC_ISSUANCE, LOTE_SVC_TYPE_WRPAC_REVOCATION,
+    LOTE_SVC_TYPE_WRPRC_ISSUANCE, LOTE_SVC_TYPE_WRPRC_REVOCATION, LOTE_TYPE_EU_PID_PROVIDERS,
+    LOTE_TYPE_EU_PUB_EAA_PROVIDERS, LOTE_TYPE_EU_REGISTRARS_AND_REGISTERS,
+    LOTE_TYPE_EU_WALLET_PROVIDERS, LOTE_TYPE_EU_WRPAC_PROVIDERS, LOTE_TYPE_EU_WRPRC_PROVIDERS,
+    MAX_LOTE_BYTES,
 };
 pub use mra::{
     apply_mra_equivalence, MutualRecognitionAgreement, QualifierMapping, ServiceStatusMapping,
