@@ -13,6 +13,7 @@ mod chain;
 mod crypto_policy;
 mod crypto_suite;
 mod dss_reports;
+pub mod eaa;
 mod etsi_engine;
 pub mod lote;
 mod mra;
@@ -48,6 +49,11 @@ pub use dss_reports::{
     export_dss_simple_report_json, export_dss_simple_report_xml, DssReportContext,
     DSS_DETAILED_REPORT_NS, DSS_DIAGNOSTIC_DATA_NS, DSS_SIMPLE_CERTIFICATE_REPORT_NS,
     DSS_SIMPLE_REPORT_NS,
+};
+pub use eaa::{
+    export_dss_eaa_report_json, export_dss_eaa_report_xml, validate_eaa_qualification,
+    AttestationQualification, AttestationStatus, EaaFormat, EaaQualificationInput,
+    EaaValidationReport, OID_QCT_PID, OID_QCT_WAL, SERVICE_TYPE_EAA_Q,
 };
 pub use etsi_engine::{
     validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,

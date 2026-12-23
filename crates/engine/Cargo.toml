@@ -11,13 +11,14 @@ keywords = ["eidas", "pades", "xades", "cades", "signature"]
 categories = ["cryptography", "authentication", "encoding"]
 
 [features]
-default = ["cades", "pades", "xades", "asic", "jades", "cbades"]
+default = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa"]
 cades = ["dep:firmica-cades"]
 pades = ["dep:firmica-pades", "cades"]
 xades = ["dep:firmica-xades"]
 asic = ["dep:firmica-asic", "cades", "xades"]
 jades = ["dep:firmica-jades", "cades"]
 cbades = ["dep:firmica-cbades", "cades"]
+eaa = ["dep:firmica-eaa", "cbades"]
 software-key = ["firmica-signing/software-key"]
 
 [dependencies]
@@ -29,6 +30,7 @@ firmica-xades = { workspace = true, optional = true }
 firmica-asic = { workspace = true, optional = true }
 firmica-jades = { workspace = true, optional = true }
 firmica-cbades = { workspace = true, optional = true }
+firmica-eaa = { workspace = true, optional = true }
 der.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

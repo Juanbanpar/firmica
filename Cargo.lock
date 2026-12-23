@@ -2503,6 +2503,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-eaa"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "der 0.7.10",
+ "firmica-cbades",
+ "firmica-signing",
+ "flate2",
+ "openssl",
+ "p256",
+ "p384",
+ "p521",
+ "serde",
+ "serde_json",
+ "signature",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
+]
+
+[[package]]
 name = "firmica-engine"
 version = "0.1.0"
 dependencies = [
@@ -2511,6 +2532,7 @@ dependencies = [
  "firmica-asic",
  "firmica-cades",
  "firmica-cbades",
+ "firmica-eaa",
  "firmica-jades",
  "firmica-pades",
  "firmica-signing",
@@ -2574,6 +2596,7 @@ dependencies = [
  "base64 0.22.1",
  "bergshamra-c14n",
  "der 0.7.10",
+ "firmica-eaa",
  "firmica-validation",
  "openssl",
  "reqwest",

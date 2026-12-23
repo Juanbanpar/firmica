@@ -21,6 +21,7 @@ members = [
     "crates/asic",
     "crates/jades",
     "crates/cbades",
+    "crates/eaa",
     "crates/key-worker",
     "crates/validation",
 ]
@@ -51,6 +52,7 @@ firmica-xades = { version = "0.1.0", path = "crates/xades" }
 firmica-asic = { version = "0.1.0", path = "crates/asic" }
 firmica-jades = { version = "0.1.0", path = "crates/jades" }
 firmica-cbades = { version = "0.1.0", path = "crates/cbades" }
+firmica-eaa = { version = "0.1.0", path = "crates/eaa" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { version = "0.1.0", path = "crates/validation" }
 

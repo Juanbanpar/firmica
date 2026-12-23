@@ -13,6 +13,7 @@ categories = ["network-programming", "cryptography"]
 [dependencies]
 base64.workspace = true
 der.workspace = true
+firmica-eaa.workspace = true
 firmica-validation.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 sha2.workspace = true

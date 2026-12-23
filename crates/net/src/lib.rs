@@ -44,6 +44,7 @@ pub mod proxy;
 mod public_ip;
 pub mod qwac;
 pub mod revocation;
+pub mod status_list;
 pub mod tsa;
 pub mod tsl;
 
@@ -72,6 +73,11 @@ pub use revocation::{
     fetch_ocsp_get_blocking_with_proxy, fetch_ocsp_get_with_proxy, fetch_ocsp_with_proxy,
     validate_revocation_url, RevocationError, MAX_AIA_CERTIFICATES, MAX_AIA_RESPONSE_BYTES,
     MAX_OCSP_GET_REQUEST_BYTES,
+};
+pub use status_list::{
+    fetch_status_list_bytes, fetch_verified_status_list, fetch_verified_status_list_blocking,
+    validate_status_list_url, StatusListFetchError, MAX_STATUS_LIST_DOWNLOAD_BYTES,
+    MAX_STATUS_LIST_URL_LEN,
 };
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,

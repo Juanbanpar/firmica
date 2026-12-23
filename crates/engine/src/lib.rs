@@ -61,6 +61,8 @@ pub use etsi_validation::{
 };
 #[cfg(feature = "cbades")]
 pub use firmica_cbades as cbades;
+#[cfg(feature = "eaa")]
+pub use firmica_eaa as eaa;
 #[cfg(feature = "jades")]
 pub use firmica_jades::{
     sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
@@ -74,6 +76,11 @@ pub use firmica_signing::{
     verification::{Integrity, SignatureCheck, TimestampCheck},
     CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
     SignatureEncoding, SigningCapability, SigningError, SigningInput, SigningKey,
+};
+pub use firmica_validation::eaa::{
+    export_dss_eaa_report_json, export_dss_eaa_report_xml, validate_eaa_qualification,
+    AttestationQualification, AttestationStatus, EaaFormat, EaaQualificationInput,
+    EaaValidationReport, OID_QCT_PID, OID_QCT_WAL, SERVICE_TYPE_EAA_Q,
 };
 pub use firmica_validation::lote::{
     export_dss_lote_analysis_json, export_dss_lote_analysis_xml, match_trusted_entity_at_time,
