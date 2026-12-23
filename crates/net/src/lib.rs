@@ -42,6 +42,7 @@
 pub mod lote;
 pub mod proxy;
 mod public_ip;
+pub mod qwac;
 pub mod revocation;
 pub mod tsa;
 pub mod tsl;
@@ -58,6 +59,10 @@ pub use lote::{
 };
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
+pub use qwac::{
+    parse_tls_binding_link_header, probe_website_qwac, validate_qwac_url, QwacFetchError,
+    QwacWebsiteProbe, MAX_QWAC_BINDING_BYTES, MAX_QWAC_URL_LEN,
+};
 pub use revocation::{
     build_ocsp_get_url, decode_aia_certificates, fetch_aia_certificates,
     fetch_aia_certificates_blocking, fetch_aia_certificates_blocking_with_proxy,

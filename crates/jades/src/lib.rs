@@ -19,6 +19,7 @@ mod header;
 pub mod jcs;
 pub mod legacy;
 mod ltv;
+pub mod qwac;
 mod verification;
 
 pub use encoding::{
@@ -43,6 +44,10 @@ pub use ltv::{
     archive_timestamp_input_detached, archive_timestamp_input_for_signature,
     extract_validation_data, extract_validation_data_detached, inspect_ltv, inspect_ltv_detached,
     JadesLtvSummary, JadesPolicyStoreInput, JadesValidationData,
+};
+pub use qwac::{
+    sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
+    MAX_BOUND_TLS_CERTS, MAX_TLS_BINDING_BYTES, QWAC2_TLS_BINDING_CTY,
 };
 pub use verification::{
     extract_signature_details, verify, verify_detached_http_headers, verify_detached_payload,

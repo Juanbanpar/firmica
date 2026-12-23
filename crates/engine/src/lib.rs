@@ -59,6 +59,11 @@ pub use etsi_validation::{
     validate_document_with_evidence_records, validate_evidence_record_standalone,
     DocumentValidationReport, SignedReportError,
 };
+#[cfg(feature = "jades")]
+pub use firmica_jades::{
+    sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
+    MAX_BOUND_TLS_CERTS, MAX_TLS_BINDING_BYTES, QWAC2_TLS_BINDING_CTY,
+};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
 pub use firmica_signing::{
@@ -82,6 +87,12 @@ pub use firmica_validation::lote::{
     LOTE_TYPE_EU_PUB_EAA_PROVIDERS, LOTE_TYPE_EU_REGISTRARS_AND_REGISTERS,
     LOTE_TYPE_EU_WALLET_PROVIDERS, LOTE_TYPE_EU_WRPAC_PROVIDERS, LOTE_TYPE_EU_WRPRC_PROVIDERS,
     MAX_LOTE_BYTES,
+};
+pub use firmica_validation::qwac::{
+    dns_name_matches, export_dss_qwac_report_json, export_dss_qwac_report_xml, extract_hostname,
+    validate_qwac, QwacBindingCheck, QwacProfile, QwacValidationInput, QwacValidationReport,
+    OID_EKU_SERVER_AUTH, OID_EKU_TLS_BINDING, OID_POLICY_QCP_WEB, OID_POLICY_QNCP_WEB,
+    OID_POLICY_QNCP_WEB_GEN, OID_QCT_WEB,
 };
 pub use firmica_validation::{
     apply_mra_equivalence, assess_document_signing, build_ocsp_request, build_ocsp_request_sha1,

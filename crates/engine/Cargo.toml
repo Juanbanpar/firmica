@@ -32,6 +32,7 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 firmica-signing = { workspace = true, features = ["verification", "software-key"] }
 ml-dsa = { workspace = true, features = ["getrandom", "pkcs8"] }
 openssl.workspace = true

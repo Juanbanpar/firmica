@@ -18,6 +18,7 @@ pub mod lote;
 mod mra;
 mod policy_xml;
 mod qualification;
+pub mod qwac;
 mod report;
 mod restrictions;
 mod revocation;
@@ -85,6 +86,12 @@ pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification,
     evaluate_signature_qualification_with_ades, evaluate_timestamp_qualification,
     CertificateQualification, SignatureQualification, TimestampQualification,
+};
+pub use qwac::{
+    dns_name_matches, export_dss_qwac_report_json, export_dss_qwac_report_xml, extract_hostname,
+    validate_qwac, QwacBindingCheck, QwacProfile, QwacValidationInput, QwacValidationReport,
+    OID_EKU_SERVER_AUTH, OID_EKU_TLS_BINDING, OID_POLICY_QCP_WEB, OID_POLICY_QNCP_WEB,
+    OID_POLICY_QNCP_WEB_GEN, OID_QCT_WEB,
 };
 pub use report::{
     export_etsi_validation_report_json, export_etsi_validation_report_with_context_json,
