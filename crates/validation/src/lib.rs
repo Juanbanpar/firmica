@@ -11,6 +11,7 @@
 mod assessment;
 mod chain;
 mod crypto_policy;
+mod crypto_suite;
 mod dss_reports;
 mod etsi_engine;
 mod mra;
@@ -33,6 +34,11 @@ pub use chain::{
     TrustAnchor, ValidationModel,
 };
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
+pub use crypto_suite::{
+    parse_crypto_suite_json, parse_crypto_suite_xml, CryptoSuiteError, CryptographicSuiteCatalog,
+    CryptographicSuiteEntry, SuitabilityRecommendation, DSSC_XML_NS, ETSI_19322_NS,
+    MAX_CRYPTO_SUITE_BYTES,
+};
 pub use dss_reports::{
     export_dss_detailed_report_json, export_dss_detailed_report_xml,
     export_dss_diagnostic_data_json, export_dss_diagnostic_data_xml,

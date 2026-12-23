@@ -679,6 +679,20 @@ fn check_signed_data_signer_inner(
         (DigestAlgorithm::Sha256, crate::DSA_SHA256) => {
             VerifierAlgorithm::Dsa(DigestAlgorithm::Sha256)
         }
+        (
+            DigestAlgorithm::Sha256
+            | DigestAlgorithm::Sha384
+            | DigestAlgorithm::Sha512
+            | DigestAlgorithm::Sha3_256
+            | DigestAlgorithm::Sha3_384
+            | DigestAlgorithm::Sha3_512
+            | DigestAlgorithm::Shake256,
+            pqc_oid,
+        ) if params_absent && firmica_signing::pqc::pqc_algorithm_from_oid(pqc_oid).is_some() => {
+            VerifierAlgorithm::Standard(
+                firmica_signing::pqc::pqc_algorithm_from_oid(pqc_oid).expect("checked above"),
+            )
+        }
         _ => return Err(Integrity::Unsupported),
     };
     let mut certificates = data

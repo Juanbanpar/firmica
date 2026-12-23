@@ -65,6 +65,7 @@ pub(super) fn key(algorithm: SignatureAlgorithm) -> PKey<Private> {
         SignatureAlgorithm::DsaSha1 | SignatureAlgorithm::DsaSha256 => {
             PKey::from_dsa(openssl::dsa::Dsa::generate(2048).unwrap()).unwrap()
         }
+        other => panic!("unexpected non-OpenSSL algorithm in software fixture: {other:?}"),
     }
 }
 

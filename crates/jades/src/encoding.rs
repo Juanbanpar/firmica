@@ -922,6 +922,12 @@ fn encode_jws_signature(algorithm: SignatureAlgorithm, raw: &[u8]) -> Result<Vec
             }
             Ok(raw.to_vec())
         }
+        SignatureEncoding::PqcRaw => {
+            if algorithm.pqc_signature_len() != Some(raw.len()) {
+                return Err(JadesError::InvalidSignatureEncoding);
+            }
+            Ok(raw.to_vec())
+        }
         SignatureEncoding::DsaDer => Err(JadesError::InvalidSignatureEncoding),
         SignatureEncoding::EcdsaDer => {
             let coord_len = algorithm

@@ -48,6 +48,21 @@ const EDDSA_ED25519: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed2551
 const EDDSA_ED448: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448";
 const DSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
 const DSA_SHA256: &str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
+const ML_DSA_44: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44";
+const ML_DSA_65: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65";
+const ML_DSA_87: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87";
+const SLH_DSA_SHA2_128S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s";
+const SLH_DSA_SHA2_128F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128f";
+const SLH_DSA_SHA2_192S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192s";
+const SLH_DSA_SHA2_192F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192f";
+const SLH_DSA_SHA2_256S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256s";
+const SLH_DSA_SHA2_256F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256f";
+const SLH_DSA_SHAKE_128S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s";
+const SLH_DSA_SHAKE_128F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128f";
+const SLH_DSA_SHAKE_192S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192s";
+const SLH_DSA_SHAKE_192F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192f";
+const SLH_DSA_SHAKE_256S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256s";
+const SLH_DSA_SHAKE_256F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256f";
 
 const MAX_XML_SIGNATURES: usize = 32;
 
@@ -494,6 +509,21 @@ fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::Ed448 => EDDSA_ED448,
         SignatureAlgorithm::DsaSha1 => DSA_SHA1,
         SignatureAlgorithm::DsaSha256 => DSA_SHA256,
+        SignatureAlgorithm::MlDsa44 => ML_DSA_44,
+        SignatureAlgorithm::MlDsa65 => ML_DSA_65,
+        SignatureAlgorithm::MlDsa87 => ML_DSA_87,
+        SignatureAlgorithm::SlhDsaSha2_128s => SLH_DSA_SHA2_128S,
+        SignatureAlgorithm::SlhDsaSha2_128f => SLH_DSA_SHA2_128F,
+        SignatureAlgorithm::SlhDsaSha2_192s => SLH_DSA_SHA2_192S,
+        SignatureAlgorithm::SlhDsaSha2_192f => SLH_DSA_SHA2_192F,
+        SignatureAlgorithm::SlhDsaSha2_256s => SLH_DSA_SHA2_256S,
+        SignatureAlgorithm::SlhDsaSha2_256f => SLH_DSA_SHA2_256F,
+        SignatureAlgorithm::SlhDsaShake128s => SLH_DSA_SHAKE_128S,
+        SignatureAlgorithm::SlhDsaShake128f => SLH_DSA_SHAKE_128F,
+        SignatureAlgorithm::SlhDsaShake192s => SLH_DSA_SHAKE_192S,
+        SignatureAlgorithm::SlhDsaShake192f => SLH_DSA_SHAKE_192F,
+        SignatureAlgorithm::SlhDsaShake256s => SLH_DSA_SHAKE_256S,
+        SignatureAlgorithm::SlhDsaShake256f => SLH_DSA_SHAKE_256F,
     }
 }
 

@@ -19,12 +19,14 @@ verification = [
     "dep:dsa",
     "dep:ecdsa",
     "dep:ed448-goldilocks-plus",
+    "dep:ml-dsa",
     "dep:p256",
     "dep:p384",
     "dep:p521",
     "dep:ring",
     "dep:rsa",
     "dep:signature",
+    "dep:slh-dsa",
     "dep:x509-cert",
 ]
 software-key = [
@@ -36,6 +38,7 @@ software-key = [
     "dep:ed25519-dalek",
     "dep:ed448-goldilocks-plus",
     "dep:getrandom",
+    "dep:ml-dsa",
     "dep:p256",
     "dep:p384",
     "dep:p521",
@@ -44,6 +47,7 @@ software-key = [
     "dep:rand_core",
     "dep:rsa",
     "dep:signature",
+    "dep:slh-dsa",
     "dep:x509-cert",
     "dep:zeroize",
     "p521/pkcs8",
@@ -65,6 +69,7 @@ ecdsa = { workspace = true, optional = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "pkcs8", "zeroize"], optional = true }
 ed448-goldilocks-plus = { workspace = true, optional = true }
 getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
+ml-dsa = { workspace = true, optional = true }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
 p521 = { workspace = true, optional = true }
@@ -74,6 +79,7 @@ rand_core = { version = "0.10.1", optional = true }
 ring = { version = "0.17", default-features = false, features = ["alloc", "wasm32_unknown_unknown_js"], optional = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"], optional = true }
 signature = { version = "3.0.0", optional = true }
+slh-dsa = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 thiserror.workspace = true

@@ -109,6 +109,21 @@ const EDDSA_ED25519: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed2551
 const EDDSA_ED448: &str = "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448";
 const DSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
 const DSA_SHA256: &str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
+const ML_DSA_44: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44";
+const ML_DSA_65: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65";
+const ML_DSA_87: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87";
+const SLH_DSA_SHA2_128S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s";
+const SLH_DSA_SHA2_128F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128f";
+const SLH_DSA_SHA2_192S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192s";
+const SLH_DSA_SHA2_192F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192f";
+const SLH_DSA_SHA2_256S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256s";
+const SLH_DSA_SHA2_256F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256f";
+const SLH_DSA_SHAKE_128S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s";
+const SLH_DSA_SHAKE_128F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128f";
+const SLH_DSA_SHAKE_192S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192s";
+const SLH_DSA_SHAKE_192F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192f";
+const SLH_DSA_SHAKE_256S: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256s";
+const SLH_DSA_SHAKE_256F: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256f";
 
 pub(crate) fn digest_to_uri(alg: firmica_signing::DigestAlgorithm) -> &'static str {
     use firmica_signing::DigestAlgorithm;

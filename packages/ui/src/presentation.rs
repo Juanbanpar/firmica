@@ -39,6 +39,21 @@ pub fn algorithm_name(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::Ed448 => "Ed448 (PureEdDSA)",
         SignatureAlgorithm::DsaSha1 => "DSA / SHA-1 (legacy)",
         SignatureAlgorithm::DsaSha256 => "DSA / SHA-256 (legacy)",
+        SignatureAlgorithm::MlDsa44 => "ML-DSA-44 (FIPS 204 PQC)",
+        SignatureAlgorithm::MlDsa65 => "ML-DSA-65 (FIPS 204 PQC)",
+        SignatureAlgorithm::MlDsa87 => "ML-DSA-87 (FIPS 204 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_128s => "SLH-DSA-SHA2-128s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_128f => "SLH-DSA-SHA2-128f (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_192s => "SLH-DSA-SHA2-192s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_192f => "SLH-DSA-SHA2-192f (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_256s => "SLH-DSA-SHA2-256s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaSha2_256f => "SLH-DSA-SHA2-256f (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake128s => "SLH-DSA-SHAKE-128s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake128f => "SLH-DSA-SHAKE-128f (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake192s => "SLH-DSA-SHAKE-192s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake192f => "SLH-DSA-SHAKE-192f (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake256s => "SLH-DSA-SHAKE-256s (FIPS 205 PQC)",
+        SignatureAlgorithm::SlhDsaShake256f => "SLH-DSA-SHAKE-256f (FIPS 205 PQC)",
     }
 }
 

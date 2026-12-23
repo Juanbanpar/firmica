@@ -137,6 +137,10 @@ pub struct CryptoValidationPolicy {
     pub allow_ed25519: bool,
     /// Whether Ed448 keys and signatures are accepted.
     pub allow_ed448: bool,
+    /// Whether NIST FIPS 204 ML-DSA (`ML-DSA-44`/`65`/`87`) keys and signatures are accepted.
+    pub allow_ml_dsa: bool,
+    /// Whether NIST FIPS 205 SLH-DSA keys and signatures are accepted.
+    pub allow_slh_dsa: bool,
     /// Whether NIST P-256 / P-384 / P-521 ECDSA keys are accepted.
     pub allow_ecdsa_nist: bool,
     /// Whether RFC 5639 Brainpool P-256r1 / P-384r1 / P-512r1 ECDSA keys are accepted.
@@ -188,6 +192,8 @@ impl CryptoValidationPolicy {
             allow_rsa_pss: true,
             allow_ed25519: true,
             allow_ed448: true,
+            allow_ml_dsa: true,
+            allow_slh_dsa: true,
             allow_ecdsa_nist: true,
             allow_brainpool: true,
             min_ecdsa_bits: 256,
@@ -332,6 +338,12 @@ impl CryptoValidationPolicy {
         if alg == SignatureAlgorithm::Ed448 && !self.allow_ed448 {
             return CryptoAlgorithmStatus::Rejected("Ed448 disallowed by crypto policy".into());
         }
+        if alg.is_ml_dsa() && !self.allow_ml_dsa {
+            return CryptoAlgorithmStatus::Rejected("ML-DSA disallowed by crypto policy".into());
+        }
+        if alg.is_slh_dsa() && !self.allow_slh_dsa {
+            return CryptoAlgorithmStatus::Rejected("SLH-DSA disallowed by crypto policy".into());
+        }
         if alg.is_dsa() {
             match self.dsa_expiration {
                 Some(exp) if at_time >= exp => {
@@ -393,6 +405,9 @@ impl CryptoValidationPolicy {
         }
         if oid == ED448_OID {
             return self.check_signature_algorithm(SignatureAlgorithm::Ed448, None, at_time);
+        }
+        if let Some(pqc_alg) = firmica_signing::pqc::pqc_algorithm_from_oid(oid) {
+            return self.check_signature_algorithm(pqc_alg, None, at_time);
         }
         if oid == OID_DSA_SHA1 {
             return self.check_signature_algorithm(SignatureAlgorithm::DsaSha1, None, at_time);
@@ -550,6 +565,9 @@ impl CryptoValidationPolicy {
                 CryptoAlgorithmStatus::Rejected("Ed448 keys disallowed by crypto policy".into())
             };
         }
+        if let Some(pqc_alg) = firmica_signing::pqc::pqc_algorithm_from_oid(spki.algorithm.oid) {
+            return self.check_signature_algorithm(pqc_alg, None, at_time);
+        }
         if spki.algorithm.oid == DSA_OID {
             return match self.dsa_expiration {
                 Some(exp) if at_time >= exp => CryptoAlgorithmStatus::ExpiredAt {
@@ -621,7 +639,7 @@ fn ecdsa_curve_bits(alg: SignatureAlgorithm) -> Option<u32> {
 }
 
 fn signature_digest(alg: SignatureAlgorithm) -> Option<DigestAlgorithm> {
-    if alg.is_eddsa() {
+    if alg.is_message_only() {
         None
     } else {
         Some(alg.digest())

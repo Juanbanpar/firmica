@@ -66,6 +66,7 @@ dsa = { version = "0.7.0", default-features = false, features = ["pkcs8", "hazma
 ecdsa = { version = "0.17.1", default-features = false, features = ["algorithm", "der", "digest", "pkcs8", "std"] }
 ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing", "pkcs8"] }
 jni = "0.21"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
 openssl = "0.10.82"
 p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "sha512"] }
 pem-rfc7468 = { version = "0.7", features = ["alloc"] }
@@ -84,6 +85,7 @@ sha1_11 = { package = "sha1", version = "0.11.0" }
 sha2 = "0.10"
 sha3 = "0.12.0"
 shake = "0.1.0"
+slh-dsa = { version = "0.2.0", default-features = false, features = ["alloc", "zeroize"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }

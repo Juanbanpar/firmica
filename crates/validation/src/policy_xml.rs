@@ -1164,6 +1164,12 @@ fn parse_crypto_section(
                 .any(|n| n == "RSASSA-PSS" || n == "RSA-PSS" || n == "RSA");
             crypto.allow_ed25519 = names.iter().any(|n| n == "EDDSA" || n == "ED25519");
             crypto.allow_ed448 = names.iter().any(|n| n == "EDDSA" || n == "ED448");
+            crypto.allow_ml_dsa = names
+                .iter()
+                .any(|n| n == "ML-DSA" || n == "MLDSA" || n.starts_with("ML-DSA-"));
+            crypto.allow_slh_dsa = names
+                .iter()
+                .any(|n| n == "SLH-DSA" || n == "SLHDSA" || n.starts_with("SLH-DSA-"));
             crypto.allow_ecdsa_nist = names
                 .iter()
                 .any(|n| n == "ECDSA" || n == "PLAIN-ECDSA" || n == "EC");
