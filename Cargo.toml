@@ -20,6 +20,7 @@ members = [
     "crates/xades",
     "crates/asic",
     "crates/jades",
+    "crates/cbades",
     "crates/key-worker",
     "crates/validation",
 ]
@@ -49,6 +50,7 @@ firmica-pades = { version = "0.1.0", path = "crates/pades" }
 firmica-xades = { version = "0.1.0", path = "crates/xades" }
 firmica-asic = { version = "0.1.0", path = "crates/asic" }
 firmica-jades = { version = "0.1.0", path = "crates/jades" }
+firmica-cbades = { version = "0.1.0", path = "crates/cbades" }
 firmica-key-worker = { path = "crates/key-worker" }
 firmica-validation = { version = "0.1.0", path = "crates/validation" }
 
@@ -58,6 +60,7 @@ base64 = "0.22"
 bp256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha256", "pkcs8", "std"] }
 bp384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha384", "pkcs8", "std"] }
 cesu8 = "1.1"
+ciborium = "0.2.2"
 clap = { version = "4", features = ["derive"] }
 core-foundation = "0.10.1"
 crypto-bigint = { version = "0.7.11", default-features = false }

@@ -674,6 +674,57 @@ fn extract_container_evidence(
                 }
             })
             .unwrap_or_default(),
+        #[cfg(feature = "cbades")]
+        SignatureFormat::Cbades => firmica_cbades::extract_signature_details(bytes, original)
+            .map(|all| {
+                let mut certificates = Vec::new();
+                let mut crls = Vec::new();
+                let mut ocsps = Vec::new();
+                let mut per_sig_arc = Vec::new();
+                let mut per_sig_extra = Vec::new();
+                for details in all {
+                    for c in details
+                        .certificate_chain_der
+                        .into_iter()
+                        .chain(details.validation_data.certificates_der)
+                    {
+                        if !certificates.contains(&c) {
+                            certificates.push(c);
+                        }
+                    }
+                    for crl in details.validation_data.crls_der {
+                        if !crls.contains(&crl) {
+                            crls.push(crl);
+                        }
+                    }
+                    for ocsp in details.validation_data.ocsps_der {
+                        if !ocsps.contains(&ocsp) {
+                            ocsps.push(ocsp);
+                        }
+                    }
+                    per_sig_arc.push(details.archive_timestamps);
+                    let extra: Vec<TimestampValidationInput> = details
+                        .signature_timestamps
+                        .into_iter()
+                        .skip(1)
+                        .map(|check| TimestampValidationInput {
+                            kind: PoeKind::SignatureTimestamp,
+                            check,
+                        })
+                        .collect();
+                    per_sig_extra.push(extra);
+                }
+                ExtractedContainerEvidence {
+                    certificates,
+                    crls,
+                    ocsps,
+                    container_archive_timestamps: Vec::new(),
+                    per_signature_archive_timestamps: Some(per_sig_arc),
+                    per_signature_extra_timestamps: Some(per_sig_extra),
+                    embedded_evidence_records: Vec::new(),
+                }
+            })
+            .unwrap_or_default(),
         #[allow(unreachable_patterns)]
         _ => ExtractedContainerEvidence::default(),
     };

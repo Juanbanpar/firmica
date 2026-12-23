@@ -59,6 +59,8 @@ pub use etsi_validation::{
     validate_document_with_evidence_records, validate_evidence_record_standalone,
     DocumentValidationReport, SignedReportError,
 };
+#[cfg(feature = "cbades")]
+pub use firmica_cbades as cbades;
 #[cfg(feature = "jades")]
 pub use firmica_jades::{
     sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
