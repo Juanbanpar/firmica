@@ -27,7 +27,7 @@ pub use backends::macos;
 pub use backends::public_file;
 #[cfg(windows)]
 pub use backends::windows;
-pub use backends::{keystore, nss, pkcs11, pkcs8};
+pub use backends::{csc, keystore, nss, pkcs11, pkcs8};
 pub use candidate::{
     Authentication, Availability, CertificateCandidate, IdentityReference, ProviderId,
 };

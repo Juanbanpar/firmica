@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod csc;
 pub mod lote;
 pub mod proxy;
 mod public_ip;
@@ -52,6 +53,17 @@ pub mod tsl;
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 
+pub use csc::{
+    build_authorization_url, build_credential_rar, digest_algorithm_to_csc_oid, generate_pkce_pair,
+    signature_algorithm_to_csc_oid, validate_csc_base_url, CscAuthInfo, CscAuthorizeRequest,
+    CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
+    CscCredentialInfoResponse, CscCredentialsListRequest, CscCredentialsListResponse,
+    CscDocumentDigest, CscError, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
+    CscOAuthTokenResponse, CscParResponse, CscPkceChallenge, CscRarAuthorizationDetail,
+    CscSignDocItem, CscSignDocRequest, CscSignDocResponse, CscSignHashRequest, CscSignHashResponse,
+    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, MAX_CSC_RESPONSE_BYTES,
+    MAX_CSC_URL_LEN,
+};
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
     validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,

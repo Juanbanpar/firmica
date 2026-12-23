@@ -2597,9 +2597,13 @@ dependencies = [
  "bergshamra-c14n",
  "der 0.7.10",
  "firmica-eaa",
+ "firmica-signing",
  "firmica-validation",
  "openssl",
  "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -2660,8 +2664,11 @@ name = "firmica-providers"
 version = "0.1.0"
 dependencies = [
  "core-foundation",
+ "der 0.7.10",
+ "firmica-cades",
  "firmica-certificates",
  "firmica-key-worker",
+ "firmica-net",
  "firmica-signing",
  "openssl",
  "pkcs11-client",
@@ -2671,7 +2678,9 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "windows-sys 0.61.2",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]

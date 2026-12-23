@@ -14,8 +14,12 @@ categories = ["network-programming", "cryptography"]
 base64.workspace = true
 der.workspace = true
 firmica-eaa.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
 firmica-validation.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
