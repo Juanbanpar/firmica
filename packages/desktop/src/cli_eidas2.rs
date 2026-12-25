@@ -4,14 +4,15 @@
 use crate::signing;
 use clap::Args;
 use firmica_engine::{
+    audit_pdfa, audit_pdfa_against,
     cbades::{sign_sign1, CbadesOptions},
     eaa::{verify_mdoc, verify_sd_jwt, verify_status_list, TokenStatusValue},
     export_dss_eaa_report_json, export_dss_eaa_report_xml, export_dss_lote_analysis_json,
     export_dss_lote_analysis_xml, export_dss_qwac_report_json, export_dss_qwac_report_xml,
     parse_lote, parse_trusted_list, parse_verified_lote, sign_tls_certificate_binding,
     validate_eaa_qualification, validate_qwac, AttestationStatus, DigestAlgorithm, EaaFormat,
-    EaaQualificationInput, EtsiValidationPolicy, LoTEVerificationPolicy, QwacValidationInput,
-    TrustAnchor, TrustedListSummary, ValidationIndication, MAX_LOTE_BYTES,
+    EaaQualificationInput, EtsiValidationPolicy, LoTEVerificationPolicy, PdfAFlavor, PdfASeverity,
+    QwacValidationInput, TrustAnchor, TrustedListSummary, ValidationIndication, MAX_LOTE_BYTES,
 };
 use firmica_net::probe_website_qwac;
 use firmica_providers::{
@@ -588,6 +589,100 @@ pub fn execute_sign_cbades(args: SignCbadesArgs) -> Result<(), Eidas2CliError> {
         signed.len(),
         args.output.display()
     );
+    Ok(())
+}
+
+/// Arguments for `firmica verify-pdfa`.
+#[derive(Args, Debug)]
+pub struct VerifyPdfaArgs {
+    /// Path to the PDF file to audit for ISO 19005-1/-2/-3/-4 PDF/A conformance.
+    pub input: PathBuf,
+    /// Optional explicit target profile (e.g. `1a`, `1b`, `2a`, `2b`, `2u`, `3a`, `3b`, `3u`, `4`, `4e`, `4f`).
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Execute `firmica verify-pdfa` offline.
+pub fn execute_verify_pdfa(args: VerifyPdfaArgs) -> Result<(), Eidas2CliError> {
+    let raw = read_bounded(&args.input, MAX_INPUT_BYTES)?;
+    let report = if let Some(ref prof) = args.profile {
+        let flavor = PdfAFlavor::parse_label(prof).ok_or_else(|| {
+            Eidas2CliError::Operation(format!(
+                "unknown PDF/A profile '{prof}' (expected 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e, or 4f)"
+            ))
+        })?;
+        audit_pdfa_against(&raw, flavor)
+            .map_err(|e| Eidas2CliError::Operation(format!("PDF/A audit failed: {e}")))?
+    } else {
+        audit_pdfa(&raw)
+            .map_err(|e| Eidas2CliError::Operation(format!("PDF/A audit failed: {e}")))?
+    };
+
+    if args.json {
+        let findings: Vec<serde_json::Value> = report
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "clause": f.clause,
+                    "category": f.category.as_str(),
+                    "severity": match f.severity {
+                        PdfASeverity::Error => "error",
+                        PdfASeverity::Warning => "warning",
+                    },
+                    "object_id": f.object_id.map(|(o, g)| format!("{o} {g} R")),
+                    "message": f.message,
+                })
+            })
+            .collect();
+        let out = json!({
+            "profile": report.profile_label(),
+            "compliant": report.compliant,
+            "pdf_version": report.pdf_version,
+            "checked_objects": report.checked_objects,
+            "checked_fonts": report.checked_fonts,
+            "checked_annotations": report.checked_annotations,
+            "checked_embedded_files": report.checked_embedded_files,
+            "error_count": report.error_count(),
+            "warning_count": report.warning_count(),
+            "findings": findings,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|e| Eidas2CliError::Operation(e.to_string()))?
+        );
+    } else {
+        println!(
+            "PDF/A Audit: {} (PDF {}, compliant={}, errors={}, warnings={})",
+            report.profile_label().unwrap_or("NOT_PDFA"),
+            report.pdf_version,
+            report.compliant,
+            report.error_count(),
+            report.warning_count(),
+        );
+        for f in &report.findings {
+            let sev = match f.severity {
+                PdfASeverity::Error => "ERROR",
+                PdfASeverity::Warning => "WARN",
+            };
+            println!(
+                "  [{sev}] {} ({}): {}",
+                f.clause,
+                f.category.as_str(),
+                f.message
+            );
+        }
+    }
+
+    if !report.compliant {
+        return Err(Eidas2CliError::Operation(
+            "PDF/A conformance audit reported normative violations".into(),
+        ));
+    }
     Ok(())
 }
 

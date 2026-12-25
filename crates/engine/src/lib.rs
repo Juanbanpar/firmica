@@ -68,6 +68,12 @@ pub use firmica_jades::{
     sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
     MAX_BOUND_TLS_CERTS, MAX_TLS_BINDING_BYTES, QWAC2_TLS_BINDING_CTY,
 };
+#[cfg(feature = "pades")]
+pub use firmica_pades::{
+    audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, inspect_pdfa,
+    inspect_pdfa_with_password, pdfa_audit_summary_fields, PdfAAuditReport, PdfACategory,
+    PdfAConformance, PdfAFinding, PdfAFlavor, PdfAProfile, PdfASeverity,
+};
 #[cfg(feature = "software-key")]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
 pub use firmica_signing::{
@@ -128,8 +134,8 @@ pub use firmica_validation::{
     EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordConstraints,
     EvidenceRecordValidationInput, ExtendedPolicyConstraints, KeyUsageCriterion, KeyUsageFlags,
     MultiValueConstraint, MutualRecognitionAgreement, OtherTslPointer, ParsedValidationPolicy,
-    PoeKind, ProofOfExistence, QcType, QualificationElement, QualifierMapping, ReportError,
-    ReportExportOptions, Restriction, RevocationCheckOptions, RevocationConstraints,
+    PdfAConstraints, PoeKind, ProofOfExistence, QcType, QualificationElement, QualifierMapping,
+    ReportError, ReportExportOptions, Restriction, RevocationCheckOptions, RevocationConstraints,
     RevocationDetails, RevocationError, RevocationSource, RevocationStatus, RsaKeySizeRule,
     ServiceStatusInterval, ServiceStatusMapping, ServiceTypeMapping, SignaturePolicyConstraints,
     SignatureQualification, SignatureValidationInput, SignedAttributesConstraints,

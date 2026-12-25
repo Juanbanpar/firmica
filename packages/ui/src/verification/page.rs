@@ -13,12 +13,13 @@ use crate::{
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
-    self, eaa, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
-    format_iso8601_time, parse_lote, parse_validation_policy_xml, validate_certificate,
-    validate_document, validate_eaa_qualification, validate_qwac, validate_timestamp_token,
-    AttestationStatus, CertificateValidationReport, ChainStatus, DocumentSignature,
-    DocumentValidationReport, DssReportContext, EaaFormat, EaaQualificationInput,
-    EaaValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, LoTESummary,
+    self, audit_pdfa, eaa, export_dss_simple_certificate_report_json,
+    export_dss_simple_certificate_report_xml, format_iso8601_time, parse_lote,
+    parse_validation_policy_xml, validate_certificate, validate_document,
+    validate_eaa_qualification, validate_qwac, validate_timestamp_token, AttestationStatus,
+    CertificateValidationReport, ChainStatus, DocumentSignature, DocumentValidationReport,
+    DssReportContext, EaaFormat, EaaQualificationInput, EaaValidationReport,
+    EtsiSignatureValidation, EtsiValidationPolicy, LoTESummary, PdfAAuditReport, PdfASeverity,
     QualifiedTrustStatus, QwacValidationInput, QwacValidationReport, ReportExportOptions,
     RevocationStatus, StandaloneTimestampValidationReport, ValidationModel, Verification,
 };
@@ -271,6 +272,7 @@ pub fn VerificationPage(
         use_signal(|| None::<(String, EaaValidationReport, Vec<(String, String)>)>);
     let mut standalone_lote = use_signal(|| None::<(String, LoTESummary)>);
     let mut standalone_qwac = use_signal(|| None::<(String, QwacValidationReport)>);
+    let mut standalone_pdfa = use_signal(|| None::<(String, PdfAAuditReport)>);
     let mut standalone_error = use_signal(|| false);
 
     let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
@@ -805,6 +807,7 @@ pub fn VerificationPage(
                         standalone_eaa.set(None);
                         standalone_lote.set(None);
                         standalone_qwac.set(None);
+                        standalone_pdfa.set(None);
                     } else {
                         let rep = validate_certificate(doc.bytes(), &[], &[], &[], &pol);
                         standalone_cert.set(Some((doc.name().to_owned(), rep)));
@@ -812,6 +815,7 @@ pub fn VerificationPage(
                         standalone_eaa.set(None);
                         standalone_lote.set(None);
                         standalone_qwac.set(None);
+                        standalone_pdfa.set(None);
                     }
                 }
                 Ok(None) => {}
@@ -840,6 +844,7 @@ pub fn VerificationPage(
                     standalone_eaa.set(None);
                     standalone_lote.set(None);
                     standalone_qwac.set(None);
+                    standalone_pdfa.set(None);
                     match kind {
                         // 0 = EAA / PID (SD-JWT VC or ISO 18013-5 mdoc)
                         0 => {
@@ -939,7 +944,7 @@ pub fn VerificationPage(
                             Err(_) => standalone_error.set(true),
                         },
                         // 2 = QWAC certificate (1-QWAC / 2-QWAC offline check)
-                        _ => {
+                        2 => {
                             let input = QwacValidationInput {
                                 tls_cert_chain_der: vec![doc.bytes().to_vec()],
                                 ..QwacValidationInput::default()
@@ -947,6 +952,13 @@ pub fn VerificationPage(
                             let rep = validate_qwac(&input, &pol);
                             standalone_qwac.set(Some((doc.name().to_owned(), rep)));
                         }
+                        // 3 = PDF/A-1/2/3/4 conformance audit (ISO 19005)
+                        _ => match audit_pdfa(doc.bytes()) {
+                            Ok(rep) => {
+                                standalone_pdfa.set(Some((doc.name().to_owned(), rep)));
+                            }
+                            Err(_) => standalone_error.set(true),
+                        },
                     }
                 }
                 Ok(None) => {}
@@ -1686,6 +1698,14 @@ pub fn VerificationPage(
                         onclick: move |_| inspect_eidas2_artifact(2),
                         {tr(es, "Inspeccionar QWAC…", "Inspect QWAC…")}
                     }
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        id: "verify-inspect-pdfa",
+                        disabled: busy(),
+                        onclick: move |_| inspect_eidas2_artifact(3),
+                        {tr(es, "Auditar PDF/A-1..4…", "Audit PDF/A-1..4…")}
+                    }
                 }
                 if standalone_error() {
                     Alert { variant: AlertVariant::Destructive,
@@ -1839,6 +1859,37 @@ pub fn VerificationPage(
                         }
                         for err in qwac_rep.errors.iter() {
                             p { class: "supporting-text", "{err}" }
+                        }
+                    }
+                }
+                if let Some((ref pdfa_name, ref pdfa_rep)) = *standalone_pdfa.read() {
+                    Card {
+                        h3 { "{pdfa_name}" }
+                        div { class: "actions",
+                            Badge {
+                                variant: if pdfa_rep.compliant { BadgeVariant::Success } else { BadgeVariant::Destructive },
+                                if pdfa_rep.compliant {
+                                    {tr(es, "PDF/A conforme", "PDF/A compliant")}
+                                } else {
+                                    {tr(es, "PDF/A no conforme", "PDF/A non-compliant")}
+                                }
+                            }
+                            Badge { variant: BadgeVariant::Secondary, {pdfa_rep.profile_label().unwrap_or("NOT_PDFA")} }
+                            Badge { variant: BadgeVariant::Secondary, "PDF {pdfa_rep.pdf_version}" }
+                        }
+                        p { class: "supporting-text",
+                            "{pdfa_rep.error_count()} errors · {pdfa_rep.warning_count()} warnings · {pdfa_rep.checked_fonts} fonts · {pdfa_rep.checked_annotations} annotations"
+                        }
+                        if !pdfa_rep.findings.is_empty() {
+                            dl { class: "details",
+                                for f in pdfa_rep.findings.iter().take(25) {
+                                    dt {
+                                        if f.severity == PdfASeverity::Error { "ERROR · " } else { "WARN · " }
+                                        "{f.clause}"
+                                    }
+                                    dd { class: "wrap-value", "{f.message}" }
+                                }
+                            }
                         }
                     }
                 }
