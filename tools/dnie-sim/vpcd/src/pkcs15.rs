@@ -230,15 +230,16 @@ fn build_ef_aodf() -> Vec<u8> {
         let coa = seq(&[utf8(label), bitstring(6, &[0x00])]);
         // CommonAuthenticationObjectAttributes: authId
         let caoa = seq(&[oct(&[auth_id])]);
-        // PinAttributes: pinFlags, pinType (1=ascii-numeric), minLength, storedLength, [0] maxLength, [1] pinReference, [2] padChar
+        // PinAttributes ::= SEQUENCE { pinFlags, pinType, minLength, storedLength,
+        //   maxLength INTEGER OPTIONAL, pinReference [0] IMPLICIT Reference, padChar OCTET STRING }
         let pin_attrs = seq(&[
             bitstring(0, pin_flags),
             tlv(0x0A, &[0x01]), // ENUMERATED ascii-numeric
             int_u32(min_len),
             int_u32(16),
-            tlv(0x80, &[16]), // maxLength [0] IMPLICIT INTEGER
-            int_u32(pin_ref), // pinReference
-            oct(&[0x00]),     // padChar
+            int_u32(16),                 // maxLength
+            tlv(0x80, &[pin_ref as u8]), // pinReference [0] IMPLICIT INTEGER
+            oct(&[0x00]),                // padChar
         ]);
         seq(&[coa, caoa, tlv(0xA1, &pin_attrs)])
     };
@@ -268,7 +269,7 @@ fn build_ef_prkdf(
         "KprivFirmaDigital",
         0x02,
         2,
-        &[0x10, 0x00], // usage: nonRepudiation (bit 3)
+        &[0x20, 0x40], // usage: sign (bit 2) | nonRepudiation (bit 9)
         always_auth_sign.then_some(1),
         sign_pk,
     ));
@@ -335,7 +336,7 @@ fn build_ef_pukdf(auth_pk: &PublicKeyDetails, sign_pk: &PublicKeyDetails) -> Vec
 
 fn build_pukdf_entry(label: &str, id: u8, path: &[u8], pk: &PublicKeyDetails) -> Vec<u8> {
     let coa = seq(&[utf8(label), bitstring(6, &[0x00])]);
-    let cka = seq(&[oct(&[id]), bitstring(6, &[0x04, 0x00])]); // verify
+    let cka = seq(&[oct(&[id]), bitstring(6, &[0x02, 0x00])]); // verify (bit 6)
     let spka = tlv(0xA0, &seq(&[]));
     match pk {
         PublicKeyDetails::Rsa { bits, .. } => {

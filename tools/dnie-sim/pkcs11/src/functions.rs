@@ -105,6 +105,7 @@ fn map_card_error(err: CardError) -> CK_RV {
         CardError::NotPresent => CKR_DEVICE_REMOVED,
         CardError::PinLocked => CKR_PIN_LOCKED,
         CardError::PinIncorrect { .. } => CKR_PIN_INCORRECT,
+    CardError::InvalidPin => CKR_PIN_LEN_RANGE,
         CardError::NotLoggedIn | CardError::ContextAuthRequired => CKR_USER_NOT_LOGGED_IN,
         CardError::UnsupportedMechanism => CKR_MECHANISM_INVALID,
         CardError::HardwareFailure => CKR_GENERAL_ERROR,

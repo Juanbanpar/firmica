@@ -4,12 +4,20 @@
 pub const SW_OK: [u8; 2] = [0x90, 0x00];
 /// Wrong length (`67 00`).
 pub const SW_WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
+/// Command chaining not supported (`68 84`).
+pub const SW_CHAINING_NOT_SUPPORTED: [u8; 2] = [0x68, 0x84];
 /// Security status not satisfied (`69 82`).
 pub const SW_SECURITY_NOT_SATISFIED: [u8; 2] = [0x69, 0x82];
 /// Authentication method blocked / PIN locked (`69 83`).
 pub const SW_AUTH_METHOD_BLOCKED: [u8; 2] = [0x69, 0x83];
 /// Conditions of use not satisfied (`69 85`).
 pub const SW_CONDITIONS_NOT_SATISFIED: [u8; 2] = [0x69, 0x85];
+/// Command not allowed (`69 86`).
+pub const SW_COMMAND_NOT_ALLOWED: [u8; 2] = [0x69, 0x86];
+/// Expected secure messaging data objects missing (`69 87`).
+pub const SW_SM_DATA_MISSING: [u8; 2] = [0x69, 0x87];
+/// Incorrect secure messaging data objects (`69 88`).
+pub const SW_SM_DATA_INCORRECT: [u8; 2] = [0x69, 0x88];
 /// Incorrect parameters in command data field (`6A 80`).
 pub const SW_WRONG_DATA: [u8; 2] = [0x6A, 0x80];
 /// File or application not found (`6A 82`).
@@ -58,6 +66,16 @@ pub struct CommandApdu {
 }
 
 impl CommandApdu {
+    /// Whether this APDU carries the ISO/IEC 7816-4 command chaining bit (`CLA & 0x10 != 0`).
+    pub const fn is_chained(&self) -> bool {
+        (self.cla & 0x10) != 0
+    }
+
+    /// Whether this APDU uses ISO/IEC 7816-4 Secure Messaging (`(CLA & 0x0C) == 0x0C`).
+    pub const fn is_secure_messaging(&self) -> bool {
+        (self.cla & 0x0C) == 0x0C
+    }
+
     /// Parse raw ISO/IEC 7816-4 short or extended C-APDU bytes.
     pub fn parse(raw: &[u8]) -> Result<Self, [u8; 2]> {
         if raw.len() < 4 {

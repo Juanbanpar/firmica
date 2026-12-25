@@ -58,6 +58,16 @@ struct SecurityEnvironment {
     alg_ref: u8,
 }
 
+const MAX_CHAINED_APDU_DATA: usize = 8192;
+
+#[derive(Clone, Debug)]
+struct ChainedCommand {
+    ins: u8,
+    p1: u8,
+    p2: u8,
+    data: Vec<u8>,
+}
+
 /// ISO/IEC 7816-4 virtual smart card processor wrapping [`VirtualCard`].
 pub struct Iso7816Card {
     card: VirtualCard,
@@ -67,6 +77,7 @@ pub struct Iso7816Card {
     selected_ef: Option<Vec<u8>>,
     security_env: Option<SecurityEnvironment>,
     pending_response: Vec<u8>,
+    chained_cmd: Option<ChainedCommand>,
 }
 
 impl Iso7816Card {
@@ -80,6 +91,7 @@ impl Iso7816Card {
             selected_ef: None,
             security_env: None,
             pending_response: Vec::new(),
+            chained_cmd: None,
         }
     }
 
@@ -110,6 +122,7 @@ impl Iso7816Card {
         self.selected_ef = None;
         self.security_env = None;
         self.pending_response.clear();
+        self.chained_cmd = None;
         self.card.reset_volatile_state();
     }
 
@@ -142,10 +155,62 @@ impl Iso7816Card {
         if cmd.ins != 0xC0 {
             self.pending_response.clear();
         }
+
+        // ISO/IEC 7816-4 command chaining (CLA bit 4 = 0x10) for long payloads (e.g. RSA-3072 PSO:CDS).
+        if cmd.is_chained() {
+            match &mut self.chained_cmd {
+                Some(chain) if chain.ins == cmd.ins && chain.p1 == cmd.p1 && chain.p2 == cmd.p2 => {
+                    if chain.data.len().saturating_add(cmd.data.len()) > MAX_CHAINED_APDU_DATA {
+                        self.chained_cmd = None;
+                        return ResponseApdu::status(SW_WRONG_LENGTH);
+                    }
+                    chain.data.extend_from_slice(&cmd.data);
+                }
+                _ => {
+                    if cmd.data.len() > MAX_CHAINED_APDU_DATA {
+                        self.chained_cmd = None;
+                        return ResponseApdu::status(SW_WRONG_LENGTH);
+                    }
+                    self.chained_cmd = Some(ChainedCommand {
+                        ins: cmd.ins,
+                        p1: cmd.p1,
+                        p2: cmd.p2,
+                        data: cmd.data.clone(),
+                    });
+                }
+            }
+            return ResponseApdu::status(SW_OK);
+        }
+
+        let effective_cmd;
+        let cmd = if let Some(mut chain) = self.chained_cmd.take() {
+            if chain.ins == cmd.ins && chain.p1 == cmd.p1 && chain.p2 == cmd.p2 {
+                if chain.data.len().saturating_add(cmd.data.len()) > MAX_CHAINED_APDU_DATA {
+                    return ResponseApdu::status(SW_WRONG_LENGTH);
+                }
+                chain.data.extend_from_slice(&cmd.data);
+                effective_cmd = CommandApdu {
+                    cla: cmd.cla,
+                    ins: cmd.ins,
+                    p1: cmd.p1,
+                    p2: cmd.p2,
+                    data: chain.data,
+                    le: cmd.le,
+                };
+                &effective_cmd
+            } else {
+                cmd
+            }
+        } else {
+            cmd
+        };
+
         match cmd.ins {
             0xA4 => self.handle_select(cmd),
             0xB0 => self.handle_read_binary(cmd),
             0x20 => self.handle_verify(cmd),
+            0x24 => self.handle_change_reference_data(cmd),
+            0x2C => self.handle_reset_retry_counter(cmd),
             0x22 => self.handle_mse_set(cmd),
             0x2A => self.handle_pso(cmd),
             0xC0 => self.handle_get_response(cmd),
@@ -331,6 +396,65 @@ impl Iso7816Card {
         }
     }
 
+    fn handle_change_reference_data(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // ISO/IEC 7816-4 §7.5.7: P1=0x00 (old || new), P2=0x01 or 0x81 (User PIN)
+        let pin_ref = cmd.p2 & 0x7F;
+        if cmd.p1 != 0x00 || (pin_ref != 0x01 && pin_ref != 0x00) {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        // OpenSC isoApplet pads storedLength=16 bytes for both old and new PINs (total 32 bytes),
+        // or splits evenly when both have equal length.
+        let (old_raw, new_raw) = if cmd.data.len() == 32 {
+            (&cmd.data[..16], &cmd.data[16..])
+        } else if cmd.data.len() >= 8 && cmd.data.len().is_multiple_of(2) {
+            let half = cmd.data.len() / 2;
+            (&cmd.data[..half], &cmd.data[half..])
+        } else {
+            return ResponseApdu::status(SW_WRONG_LENGTH);
+        };
+        let old_pin = trim_pin_padding(old_raw);
+        let new_pin = trim_pin_padding(new_raw);
+        match self.card.change_user_pin(Some(old_pin), new_pin) {
+            Ok(()) => ResponseApdu::status(SW_OK),
+            Err(CardError::PinLocked) => ResponseApdu::status(SW_AUTH_METHOD_BLOCKED),
+            Err(CardError::PinIncorrect { retries_left }) => {
+                ResponseApdu::status(sw_verify_retries(retries_left))
+            }
+            Err(CardError::InvalidPin) => ResponseApdu::status(SW_WRONG_LENGTH),
+            Err(_) => ResponseApdu::status(SW_UNKNOWN),
+        }
+    }
+
+    fn handle_reset_retry_counter(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // ISO/IEC 7816-4 §7.5.10: P1=0x00 (PUK || new PIN), P2=0x01 or 0x81 (User PIN)
+        let pin_ref = cmd.p2 & 0x7F;
+        if cmd.p1 != 0x00 || (pin_ref != 0x01 && pin_ref != 0x00) {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        let (puk_raw, new_raw) = if cmd.data.len() == 32 {
+            (&cmd.data[..16], &cmd.data[16..])
+        } else if cmd.data.len() >= 12 {
+            let puk_len = self.card.config().puk.len();
+            if cmd.data.len() > puk_len {
+                (&cmd.data[..puk_len], &cmd.data[puk_len..])
+            } else {
+                return ResponseApdu::status(SW_WRONG_LENGTH);
+            }
+        } else {
+            return ResponseApdu::status(SW_WRONG_LENGTH);
+        };
+        let puk = trim_pin_padding(puk_raw);
+        let Ok(new_pin) = std::str::from_utf8(trim_pin_padding(new_raw)) else {
+            return ResponseApdu::status(SW_WRONG_DATA);
+        };
+        match self.card.unblock_pin(puk, new_pin) {
+            Ok(()) => ResponseApdu::status(SW_OK),
+            Err(CardError::PinIncorrect { .. }) => ResponseApdu::status(SW_SECURITY_NOT_SATISFIED),
+            Err(CardError::InvalidPin) => ResponseApdu::status(SW_WRONG_LENGTH),
+            Err(_) => ResponseApdu::status(SW_UNKNOWN),
+        }
+    }
+
     fn handle_mse_set(&mut self, cmd: &CommandApdu) -> ResponseApdu {
         // MSE:SET for Digital Signature Template: P1=0x41 (SET for computation), P2=0xB6 (DST)
         if cmd.p1 != 0x41 || cmd.p2 != 0xB6 {
@@ -458,4 +582,11 @@ impl Iso7816Card {
         }
         ResponseApdu::ok(buf)
     }
+}
+
+fn trim_pin_padding(mut pin: &[u8]) -> &[u8] {
+    while pin.last().is_some_and(|&b| b == 0x00 || b == 0xFF) {
+        pin = &pin[..pin.len() - 1];
+    }
+    pin
 }

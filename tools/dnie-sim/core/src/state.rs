@@ -19,7 +19,7 @@ use openssl::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
@@ -180,6 +180,9 @@ pub enum CardError {
         /// Remaining attempts before lockout.
         retries_left: u8,
     },
+    /// Supplied new PIN violates card length or character constraints (`CKR_PIN_LEN_RANGE` / `67 00`).
+    #[error("new PIN must be 4..=16 ASCII characters")]
+    InvalidPin,
     /// User login required before accessing private keys (`CKR_USER_NOT_LOGGED_IN` / `69 82`).
     #[error("user authentication required")]
     NotLoggedIn,
@@ -200,9 +203,11 @@ struct CardInner {
     card_present: bool,
     pin_retries_left: u8,
     user_logged_in: bool,
+    so_logged_in: bool,
     context_authenticated: bool,
     fault: FaultMode,
     sign_count: u64,
+    slot_event_seq: u64,
 }
 
 /// DER-encoded certificates currently stored on the simulated card.
@@ -222,6 +227,7 @@ pub struct CardCertificates {
 #[derive(Clone)]
 pub struct VirtualCard {
     inner: Arc<Mutex<CardInner>>,
+    slot_event_cv: Arc<Condvar>,
 }
 
 impl VirtualCard {
@@ -237,10 +243,13 @@ impl VirtualCard {
                 card_present,
                 pin_retries_left,
                 user_logged_in: false,
+                so_logged_in: false,
                 context_authenticated: false,
                 fault: FaultMode::None,
                 sign_count: 0,
+                slot_event_seq: 0,
             })),
+            slot_event_cv: Arc::new(Condvar::new()),
         })
     }
 
@@ -276,11 +285,43 @@ impl VirtualCard {
     /// Insert or remove the card; removal resets volatile login and context-auth states.
     pub fn set_present(&self, present: bool) {
         let mut g = self.inner.lock().unwrap();
+        let changed = g.card_present != present;
         g.card_present = present;
         if !present {
             g.user_logged_in = false;
+            g.so_logged_in = false;
             g.context_authenticated = false;
         }
+        if changed {
+            g.slot_event_seq = g.slot_event_seq.saturating_add(1);
+            self.slot_event_cv.notify_all();
+        }
+    }
+
+    /// Current monotonically increasing slot insertion/removal event sequence number.
+    pub fn slot_event_seq(&self) -> u64 {
+        self.inner.lock().unwrap().slot_event_seq
+    }
+
+    /// Block until `slot_event_seq()` advances past `last_seen`, or until `cancel_check()` returns true.
+    pub fn wait_for_slot_event(&self, last_seen: u64, cancel_check: impl Fn() -> bool) -> Option<u64> {
+        let mut g = self.inner.lock().unwrap();
+        while g.slot_event_seq == last_seen {
+            if cancel_check() {
+                return None;
+            }
+            let (next, _) = self
+                .slot_event_cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap();
+            g = next;
+        }
+        Some(g.slot_event_seq)
+    }
+
+    /// Wake any thread blocked inside [`Self::wait_for_slot_event`] (e.g. on `C_Finalize`).
+    pub fn notify_slot_waiters(&self) {
+        self.slot_event_cv.notify_all();
     }
 
     /// Toggle simulated hardware PIN-pad mode (`CKF_PROTECTED_AUTHENTICATION_PATH`).
@@ -382,7 +423,58 @@ impl VirtualCard {
     pub fn logout(&self) {
         let mut g = self.inner.lock().unwrap();
         g.user_logged_in = false;
+        g.so_logged_in = false;
         g.context_authenticated = false;
+    }
+
+    /// Whether the Security Officer (PUK) session is currently logged in.
+    pub fn is_so_logged_in(&self) -> bool {
+        self.inner.lock().unwrap().so_logged_in
+    }
+
+    /// Authenticate as Security Officer using the PUK (`CKU_SO`).
+    pub fn verify_so_puk(&self, puk: &[u8]) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        if puk.len() == g.config.puk.len() && openssl::memcmp::eq(puk, g.config.puk.as_bytes()) {
+            g.so_logged_in = true;
+            g.user_logged_in = false;
+            g.context_authenticated = false;
+            Ok(())
+        } else {
+            Err(CardError::PinIncorrect { retries_left: 0 })
+        }
+    }
+
+    /// Set/reset the user PIN while logged in as Security Officer (`C_InitPIN`).
+    pub fn set_pin_as_so(&self, new_pin: &[u8]) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        if !g.so_logged_in {
+            return Err(CardError::NotLoggedIn);
+        }
+        let new_pin_str = validate_new_pin_bytes(new_pin)?;
+        g.config.pin = new_pin_str;
+        g.pin_retries_left = g.config.max_pin_retries;
+        Ok(())
+    }
+
+    /// Change the user PIN after verifying `old_pin` (`C_SetPIN` / ISO 7816-4 `CHANGE REFERENCE DATA`).
+    pub fn change_user_pin(
+        &self,
+        old_pin: Option<&[u8]>,
+        new_pin: &[u8],
+    ) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        check_pin_inner(&mut g, old_pin)?;
+        let new_pin_str = validate_new_pin_bytes(new_pin)?;
+        g.config.pin = new_pin_str;
+        g.pin_retries_left = g.config.max_pin_retries;
+        Ok(())
     }
 
     /// Verify context-specific PIN for a single `CKA_ALWAYS_AUTHENTICATE` / `userConsent` signature.
@@ -399,14 +491,11 @@ impl VirtualCard {
         if !g.card_present {
             return Err(CardError::NotPresent);
         }
-        if puk != g.config.puk.as_bytes()
-            || new_pin.len() < 4
-            || new_pin.len() > 16
-            || !new_pin.is_ascii()
-        {
+        if puk.len() != g.config.puk.len() || !openssl::memcmp::eq(puk, g.config.puk.as_bytes()) {
             return Err(CardError::PinIncorrect { retries_left: 0 });
         }
-        g.config.pin = new_pin.to_owned();
+        let new_pin_str = validate_new_pin_bytes(new_pin.as_bytes())?;
+        g.config.pin = new_pin_str;
         g.pin_retries_left = g.config.max_pin_retries;
         Ok(())
     }
@@ -510,6 +599,13 @@ pub enum PublicKeyDetails {
         /// Uncompressed point `0x04 || X || Y` wrapped as DER OCTET STRING (`CKA_EC_POINT`).
         ec_point_der_octet: Vec<u8>,
     },
+}
+
+fn validate_new_pin_bytes(new_pin: &[u8]) -> Result<String, CardError> {
+    if new_pin.len() < 4 || new_pin.len() > 16 || !new_pin.is_ascii() {
+        return Err(CardError::InvalidPin);
+    }
+    String::from_utf8(new_pin.to_vec()).map_err(|_| CardError::InvalidPin)
 }
 
 fn check_pin_inner(g: &mut CardInner, pin: Option<&[u8]>) -> Result<(), CardError> {

@@ -166,3 +166,75 @@ fn vpcd_isoapplet_pkcs15_full_apdu_and_user_consent_round_trip() {
     drop(vpcd);
     handle.join().unwrap();
 }
+
+#[test]
+fn iso7816_command_chaining_pin_change_puk_reset_and_ecdsa_sign() {
+    let card = VirtualCard::new(CardConfig::from_preset(Preset::Dnie40EcdsaP256)).unwrap();
+    let sign_cert_der = card.certificates_der().unwrap().sign_cert_der;
+    let sign_pubkey = X509::from_der(&sign_cert_der)
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let mut iso = Iso7816Card::new(card, ApduProfile::IsoAppletPkcs15);
+    iso.power_on();
+
+    let send = |iso: &mut Iso7816Card, apdu: &[u8]| -> (Vec<u8>, [u8; 2]) {
+        let resp = iso.process_apdu(apdu);
+        let n = resp.len();
+        (resp[..n - 2].to_vec(), [resp[n - 2], resp[n - 1]])
+    };
+
+    // 1. CHANGE REFERENCE DATA (00 24 00 81) with 16-byte padded old PIN + 16-byte padded new PIN
+    let mut chg = vec![0x00, 0x24, 0x00, 0x81, 32];
+    let mut old_padded = [0x00u8; 16];
+    old_padded[..8].copy_from_slice(b"12345678");
+    let mut new_padded = [0x00u8; 16];
+    new_padded[..8].copy_from_slice(b"87654321");
+    chg.extend_from_slice(&old_padded);
+    chg.extend_from_slice(&new_padded);
+    assert_eq!(send(&mut iso, &chg).1, [0x90, 0x00]);
+
+    // Old PIN now fails with 63 C2, 63 C1, then locks (69 83)
+    let mut old_verify = vec![0x00, 0x20, 0x00, 0x81, 8];
+    old_verify.extend_from_slice(b"12345678");
+    assert_eq!(send(&mut iso, &old_verify).1, [0x63, 0xC2]);
+    assert_eq!(send(&mut iso, &old_verify).1, [0x63, 0xC1]);
+    assert_eq!(send(&mut iso, &old_verify).1, [0x69, 0x83]);
+
+    // 2. RESET RETRY COUNTER (00 2C 00 81) using PUK ("1234567890123456") + new PIN ("55556666")
+    let mut rrc = vec![0x00, 0x2C, 0x00, 0x81, 32];
+    let puk_padded = *b"1234567890123456";
+    let mut reset_pin_padded = [0x00u8; 16];
+    reset_pin_padded[..8].copy_from_slice(b"55556666");
+    rrc.extend_from_slice(&puk_padded);
+    rrc.extend_from_slice(&reset_pin_padded);
+    assert_eq!(send(&mut iso, &rrc).1, [0x90, 0x00]);
+
+    // VERIFY with the PUK-reset PIN succeeds
+    let mut new_verify = vec![0x00, 0x20, 0x00, 0x81, 8];
+    new_verify.extend_from_slice(b"55556666");
+    assert_eq!(send(&mut iso, &new_verify).1, [0x90, 0x00]);
+
+    // 3. MSE:SET (alg 0x21 = ECDSA, key ref 0x02 = CertFirma)
+    let mse = [
+        0x00, 0x22, 0x41, 0xB6, 0x06, 0x80, 0x01, 0x21, 0x84, 0x01, 0x02,
+    ];
+    assert_eq!(send(&mut iso, &mse).1, [0x90, 0x00]);
+
+    // 4. Send 32-byte SHA-256 digest via ISO 7816-4 Command Chaining (CLA=0x10 + CLA=0x00)
+    let msg = b"Chained ECDSA P-256 PSO:CDS payload";
+    let digest = Sha256::digest(msg);
+    let mut part1 = vec![0x10, 0x2A, 0x9E, 0x9A, 16];
+    part1.extend_from_slice(&digest[..16]);
+    assert_eq!(send(&mut iso, &part1).1, [0x90, 0x00]);
+
+    let mut part2 = vec![0x00, 0x2A, 0x9E, 0x9A, 16];
+    part2.extend_from_slice(&digest[16..]);
+    part2.push(0x00);
+    let (sig_der, sw) = send(&mut iso, &part2);
+    assert_eq!(sw, [0x90, 0x00]);
+
+    let mut verifier = Verifier::new(MessageDigest::sha256(), &sign_pubkey).unwrap();
+    verifier.update(msg).unwrap();
+    assert!(verifier.verify(&sig_der).unwrap());
+}
