@@ -35,7 +35,8 @@ Legend: **Supported** = implemented and covered by automated tests; **Opt-in** =
 | **ECDSA Brainpool** (P-256r1/384r1/512r1, RFC 5639) & **BSI TR-03111 PLAIN-ECDSA** | Supported | **Supported** (P-512r1 verify-only in `SoftwareKey`) | P-256r1 and P-384r1 sign & verify in pure Rust; P-512r1 verifies in pure Rust (`SoftwareKey` signing covers P-256r1/384r1); PLAIN-ECDSA verifies across formats. |
 | **EdDSA** (Ed25519 & Ed448, RFC 8419 / RFC 9231 / RFC 8037) | Supported | **Supported** | Ed448 uses RFC 8419 §3.1 512-bit `SHAKE256` (`id-shake256`) in CMS/PAdES and accepts both `id-shake256` and RFC 8702 `id-shake256-len` on verification. |
 | **Deprecated / legacy algorithms** (SHA-1, SHA-224, SHA3-224, RIPEMD-160, DSA) | Verify + opt-in | **Verify + strictly opt-in creation** | Disabled by default; flagged under `CryptoValidationPolicy` per ETSI TS 119 312 expiration dates. |
-| **ETSI TS 119 312 `CryptoValidationPolicy`** | Supported (via `constraint.xml`) | **Supported** | Evaluates signature, digest, key-size, CA, TSA, and revocation algorithms against validation time / POE `BestSignatureTime`. |
+| **Post-Quantum Cryptography (PQC)** | — / emerging | **Supported (pure Rust)** | NIST FIPS 204 **ML-DSA** (`44`/`65`/`87`, RFC 9882 / RFC 9964) & NIST FIPS 205 **SLH-DSA** (all 12 SHA2/SHAKE parameter sets, RFC 9814) across CAdES, PAdES, XAdES, ASiC, JAdES, CB-AdES, and `CryptoValidationPolicy`. |
+| **ETSI TS 119 312 & TS 119 322 cryptographic suites** | Supported (`constraint.xml` + TS 119 322 XML/JSON) | **Supported** | Evaluates signature, digest, key-size, CA, TSA, and revocation algorithms against validation time / POE `BestSignatureTime`, and imports ETSI TS 119 322 Annex A XML & Annex B JSON `SecuritySuitabilityPolicy` catalogs. |
 
 ### 2.2 Classic AdES Signature Formats & Evidence Records
 
@@ -64,9 +65,19 @@ Legend: **Supported** = implemented and covered by automated tests; **Opt-in** =
 | **Standalone Validators** | `CertificateValidator`, `TimestampValidator`, `EvidenceRecordValidator` | **Supported** (library + CLI + UI) | `validate_certificate`, `validate_timestamp_token`, `validate_evidence_record_standalone` and CLI `verify-cert`, `verify-timestamp`, `verify-er`. |
 | **Standardized & DSS Reports** | ETSI TS 119 102-2 XML + DSS `DiagnosticData`, `DetailedReport`, `SimpleReport`, `SimpleCertificateReport` (XML) | **Supported in both XML and JSON** | ETSI TS 119 102-2 V1.4.1 XML verified XSD-valid by EU DSS 6.5.2 `ValidationReportFacade`; optional enveloped XAdES-B-B report signing (`--sign-report`). |
 
-### 2.4 Bidirectional EU DSS 6.5.2 Interoperability Evidence
+### 2.4 eIDAS 2.0 Formats, Trust Registries & Remote QES
 
-The offline cross-validation suite (`crates/engine/tests/dss_interop.rs`, run in CI on `ubuntu-latest`) verifies **206 bidirectional fixtures** against official EU eSignature DSS 6.5.2:
+| Capability | EU DSS 6.5.2 | Firmica | Notes |
+| --- | --- | --- | --- |
+| **CB-AdES (ETSI TS 119 152-1)** | Supported (`dss-cb-ades`) | **Supported** (`firmica-cbades`) | `COSE_Sign1` / `COSE_Sign` B-B/B-T/B-LT/B-LTA, multi-LTA renewal, detached, `cSig` counter-signatures, `x5chain`/`x5t`, and RFC 9964 ML-DSA (`-48`/`-49`/`-50`). Verified via Rust round-trip & ETSI validation tests (not yet cross-tested against Java `dss-cb-ades`). |
+| **Lists of Trusted Entities (LoTE / LoLoTE — ETSI TS 119 602 / TS 119 605)** | Supported (`dss-lote-validation`) | **Supported** (`firmica-validation::lote` + `firmica-net::lote`) | JSON (JAdES/JWS) & XML (XAdES/XMLDSig) verification, temporal `match_trusted_entity_at_time`, EU DSS `XmlLoTEAnalysis` XML/JSON export, SSRF-hardened HTTPS loader, private `0600` disk cache, and `run_lote_validation_job`. |
+| **1-QWAC & 2-QWAC (ETSI TS 119 411-5 V2.1.1)** | Supported (`dss-validation`) | **Supported** (`firmica-jades::qwac` + `firmica-validation::qwac` + `firmica-net::qwac`) | `QWAC_1`, `QWAC_2`, `TLS_BY_QWAC_2`, `NOT_QWAC` classification; `TLS-Certificate-Binding-v1` Compact JAdES creation & verification; RFC 6125/9525 SAN matching; opt-in SSRF-hardened TLS + `Link: rel="tls-certificate-binding"` probing; EU DSS QWAC XML/JSON reports. |
+| **EAA / QEAA / PuB-EAA / PID (SD-JWT VC, ISO/IEC 18013-5 mdoc, Token Status Lists)** | Supported (`dss-sd-jwt`, `dss-mdoc`, `dss-attestation-revocation-*`) | **Supported** (`firmica-eaa` + `firmica-validation::eaa` + `firmica-net::status_list`) | RFC 9901 SD-JWT VC (`dc+sd-jwt`, recursive `_sd`/`...`, decoys, `kb+jwt`), ISO/IEC 18013-5 mdoc (`IssuerSigned` Tag-24 MSO digests + `DeviceSigned`), IETF JWT & CWT Token Status Lists (1/2/4/8-bit + 16 MiB zip-bomb cap), opt-in issuance/creation, and EUTL/LoTE `QEAA`/`PUBEAA`/`PID`/`EAA` qualification + XML/JSON reports. |
+| **Remote QES Signing (CSC API v2.0.0.2 / ETSI TS 119 432)** | — (external integration) | **Supported** (`firmica-net::csc` + `firmica-providers::csc`) | OAuth 2.0 PKCE (`S256`) + PAR (RFC 9126) + RAR (RFC 9396 `type: "credential"`), `/csc/v2/{info,credentials/*,signatures/*}`, **SCAL2** SAD-to-digest verification, leaf-cert output verification, and `RemoteCscSigningKey` (`SigningKey`). Tested against local mock RSSP; live QTSP testing requires external credentials. |
+
+### 2.5 Bidirectional EU DSS 6.5.2 Interoperability Evidence
+
+The offline cross-validation suite (`crates/engine/tests/dss_interop.rs`, run in CI on `ubuntu-latest`) verifies **206 bidirectional classic-AdES fixtures** against official EU eSignature DSS 6.5.2:
 
 - **Firmica → EU DSS 6.5.2 (155 / 155 passed)**: CAdES, XAdES, PAdES, JAdES, ASiC-S, and ASiC-E across B-B/B-T/B-LT/B-LTA, 2nd LTA archive-timestamp renewals, CRL & OCSP LTV embeds, RSA/RSA-PSS/SHA-3/ECDSA/Brainpool/Ed25519/Ed448, co-sign & counter-sign, multi-file ASiC-E, extended properties, Unicode TTF PAdES stamps, pre-existing AcroForm fields, opt-in `adbe.pkcs7.detached`, XSD-valid ETSI TS 119 102-2 reports, and DSS XML/JSON reports.
 - **EU DSS 6.5.2 → Firmica (51 / 51 passed)**: Signatures authored by official EU DSS 6.5.2 across CAdES, XAdES (including legacy `-C`/`-X`/`-XL`/`-A`, Exclusive C14N, enveloping, externally/internally detached), PAdES (including certified DocMDP & TTF-stamped), JAdES (Compact, Flattened, clear-JSON `etsiU`, detached `sigD`), and ASiC-S/ASiC-E (including multi-file & 2nd LTA renewals), cross-validated under the exact official EU DSS 6.5.2 `/policy/constraint.xml` with matching cryptographic validity, `ValidationIndication`, `ValidationSubIndication`, and `BestSignatureTime` (±5 s).
@@ -77,9 +88,9 @@ The offline cross-validation suite (`crates/engine/tests/dss_interop.rs`, run in
 
 Firmica does **not** currently implement or claim the following:
 
-- **eIDAS 2.0**: CB-AdES (COSE/CBOR signatures), List of Trusted Entities (LoTE), SD-JWT VC, ISO/IEC 18013-5 mdoc, and eIDAS 2.0 EAA/QWAC profiles.
-- **Remote signing (`CSC API v2`)**: Cloud Signature Consortium remote-signing protocol and remote AutoFirma triphase batch servers.
-- **Network service wrappers**: Java DSS `dss-rest` / `dss-soap` microservices and hosted validation web-app servers (Firmica is a client and embeddable Rust library family).
+- **OpenID4VCI / OpenID4VP wallet issuance & presentation protocols**: Firmica verifies and creates EAA/PID artifacts (`SD-JWT VC`, `mdoc`, Token Status Lists) directly, without implementing wallet OIDC4VCI/OIDC4VP transport flows.
+- **Draft composite/hybrid PQC algorithms**: Only finalized NIST FIPS 204 ML-DSA and FIPS 205 SLH-DSA are implemented; unfinalized hybrid/composite IETF drafts are deferred.
+- **Remote AutoFirma triphase batch servers & network service wrappers**: Remote AutoFirma triphase batch URLs fail closed, and Firmica does not ship Java DSS `dss-rest` / `dss-soap` microservices (it is a client and embeddable Rust library family).
 - **Full PDF/A conformance validation**: Deep PDF/A-1/2/3/4 profile auditing (equivalent to `veraPDF`) beyond PDF/A detection and safe incremental signature preservation.
 - **Unrestricted XML transforms**: Arbitrary XSLT or full XPath 2.0 evaluation (Firmica intentionally bounds XML transforms to C14N, enveloped-signature, base64, and bounded XPath Filter 2.0 / XPath 1.0 to prevent DoS/XXE).
-- **Physical smart-card & live QTSP verification**: Automated CI uses synthetic PKI, SoftHSM2, NSS, Java keystores, and OS stores; physical DNIe/FNMT/smart-card readers and live public QTSP endpoints require manual hardware verification (see [PROVIDER_COMPATIBILITY.md](PROVIDER_COMPATIBILITY.md)).
+- **Physical smart-card, live QTSP & Java eIDAS 2.0 DSS runtime verification**: Automated CI uses synthetic PKI, SoftHSM2, NSS, Java keystores, OS stores, and mock CSC servers; physical DNIe/FNMT/smart-card readers, live public QTSP/EUDI Wallet endpoints, and Java `dss-cb-ades`/`dss-sd-jwt`/`dss-mdoc`/`dss-lote-validation` cross-tests are not yet verified automatically (see [PROVIDER_COMPATIBILITY.md](PROVIDER_COMPATIBILITY.md)).

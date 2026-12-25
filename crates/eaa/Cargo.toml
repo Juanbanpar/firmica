@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
 keywords = ["eidas", "sd-jwt", "mdoc", "status-list", "eudi"]
 categories = ["cryptography", "authentication", "encoding"]
 

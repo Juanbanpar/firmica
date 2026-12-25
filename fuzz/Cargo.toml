@@ -22,6 +22,9 @@ firmica-pades = { path = "../crates/pades" }
 firmica-xades = { path = "../crates/xades" }
 firmica-asic = { path = "../crates/asic" }
 firmica-jades = { path = "../crates/jades" }
+firmica-cbades = { path = "../crates/cbades" }
+firmica-eaa = { path = "../crates/eaa" }
+firmica-validation = { path = "../crates/validation" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
 [[bin]]
@@ -115,6 +118,46 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "pades_verify"
 path = "fuzz_targets/pades_verify.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "cbades_signature"
+path = "fuzz_targets/cbades_signature.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "lote_document"
+path = "fuzz_targets/lote_document.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "sd_jwt_vc"
+path = "fuzz_targets/sd_jwt_vc.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "mdoc_document"
+path = "fuzz_targets/mdoc_document.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "status_list"
+path = "fuzz_targets/status_list.rs"
 test = false
 doc = false
 bench = false

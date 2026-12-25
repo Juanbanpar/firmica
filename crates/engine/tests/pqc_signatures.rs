@@ -2,6 +2,14 @@
 //! post-quantum signatures across CAdES, PAdES, XAdES, ASiC, JAdES, X.509 chain validation,
 //! and ETSI EN 319 102-1 policy evaluation.
 
+#![cfg(all(
+    feature = "cades",
+    feature = "pades",
+    feature = "xades",
+    feature = "asic",
+    feature = "jades"
+))]
+
 use der::{
     asn1::{BitString, ObjectIdentifier, OctetString},
     Encode,

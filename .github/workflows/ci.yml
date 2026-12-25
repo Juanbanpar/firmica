@@ -37,12 +37,14 @@ jobs:
           cargo +stable test --locked -p firmica-engine --no-default-features --features xades
           cargo +stable test --locked -p firmica-engine --no-default-features --features asic
           cargo +stable test --locked -p firmica-engine --no-default-features --features jades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features cbades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features eaa
       - name: Verify firmica-net unit tests and doctests
         run: |
           cargo +stable test --locked -p firmica-net --doc
           cargo +stable test --locked -p firmica-net
       - name: Verify publishable crate tarballs (dry-run, no publish)
-        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine -p firmica-net
+        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net
       - name: Check the parser regression corpus
         run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
       - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings

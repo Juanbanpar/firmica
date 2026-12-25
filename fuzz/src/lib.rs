@@ -95,3 +95,28 @@ pub fn pades_verify(input: &[u8]) -> bool {
     let dss = firmica_pades::inspect_dss(input).is_ok();
     verified && dss
 }
+
+/// Parses and verifies CB-AdES COSE_Sign1 / COSE_Sign CBOR signatures.
+pub fn cbades_signature(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_cbades::verify(input).is_ok()
+}
+
+/// Parses ETSI TS 119 602 JSON or XML Lists of Trusted Entities (LoTE / LoLoTE).
+pub fn lote_document(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_validation::parse_lote(input).is_ok()
+}
+
+/// Parses and verifies RFC 9901 SD-JWT VC presentations and disclosures.
+pub fn sd_jwt_vc(input: &[u8]) -> bool {
+    text(input).is_some_and(|s| firmica_eaa::verify_sd_jwt(s, None, None, None).is_ok())
+}
+
+/// Parses and verifies ISO/IEC 18013-5 CBOR mdoc / DeviceResponse credentials.
+pub fn mdoc_document(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_eaa::verify_mdoc(input, None, None).is_ok()
+}
+
+/// Decodes and verifies IETF Token Status Lists (JWT and CWT) with zip-bomb bounds.
+pub fn status_list(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_eaa::verify_status_list(input, None).is_ok()
+}
