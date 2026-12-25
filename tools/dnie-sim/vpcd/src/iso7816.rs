@@ -1,0 +1,461 @@
+//! ISO/IEC 7816-4 APDU state machine implementing `SELECT`, `READ BINARY`, `VERIFY`,
+//! `MSE:SET` (`00 22 41 B6`), `PSO:COMPUTE DIGITAL SIGNATURE` (`00 2A 9E 9A`), and
+//! `GET RESPONSE` (`00 C0 00 00`) over [`dnie_sim_core::VirtualCard`].
+
+use crate::{
+    apdu::{
+        sw_bytes_remaining, sw_verify_retries, CommandApdu, ResponseApdu, SW_AUTH_METHOD_BLOCKED,
+        SW_CONDITIONS_NOT_SATISFIED, SW_FILE_NOT_FOUND, SW_INS_NOT_SUPPORTED, SW_OK,
+        SW_REF_DATA_NOT_FOUND, SW_SECURITY_NOT_SATISFIED, SW_UNKNOWN, SW_WRONG_DATA,
+        SW_WRONG_LENGTH, SW_WRONG_P1P2,
+    },
+    pkcs15::{encode_fcp, Pkcs15Filesystem, ISOAPPLET_AID, PKCS15_AID},
+};
+use dnie_sim_core::{
+    state::PublicKeyDetails, CardError, DigestKind, EcdsaEncoding, KeySlot, SignMechanism,
+    VirtualCard,
+};
+use std::str::FromStr;
+
+/// Standard contactless/virtual ISO 7816-4 T=1 ATR used by OpenSC `IsoApplet` over `vpcd`.
+pub const ISOAPPLET_ATR: &[u8] = &[0x3B, 0x80, 0x80, 0x01, 0x01];
+
+/// Real Spanish DNIe 3.0 historical ATR (`6A 44 4E 49 65` = `jDNIe`) for raw APDU profiling.
+pub const DNIE30_RAW_ATR: &[u8] = &[
+    0x3B, 0x7F, 0x96, 0x00, 0x00, 0x00, 0x6A, 0x44, 0x4E, 0x49, 0x65, 0x10, 0x02, 0x4C, 0x34, 0x01,
+    0x13, 0x03, 0x90, 0x00,
+];
+
+/// APDU presentation profile served over `vpcd`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ApduProfile {
+    /// OpenSC `IsoApplet` AID (`F276A288BCFBA69D34F31001`) + standard ISO 7816-15 PKCS#15.
+    /// Works out of the box with stock unpatched `pcscd` + `vpcd` + `opensc-pkcs11.so`.
+    #[default]
+    IsoAppletPkcs15,
+    /// DNIe 3.0 ATR (`3B:7F:96:...6A:44:4E:49:65...`) + `3F00/5015` filesystem + `601F`/`6020`
+    /// placeholder slots for raw APDU testing.
+    DnieRaw,
+}
+
+impl FromStr for ApduProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "isoapplet" | "isoapplet-pkcs15" | "pkcs15" => Ok(Self::IsoAppletPkcs15),
+            "dnie-raw" | "dnie" => Ok(Self::DnieRaw),
+            other => Err(format!(
+                "unknown APDU profile '{other}' (expected 'isoapplet-pkcs15' or 'dnie-raw')"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SecurityEnvironment {
+    key_slot: KeySlot,
+    alg_ref: u8,
+}
+
+/// ISO/IEC 7816-4 virtual smart card processor wrapping [`VirtualCard`].
+pub struct Iso7816Card {
+    card: VirtualCard,
+    profile: ApduProfile,
+    powered: bool,
+    current_df: Vec<u8>,
+    selected_ef: Option<Vec<u8>>,
+    security_env: Option<SecurityEnvironment>,
+    pending_response: Vec<u8>,
+}
+
+impl Iso7816Card {
+    /// Construct a new ISO 7816-4 virtual card handler around `card`.
+    pub fn new(card: VirtualCard, profile: ApduProfile) -> Self {
+        Self {
+            card,
+            profile,
+            powered: false,
+            current_df: vec![0x3F, 0x00],
+            selected_ef: None,
+            security_env: None,
+            pending_response: Vec::new(),
+        }
+    }
+
+    /// Access the underlying shared [`VirtualCard`].
+    pub fn virtual_card(&self) -> &VirtualCard {
+        &self.card
+    }
+
+    /// Power off the card and clear volatile session state.
+    pub fn power_off(&mut self) {
+        self.powered = false;
+        self.reset_volatile();
+    }
+
+    /// Power on the card.
+    pub fn power_on(&mut self) {
+        self.powered = true;
+        self.reset_volatile();
+    }
+
+    /// Warm-reset the card.
+    pub fn reset(&mut self) {
+        self.reset_volatile();
+    }
+
+    fn reset_volatile(&mut self) {
+        self.current_df = vec![0x3F, 0x00];
+        self.selected_ef = None;
+        self.security_env = None;
+        self.pending_response.clear();
+        self.card.reset_volatile_state();
+    }
+
+    /// Return the ATR bytes for `vpcd` (`0x04` Get ATR), or empty slice when card is absent.
+    pub fn atr(&self) -> &'static [u8] {
+        if !self.card.is_present() {
+            return &[];
+        }
+        match self.profile {
+            ApduProfile::IsoAppletPkcs15 => ISOAPPLET_ATR,
+            ApduProfile::DnieRaw => DNIE30_RAW_ATR,
+        }
+    }
+
+    /// Process one raw ISO/IEC 7816-4 Command APDU and return the raw Response APDU bytes.
+    pub fn process_apdu(&mut self, raw: &[u8]) -> Vec<u8> {
+        if !self.card.is_present() {
+            return ResponseApdu::status(SW_UNKNOWN).to_bytes();
+        }
+        let cmd = match CommandApdu::parse(raw) {
+            Ok(c) => c,
+            Err(sw) => return ResponseApdu::status(sw).to_bytes(),
+        };
+        let resp = self.dispatch(&cmd);
+        resp.to_bytes()
+    }
+
+    fn dispatch(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // Clear pending response buffer unless this command is GET RESPONSE (INS = 0xC0).
+        if cmd.ins != 0xC0 {
+            self.pending_response.clear();
+        }
+        match cmd.ins {
+            0xA4 => self.handle_select(cmd),
+            0xB0 => self.handle_read_binary(cmd),
+            0x20 => self.handle_verify(cmd),
+            0x22 => self.handle_mse_set(cmd),
+            0x2A => self.handle_pso(cmd),
+            0xC0 => self.handle_get_response(cmd),
+            0x84 => self.handle_get_challenge(cmd),
+            _ => ResponseApdu::status(SW_INS_NOT_SUPPORTED),
+        }
+    }
+
+    fn handle_select(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        let Some(fs) = Pkcs15Filesystem::from_card(&self.card) else {
+            return ResponseApdu::status(SW_UNKNOWN);
+        };
+        let want_fcp = (cmd.p2 & 0x0C) != 0x0C;
+
+        match cmd.p1 {
+            // Select by DF Name (AID)
+            0x04 => {
+                if cmd.data.as_slice() == ISOAPPLET_AID {
+                    self.current_df = vec![0x3F, 0x00];
+                    self.selected_ef = None;
+                    if want_fcp {
+                        // IsoApplet FCI: version 1.0 + basic ISO 7816 capability tags
+                        return ResponseApdu::ok(vec![
+                            0x6F, 0x0C, 0x84, 0x02, 0x3F, 0x00, 0xA5, 0x06, 0x81, 0x02, 0x01, 0x00,
+                            0x82, 0x00,
+                        ]);
+                    }
+                    return ResponseApdu::status(SW_OK);
+                }
+                if cmd.data.as_slice() == PKCS15_AID {
+                    self.current_df = vec![0x3F, 0x00, 0x50, 0x15];
+                    self.selected_ef = None;
+                    if want_fcp {
+                        return ResponseApdu::ok(encode_fcp([0x50, 0x15], true, 0));
+                    }
+                    return ResponseApdu::status(SW_OK);
+                }
+                ResponseApdu::status(SW_FILE_NOT_FOUND)
+            }
+            // Select MF / child DF / child EF by 2-byte FID
+            0x00..=0x02 => {
+                if cmd.data.is_empty() && cmd.p1 == 0x00 {
+                    self.current_df = vec![0x3F, 0x00];
+                    self.selected_ef = None;
+                    return if want_fcp {
+                        ResponseApdu::ok(encode_fcp([0x3F, 0x00], true, 0))
+                    } else {
+                        ResponseApdu::status(SW_OK)
+                    };
+                }
+                if cmd.data.len() != 2 {
+                    return ResponseApdu::status(SW_WRONG_LENGTH);
+                }
+                let fid = [cmd.data[0], cmd.data[1]];
+                let candidate = if fid == [0x3F, 0x00] {
+                    vec![0x3F, 0x00]
+                } else {
+                    let mut p = self.current_df.clone();
+                    p.extend_from_slice(&fid);
+                    p
+                };
+                self.select_resolved_path(&fs, candidate, fid, want_fcp)
+            }
+            // Select by path from MF (0x08) or from current DF (0x09)
+            0x08 | 0x09 => {
+                if cmd.data.len() < 2 || !cmd.data.len().is_multiple_of(2) {
+                    return ResponseApdu::status(SW_WRONG_LENGTH);
+                }
+                let mut candidate = if cmd.p1 == 0x08 {
+                    if cmd.data.starts_with(&[0x3F, 0x00]) {
+                        Vec::new()
+                    } else {
+                        vec![0x3F, 0x00]
+                    }
+                } else {
+                    self.current_df.clone()
+                };
+                candidate.extend_from_slice(&cmd.data);
+                let fid = [
+                    candidate[candidate.len() - 2],
+                    candidate[candidate.len() - 1],
+                ];
+                self.select_resolved_path(&fs, candidate, fid, want_fcp)
+            }
+            _ => ResponseApdu::status(SW_WRONG_P1P2),
+        }
+    }
+
+    fn select_resolved_path(
+        &mut self,
+        fs: &Pkcs15Filesystem,
+        path: Vec<u8>,
+        fid: [u8; 2],
+        want_fcp: bool,
+    ) -> ResponseApdu {
+        if fs.is_dir(&path) {
+            self.current_df = path;
+            self.selected_ef = None;
+            return if want_fcp {
+                ResponseApdu::ok(encode_fcp(fid, true, 0))
+            } else {
+                ResponseApdu::status(SW_OK)
+            };
+        }
+        if let Some(content) = fs.get_file(&path) {
+            // Update current_df to parent directory when selecting via absolute path
+            if path.len() >= 4 {
+                let parent = path[..path.len() - 2].to_vec();
+                if fs.is_dir(&parent) {
+                    self.current_df = parent;
+                }
+            }
+            self.selected_ef = Some(path);
+            return if want_fcp {
+                ResponseApdu::ok(encode_fcp(fid, false, content.len()))
+            } else {
+                ResponseApdu::status(SW_OK)
+            };
+        }
+        ResponseApdu::status(SW_FILE_NOT_FOUND)
+    }
+
+    fn handle_read_binary(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        let Some(ref ef_path) = self.selected_ef else {
+            return ResponseApdu::status(SW_CONDITIONS_NOT_SATISFIED);
+        };
+        let Some(fs) = Pkcs15Filesystem::from_card(&self.card) else {
+            return ResponseApdu::status(SW_UNKNOWN);
+        };
+        let Some(content) = fs.get_file(ef_path) else {
+            return ResponseApdu::status(SW_FILE_NOT_FOUND);
+        };
+        let offset = (((cmd.p1 & 0x7F) as usize) << 8) | (cmd.p2 as usize);
+        if offset > content.len() {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        let max_len = cmd.le.unwrap_or(256);
+        let available = &content[offset..];
+        let take = available.len().min(max_len);
+        ResponseApdu::ok(available[..take].to_vec())
+    }
+
+    fn handle_verify(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // P2 is the PIN reference (0x01 / 0x81 = User PIN)
+        let pin_ref = cmd.p2 & 0x7F;
+        if pin_ref != 0x01 && pin_ref != 0x00 {
+            return ResponseApdu::status(SW_REF_DATA_NOT_FOUND);
+        }
+        let st = self.card.status();
+        // Empty data queries PIN status / remaining retries per ISO 7816-4 §7.5.6
+        if cmd.data.is_empty() {
+            if st.pin_locked {
+                return ResponseApdu::status(SW_AUTH_METHOD_BLOCKED);
+            }
+            if st.user_logged_in {
+                return ResponseApdu::status(SW_OK);
+            }
+            return ResponseApdu::status(sw_verify_retries(st.pin_retries_left));
+        }
+
+        // Strip trailing 0x00 or 0xFF padding bytes per PKCS#15 `needs-padding`
+        let mut pin = cmd.data.as_slice();
+        while pin.last().is_some_and(|&b| b == 0x00 || b == 0xFF) {
+            pin = &pin[..pin.len() - 1];
+        }
+
+        // In ISO 7816-4 / OpenSC, VERIFY satisfies both session login and a fresh
+        // single-use userConsent check for the upcoming PSO:CDS command.
+        let res = if st.user_logged_in {
+            self.card.verify_context_pin(Some(pin))
+        } else {
+            self.card
+                .verify_user_pin(Some(pin))
+                .and_then(|()| self.card.verify_context_pin(Some(pin)))
+        };
+        match res {
+            Ok(()) => ResponseApdu::status(SW_OK),
+            Err(CardError::PinLocked) => ResponseApdu::status(SW_AUTH_METHOD_BLOCKED),
+            Err(CardError::PinIncorrect { retries_left }) => {
+                ResponseApdu::status(sw_verify_retries(retries_left))
+            }
+            Err(_) => ResponseApdu::status(SW_UNKNOWN),
+        }
+    }
+
+    fn handle_mse_set(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // MSE:SET for Digital Signature Template: P1=0x41 (SET for computation), P2=0xB6 (DST)
+        if cmd.p1 != 0x41 || cmd.p2 != 0xB6 {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        let mut key_ref: Option<u8> = None;
+        let mut alg_ref: u8 = 0x11; // default RSA PKCS#1 v1.5
+        let mut i = 0;
+        while i + 2 <= cmd.data.len() {
+            let tag = cmd.data[i];
+            let len = cmd.data[i + 1] as usize;
+            i += 2;
+            if i + len > cmd.data.len() {
+                return ResponseApdu::status(SW_WRONG_DATA);
+            }
+            let val = &cmd.data[i..i + len];
+            match tag {
+                0x80 if len == 1 => alg_ref = val[0],
+                0x83 | 0x84 if !val.is_empty() => key_ref = Some(*val.last().unwrap()),
+                _ => {}
+            }
+            i += len;
+        }
+        let slot = match key_ref {
+            Some(0x01) => KeySlot::Authentication,
+            Some(0x02) => KeySlot::Signature,
+            _ => return ResponseApdu::status(SW_REF_DATA_NOT_FOUND),
+        };
+        self.security_env = Some(SecurityEnvironment {
+            key_slot: slot,
+            alg_ref,
+        });
+        ResponseApdu::status(SW_OK)
+    }
+
+    fn handle_pso(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // PSO:COMPUTE DIGITAL SIGNATURE = P1=0x9E, P2=0x9A
+        if cmd.p1 != 0x9E || cmd.p2 != 0x9A {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        let Some(env) = self.security_env else {
+            return ResponseApdu::status(SW_CONDITIONS_NOT_SATISFIED);
+        };
+        let pk = match self.card.public_key_details(env.key_slot) {
+            Ok(pk) => pk,
+            Err(_) => return ResponseApdu::status(SW_UNKNOWN),
+        };
+        let (mechanism, ecdsa_encoding) = match pk {
+            PublicKeyDetails::Rsa { .. } => match env.alg_ref {
+                0x12 => (
+                    SignMechanism::RsaPssRawHash {
+                        digest: DigestKind::Sha256,
+                        salt_len: 32,
+                    },
+                    EcdsaEncoding::Asn1Der,
+                ),
+                0x13 => (
+                    SignMechanism::RsaPssRawHash {
+                        digest: DigestKind::Sha384,
+                        salt_len: 48,
+                    },
+                    EcdsaEncoding::Asn1Der,
+                ),
+                0x14 => (
+                    SignMechanism::RsaPssRawHash {
+                        digest: DigestKind::Sha512,
+                        salt_len: 64,
+                    },
+                    EcdsaEncoding::Asn1Der,
+                ),
+                // Default ISO 7816-4 / IsoApplet RSA PKCS#1 v1.5 over DigestInfo
+                _ => (SignMechanism::RsaPkcsRawDigestInfo, EcdsaEncoding::Asn1Der),
+            },
+            PublicKeyDetails::Ec { .. } => (SignMechanism::EcdsaRawHash, EcdsaEncoding::Asn1Der),
+        };
+
+        let sig = match self
+            .card
+            .sign(env.key_slot, mechanism, &cmd.data, ecdsa_encoding)
+        {
+            Ok(s) => s,
+            Err(CardError::NotLoggedIn | CardError::ContextAuthRequired) => {
+                return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
+            }
+            Err(CardError::PinLocked) => return ResponseApdu::status(SW_AUTH_METHOD_BLOCKED),
+            Err(CardError::UnsupportedMechanism) => return ResponseApdu::status(SW_WRONG_DATA),
+            Err(_) => return ResponseApdu::status(SW_UNKNOWN),
+        };
+
+        let max_first = cmd.le.unwrap_or(256);
+        if sig.len() <= max_first {
+            ResponseApdu::ok(sig)
+        } else {
+            let first = sig[..max_first].to_vec();
+            self.pending_response = sig[max_first..].to_vec();
+            ResponseApdu {
+                data: first,
+                sw: sw_bytes_remaining(self.pending_response.len()),
+            }
+        }
+    }
+
+    fn handle_get_response(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        if self.pending_response.is_empty() {
+            return ResponseApdu::status(SW_CONDITIONS_NOT_SATISFIED);
+        }
+        let want = cmd.le.unwrap_or(256);
+        let take = self.pending_response.len().min(want);
+        let chunk: Vec<u8> = self.pending_response.drain(..take).collect();
+        if self.pending_response.is_empty() {
+            ResponseApdu::ok(chunk)
+        } else {
+            ResponseApdu {
+                data: chunk,
+                sw: sw_bytes_remaining(self.pending_response.len()),
+            }
+        }
+    }
+
+    fn handle_get_challenge(&self, cmd: &CommandApdu) -> ResponseApdu {
+        let len = cmd.le.unwrap_or(8).min(64);
+        let mut buf = vec![0u8; len];
+        if openssl::rand::rand_bytes(&mut buf).is_err() {
+            return ResponseApdu::status(SW_UNKNOWN);
+        }
+        ResponseApdu::ok(buf)
+    }
+}

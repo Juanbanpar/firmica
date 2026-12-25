@@ -1,0 +1,22 @@
+[package]
+name = "dnie-sim-core"
+description = "Reusable pure-Rust Spanish DNIe 3.0/4.0 virtual smart-card core (synthetic PKI, card profiles, PIN/PUK state machine, fault injection, and control IPC)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+der = { workspace = true, features = ["oid"] }
+openssl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+x509-cert.workspace = true
