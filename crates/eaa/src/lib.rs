@@ -23,7 +23,8 @@ pub mod status_list;
 
 pub use error::EaaError;
 pub use mdoc::{
-    issue_mdoc, verify_mdoc, MdocAttribute, MdocIssueOptions, MdocValidityInfo, VerifiedMdoc,
+    issue_mdoc, issue_mdoc_device_response, issue_mdoc_issuer_signed, verify_mdoc, MdocAttribute,
+    MdocIssueOptions, MdocValidityInfo, VerifiedMdoc,
 };
 pub use sd_jwt::{
     issue_sd_jwt, present_sd_jwt, verify_sd_jwt, SdJwtDisclosure, SdJwtIssueOptions,

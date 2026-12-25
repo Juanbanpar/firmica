@@ -95,6 +95,59 @@ pub fn issue_mdoc(
     algorithm: SignatureAlgorithm,
     options: &MdocIssueOptions,
 ) -> Result<Vec<u8>, EaaError> {
+    let issuer_signed = build_issuer_signed(issuer_key, algorithm, options)?;
+    let document = Value::Map(vec![
+        (
+            Value::Text("docType".into()),
+            Value::Text(options.doc_type.clone()),
+        ),
+        (Value::Text("issuerSigned".into()), issuer_signed),
+    ]);
+    encode_cbor(&document).map_err(|_| EaaError::InvalidMdoc)
+}
+
+/// Issue a bare **ISO/IEC 18013-5 `IssuerSigned`** CBOR map (`{ "nameSpaces", "issuerAuth" }`),
+/// matching standalone issuer-signed mdoc attestations (e.g. EU DSS `MdocIssuerSignedDocumentValidator`).
+pub fn issue_mdoc_issuer_signed(
+    issuer_key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &MdocIssueOptions,
+) -> Result<Vec<u8>, EaaError> {
+    let issuer_signed = build_issuer_signed(issuer_key, algorithm, options)?;
+    encode_cbor(&issuer_signed).map_err(|_| EaaError::InvalidMdoc)
+}
+
+/// Issue an **ISO/IEC 18013-5 `DeviceResponse`** CBOR map wrapping a single signed `Document`
+/// (`{ "version": "1.0", "documents": [doc], "status": 0 }`).
+pub fn issue_mdoc_device_response(
+    issuer_key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &MdocIssueOptions,
+) -> Result<Vec<u8>, EaaError> {
+    let issuer_signed = build_issuer_signed(issuer_key, algorithm, options)?;
+    let document = Value::Map(vec![
+        (
+            Value::Text("docType".into()),
+            Value::Text(options.doc_type.clone()),
+        ),
+        (Value::Text("issuerSigned".into()), issuer_signed),
+    ]);
+    let device_response = Value::Map(vec![
+        (Value::Text("version".into()), Value::Text("1.0".into())),
+        (
+            Value::Text("documents".into()),
+            Value::Array(vec![document]),
+        ),
+        (Value::Text("status".into()), cbor_int(0)),
+    ]);
+    encode_cbor(&device_response).map_err(|_| EaaError::InvalidMdoc)
+}
+
+fn build_issuer_signed(
+    issuer_key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: &MdocIssueOptions,
+) -> Result<Value, EaaError> {
     let digest_alg_name = match options.digest_algorithm {
         DigestAlgorithm::Sha256 => "SHA-256",
         DigestAlgorithm::Sha384 => "SHA-384",
@@ -225,27 +278,20 @@ pub fn issue_mdoc(
     let issuer_auth_val =
         decode_cbor_bounded(&issuer_auth_bytes).map_err(|_| EaaError::InvalidMdoc)?;
 
-    let issuer_signed = Value::Map(vec![
+    Ok(Value::Map(vec![
         (Value::Text("nameSpaces".into()), Value::Map(ns_items_map)),
         (Value::Text("issuerAuth".into()), issuer_auth_val),
-    ]);
-    let document = Value::Map(vec![
-        (
-            Value::Text("docType".into()),
-            Value::Text(options.doc_type.clone()),
-        ),
-        (Value::Text("issuerSigned".into()), issuer_signed),
-    ]);
-    encode_cbor(&document).map_err(|_| EaaError::InvalidMdoc)
+    ]))
 }
 
-/// Verify an **ISO/IEC 18013-5 mdoc** `Document` or `DeviceResponse` CBOR structure offline.
+/// Verify an **ISO/IEC 18013-5 mdoc** `DeviceResponse`, `Document`, or bare `IssuerSigned`
+/// CBOR structure offline.
 ///
 /// Verifies `issuerAuth` (`COSE_Sign1`), unwraps Tag-24 `MobileSecurityObject`, checks
-/// `MSO.docType == Document.docType`, verifies every presented `IssuerSignedItem` Tag-24
-/// digest against `MSO.valueDigests` (rejecting duplicates or tampered values), and when
-/// `deviceSigned` + `session_transcript_cbor` are supplied, verifies `deviceSignature`
-/// against `MSO.deviceKeyInfo.deviceKey`.
+/// `MSO.docType == Document.docType` (when wrapped in a `Document`), verifies every presented
+/// `IssuerSignedItem` Tag-24 digest against `MSO.valueDigests` (rejecting duplicates or tampered
+/// values), and when `deviceSigned` + `session_transcript_cbor` are supplied, verifies
+/// `deviceSignature` against `MSO.deviceKeyInfo.deviceKey`.
 pub fn verify_mdoc(
     cbor_bytes: &[u8],
     session_transcript_cbor: Option<&[u8]>,
@@ -257,7 +303,8 @@ pub fn verify_mdoc(
     let root = decode_cbor_bounded(cbor_bytes).map_err(|_| EaaError::InvalidMdoc)?;
     let root_map = root.as_map().ok_or(EaaError::InvalidMdoc)?;
 
-    // Support both DeviceResponse `{ "version", "documents": [...] }` and single `Document`.
+    // Support DeviceResponse `{ "version", "documents": [...] }`, single `Document`,
+    // and bare `IssuerSigned` `{ "nameSpaces", "issuerAuth" }`.
     if let Some(docs) = map_get_text(root_map, "documents").and_then(Value::as_array) {
         if docs.is_empty() || docs.len() > 16 {
             return Err(EaaError::InvalidMdoc);
@@ -271,6 +318,16 @@ pub fn verify_mdoc(
             )?);
         }
         Ok(out)
+    } else if map_get_text(root_map, "issuerAuth").is_some()
+        && map_get_text(root_map, "issuerSigned").is_none()
+    {
+        Ok(vec![verify_issuer_signed(
+            root_map,
+            None,
+            None,
+            session_transcript_cbor,
+            fallback_issuer_cert_der,
+        )?])
     } else {
         Ok(vec![verify_single_document(
             &root,
@@ -288,11 +345,27 @@ fn verify_single_document(
     let doc_map = doc_val.as_map().ok_or(EaaError::InvalidMdoc)?;
     let doc_type = map_get_text(doc_map, "docType")
         .and_then(Value::as_text)
-        .ok_or(EaaError::InvalidMdoc)?
-        .to_string();
+        .ok_or(EaaError::InvalidMdoc)?;
     let issuer_signed = map_get_text(doc_map, "issuerSigned")
         .and_then(Value::as_map)
         .ok_or(EaaError::InvalidMdoc)?;
+    let dev_signed = map_get_text(doc_map, "deviceSigned").and_then(Value::as_map);
+    verify_issuer_signed(
+        issuer_signed,
+        Some(doc_type),
+        dev_signed.map(Vec::as_slice),
+        session_transcript_cbor,
+        fallback_issuer_cert_der,
+    )
+}
+
+fn verify_issuer_signed(
+    issuer_signed: &[(Value, Value)],
+    expected_doc_type: Option<&str>,
+    dev_signed: Option<&[(Value, Value)]>,
+    session_transcript_cbor: Option<&[u8]>,
+    fallback_issuer_cert_der: Option<&[u8]>,
+) -> Result<VerifiedMdoc, EaaError> {
     let issuer_auth_val = map_get_text(issuer_signed, "issuerAuth").ok_or(EaaError::InvalidMdoc)?;
 
     // 1. Verify `issuerAuth` COSE_Sign1 signature
@@ -320,9 +393,12 @@ fn verify_single_document(
     let mso_doc_type = map_get_text(mso_map, "docType")
         .and_then(Value::as_text)
         .ok_or(EaaError::InvalidMdoc)?;
-    if mso_doc_type != doc_type {
-        return Err(EaaError::InvalidMdoc);
+    if let Some(expected) = expected_doc_type {
+        if mso_doc_type != expected {
+            return Err(EaaError::InvalidMdoc);
+        }
     }
+    let doc_type = mso_doc_type.to_string();
 
     let digest_alg_str = map_get_text(mso_map, "digestAlgorithm")
         .and_then(Value::as_text)
@@ -414,19 +490,18 @@ fn verify_single_document(
     }
 
     // 4. Optional `DeviceSigned` verification via MSO.deviceKeyInfo.deviceKey
-    let device_signed_verified =
-        if let Some(dev_signed) = map_get_text(doc_map, "deviceSigned").and_then(Value::as_map) {
-            let transcript_bytes = session_transcript_cbor.ok_or(EaaError::InvalidKeyBinding)?;
-            let device_key_cose = map_get_text(mso_map, "deviceKeyInfo")
-                .and_then(Value::as_map)
-                .and_then(|dki| map_get_text(dki, "deviceKey"))
-                .and_then(Value::as_map)
-                .ok_or(EaaError::InvalidKeyBinding)?;
-            verify_device_signed(dev_signed, &doc_type, transcript_bytes, device_key_cose)?;
-            Some(true)
-        } else {
-            None
-        };
+    let device_signed_verified = if let Some(dev_signed) = dev_signed {
+        let transcript_bytes = session_transcript_cbor.ok_or(EaaError::InvalidKeyBinding)?;
+        let device_key_cose = map_get_text(mso_map, "deviceKeyInfo")
+            .and_then(Value::as_map)
+            .and_then(|dki| map_get_text(dki, "deviceKey"))
+            .and_then(Value::as_map)
+            .ok_or(EaaError::InvalidKeyBinding)?;
+        verify_device_signed(dev_signed, &doc_type, transcript_bytes, device_key_cose)?;
+        Some(true)
+    } else {
+        None
+    };
 
     Ok(VerifiedMdoc {
         doc_type,

@@ -35,6 +35,14 @@ pub const HDR_CRIT: i128 = 2;
 pub const HDR_CONTENT_TYPE: i128 = 3;
 /// COSE header label `kid` (4).
 pub const HDR_KID: i128 = 4;
+/// COSE counter-signature header label (RFC 8152, 7).
+pub const HDR_COUNTER_SIGNATURE_RFC8152: i128 = 7;
+/// COSE counter-signature header label (RFC 9338, 11).
+pub const HDR_COUNTER_SIGNATURE_RFC9338: i128 = 11;
+/// COSE CWT Claims protected header label (RFC 9597, 15).
+pub const HDR_CWT_CLAIMS: i128 = 15;
+/// COSE signature type header label (ETSI TS 119 152-1, 16).
+pub const HDR_SIGNATURE_TYPE: i128 = 16;
 /// COSE header label `x5bag` (32, RFC 9360).
 pub const HDR_X5BAG: i128 = 32;
 /// COSE header label `x5chain` (33, RFC 9360).
@@ -42,8 +50,11 @@ pub const HDR_X5CHAIN: i128 = 33;
 /// COSE header label `x5t` (34, RFC 9360).
 pub const HDR_X5T: i128 = 34;
 
+/// CWT claim key `iat` (issued at / claimed signing time, RFC 8392 §3.1.6, 6).
+pub const CWT_CLAIM_IAT: i128 = 6;
+
 // ETSI TS 119 152-1 CB-AdES header parameter labels.
-/// CB-AdES protected header label `sigT` (claimed signing time, 260).
+/// Legacy CB-AdES protected header label `sigT` (260; ETSI TS 119 152-1 V1.1.1 uses `CWT_CLAIMS` `15: { 6: iat }`).
 pub const HDR_CBADES_SIG_T: i128 = 260;
 /// CB-AdES protected header label `x5ts` (chain cert digests, 261).
 pub const HDR_CBADES_X5TS: i128 = 261;
@@ -62,7 +73,7 @@ pub const HDR_CBADES_SIG_D: i128 = 267;
 /// CB-AdES unprotected ordered container `uHeaders` (268).
 pub const HDR_CBADES_U_HEADERS: i128 = 268;
 
-// ETSI TS 119 152-1 `uHeaders` element keys.
+// ETSI TS 119 152-1 V1.1.1 `uHeaders` element keys.
 /// `uHeaders` key `sigTst` (1): signature RFC 3161 timestamp container.
 pub const UHDR_SIG_TST: i128 = 1;
 /// `uHeaders` key `valData` (2): validation data (`xVals` + `rVals`).
@@ -71,10 +82,50 @@ pub const UHDR_VAL_DATA: i128 = 2;
 pub const UHDR_ARC_TST: i128 = 3;
 /// `uHeaders` key `refs` (4): validation data references.
 pub const UHDR_REFS: i128 = 4;
-/// `uHeaders` key `sigPSt` (5): signature policy store.
-pub const UHDR_SIG_PST: i128 = 5;
-/// `uHeaders` key `cSig` (6): counter-signature.
+/// `uHeaders` key `sigRTst` (5): signature and references timestamp container.
+pub const UHDR_SIG_R_TST: i128 = 5;
+/// `uHeaders` key `rfsTst` (6): references timestamp container (also legacy `cSig`).
 pub const UHDR_C_SIG: i128 = 6;
+/// `uHeaders` key `sigPSt` (7): signature policy store.
+pub const UHDR_SIG_PST: i128 = 7;
+
+// ETSI TS 119 152-1 V1.1.1 integer map sub-keys.
+/// `TSTContainer.tstTokens` (1).
+pub const TST_CONTAINER_TST_TOKENS: i128 = 1;
+/// `TSTToken.val` (1).
+pub const TST_TOKEN_VAL: i128 = 1;
+/// `ValidationData.xVals` (1).
+pub const VAL_DATA_X_VALS: i128 = 1;
+/// `ValidationData.rVals` (2).
+pub const VAL_DATA_R_VALS: i128 = 2;
+/// `X509OrOther.x509Cert` (1).
+pub const X509_OR_OTHER_X509_CERT: i128 = 1;
+/// `PKIOb.val` (1).
+pub const PKI_OB_VAL: i128 = 1;
+/// `RevocationValues.crlVals` (1).
+pub const R_VALS_CRL_VALS: i128 = 1;
+/// `RevocationValues.ocspVals` (2).
+pub const R_VALS_OCSP_VALS: i128 = 2;
+/// `CommitmentTypeIndication.commId` (1).
+pub const SR_CM_COMM_ID: i128 = 1;
+/// `ObjectIdentifier.id` (1).
+pub const OID_ID: i128 = 1;
+/// `SignatureProductionPlace.addressCountry` (1).
+pub const SIG_PL_ADDRESS_COUNTRY: i128 = 1;
+/// `SignatureProductionPlace.addressLocality` (2).
+pub const SIG_PL_ADDRESS_LOCALITY: i128 = 2;
+/// `SignatureProductionPlace.addressRegion` (3).
+pub const SIG_PL_ADDRESS_REGION: i128 = 3;
+/// `SignatureProductionPlace.postalCode` (5).
+pub const SIG_PL_POSTAL_CODE: i128 = 5;
+/// `SignaturePolicyIdentifier.id` (1).
+pub const SIG_P_ID_ID: i128 = 1;
+/// `SignaturePolicyIdentifier.digAlgVal` (2).
+pub const SIG_P_ID_DIG_ALG_VAL: i128 = 2;
+/// `SignaturePolicyIdentifier.sigPQuals` (4).
+pub const SIG_P_ID_SIG_P_QUALS: i128 = 4;
+/// `SigPolicyQualifier.spUri` (1).
+pub const SIG_P_QUAL_SP_URI: i128 = 1;
 
 // COSE algorithm identifiers (IANA COSE Algorithms Registry + RFC 9964).
 /// ES256 (`-7`).

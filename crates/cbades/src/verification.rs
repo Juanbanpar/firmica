@@ -5,9 +5,14 @@ use crate::{
     cose::{
         as_i128, build_sig_structure_sign, build_sig_structure_sign1, decode_cbor_bounded,
         extract_x5chain, map_get_int, map_get_text, parse_cose_alg_id, resolve_cose_alg_for_cert,
-        verify_x5t, HDR_ALG, HDR_CBADES_SIG_PID, HDR_CBADES_SIG_PL, HDR_CBADES_SIG_T,
-        HDR_CBADES_U_HEADERS, HDR_X5CHAIN, HDR_X5T, TAG_COSE_SIGN, TAG_COSE_SIGN1, TAG_EPOCH_TIME,
-        TAG_RFC3339_TDATE, UHDR_ARC_TST, UHDR_C_SIG, UHDR_SIG_TST, UHDR_VAL_DATA,
+        verify_x5t, CWT_CLAIM_IAT, HDR_ALG, HDR_CBADES_SIG_PID, HDR_CBADES_SIG_PL,
+        HDR_CBADES_SIG_T, HDR_CBADES_U_HEADERS, HDR_COUNTER_SIGNATURE_RFC8152,
+        HDR_COUNTER_SIGNATURE_RFC9338, HDR_CWT_CLAIMS, HDR_X5CHAIN, HDR_X5T, OID_ID, PKI_OB_VAL,
+        R_VALS_CRL_VALS, R_VALS_OCSP_VALS, SIG_PL_ADDRESS_COUNTRY, SIG_PL_ADDRESS_LOCALITY,
+        SIG_PL_ADDRESS_REGION, SIG_PL_POSTAL_CODE, SIG_P_ID_ID, TAG_COSE_SIGN, TAG_COSE_SIGN1,
+        TAG_EPOCH_TIME, TAG_RFC3339_TDATE, TST_CONTAINER_TST_TOKENS, TST_TOKEN_VAL, UHDR_ARC_TST,
+        UHDR_C_SIG, UHDR_SIG_TST, UHDR_VAL_DATA, VAL_DATA_R_VALS, VAL_DATA_X_VALS,
+        X509_OR_OTHER_X509_CERT,
     },
     encoding::{compute_arc_tst_input, extract_u_headers, CbadesValidationData},
     error::CbadesError,
@@ -170,7 +175,9 @@ fn verify_sign1_array(
 
     let sig_structure = build_sig_structure_sign1(protected_bytes, &[], effective_payload)?;
     let (primary, countersigs) = verify_single_signature(
+        "Signature1",
         protected_bytes,
+        None,
         unprotected_map,
         effective_payload,
         &sig_structure,
@@ -212,7 +219,9 @@ fn verify_sign_multi_array(
         let sig_structure =
             build_sig_structure_sign(body_protected, sign_protected, &[], effective_payload)?;
         let (primary, countersigs) = verify_single_signature(
-            sign_protected,
+            "Signature",
+            body_protected,
+            Some(sign_protected),
             sign_unprotected,
             effective_payload,
             &sig_structure,
@@ -228,7 +237,9 @@ fn verify_sign_multi_array(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_single_signature(
-    protected_bytes: &[u8],
+    context: &str,
+    body_protected: &[u8],
+    sign_protected: Option<&[u8]>,
     unprotected_map: &[(Value, Value)],
     payload: &[u8],
     sig_structure: &[u8],
@@ -236,6 +247,7 @@ fn verify_single_signature(
     is_countersignature: bool,
     depth: usize,
 ) -> Result<(CbadesSignatureDetails, Vec<CbadesSignatureDetails>), CbadesError> {
+    let protected_bytes = sign_protected.unwrap_or(body_protected);
     let protected_map = if protected_bytes.is_empty() {
         Vec::new()
     } else {
@@ -250,8 +262,18 @@ fn verify_single_signature(
         .ok_or(CbadesError::InvalidStructure)?;
     let base_alg = parse_cose_alg_id(alg_id).ok_or(CbadesError::UnsupportedAlgorithm)?;
 
+    let u_entries = extract_u_headers(unprotected_map)?;
+    let u_decoded: Vec<Option<(i128, Value)>> =
+        u_entries.iter().map(decode_u_header_entry).collect();
+
+    let x5chain_owned = u_decoded
+        .iter()
+        .flatten()
+        .find(|(label, _)| *label == HDR_X5CHAIN)
+        .map(|(_, val)| val);
     let x5chain_val = map_get_int(&protected_map, HDR_X5CHAIN)
         .or_else(|| map_get_int(unprotected_map, HDR_X5CHAIN))
+        .or(x5chain_owned)
         .ok_or(CbadesError::InvalidCertificate)?;
     let chain_der = extract_x5chain(x5chain_val)?;
     let leaf_der = &chain_der[0];
@@ -281,24 +303,16 @@ fn verify_single_signature(
     check.production_place = extract_production_place(&protected_map);
 
     // Inspect ordered `uHeaders` entries (`sigTst`, `valData`, `arcTst`, `cSig`).
-    let u_entries = extract_u_headers(unprotected_map)?;
     let mut sig_timestamps = Vec::new();
     let mut arc_timestamps = Vec::new();
     let mut val_data = CbadesValidationData::default();
     let mut countersigs = Vec::new();
 
-    for (idx, entry) in u_entries.iter().enumerate() {
-        let Some(map) = entry.as_map() else {
+    for (idx, decoded) in u_decoded.iter().enumerate() {
+        let Some((label, val)) = decoded else {
             continue;
         };
-        if map.len() != 1 {
-            continue;
-        }
-        let Some(label) = as_i128(&map[0].0) else {
-            continue;
-        };
-        let val = &map[0].1;
-        match label {
+        match *label {
             UHDR_SIG_TST => {
                 for token in extract_tst_tokens(val) {
                     let ts_check = firmica_cades::verify_timestamp_token(&token, &[sig_bytes]);
@@ -309,14 +323,20 @@ fn verify_single_signature(
                 collect_val_data(val, &mut val_data);
             }
             UHDR_ARC_TST => {
-                let arc_input =
-                    compute_arc_tst_input(protected_bytes, payload, sig_bytes, &u_entries[..idx])?;
+                let arc_input = compute_arc_tst_input(
+                    context,
+                    body_protected,
+                    sign_protected,
+                    payload,
+                    sig_bytes,
+                    &u_entries[..idx],
+                )?;
                 for token in extract_tst_tokens(val) {
                     let ts_check = firmica_cades::verify_timestamp_token(&token, &[&arc_input]);
                     arc_timestamps.push(ts_check);
                 }
             }
-            UHDR_C_SIG => {
+            UHDR_C_SIG | HDR_COUNTER_SIGNATURE_RFC9338 | HDR_COUNTER_SIGNATURE_RFC8152 => {
                 if let Some(csig_bytes) = val.as_bytes() {
                     if let Ok(csig_val) = decode_cbor_bounded(csig_bytes) {
                         let inner_arr = match &csig_val {
@@ -364,7 +384,35 @@ fn verify_single_signature(
     Ok((details, countersigs))
 }
 
+fn decode_u_header_entry(entry: &Value) -> Option<(i128, Value)> {
+    // ETSI TS 119 152-1 V1.1.1 wraps each `uHeaders` component as `bstr .cbor { key: value }`.
+    // Also accept an unwrapped single-entry CBOR map for compatibility.
+    let owned_map;
+    let map = if let Some(b) = entry.as_bytes() {
+        owned_map = decode_cbor_bounded(b).ok()?.into_map().ok()?;
+        &owned_map[..]
+    } else {
+        entry.as_map()?
+    };
+    if map.len() != 1 {
+        return None;
+    }
+    let label = as_i128(&map[0].0)?;
+    Some((label, map[0].1.clone()))
+}
+
 fn extract_sig_t(protected_map: &[(Value, Value)]) -> Option<String> {
+    // Primary: ETSI TS 119 152-1 V1.1.1 / RFC 9597 CWT Claims header (`15: { 6: iat }`).
+    if let Some(cwt_map) = map_get_int(protected_map, HDR_CWT_CLAIMS).and_then(Value::as_map) {
+        if let Some(iat) = map_get_int(cwt_map, CWT_CLAIM_IAT) {
+            return match iat {
+                Value::Tag(TAG_EPOCH_TIME, inner) => as_i128(inner).map(format_unix_secs),
+                Value::Integer(i) => Some(format_unix_secs(i128::from(*i))),
+                _ => None,
+            };
+        }
+    }
+    // Fallback: legacy `sigT` header label `260`.
     let val = map_get_int(protected_map, HDR_CBADES_SIG_T)?;
     match val {
         Value::Tag(TAG_RFC3339_TDATE, inner) => inner.as_text().map(ToOwned::to_owned),
@@ -398,22 +446,36 @@ fn format_unix_secs(secs: i128) -> String {
 
 fn extract_policy_id(protected_map: &[(Value, Value)]) -> Option<String> {
     let map = map_get_int(protected_map, HDR_CBADES_SIG_PID)?.as_map()?;
+    if let Some(id_val) = map_get_int(map, SIG_P_ID_ID) {
+        if let Some(oid_map) = id_val.as_map() {
+            if let Some(s) = map_get_int(oid_map, OID_ID).and_then(Value::as_text) {
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(s) = id_val.as_text() {
+            return Some(s.to_owned());
+        }
+    }
     map_get_text(map, "id")?.as_text().map(ToOwned::to_owned)
 }
 
 fn extract_production_place(protected_map: &[(Value, Value)]) -> Option<SignatureProductionPlace> {
     let map = map_get_int(protected_map, HDR_CBADES_SIG_PL)?.as_map()?;
     let place = SignatureProductionPlace {
-        city: map_get_text(map, "addressLocality")
+        city: map_get_int(map, SIG_PL_ADDRESS_LOCALITY)
+            .or_else(|| map_get_text(map, "addressLocality"))
             .and_then(Value::as_text)
             .map(ToOwned::to_owned),
-        state_or_province: map_get_text(map, "addressRegion")
+        state_or_province: map_get_int(map, SIG_PL_ADDRESS_REGION)
+            .or_else(|| map_get_text(map, "addressRegion"))
             .and_then(Value::as_text)
             .map(ToOwned::to_owned),
-        postal_code: map_get_text(map, "postalCode")
+        postal_code: map_get_int(map, SIG_PL_POSTAL_CODE)
+            .or_else(|| map_get_text(map, "postalCode"))
             .and_then(Value::as_text)
             .map(ToOwned::to_owned),
-        country_name: map_get_text(map, "addressCountry")
+        country_name: map_get_int(map, SIG_PL_ADDRESS_COUNTRY)
+            .or_else(|| map_get_text(map, "addressCountry"))
             .and_then(Value::as_text)
             .map(ToOwned::to_owned),
     };
@@ -425,14 +487,20 @@ fn extract_tst_tokens(val: &Value) -> Vec<Vec<u8>> {
     let Some(map) = val.as_map() else {
         return out;
     };
-    let Some(tokens) = map_get_text(map, "tstTokens").and_then(Value::as_array) else {
+    let Some(tokens) = map_get_int(map, TST_CONTAINER_TST_TOKENS)
+        .or_else(|| map_get_text(map, "tstTokens"))
+        .and_then(Value::as_array)
+    else {
         return out;
     };
     for tok in tokens {
         if let Some(b) = tok.as_bytes() {
             out.push(b.clone());
         } else if let Some(m) = tok.as_map() {
-            if let Some(b) = map_get_text(m, "val").and_then(Value::as_bytes) {
+            if let Some(b) = map_get_int(m, TST_TOKEN_VAL)
+                .or_else(|| map_get_text(m, "val"))
+                .and_then(Value::as_bytes)
+            {
                 out.push(b.clone());
             }
         }
@@ -444,27 +512,61 @@ fn collect_val_data(val: &Value, out: &mut CbadesValidationData) {
     let Some(map) = val.as_map() else {
         return;
     };
-    if let Some(x_vals) = map_get_text(map, "xVals").and_then(Value::as_array) {
+    if let Some(x_vals) = map_get_int(map, VAL_DATA_X_VALS)
+        .or_else(|| map_get_text(map, "xVals"))
+        .and_then(Value::as_array)
+    {
         for item in x_vals {
-            if let Some(b) = item.as_bytes() {
-                out.certificates_der.push(b.clone());
+            if let Some(b) = extract_pki_ob_bytes(item, true) {
+                out.certificates_der.push(b);
             }
         }
     }
-    if let Some(r_vals) = map_get_text(map, "rVals").and_then(Value::as_map) {
-        if let Some(crls) = map_get_text(r_vals, "crlVals").and_then(Value::as_array) {
+    if let Some(r_vals) = map_get_int(map, VAL_DATA_R_VALS)
+        .or_else(|| map_get_text(map, "rVals"))
+        .and_then(Value::as_map)
+    {
+        if let Some(crls) = map_get_int(r_vals, R_VALS_CRL_VALS)
+            .or_else(|| map_get_text(r_vals, "crlVals"))
+            .and_then(Value::as_array)
+        {
             for item in crls {
-                if let Some(b) = item.as_bytes() {
-                    out.crls_der.push(b.clone());
+                if let Some(b) = extract_pki_ob_bytes(item, false) {
+                    out.crls_der.push(b);
                 }
             }
         }
-        if let Some(ocsps) = map_get_text(r_vals, "ocspVals").and_then(Value::as_array) {
+        if let Some(ocsps) = map_get_int(r_vals, R_VALS_OCSP_VALS)
+            .or_else(|| map_get_text(r_vals, "ocspVals"))
+            .and_then(Value::as_array)
+        {
             for item in ocsps {
-                if let Some(b) = item.as_bytes() {
-                    out.ocsps_der.push(b.clone());
+                if let Some(b) = extract_pki_ob_bytes(item, false) {
+                    out.ocsps_der.push(b);
                 }
             }
         }
     }
+}
+
+fn extract_pki_ob_bytes(item: &Value, unwrap_x509_choice: bool) -> Option<Vec<u8>> {
+    if let Some(b) = item.as_bytes() {
+        return Some(b.clone());
+    }
+    let m = item.as_map()?;
+    if unwrap_x509_choice {
+        if let Some(inner) = map_get_int(m, X509_OR_OTHER_X509_CERT) {
+            if let Some(b) = inner.as_bytes() {
+                return Some(b.clone());
+            }
+            if let Some(im) = inner.as_map() {
+                if let Some(b) = map_get_int(im, PKI_OB_VAL).and_then(Value::as_bytes) {
+                    return Some(b.clone());
+                }
+            }
+        }
+    }
+    map_get_int(m, PKI_OB_VAL)
+        .and_then(Value::as_bytes)
+        .cloned()
 }
