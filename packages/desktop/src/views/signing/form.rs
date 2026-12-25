@@ -6,14 +6,15 @@ use super::{
     },
     tr,
 };
-use crate::signing::keystore::KeyStoreSelection;
+use crate::{signing::keystore::KeyStoreSelection, views::CscSessionStore, Route};
 use dioxus::prelude::*;
 use firmica_core::ReviewOutcome;
 use firmica_providers::Authentication;
 use secrecy::SecretString;
 use std::path::PathBuf;
 use ui::{
-    Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Input,
+    algorithm_name, Alert, AlertVariant, AppIcon, BadgeVariant, Button, ButtonSize, ButtonVariant,
+    Card, Collapsible, Icon, Input,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,6 +23,8 @@ pub(super) struct Inputs {
     pub(super) certificate: Signal<Option<PathBuf>>,
     pub(super) password: Signal<SecretString>,
     pub(super) context_pin: Signal<Option<SecretString>>,
+    pub(super) csc_otp: Signal<Option<SecretString>>,
+    pub(super) selected_csc: Signal<Option<(String, String)>>,
     pub(super) password_generation: Signal<u64>,
     pub(super) native_certificates: Signal<super::native::Picker>,
     pub(super) keystore: Signal<Option<KeyStoreSelection>>,
@@ -47,17 +50,30 @@ pub(super) fn SigningForm(
         certificate,
         mut password,
         mut context_pin,
-        password_generation,
+        mut csc_otp,
+        mut selected_csc,
+        mut password_generation,
         native_certificates,
         keystore,
         key_file,
         mut chain_file,
     } = inputs;
+    let csc_store = try_use_context::<CscSessionStore>();
+    let csc_credentials = csc_store
+        .map(|store| store.all_credentials())
+        .unwrap_or_default();
     let native_source = source.native();
     let authentication = native_certificates.read().authentication();
     let java_mode = source == CertificateSource::Java;
     let pkcs8_mode = source == CertificateSource::Pkcs8;
+    let csc_mode = source == CertificateSource::RemoteCsc;
     let use_pkcs12 = source == CertificateSource::Pkcs12;
+    let selected_csc_cred = selected_csc.read().as_ref().and_then(|(pid, cid)| {
+        csc_credentials
+            .iter()
+            .find(|(p, c)| p == pid && &c.credential_id == cid)
+            .map(|(_, c)| c.clone())
+    });
     let sources = {
         let mut generation = password_generation;
         rsx! {
@@ -88,6 +104,8 @@ pub(super) fn SigningForm(
     };
     let certificate_ready = if pkcs8_mode {
         key_file.read().is_some() && certificate.read().is_some()
+    } else if csc_mode {
+        selected_csc_cred.is_some()
     } else if java_mode || use_pkcs12 {
         keystore
             .read()
@@ -100,6 +118,162 @@ pub(super) fn SigningForm(
         Card {
             h2 { {tr(spanish, "Elige tu certificado", "Choose your certificate")} }
             {sources}
+            if csc_mode {
+                if csc_credentials.is_empty() {
+                    Alert { variant: AlertVariant::Info,
+                        div { class: "stack",
+                            p {
+                                {tr(
+                                    spanish,
+                                    "No hay ninguna sesión remota CSC API v2 activa. Conecta tu proveedor QTSP en Ajustes para cargar tus credenciales cualificadas remotas.",
+                                    "No active CSC API v2 remote session. Sign in to your QTSP provider in Settings to load your remote qualified credentials.",
+                                )}
+                            }
+                            div { class: "actions",
+                                Link { class: "dx-button", "data-style": "primary", "data-size": "sm", to: Route::CscSetup {},
+                                    {tr(spanish, "Configurar firma remota (CSC v2)…", "Set up remote signing (CSC v2)…")}
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    div { id: "sign-csc-list", class: "cert-list", role: "group",
+                        aria_label: tr(spanish, "Credenciales remotas CSC API v2", "Remote CSC API v2 credentials"),
+                        for (pid, cred) in csc_credentials.iter() {
+                            {
+                                let pid_click = pid.clone();
+                                let cid_click = cred.credential_id.clone();
+                                let is_sel = selected_csc
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|(p, c)| p == pid && c == &cred.credential_id);
+                                let scal = cred.scal.as_deref().unwrap_or("2");
+                                let algos = cred
+                                    .algorithms
+                                    .iter()
+                                    .map(|a| algorithm_name(*a))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let extra = format!(
+                                    "{} · CSC v2 (SCAL{scal}){}",
+                                    cred.profile_name,
+                                    if algos.is_empty() { String::new() } else { format!(" · {algos}") }
+                                );
+                                let badge_text = if cred.requires_explicit_auth() {
+                                    tr(spanish, "Remoto · PIN/OTP", "Remote · PIN/OTP")
+                                } else {
+                                    tr(spanish, "QES Remoto", "Remote QES")
+                                };
+                                let badge_variant = if cred.requires_explicit_auth() {
+                                    BadgeVariant::Secondary
+                                } else {
+                                    BadgeVariant::Success
+                                };
+                                rsx! {
+                                    CertificateCard {
+                                        key: "csc-{pid}-{cred.credential_id}",
+                                        holder: cred.subject_display.clone(),
+                                        issuer: (!cred.issuer_display.is_empty()).then(|| cred.issuer_display.clone()),
+                                        validity: None,
+                                        extra: Some(extra),
+                                        badge_text,
+                                        badge_variant,
+                                        selected: is_sel,
+                                        selectable: !cred.algorithms.is_empty(),
+                                        disabled: busy(),
+                                        onclick: move |_| {
+                                            if !busy() {
+                                                selected_csc.set(Some((pid_click.clone(), cid_click.clone())));
+                                                password.set(SecretString::default());
+                                                csc_otp.set(None);
+                                                *password_generation.write() += 1;
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref cred) = selected_csc_cred {
+                        if cred.expects_pin() {
+                            label { class: "field-label",
+                                {tr(spanish, "PIN de firma remota (CSC)", "Remote signing PIN (CSC)")}
+                                for generation in [password_generation()] {
+                                    Input {
+                                        key: "csc-pin-{generation}",
+                                        id: "sign-csc-pin",
+                                        r#type: "password",
+                                        autocomplete: "off",
+                                        maxlength: "128",
+                                        disabled: busy(),
+                                        oninput: move |event: FormEvent| password.set(SecretString::from(event.value())),
+                                    }
+                                }
+                            }
+                        }
+                        if cred.expects_otp() {
+                            label { class: "field-label",
+                                {tr(spanish, "Código de un solo uso (OTP)", "One-time password (OTP)")}
+                                for generation in [password_generation()] {
+                                    Input {
+                                        key: "csc-otp-{generation}",
+                                        id: "sign-csc-otp",
+                                        r#type: "password",
+                                        autocomplete: "off",
+                                        maxlength: "128",
+                                        disabled: busy(),
+                                        oninput: move |event: FormEvent| {
+                                            let v = event.value();
+                                            csc_otp.set((!v.is_empty()).then(|| SecretString::from(v)));
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        if !cred.expects_pin() && !cred.expects_otp() {
+                            Collapsible {
+                                title: tr(spanish, "Autorización PIN / OTP opcional (CSC)", "Optional CSC PIN / OTP authorization").to_owned(),
+                                label { class: "field-label",
+                                    {tr(spanish, "PIN (opcional)", "PIN (optional)")}
+                                    for generation in [password_generation()] {
+                                        Input {
+                                            key: "csc-opt-pin-{generation}",
+                                            id: "sign-csc-opt-pin",
+                                            r#type: "password",
+                                            autocomplete: "off",
+                                            maxlength: "128",
+                                            disabled: busy(),
+                                            oninput: move |event: FormEvent| password.set(SecretString::from(event.value())),
+                                        }
+                                    }
+                                }
+                                label { class: "field-label",
+                                    {tr(spanish, "OTP (opcional)", "OTP (optional)")}
+                                    for generation in [password_generation()] {
+                                        Input {
+                                            key: "csc-opt-otp-{generation}",
+                                            id: "sign-csc-opt-otp",
+                                            r#type: "password",
+                                            autocomplete: "off",
+                                            maxlength: "128",
+                                            disabled: busy(),
+                                            oninput: move |event: FormEvent| {
+                                                let v = event.value();
+                                                csc_otp.set((!v.is_empty()).then(|| SecretString::from(v)));
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "actions",
+                        Link { class: "dx-button", "data-style": "ghost", "data-size": "sm", to: Route::CscSetup {},
+                            {tr(spanish, "Gestionar proveedores remotos (CSC v2)…", "Manage remote providers (CSC v2)…")}
+                        }
+                    }
+                }
+            }
             if pkcs8_mode {
                 label { class: "field-label", {tr(spanish, "Clave privada (PKCS#8 cifrado)", "Private key (encrypted PKCS#8)")}
                     FileSelection { id: "sign-pkcs8-key", selected: key_file, busy, certificate: false, spanish }

@@ -11,6 +11,12 @@ mod browser_setup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use browser_setup::BrowserSetup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod csc_setup;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use csc_setup::CscSessionStore;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use csc_setup::CscSetup;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod pkcs11_setup;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod public_certificates;

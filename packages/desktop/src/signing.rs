@@ -32,6 +32,7 @@ pub struct DocumentInput {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
 
+pub mod csc;
 pub mod keystore;
 pub mod native;
 pub mod pkcs8;
@@ -149,10 +150,92 @@ pub(crate) fn select_session_algorithm(
     }
 }
 
+/// Unified signing session backend for local providers and remote CSC API v2 QTSPs.
+pub(crate) enum SessionBackend {
+    Local(SigningSession),
+    RemoteCsc(Box<csc::RemoteCscSession>),
+}
+
+impl SessionBackend {
+    fn identity(&self) -> &firmica_signing::CertificateIdentity {
+        match self {
+            Self::Local(s) => s.identity(),
+            Self::RemoteCsc(r) => r.identity(),
+        }
+    }
+
+    fn capabilities(&self) -> &[firmica_signing::SigningCapability] {
+        match self {
+            Self::Local(s) => s.capabilities(),
+            Self::RemoteCsc(r) => r.capabilities(),
+        }
+    }
+
+    fn close(self) -> Result<(), firmica_providers::Error> {
+        match self {
+            Self::Local(s) => s.close(),
+            Self::RemoteCsc(_) => Ok(()),
+        }
+    }
+
+    fn close_if_active(self, cancelled: &dyn Fn() -> bool) -> Result<(), firmica_providers::Error> {
+        match self {
+            Self::Local(s) => s.close_if_active(cancelled),
+            Self::RemoteCsc(_) => Ok(()),
+        }
+    }
+
+    fn cancellable_with<'a>(
+        &'a mut self,
+        cancelled: impl Fn() -> bool + 'a,
+    ) -> CancellableBackend<'a, impl Fn() -> bool + 'a> {
+        CancellableBackend {
+            backend: self,
+            cancelled,
+        }
+    }
+
+    fn remote_csc_info(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Local(_) => None,
+            Self::RemoteCsc(r) => Some((r.profile_name(), r.base_url())),
+        }
+    }
+}
+
+struct CancellableBackend<'a, F> {
+    backend: &'a mut SessionBackend,
+    cancelled: F,
+}
+
+impl<F: Fn() -> bool> SigningKey for CancellableBackend<'_, F> {
+    fn identity(&self) -> &firmica_signing::CertificateIdentity {
+        self.backend.identity()
+    }
+
+    fn capabilities(&self) -> &[firmica_signing::SigningCapability] {
+        self.backend.capabilities()
+    }
+
+    fn sign(
+        &mut self,
+        algorithm: SignatureAlgorithm,
+        input: firmica_signing::SigningInput<'_>,
+    ) -> Result<firmica_signing::Signature, firmica_signing::SigningError> {
+        if (self.cancelled)() {
+            return Err(firmica_signing::SigningError::BackendFailure);
+        }
+        match self.backend {
+            SessionBackend::Local(s) => s.cancellable_with(&self.cancelled).sign(algorithm, input),
+            SessionBackend::RemoteCsc(r) => r.sign(algorithm, input),
+        }
+    }
+}
+
 /// Opaque, single-use signing session with one or more frozen document reviews.
 /// Has no `Clone` or `Debug` implementation.
 pub struct Prepared {
-    session: Option<SigningSession>,
+    session: Option<SessionBackend>,
     reviews: Vec<SigningReview>,
     native_source: Option<native::NativeSource>,
     tsa_url: Option<String>,
@@ -164,6 +247,14 @@ impl Prepared {
     fn prepare_batch(
         documents: Vec<DocumentInput>,
         session: SigningSession,
+        algorithm: SignatureAlgorithm,
+    ) -> Result<Self, Error> {
+        Self::prepare_batch_with_backend(documents, SessionBackend::Local(session), algorithm)
+    }
+
+    pub(crate) fn prepare_batch_with_backend(
+        documents: Vec<DocumentInput>,
+        session: SessionBackend,
         algorithm: SignatureAlgorithm,
     ) -> Result<Self, Error> {
         if documents.is_empty() {
@@ -203,6 +294,13 @@ impl Prepared {
             tsa_digest: DigestAlgorithm::Sha256,
             proxy: None,
         })
+    }
+
+    /// Returns `(provider_name, base_url)` if this session uses a remote CSC API v2 QTSP.
+    pub fn remote_csc_info(&self) -> Option<(&str, &str)> {
+        self.session
+            .as_ref()
+            .and_then(SessionBackend::remote_csc_info)
     }
 
     /// Bind an explicit-consent HTTPS RFC 3161 TSA URL to this review session

@@ -3,7 +3,9 @@ use super::{
     Operations,
 };
 use crate::{
+    csc_session::CscRemoteCredential,
     signing::{
+        csc::CscSigningAuth,
         keystore::{FileType, KeyStoreSelection},
         native::NativeSource,
         packaged_worker,
@@ -18,12 +20,13 @@ use crate::{
             messages::Status,
             queue::QueuedDocument,
         },
+        CscSessionStore,
     },
 };
 use dioxus::prelude::*;
 use firmica_core::{signing::matches_certificate_filters, ReviewOutcome};
 use firmica_providers::{Authentication, CertificateCandidate, Credentials};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -33,6 +36,7 @@ enum CertificateInput {
     Pkcs8(Pkcs8Paths, SecretString),
     KeyStore(KeyStoreSelection, SecretString),
     Native(NativeSource, CertificateCandidate, Credentials),
+    RemoteCsc(Box<CscRemoteCredential>, CscSigningAuth),
 }
 
 impl Operations {
@@ -159,14 +163,18 @@ impl Operations {
             chain_file,
             mut password,
             mut context_pin,
+            mut csc_otp,
+            selected_csc,
             mut password_generation,
             native_certificates,
             mut keystore,
         } = inputs;
+        let csc_store = try_use_context::<CscSessionStore>();
         let external = browser.is_some();
         let java_mode = source == CertificateSource::Java;
         let pkcs12_mode = source == CertificateSource::Pkcs12;
         let pkcs8_mode = source == CertificateSource::Pkcs8;
+        let csc_mode = source == CertificateSource::RemoteCsc;
         if busy() {
             return;
         }
@@ -222,7 +230,37 @@ impl Operations {
         if !external && (queued.is_empty() || queued.iter().any(|item| item.visible_incomplete)) {
             return;
         }
-        let input = if pkcs8_mode {
+        let input = if csc_mode {
+            let Some((pid, cid)) = selected_csc.peek().clone() else {
+                return;
+            };
+            let Some(store) = csc_store else {
+                return;
+            };
+            let Some(access_token) = store.access_token_for(&pid) else {
+                return;
+            };
+            let Some((_, cred)) = store
+                .all_credentials()
+                .into_iter()
+                .find(|(p, c)| p == &pid && c.credential_id == cid)
+            else {
+                return;
+            };
+            let raw_pin = std::mem::take(&mut *password.write());
+            let pin = (!raw_pin.expose_secret().is_empty()).then_some(raw_pin);
+            let otp = csc_otp.write().take();
+            *password_generation.write() += 1;
+            Some(CertificateInput::RemoteCsc(
+                Box::new(cred),
+                CscSigningAuth {
+                    access_token,
+                    pin,
+                    otp,
+                    preauthorized_sad: None,
+                },
+            ))
+        } else if pkcs8_mode {
             let Some(key) = key_file.peek().clone() else {
                 return;
             };
@@ -334,6 +372,12 @@ impl Operations {
                             registry,
                             &invalidated,
                         )
+                    }
+                    CertificateInput::RemoteCsc(cred, auth) => {
+                        let proxy = crate::signing_config::load()
+                            .ok()
+                            .and_then(|c| c.active_proxy());
+                        Prepared::open_csc_batch(local_batch()?, *cred, auth, proxy)
                     }
                 }?;
                 if let Some(filters) = filters.as_ref().filter(|f| !f.is_empty()) {
