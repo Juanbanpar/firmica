@@ -304,6 +304,23 @@ impl ApprovedSignature {
                 };
                 encoded.into_bytes()
             }
+            #[cfg(feature = "cbades")]
+            Format::Cbades(options) => {
+                let cb_opts = firmica_cbades::CbadesOptions {
+                    detached: options.detached,
+                    content_type: options.content_type,
+                    policy: options.policy,
+                    production_place: options.production_place,
+                    ..firmica_cbades::CbadesOptions::default()
+                };
+                firmica_cbades::sign_sign1(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    &cb_opts,
+                    assessment.assessed_at(),
+                )?
+            }
             _ => return Err(ApprovalError::UnsupportedFormat),
         })
     }
@@ -530,6 +547,40 @@ impl ApprovedSignature {
                     return Err(error);
                 }
                 Ok(result?.into_bytes())
+            }
+            #[cfg(all(feature = "cbades", feature = "cades"))]
+            Format::Cbades(options) => {
+                let cb_opts = firmica_cbades::CbadesOptions {
+                    detached: options.detached,
+                    content_type: options.content_type,
+                    policy: options.policy,
+                    production_place: options.production_place,
+                    ..firmica_cbades::CbadesOptions::default()
+                };
+                let mut tsa_error: Option<ApprovalError> = None;
+                let result = firmica_cbades::sign_sign1_with_timestamp(
+                    key,
+                    &review.document,
+                    review.algorithm,
+                    &cb_opts,
+                    assessment.assessed_at(),
+                    |sig_bytes| match fetch_verified_token(
+                        tsa_digest,
+                        sig_bytes,
+                        nonce,
+                        exchange_tsa,
+                    ) {
+                        Ok(token) => Ok(token),
+                        Err(error) => {
+                            tsa_error = Some(error);
+                            Err(firmica_cbades::CbadesError::InvalidTimestamp)
+                        }
+                    },
+                );
+                if let Some(error) = tsa_error {
+                    return Err(error);
+                }
+                Ok(result?)
             }
             _ => Err(ApprovalError::TimestampFailed),
         }

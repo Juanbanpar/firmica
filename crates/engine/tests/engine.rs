@@ -238,6 +238,24 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         ));
     }
 
+    #[cfg(feature = "cbades")]
+    {
+        use firmica_engine::format::Format;
+        let signed = sign(
+            "payload.bin",
+            b"engine cbades test".to_vec(),
+            &mut key,
+            SignatureAlgorithm::EcdsaP256Sha256,
+            Format::cbades(false),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify(&signed, None),
+            Verification::Signatures(ref s)
+                if s[0].format == SignatureFormat::Cbades && s[0].check.status == Integrity::Valid
+        ));
+    }
+
     // Disabled format features fail closed with UnsupportedFormat.
     #[cfg(not(feature = "jades"))]
     {

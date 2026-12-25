@@ -45,6 +45,10 @@ pub enum ApprovalError {
     #[cfg(feature = "jades")]
     #[error(transparent)]
     Jades(#[from] firmica_jades::JadesError),
+    /// CB-AdES (COSE/CBOR) encoding, timestamp, or provider failure.
+    #[cfg(feature = "cbades")]
+    #[error(transparent)]
+    Cbades(#[from] firmica_cbades::CbadesError),
     /// RFC 3161 timestamp request, verification, or embedding failed.
     #[error("RFC 3161 timestamp request or verification failed")]
     TimestampFailed,
