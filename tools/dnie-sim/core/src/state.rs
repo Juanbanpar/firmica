@@ -304,7 +304,11 @@ impl VirtualCard {
     }
 
     /// Block until `slot_event_seq()` advances past `last_seen`, or until `cancel_check()` returns true.
-    pub fn wait_for_slot_event(&self, last_seen: u64, cancel_check: impl Fn() -> bool) -> Option<u64> {
+    pub fn wait_for_slot_event(
+        &self,
+        last_seen: u64,
+        cancel_check: impl Fn() -> bool,
+    ) -> Option<u64> {
         let mut g = self.inner.lock().unwrap();
         while g.slot_event_seq == last_seen {
             if cancel_check() {
@@ -464,11 +468,7 @@ impl VirtualCard {
     }
 
     /// Change the user PIN after verifying `old_pin` (`C_SetPIN` / ISO 7816-4 `CHANGE REFERENCE DATA`).
-    pub fn change_user_pin(
-        &self,
-        old_pin: Option<&[u8]>,
-        new_pin: &[u8],
-    ) -> Result<(), CardError> {
+    pub fn change_user_pin(&self, old_pin: Option<&[u8]>, new_pin: &[u8]) -> Result<(), CardError> {
         let mut g = self.inner.lock().unwrap();
         check_pin_inner(&mut g, old_pin)?;
         let new_pin_str = validate_new_pin_bytes(new_pin)?;

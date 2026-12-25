@@ -9,6 +9,8 @@ use crate::{
         SW_REF_DATA_NOT_FOUND, SW_SECURITY_NOT_SATISFIED, SW_UNKNOWN, SW_WRONG_DATA,
         SW_WRONG_LENGTH, SW_WRONG_P1P2,
     },
+    emrtd::EMRTD_AID,
+    pace::PaceCardState,
     pkcs15::{encode_fcp, Pkcs15Filesystem, ISOAPPLET_AID, PKCS15_AID},
 };
 use dnie_sim_core::{
@@ -36,6 +38,10 @@ pub enum ApduProfile {
     /// DNIe 3.0 ATR (`3B:7F:96:...6A:44:4E:49:65...`) + `3F00/5015` filesystem + `601F`/`6020`
     /// placeholder slots for raw APDU testing.
     DnieRaw,
+    /// Contactless DNIe 3.0 / 4.0 NFC mode requiring CAN + BSI TR-03110 PACE Secure Messaging
+    /// before accessing eMRTD data groups or PKCS#15 signing objects (`EF.CardAccess` `01 1C`
+    /// remains readable pre-PACE).
+    DnieNfcPace,
 }
 
 impl FromStr for ApduProfile {
@@ -45,8 +51,9 @@ impl FromStr for ApduProfile {
         match s.trim().to_ascii_lowercase().as_str() {
             "isoapplet" | "isoapplet-pkcs15" | "pkcs15" => Ok(Self::IsoAppletPkcs15),
             "dnie-raw" | "dnie" => Ok(Self::DnieRaw),
+            "dnie-nfc-pace" | "pace" | "nfc" => Ok(Self::DnieNfcPace),
             other => Err(format!(
-                "unknown APDU profile '{other}' (expected 'isoapplet-pkcs15' or 'dnie-raw')"
+                "unknown APDU profile '{other}' (expected 'isoapplet-pkcs15', 'dnie-raw', or 'dnie-nfc-pace')"
             )),
         }
     }
@@ -78,11 +85,13 @@ pub struct Iso7816Card {
     security_env: Option<SecurityEnvironment>,
     pending_response: Vec<u8>,
     chained_cmd: Option<ChainedCommand>,
+    pace: PaceCardState,
 }
 
 impl Iso7816Card {
     /// Construct a new ISO 7816-4 virtual card handler around `card`.
     pub fn new(card: VirtualCard, profile: ApduProfile) -> Self {
+        let curve = card.config().pace_curve;
         Self {
             card,
             profile,
@@ -92,6 +101,7 @@ impl Iso7816Card {
             security_env: None,
             pending_response: Vec::new(),
             chained_cmd: None,
+            pace: PaceCardState::new(curve),
         }
     }
 
@@ -123,6 +133,7 @@ impl Iso7816Card {
         self.security_env = None;
         self.pending_response.clear();
         self.chained_cmd = None;
+        self.pace.reset();
         self.card.reset_volatile_state();
     }
 
@@ -133,7 +144,7 @@ impl Iso7816Card {
         }
         match self.profile {
             ApduProfile::IsoAppletPkcs15 => ISOAPPLET_ATR,
-            ApduProfile::DnieRaw => DNIE30_RAW_ATR,
+            ApduProfile::DnieRaw | ApduProfile::DnieNfcPace => DNIE30_RAW_ATR,
         }
     }
 
@@ -154,6 +165,59 @@ impl Iso7816Card {
         // Clear pending response buffer unless this command is GET RESPONSE (INS = 0xC0).
         if cmd.ins != 0xC0 {
             self.pending_response.clear();
+        }
+
+        // PACE handshake commands (MSE:Set AT = 00 22 C1 A4, GENERAL AUTHENTICATE = 10/00 86)
+        // must be handled before generic command chaining because PACE uses CLA=0x10 on steps 1..3.
+        if cmd.ins == 0x22 && cmd.p1 == 0xC1 && cmd.p2 == 0xA4 {
+            return self.pace.handle_mse_set_at(&cmd.data);
+        }
+        if cmd.ins == 0x86 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
+            let can = self.card.config().can;
+            return self.pace.handle_general_authenticate(&can, &cmd.data);
+        }
+
+        // Transparently unwrap ISO 7816-4 Secure Messaging (CLA = 0x0C) when PACE is active.
+        if cmd.is_secure_messaging() {
+            let Some(sm) = self.pace.session_mut() else {
+                return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
+            };
+            let plain_cmd = match sm.unwrap_command(cmd) {
+                Ok(c) => c,
+                Err(sw) => return ResponseApdu::status(sw),
+            };
+            let plain_resp = self.dispatch_plaintext(&plain_cmd, true);
+            return self
+                .pace
+                .session_mut()
+                .expect("SM session active")
+                .wrap_response(&plain_resp);
+        }
+
+        self.dispatch_plaintext(cmd, false)
+    }
+
+    fn requires_pace(&self) -> bool {
+        self.profile == ApduProfile::DnieNfcPace || self.card.config().require_pace
+    }
+
+    fn is_pre_pace_allowed(&self, cmd: &CommandApdu) -> bool {
+        match cmd.ins {
+            // Selecting MF (3F00) or EF.CardAccess (011C) is allowed prior to PACE
+            0xA4 => {
+                (cmd.p1 == 0x00 && (cmd.data.is_empty() || cmd.data == [0x3F, 0x00]))
+                    || (matches!(cmd.p1, 0x00 | 0x02 | 0x08 | 0x09)
+                        && (cmd.data == [0x01, 0x1C] || cmd.data == [0x3F, 0x00, 0x01, 0x1C]))
+            }
+            // READ BINARY is allowed pre-PACE strictly when EF.CardAccess (3F00/011C) is selected
+            0xB0 => self.selected_ef.as_deref() == Some(&[0x3F, 0x00, 0x01, 0x1C]),
+            _ => false,
+        }
+    }
+
+    fn dispatch_plaintext(&mut self, cmd: &CommandApdu, via_sm: bool) -> ResponseApdu {
+        if self.requires_pace() && !via_sm && !self.is_pre_pace_allowed(cmd) {
+            return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
         }
 
         // ISO/IEC 7816-4 command chaining (CLA bit 4 = 0x10) for long payloads (e.g. RSA-3072 PSO:CDS).
@@ -245,6 +309,14 @@ impl Iso7816Card {
                     self.selected_ef = None;
                     if want_fcp {
                         return ResponseApdu::ok(encode_fcp([0x50, 0x15], true, 0));
+                    }
+                    return ResponseApdu::status(SW_OK);
+                }
+                if cmd.data.as_slice() == EMRTD_AID {
+                    self.current_df = vec![0x3F, 0x00];
+                    self.selected_ef = None;
+                    if want_fcp {
+                        return ResponseApdu::ok(encode_fcp([0x3F, 0x00], true, 0));
                     }
                     return ResponseApdu::status(SW_OK);
                 }

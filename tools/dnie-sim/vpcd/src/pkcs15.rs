@@ -3,6 +3,7 @@
 //! PKCS#15 AppDF with `EF.ODF`, `EF.TokenInfo`, `EF.AODF`, `EF.PrKDF`, `EF.PuKDF`, `EF.CDF`,
 //! and raw DER certificates/SPKIs).
 
+use crate::emrtd::EmrtdFiles;
 use dnie_sim_core::{state::PublicKeyDetails, KeySlot, VirtualCard};
 use openssl::x509::X509;
 use std::collections::BTreeMap;
@@ -93,6 +94,15 @@ impl Pkcs15Filesystem {
             vec![0x3F, 0x00, 0x60, 0x20],
             b"DNIE-SIM-CA-CVC-TEST".to_vec(),
         );
+
+        // Contactless ICAO 9303 eMRTD / DNIe 3.0 & 4.0 PACE + identity data groups
+        let emrtd = EmrtdFiles::from_config(&cfg);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x1C], emrtd.ef_card_access);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x1E], emrtd.ef_com);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x01], emrtd.ef_dg1);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x0B], emrtd.ef_dg11);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x0D], emrtd.ef_dg13);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x1D], emrtd.ef_sod);
 
         Some(Self {
             files,

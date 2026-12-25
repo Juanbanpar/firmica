@@ -24,6 +24,8 @@ pub enum Preset {
     ExpiredSignCert,
     /// DNIe 3.0 card inside a PIN-pad reader (`CKF_PROTECTED_AUTHENTICATION_PATH`).
     PinPadReader,
+    /// DNIe 4.0 contactless NFC card requiring 6-digit CAN + BSI TR-03110 PACE (`brainpoolP256r1`).
+    Dnie40PaceNfc,
 }
 
 impl Preset {
@@ -35,6 +37,7 @@ impl Preset {
         Self::Dnie40EcdsaP384,
         Self::ExpiredSignCert,
         Self::PinPadReader,
+        Self::Dnie40PaceNfc,
     ];
 
     /// Canonical CLI/config kebab-case name.
@@ -46,6 +49,7 @@ impl Preset {
             Self::Dnie40EcdsaP384 => "dnie40-ecdsa-p384",
             Self::ExpiredSignCert => "expired-sign-cert",
             Self::PinPadReader => "pin-pad-reader",
+            Self::Dnie40PaceNfc => "dnie40-pace-nfc",
         }
     }
 }
@@ -61,7 +65,29 @@ impl FromStr for Preset {
             "dnie40-ecdsa-p384" | "dnie40_ecdsa_p384" | "ecdsa-p384" => Ok(Self::Dnie40EcdsaP384),
             "expired" | "expired-sign-cert" | "expired_sign_cert" => Ok(Self::ExpiredSignCert),
             "pin-pad" | "pin-pad-reader" | "pin_pad_reader" | "pinpad" => Ok(Self::PinPadReader),
+            "dnie40-pace-nfc" | "dnie40_pace_nfc" | "pace-nfc" | "nfc" => Ok(Self::Dnie40PaceNfc),
             _ => Err(ProfileError::UnknownPreset(s.to_owned())),
+        }
+    }
+}
+
+/// Elliptic curve domain parameters advertised in `EF.CardAccess` for BSI TR-03110 PACE.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaceCurve {
+    /// BSI TR-03110 standardized parameter ID `13` (`brainpoolP256r1`, official Spanish DNIe 3.0/4.0).
+    #[default]
+    BrainpoolP256r1,
+    /// BSI TR-03110 standardized parameter ID `12` (`secp256r1` / NIST P-256).
+    NistP256,
+}
+
+impl PaceCurve {
+    /// BSI TR-03110 Part 3 standardized domain parameter ID.
+    pub const fn parameter_id(self) -> u8 {
+        match self {
+            Self::NistP256 => 12,
+            Self::BrainpoolP256r1 => 13,
         }
     }
 }
@@ -152,6 +178,15 @@ pub struct CardConfig {
     /// Unblocking PUK (8..=16 ASCII characters).
     #[serde(default = "default_puk")]
     pub puk: String,
+    /// 6-digit contactless Card Access Number (CAN) for BSI TR-03110 PACE.
+    #[serde(default = "default_can")]
+    pub can: String,
+    /// Require CAN-based PACE Secure Messaging before accessing PKCS#15 or eMRTD files.
+    #[serde(default)]
+    pub require_pace: bool,
+    /// Elliptic curve domain parameters advertised in `EF.CardAccess` for PACE.
+    #[serde(default)]
+    pub pace_curve: PaceCurve,
     /// Maximum wrong PIN attempts before token lockout (default 3, matching real DNIe).
     #[serde(default = "default_retries")]
     pub max_pin_retries: u8,
@@ -196,6 +231,9 @@ fn default_pin() -> String {
 fn default_puk() -> String {
     "1234567890123456".to_owned()
 }
+fn default_can() -> String {
+    "123456".to_owned()
+}
 fn default_retries() -> u8 {
     3
 }
@@ -220,6 +258,9 @@ impl CardConfig {
             serial: default_serial(),
             pin: default_pin(),
             puk: default_puk(),
+            can: default_can(),
+            require_pace: false,
+            pace_curve: PaceCurve::BrainpoolP256r1,
             max_pin_retries: default_retries(),
             protected_auth_path: false,
             always_authenticate_sign_key: true,
@@ -256,6 +297,13 @@ impl CardConfig {
                 cfg.serial = "DNIESIM00PAD".to_owned();
                 cfg.protected_auth_path = true;
             }
+            Preset::Dnie40PaceNfc => {
+                cfg.model = "DNIe 4.0 NFC".to_owned();
+                cfg.serial = "DNIESIM04NFC".to_owned();
+                cfg.key_algorithm = KeyAlgorithm::Rsa3072;
+                cfg.require_pace = true;
+                cfg.pace_curve = PaceCurve::BrainpoolP256r1;
+            }
         }
         cfg
     }
@@ -267,6 +315,9 @@ impl CardConfig {
         }
         if self.puk.len() < 8 || self.puk.len() > 16 || !self.puk.is_ascii() {
             return Err(ProfileError::InvalidPuk);
+        }
+        if self.can.len() != 6 || !self.can.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProfileError::InvalidCan);
         }
         if self.max_pin_retries == 0 || self.max_pin_retries > 15 {
             return Err(ProfileError::InvalidRetries);
@@ -334,6 +385,9 @@ pub enum ProfileError {
     /// PUK must be 8..=16 ASCII characters.
     #[error("PUK must be 8..=16 ASCII characters")]
     InvalidPuk,
+    /// CAN must be exactly 6 ASCII digits.
+    #[error("CAN must be exactly 6 ASCII digits")]
+    InvalidCan,
     /// Max PIN retries must be 1..=15.
     #[error("max_pin_retries must be in 1..=15")]
     InvalidRetries,

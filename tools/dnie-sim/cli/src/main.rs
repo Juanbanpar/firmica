@@ -5,7 +5,10 @@ use dnie_sim_core::{
     init_card_bundle, send_control_command, spawn_control_server, CardConfig, ControlRequest,
     FaultMode, Preset, VirtualCard,
 };
-use dnie_sim_vpcd::{connect_and_serve, ApduProfile, Iso7816Card, DEFAULT_VPCD_PORT};
+use dnie_sim_vpcd::{
+    connect_and_serve, run_nfc_bridge, ApduProfile, Iso7816Card, NfcFraming,
+    DEFAULT_NFC_BRIDGE_PORT, DEFAULT_VPCD_PORT,
+};
 use std::{fs, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -33,6 +36,9 @@ enum Command {
         /// User PIN (4..=16 ASCII characters).
         #[arg(long, default_value = "12345678")]
         pin: String,
+        /// 6-digit contactless CAN (Card Access Number) for NFC PACE.
+        #[arg(long, default_value = "123456")]
+        can: String,
         /// Synthetic citizen given name.
         #[arg(long)]
         given_name: Option<String>,
@@ -75,6 +81,24 @@ enum Command {
         /// Enable PIN-pad protected authentication path.
         #[arg(long)]
         pin_pad: bool,
+    },
+    /// Run the virtual contactless NFC / IsoDep APDU bridge server (TCP length-prefixed or JSON-lines).
+    NfcBridge {
+        /// Loopback listen address (`host:port`).
+        #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_NFC_BRIDGE_PORT}"))]
+        listen: String,
+        /// Optional path to a card.toml / card.json config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Built-in preset when --config is omitted.
+        #[arg(long, default_value = "dnie40-pace-nfc")]
+        profile: String,
+        /// Wire framing (`length-prefixed` or `json`).
+        #[arg(long, default_value = "length-prefixed")]
+        framing: String,
+        /// Optional loopback TCP port for live fault-injection control (`dnie-sim ctl`).
+        #[arg(long)]
+        control_port: Option<u16>,
     },
     /// Send a live control or fault-injection command to a running PKCS#11 or vpcd simulator.
     Ctl {
@@ -137,6 +161,7 @@ fn run() -> Result<(), String> {
             dir,
             profile,
             pin,
+            can,
             given_name,
             surname,
             idces,
@@ -146,6 +171,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?;
             let mut cfg = CardConfig::from_preset(preset);
             cfg.pin = pin;
+            cfg.can = can;
             if let Some(g) = given_name {
                 cfg.citizen.given_name = g;
             }
@@ -205,6 +231,39 @@ fn run() -> Result<(), String> {
             }
             let mut iso_card = Iso7816Card::new(card, apdu_prof);
             connect_and_serve(&host, port, &mut iso_card).map_err(|e| e.to_string())
+        }
+        Command::NfcBridge {
+            listen,
+            config,
+            profile,
+            framing,
+            control_port,
+        } => {
+            let cfg = match config {
+                Some(path) => CardConfig::load_file(&path).map_err(|e| e.to_string())?,
+                None => {
+                    let preset: Preset = profile
+                        .parse()
+                        .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?;
+                    CardConfig::from_preset(preset)
+                }
+            };
+            let framing_mode: NfcFraming = framing.parse()?;
+            let apdu_prof = if cfg.require_pace {
+                ApduProfile::DnieNfcPace
+            } else {
+                ApduProfile::IsoAppletPkcs15
+            };
+            let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
+            if let Some(cport) = control_port {
+                let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;
+                eprintln!("dnie-sim nfc-bridge: control server listening on {bound}");
+            }
+            eprintln!(
+                "dnie-sim nfc-bridge: listening on {listen} ({framing_mode:?}, {apdu_prof:?})"
+            );
+            let mut iso_card = Iso7816Card::new(card, apdu_prof);
+            run_nfc_bridge(&listen, &mut iso_card, framing_mode).map_err(|e| e.to_string())
         }
         Command::Ctl { addr, action } => {
             let req = match action {
