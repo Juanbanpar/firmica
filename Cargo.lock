@@ -1425,6 +1425,7 @@ dependencies = [
  "dirs",
  "firmica-core",
  "firmica-engine",
+ "firmica-net",
  "firmica-protocol",
  "firmica-providers",
  "firmica-signing",
@@ -2463,6 +2464,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-cbades"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "der 0.7.10",
+ "firmica-cades",
+ "firmica-signing",
+ "ml-dsa",
+ "openssl",
+ "pkcs8",
+ "signature",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
+]
+
+[[package]]
 name = "firmica-certificates"
 version = "0.1.0"
 dependencies = [
@@ -2487,20 +2504,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-eaa"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "der 0.7.10",
+ "firmica-cbades",
+ "firmica-signing",
+ "flate2",
+ "openssl",
+ "p256",
+ "p384",
+ "p521",
+ "serde",
+ "serde_json",
+ "signature",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
+]
+
+[[package]]
 name = "firmica-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "der 0.7.10",
  "firmica-asic",
  "firmica-cades",
+ "firmica-cbades",
+ "firmica-eaa",
  "firmica-jades",
  "firmica-pades",
  "firmica-signing",
  "firmica-validation",
  "firmica-xades",
+ "ml-dsa",
  "openssl",
+ "pkcs8",
  "sha2 0.10.9",
+ "signature",
+ "slh-dsa",
  "thiserror 2.0.21",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -2551,15 +2597,21 @@ dependencies = [
  "base64 0.22.1",
  "bergshamra-c14n",
  "der 0.7.10",
+ "firmica-eaa",
+ "firmica-signing",
  "firmica-validation",
  "openssl",
  "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -2613,8 +2665,11 @@ name = "firmica-providers"
 version = "0.1.0"
 dependencies = [
  "core-foundation",
+ "der 0.7.10",
+ "firmica-cades",
  "firmica-certificates",
  "firmica-key-worker",
+ "firmica-net",
  "firmica-signing",
  "openssl",
  "pkcs11-client",
@@ -2624,7 +2679,9 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "windows-sys 0.61.2",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -2640,6 +2697,7 @@ dependencies = [
  "ed25519-dalek",
  "ed448-goldilocks-plus",
  "getrandom 0.4.3",
+ "ml-dsa",
  "openssl",
  "p256",
  "p384",
@@ -2655,6 +2713,7 @@ dependencies = [
  "sha3",
  "shake",
  "signature",
+ "slh-dsa",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",
  "zeroize",
@@ -3616,7 +3675,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -4468,6 +4527,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
 dependencies = [
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
  "hybrid-array",
@@ -4475,6 +4535,7 @@ dependencies = [
  "pkcs8",
  "shake",
  "signature",
+ "zeroize",
 ]
 
 [[package]]
@@ -4509,6 +4570,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -6022,7 +6084,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -6640,6 +6702,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid 0.10.2",
+ "digest 0.11.3",
+ "hmac",
+ "hybrid-array",
+ "pkcs8",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "shake",
+ "signature",
+ "typenum",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6722,6 +6804,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "stable_deref_trait"
@@ -7806,6 +7891,15 @@ dependencies = [
  "pkg-config",
  "soup3-sys",
  "system-deps",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]

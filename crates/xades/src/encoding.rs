@@ -1448,6 +1448,21 @@ fn signature_method_uri(algorithm: SignatureAlgorithm) -> &'static str {
         SignatureAlgorithm::Ed448 => crate::EDDSA_ED448,
         SignatureAlgorithm::DsaSha1 => crate::DSA_SHA1,
         SignatureAlgorithm::DsaSha256 => crate::DSA_SHA256,
+        SignatureAlgorithm::MlDsa44 => crate::ML_DSA_44,
+        SignatureAlgorithm::MlDsa65 => crate::ML_DSA_65,
+        SignatureAlgorithm::MlDsa87 => crate::ML_DSA_87,
+        SignatureAlgorithm::SlhDsaSha2_128s => crate::SLH_DSA_SHA2_128S,
+        SignatureAlgorithm::SlhDsaSha2_128f => crate::SLH_DSA_SHA2_128F,
+        SignatureAlgorithm::SlhDsaSha2_192s => crate::SLH_DSA_SHA2_192S,
+        SignatureAlgorithm::SlhDsaSha2_192f => crate::SLH_DSA_SHA2_192F,
+        SignatureAlgorithm::SlhDsaSha2_256s => crate::SLH_DSA_SHA2_256S,
+        SignatureAlgorithm::SlhDsaSha2_256f => crate::SLH_DSA_SHA2_256F,
+        SignatureAlgorithm::SlhDsaShake128s => crate::SLH_DSA_SHAKE_128S,
+        SignatureAlgorithm::SlhDsaShake128f => crate::SLH_DSA_SHAKE_128F,
+        SignatureAlgorithm::SlhDsaShake192s => crate::SLH_DSA_SHAKE_192S,
+        SignatureAlgorithm::SlhDsaShake192f => crate::SLH_DSA_SHAKE_192F,
+        SignatureAlgorithm::SlhDsaShake256s => crate::SLH_DSA_SHAKE_256S,
+        SignatureAlgorithm::SlhDsaShake256f => crate::SLH_DSA_SHAKE_256F,
     }
 }
 

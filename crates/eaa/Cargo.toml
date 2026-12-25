@@ -1,0 +1,31 @@
+[package]
+name = "firmica-eaa"
+description = "Pure-Rust eIDAS 2.0 EAA/QEAA/PuB-EAA/PID formats: RFC 9901 SD-JWT VC, ISO/IEC 18013-5 mdoc, and IETF JWT/CWT Token Status Lists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["eidas", "sd-jwt", "mdoc", "status-list", "eudi"]
+categories = ["cryptography", "authentication", "encoding"]
+
+[dependencies]
+base64.workspace = true
+ciborium.workspace = true
+der.workspace = true
+firmica-cbades.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+p521.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signature = "3.0.0"
+thiserror.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
+openssl.workspace = true

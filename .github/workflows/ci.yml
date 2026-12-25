@@ -37,12 +37,14 @@ jobs:
           cargo +stable test --locked -p firmica-engine --no-default-features --features xades
           cargo +stable test --locked -p firmica-engine --no-default-features --features asic
           cargo +stable test --locked -p firmica-engine --no-default-features --features jades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features cbades
+          cargo +stable test --locked -p firmica-engine --no-default-features --features eaa
       - name: Verify firmica-net unit tests and doctests
         run: |
           cargo +stable test --locked -p firmica-net --doc
           cargo +stable test --locked -p firmica-net
       - name: Verify publishable crate tarballs (dry-run, no publish)
-        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine -p firmica-net
+        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net
       - name: Check the parser regression corpus
         run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
       - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
@@ -261,8 +263,8 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo install cargo-audit --version 0.23.0 --locked
-      - name: Audit dependencies with accepted GLib and rand advisories
-        run: cargo audit --deny unsound --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0097
+      - name: Audit dependencies with accepted Dioxus 0.7 transitive advisories
+        run: cargo audit --deny unsound --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0097 --ignore RUSTSEC-2026-0717
       - name: Audit fuzzing dependencies
         run: cargo audit --file fuzz/Cargo.lock --deny unsound
 

@@ -2,9 +2,9 @@
 
 Firmica is a cross-platform Rust electronic-signature client and reusable library family built with [Dioxus](https://dioxuslabs.com/) (`0.7.10`), targeting existing Spanish [AutoFirma](https://firmaelectronica.gob.es/) browser integrations, everyday local/CLI document signing, and classic AdES / [EU eSignature DSS](https://github.com/esig/dss) interoperability.
 
-It signs, upgrades, and validates **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A`), **PAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in `adbe.pkcs7.detached`, Unicode TrueType visible marks, pre-existing AcroForm fields, `/DSS`+`/VRI` LTV, and structural/visual Shadow-Attack analysis), **XAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A`, Spanish FacturaE 3.0–3.2.2, XMLDSig `<ds:Manifest>`, bounded XPath Filter 2.0 / 1.0, and RFC 9231 `#rsa-pss`), **ASiC-S / ASiC-E** (`-B`/`-T`/`-LT`/`-LTA`, standalone timestamp and Evidence Record containers, ETSI EN 319 162-1), **JAdES** (`-B`/`-T`/`-LT`/`-LTA` + opt-in `-C`/`-X`, Compact/Flattened/General JSON, `sigD`, `b64: false`, JCS clear-JSON `etsiU`, `cSig`, embedded ERS, ETSI TS 119 182-1 / 182-3), and **Evidence Records** (**RFC 4998** ASN.1 ERS and **RFC 6283** XMLERS, standalone and embedded, with simple timestamp and hash-tree renewal).
+It signs, upgrades, and validates **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A`), **PAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in `adbe.pkcs7.detached`, Unicode TrueType visible marks, pre-existing AcroForm fields, `/DSS`+`/VRI` LTV, and structural/visual Shadow-Attack analysis), **XAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-XL`/`-A`, Spanish FacturaE 3.0–3.2.2, XMLDSig `<ds:Manifest>`, bounded XPath Filter 2.0 / 1.0, and RFC 9231 `#rsa-pss`), **ASiC-S / ASiC-E** (`-B`/`-T`/`-LT`/`-LTA`, standalone timestamp and Evidence Record containers, ETSI EN 319 162-1), **JAdES** (`-B`/`-T`/`-LT`/`-LTA` + opt-in `-C`/`-X`, Compact/Flattened/General JSON, `sigD`, `b64: false`, JCS clear-JSON `etsiU`, `cSig`, embedded ERS, ETSI TS 119 182-1 / 182-3), **CB-AdES** (`-B`/`-T`/`-LT`/`-LTA` COSE/CBOR signatures, ETSI TS 119 152-1), **Evidence Records** (**RFC 4998** ASN.1 ERS and **RFC 6283** XMLERS, standalone and embedded, with simple timestamp and hash-tree renewal), and eIDAS 2.0 **EAA / QEAA / PuB-EAA / PID** credentials (**RFC 9901 SD-JWT VC**, **ISO/IEC 18013-5 mdoc**, and **IETF JWT/CWT Token Status Lists**), **1-QWAC / 2-QWAC** website authentication (**ETSI TS 119 411-5**), **Lists of Trusted Entities (LoTE / LoLoTE, ETSI TS 119 602 / 605)**, and **CSC API v2.0.0.2** remote QES signing.
 
-Cryptographic support covers RSA PKCS#1 v1.5 and RSASSA-PSS (2048–8192-bit) with SHA-256/384/512 and SHA3-256/384/512, ECDSA NIST P-256/P-384/P-521 (SHA-2 & SHA-3, plus RFC 5753 decoupled verification), Brainpool P-256r1/P-384r1/P-512r1 and BSI TR-03111 PLAIN-ECDSA, PureEdDSA **Ed25519** and **Ed448** (RFC 8419 `SHAKE256` in CMS), and strictly opt-in legacy SHA-1/SHA-224/SHA3-224/RIPEMD-160/DSA. Default offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps, and leaf-certificate constraints; full ETSI EN 319 102-1 validation (`Shell`/`Chain`/`Hybrid` models, RFC 5280 chain & NameConstraints/PolicyTree, OCSP/CRL revocation, EU DSS `constraint.xml` policy, ETSI TS 119 612 TSL/LOTL & eIDAS Art. 14 MRA qualification, standalone certificate/timestamp/ER validators, and ETSI TS 119 102-2 + EU DSS XML/JSON reports) runs offline with supplied trust anchors/TSLs or with explicit user authorization for online TSA, OCSP/CRL, AIA `caIssuers`, and EU LOTL sync.
+Cryptographic support covers RSA PKCS#1 v1.5 and RSASSA-PSS (2048–8192-bit) with SHA-256/384/512 and SHA3-256/384/512, ECDSA NIST P-256/P-384/P-521 (SHA-2 & SHA-3, plus RFC 5753 decoupled verification), Brainpool P-256r1/P-384r1/P-512r1 and BSI TR-03111 PLAIN-ECDSA, PureEdDSA **Ed25519** and **Ed448** (RFC 8419 `SHAKE256` in CMS), post-quantum **NIST FIPS 204 ML-DSA** (`44`/`65`/`87`) and **NIST FIPS 205 SLH-DSA** (all 12 SHA2/SHAKE parameter sets) with **ETSI TS 119 322** XML/JSON cryptographic suite policy import, and strictly opt-in legacy SHA-1/SHA-224/SHA3-224/RIPEMD-160/DSA. Default offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps, and leaf-certificate constraints; full ETSI EN 319 102-1 validation (`Shell`/`Chain`/`Hybrid` models, RFC 5280 chain & NameConstraints/PolicyTree, OCSP/CRL revocation, EU DSS `constraint.xml` policy, ETSI TS 119 612 TSL/LOTL, ETSI TS 119 602 LoTE/LoLoTE & eIDAS Art. 14 MRA qualification, standalone certificate/timestamp/ER/EAA/LoTE/QWAC validators, and ETSI TS 119 102-2 + EU DSS XML/JSON reports) runs offline with supplied trust anchors/TSLs/LoTEs or with explicit user authorization for online TSA, OCSP/CRL, AIA `caIssuers`, EU LOTL/LoTE sync, QWAC probing, and Token Status Lists.
 
 ## Capabilities
 
@@ -29,7 +29,8 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the complete feature-by-feature com
 | **Legacy profiles (`-C`/`-X`/`-XL`/`-A`, `adbe.pkcs7.detached`)** | Partial | Verify all; creates XAdES legacy only | **Verify all + strictly opt-in creation** |
 | **Validation engine, EU TSL/LOTL & `constraint.xml`** | Basic viewer | Full ETSI EN 319 102-1 + TS 119 612 + `constraint.xml` | **Full ETSI EN 319 102-1** (`Shell`/`Chain`/`Hybrid`, MRA, OJ pivots, official `constraint.xml` tested) |
 | **Reports & standalone validators** | — | ETSI XML + DSS XML reports; cert/TS/ER validators | **ETSI TS 119 102-2 (XSD-valid XML + JSON) & DSS reports (XML + JSON)**; cert/TS/ER validators |
-| **eIDAS 2.0 (CB-AdES, LoTE, SD-JWT VC, mdoc) & CSC API v2** | — | Supported in DSS 6.x | **Deferred / out of scope** |
+| **eIDAS 2.0 (CB-AdES, LoTE/LoLoTE, 1-QWAC/2-QWAC, SD-JWT VC, mdoc, Token Status Lists) & PQC (ML-DSA / SLH-DSA)** | — | Supported in DSS 6.5.2 (excl. PQC) | **Supported** (pure Rust; offline/mock-verified; OpenID4VCI/VP & live QTSP/wallet interop deferred) |
+| **Remote QES (`CSC API v2.0.0.2` / ETSI TS 119 432)** | — | — | **Supported** (OAuth 2.0 PKCE + PAR + RAR + SCAL2 `RemoteCscSigningKey`; mock-RSSP verified) |
 | **Physical smart cards (DNIe / FNMT / PKCS#11 tokens)** | JMulticard / native middleware | PKCS#11 / MSCAPI | **SoftHSM2 & OS stores verified; physical cards unverified** |
 
 ## Quick Start
@@ -97,7 +98,7 @@ For UI-only hot reload without the staged key worker, run `cargo xtask preview` 
 
 Open **Verify** (or click **Verify file** after signing) to inspect one or up to 20 CAdES, PAdES, XAdES, ASiC-S/ASiC-E, and JAdES files offline—including automatic pairing of detached signatures with co-selected originals, multi-signature and countersignature trees, embedded RFC 3161 timestamps and Evidence Records, PDF `/DSS` LTV badges and Shadow-Attack incremental-update classification, recognized Spanish AGE and FacturaE 3.0/3.1 policies, claimed roles, production place, PDF `/Reason`/`/Location`/`/ContactInfo`, certificate validity and `QcType` metadata, standalone certificate/timestamp inspection, and private Markdown/JSON/ETSI/EU DSS report export. On desktop, the collapsible **Trust (CA / TSL) & LTV upgrade (opt-in)** panel also lets you select a validation model (`Shell`/`Chain`/`Hybrid`), load a custom EU DSS `constraint.xml` policy, verify chains against a local CA bundle or ETSI TS 119 612 eIDAS Trusted List (including EU LOTL sync), explicitly authorize online OCSP/CRL revocation lookups to displayed URLs, export ETSI TS 119 102-2 and EU DSS reports (`DiagnosticData`, `DetailedReport`, `SimpleReport`), and upgrade signed PAdES, CAdES, XAdES, ASiC, or JAdES files to **B-LT** / **B-LTA**.
 
-### Headless CLI (`firmica sign`, `verify`, `verify-cert`, `verify-timestamp`, `verify-er`)
+### Headless CLI (`firmica sign`, `sign-cbades`, `verify`, `verify-cert`, `verify-timestamp`, `verify-er`, `verify-lote`, `verify-qwac`, `create-qwac2-binding`, `verify-eaa`)
 
 Desktop builds expose headless signing and validation subcommands for automation and CI pipelines. Private keys remain isolated in `firmica-key-worker`, passphrases are read only via `--password-env`, `--password-stdin`, or `--empty-password` (never command-line arguments), outputs are written privately (`0600`) without overwriting existing files, and verification runs strictly offline unless `--check-revocation`, `--aia-fetch`, or `--sync-lotl` is explicitly passed:
 
@@ -114,10 +115,15 @@ firmica verify document-signed.pdf --tsl es-tsl.xml --policy constraint.xml --va
   --report-xml etsi-report.xml --report-simple simple.json --report-diagnostic diag.xml
 firmica verify document-signed.pdf --trust-anchor ca-bundle.pem --check-revocation --aia-fetch
 
-# Standalone certificate, RFC 3161 timestamp, and Evidence Record validation
+# Standalone certificate, RFC 3161 timestamp, Evidence Record, and eIDAS 2.0 validation
 firmica verify-cert signer.pem --trust-anchor ca.pem --crl ca.crl --report-simple-cert cert-report.xml
 firmica verify-timestamp token.tst --data document.pdf --trust-anchor tsa-ca.pem --json
 firmica verify-er record.ers --data document.pdf --trust-anchor tsa-ca.pem --json
+firmica sign-cbades payload.bin -o payload.cbor --pkcs12 signer.p12 --password-env SIGNER_PIN
+firmica verify-lote pid-providers.json --signer ec-lote.pem --json
+firmica verify-qwac server-cert.pem --website-url https://bank.example.eu --binding binding.jws --tsl es-tsl.xml
+firmica create-qwac2-binding --tls-cert server-cert.pem --pkcs12 qwac2.p12 --password-env QWAC_PIN -o binding.jws
+firmica verify-eaa credential.sdjwt --status-list status.jwt --lote pid-providers.json --lote-signer ec-lote.pem --json
 ```
 
 **Settings → Signing & crypto-agility preferences** exposes all AutoFirma-compatible preferences across six tabs (**General**, **PAdES**, **CAdES**, **XAdES**, **FacturaE**, and **Keystores & policies**) backed by a commented, manually editable per-user `config.toml` file (`~/.config/firmica/config.toml` on Linux, `%APPDATA%\Firmica\config.toml` on Windows, `~/Library/Application Support/Firmica/config.toml` on macOS, `0600` permissions on Unix) with reload-from-disk validation, import/export, crypto-agility controls (preferred digest, PKCS#1 v1.5 vs RSASSA-PSS, minimum RSA bits, algorithm allowlist, TSA imprint digest), an offline-hashed custom signature policy catalog (`SHA-256`/`384`/`512` + gated legacy `SHA-1`), certificate-picker filters, and explicit outbound HTTP/HTTPS proxy configuration. **Settings** also stores language, theme, saved hand-drawn marks, saved text templates, TSA setup, Firefox profile selection, PKCS#11 modules (pinned by path + SHA-256), and browser TLS setup locally on the device.
@@ -157,10 +163,10 @@ Bare `afirma://sign` desktop invocations without a live browser reply support re
 | `packages/web` | Web review and diagnostics shell |
 | `packages/ui` | Shared Dioxus components, sidebar, signing flow, PDF placement studio, templates/drawings, verification & report UI |
 | `crates/engine` | Reusable pure-Rust, sans-IO multi-format signing, ETSI validation, Evidence Records, reporting, and offline LTV facade (`firmica-engine`, per-format Cargo features) |
-| `crates/net` | Reusable SSRF-hardened RFC 3161 TSA, OCSP (POST/GET) / CRL, AIA `caIssuers`, EU LOTL/TSL `TLValidationJob`, and explicit HTTP/HTTPS proxy client (`firmica-net`) |
+| `crates/net` | Reusable SSRF-hardened RFC 3161 TSA, OCSP (POST/GET) / CRL, AIA `caIssuers`, EU LOTL/TSL `TLValidationJob`, LoTE/LoLoTE loader, 1-QWAC/2-QWAC prober, Token Status List fetcher, CSC API v2.0.0.2 client, and explicit HTTP/HTTPS proxy client (`firmica-net`) |
 | `crates/core` | AutoFirma invocation inbox/review and certificate-filter matching, re-exporting `firmica-engine` |
 | `crates/protocol` & `crates/transport` | AutoFirma URI/WSS/mobile protocol parsing and independent `desktop`/`mobile`/`tsa` transports |
-| `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades` | Shared `SigningKey` trait (+ opt-in pure-Rust `software-key`), crypto-agility & format options, `-B`/`-EPES`/`-T`/`-LT`/`-LTA` (+ opt-in legacy) encoders, Evidence Records, and offline verifiers |
+| `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades`, `crates/cbades`, `crates/eaa` | Shared `SigningKey` trait (+ opt-in pure-Rust `software-key` with PQC ML-DSA/SLH-DSA), crypto-agility & format options, `-B`/`-EPES`/`-T`/`-LT`/`-LTA` (+ opt-in legacy) encoders, CB-AdES, Evidence Records, SD-JWT VC / ISO 18013-5 mdoc / Token Status Lists, and offline verifiers |
 | `crates/certificates`, `crates/validation` | OpenSSL software key wrappers / public inspection, and ETSI EN 319 102-1 / RFC 5280 / OCSP / CRL / TS 119 612 TSL / EU DSS `constraint.xml` / ETSI & DSS XML+JSON reporting |
 | `crates/key-worker`, `crates/providers` | Resource-controlled companion key worker and desktop certificate store adapters |
 | `crates/pdf-preview` | Offline WASM PDF page renderer (`hayro`) |
@@ -209,10 +215,11 @@ FIRMICA_DEB="$PWD/target/dx/firmica/bundle/linux/deb/firmica_0.1.0_amd64.deb" \
 
 ### Dependency audits
 
-CI runs `cargo audit --deny unsound` against both lockfiles (`fuzz/Cargo.lock` has zero exceptions; the main workspace retains two explicit Dioxus 0.7 / Wry transitive exceptions):
+CI runs `cargo audit --deny unsound` against both lockfiles (`fuzz/Cargo.lock` has zero exceptions; the main workspace retains three explicit Dioxus 0.7 / Wry / Tao transitive exceptions):
 
 - **RUSTSEC-2024-0429 (`glib 0.18.5`)** — required by Dioxus Desktop's GTK 3 / WebKitGTK bindings (`VariantStrIter` is unused by Firmica; fix starts at `glib 0.20`).
 - **RUSTSEC-2026-0097 (`rand 0.7.3`)** — pulled at build time by Wry's Android HTML parser (`kuchikiki` → `phf_codegen` using fixed-seed `SmallRng`; fix starts at `rand 0.8.6`).
+- **RUSTSEC-2026-0717 (`tao 0.34.8`)** — required by pinned `dioxus-desktop 0.7.10` (null-pointer dereference when no X11 display can be opened; fix starts at `tao 0.37.2`, which is incompatible with Dioxus 0.7).
 
 ## Contributing, Security & License
 

@@ -17,6 +17,11 @@ use openssl::{
 #[test]
 fn rsa_and_ecdsa_messages_and_digests_verify_without_double_hashing() {
     for &algorithm in SignatureAlgorithm::ALL {
+        if algorithm.is_pqc() {
+            // Pure-Rust ML-DSA / SLH-DSA keys are tested in `firmica-signing` and `firmica-engine`;
+            // `firmica-certificates::SoftwareKey` wraps OpenSSL EVP keys only.
+            continue;
+        }
         let private = key(algorithm);
         let issuer = key(SignatureAlgorithm::RsaPkcs1v15Sha256);
         let certificate = certificate(&private, &issuer);

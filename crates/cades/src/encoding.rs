@@ -812,6 +812,12 @@ fn build_signer_info(
                 oid: crate::DSA_SHA256,
                 parameters: None,
             },
+            pqc if pqc.is_pqc() => AlgorithmIdentifierOwned {
+                oid: firmica_signing::pqc::pqc_oid(pqc)
+                    .ok_or(SigningError::UnsupportedOperation)?,
+                parameters: None,
+            },
+            _ => return Err(SigningError::UnsupportedOperation.into()),
         };
     let signer_info = SignerInfo {
         version: signer_version,

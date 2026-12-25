@@ -69,6 +69,7 @@ enum KeyMaterial {
     Ed25519(Ed25519Key),
     Ed448(ed448_goldilocks_plus::SigningKey),
     Dsa(dsa::SigningKey),
+    Pqc(crate::pqc::PqcKeyMaterial),
 }
 
 /// Pure-Rust in-memory [`SigningKey`] backed by an unencrypted PKCS#8 private key
@@ -356,6 +357,17 @@ impl SoftwareKey {
                 cap_pair(SignatureAlgorithm::DsaSha256, InputKind::Sha256Digest).to_vec();
             caps.extend(cap_pair(SignatureAlgorithm::DsaSha1, InputKind::Sha1Digest));
             (KeyMaterial::Dsa(dsa_key), caps)
+        } else if let Some(pqc_alg) = ObjectIdentifier::new(&key_oid)
+            .ok()
+            .and_then(crate::pqc::pqc_algorithm_from_oid)
+        {
+            let pqc_key = crate::pqc::PqcKeyMaterial::from_pkcs8(
+                pqc_alg,
+                pkcs8_der,
+                cert_spki_oid,
+                cert_pubkey_bytes,
+            )?;
+            (KeyMaterial::Pqc(pqc_key), vec![cap(pqc_alg)])
         } else {
             return Err(SoftwareKeyError::UnsupportedKey);
         };
@@ -908,6 +920,11 @@ impl SigningKey for SoftwareKey {
                 key.sign_prehash(d)
                     .map_err(|_| SigningError::BackendFailure)?
                     .to_vec()
+            }
+            (KeyMaterial::Pqc(key), alg, SigningInput::Message(message))
+                if key.algorithm() == alg =>
+            {
+                key.sign_message(message)
             }
             _ => return Err(SigningError::UnsupportedOperation),
         };

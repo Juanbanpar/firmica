@@ -1280,6 +1280,11 @@ pub(crate) fn verify_x509_signature(
         ED448 if params_absent => VerifierAlg::Standard(SignatureAlgorithm::Ed448),
         DSA_SHA1 => VerifierAlg::Dsa(DigestAlgorithm::Sha1),
         DSA_SHA256 => VerifierAlg::Dsa(DigestAlgorithm::Sha256),
+        oid if params_absent && firmica_signing::pqc::pqc_algorithm_from_oid(oid).is_some() => {
+            VerifierAlg::Standard(
+                firmica_signing::pqc::pqc_algorithm_from_oid(oid).expect("checked above"),
+            )
+        }
         _ => return Err(ChainStatus::UnsupportedAlgorithm),
     };
 

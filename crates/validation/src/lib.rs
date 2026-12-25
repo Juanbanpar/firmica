@@ -11,11 +11,15 @@
 mod assessment;
 mod chain;
 mod crypto_policy;
+mod crypto_suite;
 mod dss_reports;
+pub mod eaa;
 mod etsi_engine;
+pub mod lote;
 mod mra;
 mod policy_xml;
 mod qualification;
+pub mod qwac;
 mod report;
 mod restrictions;
 mod revocation;
@@ -33,6 +37,11 @@ pub use chain::{
     TrustAnchor, ValidationModel,
 };
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
+pub use crypto_suite::{
+    parse_crypto_suite_json, parse_crypto_suite_xml, CryptoSuiteError, CryptographicSuiteCatalog,
+    CryptographicSuiteEntry, SuitabilityRecommendation, DSSC_XML_NS, ETSI_19322_NS,
+    MAX_CRYPTO_SUITE_BYTES,
+};
 pub use dss_reports::{
     export_dss_detailed_report_json, export_dss_detailed_report_xml,
     export_dss_diagnostic_data_json, export_dss_diagnostic_data_xml,
@@ -41,11 +50,31 @@ pub use dss_reports::{
     DSS_DETAILED_REPORT_NS, DSS_DIAGNOSTIC_DATA_NS, DSS_SIMPLE_CERTIFICATE_REPORT_NS,
     DSS_SIMPLE_REPORT_NS,
 };
+pub use eaa::{
+    export_dss_eaa_report_json, export_dss_eaa_report_xml, validate_eaa_qualification,
+    AttestationQualification, AttestationStatus, EaaFormat, EaaQualificationInput,
+    EaaValidationReport, OID_QCT_PID, OID_QCT_WAL, SERVICE_TYPE_EAA_Q,
+};
 pub use etsi_engine::{
     validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
     EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
     SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
     ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
+};
+pub use lote::{
+    export_dss_lote_analysis_json, export_dss_lote_analysis_xml, match_trusted_entity_at_time,
+    parse_lote, parse_lote_json, parse_lote_xml, parse_verified_lote,
+    parse_verified_lote_with_policy, LoTEAnalysisRecord, LoTEDigitalIdentity, LoTEEntityService,
+    LoTEError, LoTEFormat, LoTEMatchResult, LoTEOtherPointer, LoTEServiceHistoryEntry,
+    LoTEServiceStatus, LoTEServiceType, LoTESummary, LoTETrustedEntity, LoTEType,
+    LoTEVerificationPolicy, LOTE_SVC_STATUS_NOTIFIED, LOTE_SVC_STATUS_WITHDRAWN,
+    LOTE_SVC_TYPE_PID_ISSUANCE, LOTE_SVC_TYPE_PID_REVOCATION, LOTE_SVC_TYPE_PUB_EAA_ISSUANCE,
+    LOTE_SVC_TYPE_PUB_EAA_REVOCATION, LOTE_SVC_TYPE_REGISTER, LOTE_SVC_TYPE_WALLET_ISSUANCE,
+    LOTE_SVC_TYPE_WALLET_REVOCATION, LOTE_SVC_TYPE_WRPAC_ISSUANCE, LOTE_SVC_TYPE_WRPAC_REVOCATION,
+    LOTE_SVC_TYPE_WRPRC_ISSUANCE, LOTE_SVC_TYPE_WRPRC_REVOCATION, LOTE_TYPE_EU_PID_PROVIDERS,
+    LOTE_TYPE_EU_PUB_EAA_PROVIDERS, LOTE_TYPE_EU_REGISTRARS_AND_REGISTERS,
+    LOTE_TYPE_EU_WALLET_PROVIDERS, LOTE_TYPE_EU_WRPAC_PROVIDERS, LOTE_TYPE_EU_WRPRC_PROVIDERS,
+    MAX_LOTE_BYTES,
 };
 pub use mra::{
     apply_mra_equivalence, MutualRecognitionAgreement, QualifierMapping, ServiceStatusMapping,
@@ -63,6 +92,12 @@ pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification,
     evaluate_signature_qualification_with_ades, evaluate_timestamp_qualification,
     CertificateQualification, SignatureQualification, TimestampQualification,
+};
+pub use qwac::{
+    dns_name_matches, export_dss_qwac_report_json, export_dss_qwac_report_xml, extract_hostname,
+    validate_qwac, QwacBindingCheck, QwacProfile, QwacValidationInput, QwacValidationReport,
+    OID_EKU_SERVER_AUTH, OID_EKU_TLS_BINDING, OID_POLICY_QCP_WEB, OID_POLICY_QNCP_WEB,
+    OID_POLICY_QNCP_WEB_GEN, OID_QCT_WEB,
 };
 pub use report::{
     export_etsi_validation_report_json, export_etsi_validation_report_with_context_json,

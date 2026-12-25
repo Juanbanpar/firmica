@@ -831,7 +831,9 @@ fn serialize_jws(
     Ok(out)
 }
 
-fn validate_key_certs(key: &dyn SigningKey) -> Result<(Vec<u8>, Vec<Vec<u8>>), JadesError> {
+pub(crate) fn validate_key_certs(
+    key: &dyn SigningKey,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), JadesError> {
     let identity = key.identity();
     if identity.certificate_der.len() > MAX_CERTIFICATE_BYTES
         || identity.additional_certificates.len() > MAX_CHAIN_CERTS
@@ -852,7 +854,7 @@ fn validate_key_certs(key: &dyn SigningKey) -> Result<(Vec<u8>, Vec<Vec<u8>>), J
     ))
 }
 
-fn sign_jws_input(
+pub(crate) fn sign_jws_input(
     key: &mut dyn SigningKey,
     algorithm: SignatureAlgorithm,
     signing_input: &[u8],
@@ -918,6 +920,12 @@ fn encode_jws_signature(algorithm: SignatureAlgorithm, raw: &[u8]) -> Result<Vec
         }
         SignatureEncoding::Ed448Raw => {
             if raw.len() != 114 {
+                return Err(JadesError::InvalidSignatureEncoding);
+            }
+            Ok(raw.to_vec())
+        }
+        SignatureEncoding::PqcRaw => {
+            if algorithm.pqc_signature_len() != Some(raw.len()) {
                 return Err(JadesError::InvalidSignatureEncoding);
             }
             Ok(raw.to_vec())

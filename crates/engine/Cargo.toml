@@ -11,12 +11,14 @@ keywords = ["eidas", "pades", "xades", "cades", "signature"]
 categories = ["cryptography", "authentication", "encoding"]
 
 [features]
-default = ["cades", "pades", "xades", "asic", "jades"]
+default = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa"]
 cades = ["dep:firmica-cades"]
 pades = ["dep:firmica-pades", "cades"]
 xades = ["dep:firmica-xades"]
 asic = ["dep:firmica-asic", "cades", "xades"]
 jades = ["dep:firmica-jades", "cades"]
+cbades = ["dep:firmica-cbades", "cades"]
+eaa = ["dep:firmica-eaa", "cbades"]
 software-key = ["firmica-signing/software-key"]
 
 [dependencies]
@@ -27,10 +29,18 @@ firmica-pades = { workspace = true, optional = true }
 firmica-xades = { workspace = true, optional = true }
 firmica-asic = { workspace = true, optional = true }
 firmica-jades = { workspace = true, optional = true }
+firmica-cbades = { workspace = true, optional = true }
+firmica-eaa = { workspace = true, optional = true }
 der.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 firmica-signing = { workspace = true, features = ["verification", "software-key"] }
+ml-dsa = { workspace = true, features = ["getrandom", "pkcs8"] }
 openssl.workspace = true
+pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "std"] }
+signature = "3.0.0"
+slh-dsa.workspace = true
+x509-cert.workspace = true

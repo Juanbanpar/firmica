@@ -1318,10 +1318,13 @@ mod tests {
             Err(TslFetchError::Verification(TslError::UntrustedSigner))
         );
 
-        // Tampered pivot XML fails closed.
-        let tampered_pivot = String::from_utf8(pivot1.clone())
-            .unwrap()
-            .replace("301", "999");
+        // Tampered pivot XML fails closed (target the element explicitly so random base64
+        // characters in `<ds:X509Certificate>` are never mutated by accident).
+        let tampered_pivot = String::from_utf8(pivot1.clone()).unwrap().replacen(
+            "<TSLSequenceNumber>301</TSLSequenceNumber>",
+            "<TSLSequenceNumber>999</TSLSequenceNumber>",
+            1,
+        );
         assert_eq!(
             resolve_lotl_pivot_chain(
                 std::slice::from_ref(&anchor1),

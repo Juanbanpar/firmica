@@ -71,6 +71,8 @@ pub enum SignatureFormat {
     AsicE,
     /// JSON Advanced Electronic Signature (ETSI TS 119 182-1 JAdES).
     Jades,
+    /// CBOR/COSE Advanced Electronic Signature (ETSI TS 119 152-1 CB-AdES).
+    Cbades,
 }
 
 impl SignatureFormat {
@@ -83,6 +85,7 @@ impl SignatureFormat {
             Self::AsicS => "ASiC-S",
             Self::AsicE => "ASiC-E",
             Self::Jades => "JAdES",
+            Self::Cbades => "CB-AdES",
         }
     }
 }
@@ -491,6 +494,43 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
             ),
             Err(firmica_jades::VerificationError::Invalid) => Verification::Invalid,
             Err(firmica_jades::VerificationError::Unsupported) => Verification::Unsupported,
+        };
+    }
+
+    // CBOR Tag 18 (0xD2 = COSE_Sign1) or Tag 98 (0xD8 0x62 = COSE_Sign) CB-AdES signatures.
+    #[cfg(feature = "cbades")]
+    if bytes.starts_with(&[0xD2]) || bytes.starts_with(&[0xD8, 0x62]) {
+        return match firmica_cbades::verify_detached(bytes, original) {
+            Ok(signatures) => Verification::Signatures(
+                signatures
+                    .into_iter()
+                    .map(|check| {
+                        let certificate = check
+                            .certificate_der
+                            .as_deref()
+                            .and_then(|der| CertificateSummary::from_der(der, now));
+                        DocumentSignature {
+                            format: SignatureFormat::Cbades,
+                            check,
+                            certificate,
+                            later_pdf_revision: None,
+                            pdf_later_revision_kind: None,
+                            pdf_has_dss: false,
+                            pdf_reason: None,
+                            pdf_location: None,
+                            pdf_contact_info: None,
+                            pdf_certification_level: None,
+                            pdf_field_lock: None,
+                            trust: TrustEvaluation::default(),
+                        }
+                    })
+                    .collect(),
+            ),
+            Err(firmica_cbades::CbadesError::InvalidOptions) if original.is_none() => {
+                Verification::NeedsOriginal
+            }
+            Err(firmica_cbades::CbadesError::UnsupportedAlgorithm) => Verification::Unsupported,
+            Err(_) => Verification::Invalid,
         };
     }
 

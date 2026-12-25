@@ -233,6 +233,19 @@ pub fn check_signature(
         SignatureAlgorithm::DsaSha1 | SignatureAlgorithm::DsaSha256 => {
             check_dsa_with_digest(certificate, algorithm.digest(), message, value)
         }
+        pqc if pqc.is_pqc() => {
+            let Some(expected_oid) = crate::pqc::pqc_oid(pqc) else {
+                return Integrity::Unsupported.into();
+            };
+            if spki.algorithm.oid != expected_oid || spki.algorithm.parameters.is_some() {
+                return Integrity::Unsupported.into();
+            }
+            if !crate::pqc::verify_pqc_raw(pqc, key, message, value) {
+                return Integrity::Invalid.into();
+            }
+            valid_check(tbs, Some(pqc), certificate)
+        }
+        _ => Integrity::Unsupported.into(),
     }
 }
 

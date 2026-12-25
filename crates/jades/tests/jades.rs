@@ -109,20 +109,23 @@ fn jades_compact_and_json_round_trip_all_algorithms() {
     };
 
     for &alg in SignatureAlgorithm::ALL {
-        // JWA (RFC 7518 / RFC 8037) defines no SHA-3 `alg` identifiers; Brainpool P-512r1 is verify-only in pure-Rust SoftwareKey.
-        if matches!(
-            alg,
-            SignatureAlgorithm::RsaPkcs1v15Sha3_256
-                | SignatureAlgorithm::RsaPkcs1v15Sha3_384
-                | SignatureAlgorithm::RsaPkcs1v15Sha3_512
-                | SignatureAlgorithm::RsaPssSha3_256
-                | SignatureAlgorithm::RsaPssSha3_384
-                | SignatureAlgorithm::RsaPssSha3_512
-                | SignatureAlgorithm::EcdsaP256Sha3_256
-                | SignatureAlgorithm::EcdsaP384Sha3_384
-                | SignatureAlgorithm::EcdsaP521Sha3_512
-                | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512
-        ) {
+        // JWA (RFC 7518 / RFC 8037) defines no SHA-3 `alg` identifiers; Brainpool P-512r1 is
+        // verify-only in pure-Rust SoftwareKey; PQC ML-DSA / SLH-DSA are tested in `firmica-engine`.
+        if alg.is_pqc()
+            || matches!(
+                alg,
+                SignatureAlgorithm::RsaPkcs1v15Sha3_256
+                    | SignatureAlgorithm::RsaPkcs1v15Sha3_384
+                    | SignatureAlgorithm::RsaPkcs1v15Sha3_512
+                    | SignatureAlgorithm::RsaPssSha3_256
+                    | SignatureAlgorithm::RsaPssSha3_384
+                    | SignatureAlgorithm::RsaPssSha3_512
+                    | SignatureAlgorithm::EcdsaP256Sha3_256
+                    | SignatureAlgorithm::EcdsaP384Sha3_384
+                    | SignatureAlgorithm::EcdsaP521Sha3_512
+                    | SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512
+            )
+        {
             continue;
         }
         let mut signer = make_key(alg, "JAdES All-Alg Signer");

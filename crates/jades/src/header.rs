@@ -138,6 +138,21 @@ pub(crate) fn jws_alg(algorithm: SignatureAlgorithm) -> Result<&'static str, Jad
             Ok("ES512")
         }
         SignatureAlgorithm::Ed25519 | SignatureAlgorithm::Ed448 => Ok("EdDSA"),
+        SignatureAlgorithm::MlDsa44 => Ok("ML-DSA-44"),
+        SignatureAlgorithm::MlDsa65 => Ok("ML-DSA-65"),
+        SignatureAlgorithm::MlDsa87 => Ok("ML-DSA-87"),
+        SignatureAlgorithm::SlhDsaSha2_128s => Ok("SLH-DSA-SHA2-128s"),
+        SignatureAlgorithm::SlhDsaSha2_128f => Ok("SLH-DSA-SHA2-128f"),
+        SignatureAlgorithm::SlhDsaSha2_192s => Ok("SLH-DSA-SHA2-192s"),
+        SignatureAlgorithm::SlhDsaSha2_192f => Ok("SLH-DSA-SHA2-192f"),
+        SignatureAlgorithm::SlhDsaSha2_256s => Ok("SLH-DSA-SHA2-256s"),
+        SignatureAlgorithm::SlhDsaSha2_256f => Ok("SLH-DSA-SHA2-256f"),
+        SignatureAlgorithm::SlhDsaShake128s => Ok("SLH-DSA-SHAKE-128s"),
+        SignatureAlgorithm::SlhDsaShake128f => Ok("SLH-DSA-SHAKE-128f"),
+        SignatureAlgorithm::SlhDsaShake192s => Ok("SLH-DSA-SHAKE-192s"),
+        SignatureAlgorithm::SlhDsaShake192f => Ok("SLH-DSA-SHAKE-192f"),
+        SignatureAlgorithm::SlhDsaShake256s => Ok("SLH-DSA-SHAKE-256s"),
+        SignatureAlgorithm::SlhDsaShake256f => Ok("SLH-DSA-SHAKE-256f"),
         SignatureAlgorithm::RsaPkcs1v15Sha1
         | SignatureAlgorithm::RsaPkcs1v15Sha3_256
         | SignatureAlgorithm::RsaPkcs1v15Sha3_384
@@ -169,6 +184,21 @@ pub(crate) fn parse_jws_alg(alg: &str) -> Option<SignatureAlgorithm> {
         "ES384" => Some(SignatureAlgorithm::EcdsaP384Sha384),
         "ES512" => Some(SignatureAlgorithm::EcdsaP521Sha512),
         "EdDSA" => Some(SignatureAlgorithm::Ed25519),
+        "ML-DSA-44" => Some(SignatureAlgorithm::MlDsa44),
+        "ML-DSA-65" => Some(SignatureAlgorithm::MlDsa65),
+        "ML-DSA-87" => Some(SignatureAlgorithm::MlDsa87),
+        "SLH-DSA-SHA2-128s" => Some(SignatureAlgorithm::SlhDsaSha2_128s),
+        "SLH-DSA-SHA2-128f" => Some(SignatureAlgorithm::SlhDsaSha2_128f),
+        "SLH-DSA-SHA2-192s" => Some(SignatureAlgorithm::SlhDsaSha2_192s),
+        "SLH-DSA-SHA2-192f" => Some(SignatureAlgorithm::SlhDsaSha2_192f),
+        "SLH-DSA-SHA2-256s" => Some(SignatureAlgorithm::SlhDsaSha2_256s),
+        "SLH-DSA-SHA2-256f" => Some(SignatureAlgorithm::SlhDsaSha2_256f),
+        "SLH-DSA-SHAKE-128s" => Some(SignatureAlgorithm::SlhDsaShake128s),
+        "SLH-DSA-SHAKE-128f" => Some(SignatureAlgorithm::SlhDsaShake128f),
+        "SLH-DSA-SHAKE-192s" => Some(SignatureAlgorithm::SlhDsaShake192s),
+        "SLH-DSA-SHAKE-192f" => Some(SignatureAlgorithm::SlhDsaShake192f),
+        "SLH-DSA-SHAKE-256s" => Some(SignatureAlgorithm::SlhDsaShake256s),
+        "SLH-DSA-SHAKE-256f" => Some(SignatureAlgorithm::SlhDsaShake256f),
         _ => None,
     }
 }

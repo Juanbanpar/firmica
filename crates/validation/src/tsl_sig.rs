@@ -191,6 +191,58 @@ pub fn parse_verified_trusted_list_with_policy(
     Ok(summary)
 }
 
+/// Verify an enveloped XMLDSig signature on an already-parsed XML document (used by
+/// ETSI TS 119 602 XML LoTE verification as well as TSLs).
+pub(crate) fn verify_enveloped_xml_root(
+    xml: &str,
+    doc: &Document<'_>,
+    trusted_signers: &[TrustAnchor],
+    at_time: SystemTime,
+    policy: &TslVerificationPolicy,
+) -> Result<(), TslError> {
+    let root = doc.root_element();
+    let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
+    let mut top_signatures = Vec::new();
+    for node in doc.descendants().filter(Node::is_element) {
+        if node.ancestors().take(MAX_XML_DEPTH + 2).count() > MAX_XML_DEPTH + 1 {
+            return Err(TslError::Unsupported);
+        }
+        for attr in node.attributes() {
+            if attr.namespace() == Some("http://www.w3.org/XML/1998/namespace")
+                && attr.name() == "base"
+            {
+                return Err(TslError::Unsupported);
+            }
+            if matches!(attr.name(), "Id" | "ID" | "id") && ids.insert(attr.value(), node).is_some()
+            {
+                return Err(TslError::Invalid);
+            }
+        }
+        if node.has_tag_name((DS, "Signature")) {
+            if node.parent() == Some(root) {
+                top_signatures.push(node);
+            } else {
+                return Err(TslError::InvalidSignature);
+            }
+        }
+    }
+    if top_signatures.is_empty() {
+        return Err(TslError::Unsigned);
+    }
+    if top_signatures.len() != 1 {
+        return Err(TslError::InvalidSignature);
+    }
+    verify_enveloped_tsl_signature(
+        xml,
+        root,
+        top_signatures[0],
+        &ids,
+        trusted_signers,
+        at_time,
+        policy,
+    )
+}
+
 enum VerifierAlg {
     Standard(SignatureAlgorithm),
     Ecdsa(DigestAlgorithm),
@@ -594,6 +646,51 @@ fn parse_sig_method(sig_method: Node<'_, '_>) -> Result<VerifierAlg, TslError> {
         EDDSA_ED25519 => Ok(VerifierAlg::Standard(SignatureAlgorithm::Ed25519)),
         "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed448" => {
             Ok(VerifierAlg::Standard(SignatureAlgorithm::Ed448))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::MlDsa44))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::MlDsa65))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::MlDsa87))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_128s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_128f))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_192s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_192f))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_256s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaSha2_256f))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake128s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake128f))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake192s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-192f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake192f))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256s" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake256s))
+        }
+        "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-256f" => {
+            Ok(VerifierAlg::Standard(SignatureAlgorithm::SlhDsaShake256f))
         }
         _ => Err(TslError::InvalidSignature),
     }

@@ -13,16 +13,22 @@ categories = ["network-programming", "cryptography"]
 [dependencies]
 base64.workspace = true
 der.workspace = true
+firmica-eaa.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
 firmica-validation.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url.workspace = true
+webpki-roots = "0.26"
 
 [dev-dependencies]
 bergshamra-c14n = "0.11.0"
 openssl.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -146,3 +146,23 @@ fn pades_verify_corpus() {
         "../corpus/pades_verify/incomplete"
     )));
 }
+
+#[test]
+fn eidas2_parser_corpus() {
+    assert!(!cbades_signature(include_bytes!(
+        "../corpus/cbades_signature/malformed"
+    )));
+    assert!(lote_document(include_bytes!(
+        "../corpus/lote_document/minimal-json"
+    )));
+    assert!(!lote_document(include_bytes!(
+        "../corpus/lote_document/malformed"
+    )));
+    assert!(!sd_jwt_vc(include_bytes!("../corpus/sd_jwt_vc/malformed")));
+    assert!(!mdoc_document(include_bytes!(
+        "../corpus/mdoc_document/malformed"
+    )));
+    assert!(!status_list(include_bytes!(
+        "../corpus/status_list/malformed"
+    )));
+}

@@ -39,9 +39,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod csc;
+pub mod lote;
 pub mod proxy;
 mod public_ip;
+pub mod qwac;
 pub mod revocation;
+pub mod status_list;
 pub mod tsa;
 pub mod tsl;
 
@@ -49,8 +53,29 @@ pub mod tsl;
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 
+pub use csc::{
+    build_authorization_url, build_credential_rar, digest_algorithm_to_csc_oid, generate_pkce_pair,
+    signature_algorithm_to_csc_oid, validate_csc_base_url, CscAuthInfo, CscAuthorizeRequest,
+    CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
+    CscCredentialInfoResponse, CscCredentialsListRequest, CscCredentialsListResponse,
+    CscDocumentDigest, CscError, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
+    CscOAuthTokenResponse, CscParResponse, CscPkceChallenge, CscRarAuthorizationDetail,
+    CscSignDocItem, CscSignDocRequest, CscSignDocResponse, CscSignHashRequest, CscSignHashResponse,
+    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, MAX_CSC_RESPONSE_BYTES,
+    MAX_CSC_URL_LEN,
+};
+pub use lote::{
+    fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
+    validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,
+    LoTEValidationJobConfig, LoTEValidationJobSummary, MAX_JOB_POINTERS, MAX_LOTE_DOWNLOAD_BYTES,
+    MAX_LOTE_URL_LEN,
+};
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
+pub use qwac::{
+    parse_tls_binding_link_header, probe_website_qwac, validate_qwac_url, QwacFetchError,
+    QwacWebsiteProbe, MAX_QWAC_BINDING_BYTES, MAX_QWAC_URL_LEN,
+};
 pub use revocation::{
     build_ocsp_get_url, decode_aia_certificates, fetch_aia_certificates,
     fetch_aia_certificates_blocking, fetch_aia_certificates_blocking_with_proxy,
@@ -60,6 +85,11 @@ pub use revocation::{
     fetch_ocsp_get_blocking_with_proxy, fetch_ocsp_get_with_proxy, fetch_ocsp_with_proxy,
     validate_revocation_url, RevocationError, MAX_AIA_CERTIFICATES, MAX_AIA_RESPONSE_BYTES,
     MAX_OCSP_GET_REQUEST_BYTES,
+};
+pub use status_list::{
+    fetch_status_list_bytes, fetch_verified_status_list, fetch_verified_status_list_blocking,
+    validate_status_list_url, StatusListFetchError, MAX_STATUS_LIST_DOWNLOAD_BYTES,
+    MAX_STATUS_LIST_URL_LEN,
 };
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,

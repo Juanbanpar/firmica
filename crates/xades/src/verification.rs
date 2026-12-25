@@ -486,6 +486,45 @@ fn check<'a, 'i>(
                 Some(crate::EDDSA_ED448) => VerifierAlgorithm::Standard(SignatureAlgorithm::Ed448),
                 Some(crate::DSA_SHA1) => VerifierAlgorithm::Dsa(DigestAlgorithm::Sha1),
                 Some(crate::DSA_SHA256) => VerifierAlgorithm::Dsa(DigestAlgorithm::Sha256),
+                Some(crate::ML_DSA_44) => VerifierAlgorithm::Standard(SignatureAlgorithm::MlDsa44),
+                Some(crate::ML_DSA_65) => VerifierAlgorithm::Standard(SignatureAlgorithm::MlDsa65),
+                Some(crate::ML_DSA_87) => VerifierAlgorithm::Standard(SignatureAlgorithm::MlDsa87),
+                Some(crate::SLH_DSA_SHA2_128S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_128s)
+                }
+                Some(crate::SLH_DSA_SHA2_128F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_128f)
+                }
+                Some(crate::SLH_DSA_SHA2_192S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_192s)
+                }
+                Some(crate::SLH_DSA_SHA2_192F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_192f)
+                }
+                Some(crate::SLH_DSA_SHA2_256S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_256s)
+                }
+                Some(crate::SLH_DSA_SHA2_256F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaSha2_256f)
+                }
+                Some(crate::SLH_DSA_SHAKE_128S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake128s)
+                }
+                Some(crate::SLH_DSA_SHAKE_128F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake128f)
+                }
+                Some(crate::SLH_DSA_SHAKE_192S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake192s)
+                }
+                Some(crate::SLH_DSA_SHAKE_192F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake192f)
+                }
+                Some(crate::SLH_DSA_SHAKE_256S) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake256s)
+                }
+                Some(crate::SLH_DSA_SHAKE_256F) => {
+                    VerifierAlgorithm::Standard(SignatureAlgorithm::SlhDsaShake256f)
+                }
                 _ => return Err(Integrity::Unsupported),
             }
         }

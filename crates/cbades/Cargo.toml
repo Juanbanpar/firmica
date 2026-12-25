@@ -1,0 +1,26 @@
+[package]
+name = "firmica-cbades"
+description = "Pure-Rust ETSI TS 119 152-1 CB-AdES (COSE/CBOR AdES) B-B, B-T, B-LT, and B-LTA signing and offline verification"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["eidas", "etsi", "cbades", "cose", "cbor"]
+categories = ["cryptography", "encoding"]
+
+[dependencies]
+ciborium.workspace = true
+der.workspace = true
+firmica-cades.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
+thiserror.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
+ml-dsa = { workspace = true, features = ["pkcs8"] }
+openssl.workspace = true
+pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "std"] }
+signature = "3.0.0"

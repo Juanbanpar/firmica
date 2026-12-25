@@ -9,13 +9,22 @@ authors.workspace = true
 repository.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+der.workspace = true
 firmica-certificates.workspace = true
 firmica-key-worker.workspace = true
-firmica-signing.workspace = true
+firmica-net.workspace = true
+firmica-signing = { workspace = true, features = ["verification"] }
 secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+x509-cert.workspace = true
 pkcs11-client.workspace = true
+
+[dev-dependencies]
+firmica-cades.workspace = true
+firmica-signing = { workspace = true, features = ["verification", "software-key"] }
+openssl.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 openssl.workspace = true
