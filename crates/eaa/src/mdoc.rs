@@ -276,7 +276,11 @@ fn build_issuer_signed(
     )
     .map_err(|_| EaaError::InvalidSignature)?;
     let issuer_auth_val =
-        decode_cbor_bounded(&issuer_auth_bytes).map_err(|_| EaaError::InvalidMdoc)?;
+        match decode_cbor_bounded(&issuer_auth_bytes).map_err(|_| EaaError::InvalidMdoc)? {
+            // ISO/IEC 18013-5 §9.1.2.4 specifies an untagged COSE_Sign1 array for `issuerAuth`.
+            Value::Tag(TAG_COSE_SIGN1, inner) => *inner,
+            other => other,
+        };
 
     Ok(Value::Map(vec![
         (Value::Text("nameSpaces".into()), Value::Map(ns_items_map)),
