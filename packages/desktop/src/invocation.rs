@@ -108,6 +108,16 @@ enum LocalCommand {
     VerifyTimestamp(crate::cli::VerifyTimestampArgs),
     /// Verify a standalone RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Record.
     VerifyEr(crate::cli::VerifyErArgs),
+    /// Parse and verify an ETSI TS 119 602 List of Trusted Entities (LoTE / LoLoTE).
+    VerifyLote(crate::cli_eidas2::VerifyLoteArgs),
+    /// Validate a 1-QWAC or 2-QWAC website certificate (offline or with opt-in --online probe).
+    VerifyQwac(crate::cli_eidas2::VerifyQwacArgs),
+    /// Create an ETSI TS 119 411-5 2-QWAC TLS-Certificate-Binding-v1 Compact JAdES JWS.
+    CreateQwac2Binding(crate::cli_eidas2::CreateQwac2BindingArgs),
+    /// Verify an eIDAS 2.0 EAA / QEAA / PuB-EAA / PID (SD-JWT VC or ISO/IEC 18013-5 mdoc).
+    VerifyEaa(crate::cli_eidas2::VerifyEaaArgs),
+    /// Sign a payload as ETSI TS 119 152-1 CB-AdES (COSE_Sign1) using a PKCS#12 keystore.
+    SignCbades(crate::cli_eidas2::SignCbadesArgs),
 }
 
 enum BrowserTls {
@@ -168,6 +178,21 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
             }
             LocalCommand::VerifyEr(er_args) => {
                 crate::cli::execute_verify_er(er_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyLote(lote_args) => {
+                crate::cli_eidas2::execute_verify_lote(lote_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyQwac(qwac_args) => {
+                crate::cli_eidas2::execute_verify_qwac(qwac_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::CreateQwac2Binding(b_args) => {
+                crate::cli_eidas2::execute_create_qwac2_binding(b_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyEaa(eaa_args) => {
+                crate::cli_eidas2::execute_verify_eaa(eaa_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::SignCbades(cb_args) => {
+                crate::cli_eidas2::execute_sign_cbades(cb_args).map_err(|e| e.to_string())
             }
         };
     }

@@ -10,6 +10,7 @@
 
 use crate::local_tls::{self, app_config};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use firmica_net::{validate_csc_base_url, validate_lote_url};
 use firmica_signing::{
     format::{
         is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
@@ -487,6 +488,68 @@ pub struct CustomPolicyEntry {
     pub description: String,
 }
 
+/// `[eidas2]` eIDAS 2.0 validation, LoTE, and post-quantum suite configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Eidas2Config {
+    /// Allow NIST FIPS 204 ML-DSA and FIPS 205 SLH-DSA post-quantum algorithms during validation.
+    pub allow_pqc_algorithms: bool,
+    /// Optional public `https://` ETSI TS 119 602 LoTE / LoLoTE URLs for opt-in refresh.
+    pub lote_urls: Vec<String>,
+    /// Optional local path to an ETSI TS 119 322 XML/JSON cryptographic suite catalog.
+    pub crypto_suite_path: String,
+}
+
+impl Default for Eidas2Config {
+    fn default() -> Self {
+        Self {
+            allow_pqc_algorithms: true,
+            lote_urls: Vec::new(),
+            crypto_suite_path: String::new(),
+        }
+    }
+}
+
+/// `[csc]` CSC API v2.0.0.2 / ETSI TS 119 432 remote QES provider metadata.
+///
+/// Security invariant: only public endpoint URLs and non-secret OAuth2 client IDs are stored
+/// here; access tokens, refresh tokens, PINs, OTPs, and SADs are never persisted to `config.toml`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CscConfig {
+    /// Whether the configured remote CSC API v2 QTSP is enabled for interactive signing.
+    pub enabled: bool,
+    /// Public `https://` CSC API v2 base URL (e.g. `"https://qtsp.example.eu"`).
+    pub endpoint_url: String,
+    /// OAuth 2.0 client identifier registered with the QTSP.
+    pub client_id: String,
+    /// OAuth 2.0 authorization endpoint (`https://...`).
+    pub oauth_authorize_url: String,
+    /// OAuth 2.0 token endpoint (`https://...`).
+    pub oauth_token_url: String,
+    /// Optional OAuth 2.0 PAR endpoint (RFC 9126, `https://...`).
+    pub oauth_par_url: String,
+    /// Optional preferred remote credential ID.
+    pub default_credential_id: String,
+    /// OAuth 2.0 scope (default: `"credential"`).
+    pub scope: String,
+}
+
+impl Default for CscConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_url: String::new(),
+            client_id: String::new(),
+            oauth_authorize_url: String::new(),
+            oauth_token_url: String::new(),
+            oauth_par_url: String::new(),
+            default_credential_id: String::new(),
+            scope: "credential".into(),
+        }
+    }
+}
+
 /// Complete desktop signing, crypto-agility, policy-catalog, and network configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -511,6 +574,10 @@ pub struct SigningConfig {
     pub tsa: TsaSection,
     /// Optional explicit proxy settings.
     pub network: NetworkConfig,
+    /// Optional eIDAS 2.0 (LoTE, PQC, TS 119 322 suite) settings.
+    pub eidas2: Eidas2Config,
+    /// Optional CSC API v2.0.0.2 remote QES endpoint configuration (never stores secrets).
+    pub csc: CscConfig,
     /// User-defined agile signature policies keyed by short slug (`[policies.<id>]`).
     pub policies: BTreeMap<String, CustomPolicyEntry>,
 }
@@ -531,6 +598,8 @@ impl Default for SigningConfig {
             keystore: KeystoreConfig::default(),
             tsa: TsaSection::default(),
             network: NetworkConfig::default(),
+            eidas2: Eidas2Config::default(),
+            csc: CscConfig::default(),
             policies: BTreeMap::new(),
         }
     }
@@ -758,6 +827,44 @@ impl SigningConfig {
         } else if self.network.proxy.enabled {
             return Err(SigningConfigError::Validation(
                 "network.proxy.url is required when network.proxy.enabled is true".into(),
+            ));
+        }
+
+        // Validate eIDAS 2.0 LoTE URLs.
+        if self.eidas2.lote_urls.len() > 32 {
+            return Err(SigningConfigError::Validation(
+                "eidas2.lote_urls cannot exceed 32 entries".into(),
+            ));
+        }
+        for url in &self.eidas2.lote_urls {
+            validate_lote_url(url.trim()).map_err(|_| {
+                SigningConfigError::Validation(format!(
+                    "eidas2.lote_urls entry '{url}' must be a valid public https:// URL"
+                ))
+            })?;
+        }
+
+        // Validate CSC API v2 remote QES URLs (never stores tokens or SADs).
+        for (field, raw) in [
+            ("csc.endpoint_url", self.csc.endpoint_url.trim()),
+            (
+                "csc.oauth_authorize_url",
+                self.csc.oauth_authorize_url.trim(),
+            ),
+            ("csc.oauth_token_url", self.csc.oauth_token_url.trim()),
+            ("csc.oauth_par_url", self.csc.oauth_par_url.trim()),
+        ] {
+            if !raw.is_empty() {
+                validate_csc_base_url(raw).map_err(|_| {
+                    SigningConfigError::Validation(format!(
+                        "{field} must be a valid public https:// CSC endpoint"
+                    ))
+                })?;
+            }
+        }
+        if self.csc.enabled && self.csc.endpoint_url.trim().is_empty() {
+            return Err(SigningConfigError::Validation(
+                "csc.endpoint_url is required when csc.enabled is true".into(),
             ));
         }
 
@@ -1278,6 +1385,50 @@ impl SigningConfig {
             "no_proxy = {}",
             toml_str_array(&self.network.proxy.no_proxy)
         );
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "[eidas2]");
+        let _ = writeln!(
+            out,
+            "allow_pqc_algorithms = {} # ML-DSA (FIPS 204) and SLH-DSA (FIPS 205)",
+            self.eidas2.allow_pqc_algorithms
+        );
+        let _ = writeln!(
+            out,
+            "lote_urls = {}",
+            toml_str_array(&self.eidas2.lote_urls)
+        );
+        let _ = writeln!(
+            out,
+            "crypto_suite_path = {}",
+            toml_str(&self.eidas2.crypto_suite_path)
+        );
+        let _ = writeln!(out);
+
+        let _ = writeln!(
+            out,
+            "[csc]                   # CSC API v2.0.0.2 remote QES (never stores tokens/SADs)"
+        );
+        let _ = writeln!(out, "enabled = {}", self.csc.enabled);
+        let _ = writeln!(out, "endpoint_url = {}", toml_str(&self.csc.endpoint_url));
+        let _ = writeln!(out, "client_id = {}", toml_str(&self.csc.client_id));
+        let _ = writeln!(
+            out,
+            "oauth_authorize_url = {}",
+            toml_str(&self.csc.oauth_authorize_url)
+        );
+        let _ = writeln!(
+            out,
+            "oauth_token_url = {}",
+            toml_str(&self.csc.oauth_token_url)
+        );
+        let _ = writeln!(out, "oauth_par_url = {}", toml_str(&self.csc.oauth_par_url));
+        let _ = writeln!(
+            out,
+            "default_credential_id = {}",
+            toml_str(&self.csc.default_credential_id)
+        );
+        let _ = writeln!(out, "scope = {}", toml_str(&self.csc.scope));
 
         if self.policies.is_empty() {
             let _ = writeln!(out);
@@ -2011,5 +2162,33 @@ mod tests {
             ..KeystoreConfig::default()
         };
         assert!(!qualified_only.matches_certificate(&signing_2048, 2048));
+    }
+
+    #[test]
+    fn eidas2_and_csc_config_round_trip_and_reject_insecure_endpoints() {
+        let mut cfg = SigningConfig::default();
+        cfg.eidas2.lote_urls = vec!["https://ec.europa.eu/lote/pid-providers.json".into()];
+        cfg.csc.enabled = true;
+        cfg.csc.endpoint_url = "https://qtsp.example.eu/csc".into();
+        cfg.csc.client_id = "firmica-desktop".into();
+        cfg.csc.oauth_authorize_url = "https://qtsp.example.eu/oauth2/authorize".into();
+        cfg.csc.oauth_token_url = "https://qtsp.example.eu/oauth2/token".into();
+        cfg.csc.oauth_par_url = "https://qtsp.example.eu/oauth2/par".into();
+
+        let toml_out = cfg.to_commented_toml();
+        let reparsed = SigningConfig::from_toml_str(&toml_out).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        let mut bad_lote = cfg.clone();
+        bad_lote.eidas2.lote_urls = vec!["http://127.0.0.1/lote.json".into()];
+        assert!(bad_lote.validate().is_err());
+
+        let mut bad_csc = cfg.clone();
+        bad_csc.csc.endpoint_url = "https://127.0.0.1/csc".into();
+        assert!(bad_csc.validate().is_err());
+
+        let mut missing_csc = cfg;
+        missing_csc.csc.endpoint_url.clear();
+        assert!(missing_csc.validate().is_err());
     }
 }
