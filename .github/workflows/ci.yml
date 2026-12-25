@@ -45,6 +45,10 @@ jobs:
           cargo +stable test --locked -p firmica-net
       - name: Verify publishable crate tarballs (dry-run, no publish)
         run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net
+      - name: Verify standalone DNIe simulator crates (core, PKCS#11 cdylib, vpcd, CLI)
+        run: |
+          cargo +stable build --locked -p dnie-sim-pkcs11
+          cargo +stable test --locked -p dnie-sim-core -p dnie-sim-pkcs11 -p dnie-sim-vpcd -p dnie-sim
       - name: Check the parser regression corpus
         run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
       - run: cargo +stable clippy --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
@@ -237,7 +241,7 @@ jobs:
           FIRMICA_TEST_NATIVE_SIGNATURES: ${{ runner.os != 'Linux' && format('{0}/firmica-native-signatures', runner.temp) || '' }}
         shell: bash
         run: |
-          cargo +stable build --locked -p firmica-key-worker
+          cargo +stable build --locked -p firmica-key-worker -p dnie-sim -p dnie-sim-pkcs11
           if [[ "${{ runner.os }}" == Linux ]]; then
             module=$(dpkg -L libsofthsm2 | awk '/\/libsofthsm2\.so$/ && !module { module=$0 } END { print module }')
             test -f "$module"
@@ -245,6 +249,7 @@ jobs:
             export FIRMICA_TEST_PKCS11_MODULE="$module"
           fi
           FIRMICA_TEST_WORKER="$GITHUB_WORKSPACE/target/debug/firmica-key-worker$WORKER_SUFFIX" cargo +stable test --locked -p desktop --test desktop_signing -- --ignored --test-threads=1
+          cargo +stable test --locked -p desktop --test dnie_simulator -- --ignored --test-threads=1
       - name: Save native store signature fixtures for independent verification
         if: runner.os != 'Linux' && !matrix.package_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

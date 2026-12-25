@@ -1,0 +1,277 @@
+//! Unified CLI for the reusable multi-interface Spanish DNIe 3.0 / 4.0 simulator.
+
+use clap::{Parser, Subcommand};
+use dnie_sim_core::{
+    init_card_bundle, send_control_command, spawn_control_server, CardConfig, ControlRequest,
+    FaultMode, Preset, VirtualCard,
+};
+use dnie_sim_vpcd::{connect_and_serve, ApduProfile, Iso7816Card, DEFAULT_VPCD_PORT};
+use std::{fs, path::PathBuf, process::ExitCode};
+
+#[derive(Parser)]
+#[command(
+    name = "dnie-sim",
+    version,
+    about = "Reusable Spanish DNIe 3.0/4.0 smart-card simulator (PKCS#11 & vsmartcard vpcd/PC/SC)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a persistent synthetic DNIe card bundle (card.toml + PEM keys/certs)
+    /// that can be shared across PKCS#11 and vpcd/PC/SC interfaces.
+    Init {
+        /// Target output directory for card.toml and synthetic PEM files.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Built-in preset profile.
+        #[arg(long, default_value = "dnie30-rsa2048")]
+        profile: String,
+        /// User PIN (4..=16 ASCII characters).
+        #[arg(long, default_value = "12345678")]
+        pin: String,
+        /// Synthetic citizen given name.
+        #[arg(long)]
+        given_name: Option<String>,
+        /// Synthetic citizen surnames.
+        #[arg(long)]
+        surname: Option<String>,
+        /// Synthetic IDCES subject serial number.
+        #[arg(long)]
+        idces: Option<String>,
+    },
+    /// Export the synthetic Root CA + Sub-CA chain PEM from a card config (or preset).
+    ExportCa {
+        /// Optional path to a saved card.toml / card.json config.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output PEM file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run the virtual ISO 7816-4 + PKCS#15 smart card connected to vsmartcard's vpcd TCP socket.
+    Vpcd {
+        /// vpcd host address.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// vpcd TCP port (slot 0 = 35963).
+        #[arg(long, default_value_t = DEFAULT_VPCD_PORT)]
+        port: u16,
+        /// Optional path to a card.toml / card.json config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Built-in preset when --config is omitted.
+        #[arg(long, default_value = "dnie30-rsa2048")]
+        profile: String,
+        /// APDU presentation profile (`isoapplet-pkcs15` for stock OpenSC, or `dnie-raw`).
+        #[arg(long, default_value = "isoapplet-pkcs15")]
+        apdu_profile: String,
+        /// Optional loopback TCP port for live fault-injection control (`dnie-sim ctl`).
+        #[arg(long)]
+        control_port: Option<u16>,
+        /// Enable PIN-pad protected authentication path.
+        #[arg(long)]
+        pin_pad: bool,
+    },
+    /// Send a live control or fault-injection command to a running PKCS#11 or vpcd simulator.
+    Ctl {
+        /// Loopback control address (e.g. `127.0.0.1:35999`).
+        #[arg(long, default_value = "127.0.0.1:35999")]
+        addr: String,
+        #[command(subcommand)]
+        action: CtlAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CtlAction {
+    /// Print current virtual card status as JSON.
+    Status,
+    /// Insert the virtual card into the slot.
+    Insert,
+    /// Remove the virtual card from the slot (hot-unplug).
+    Remove,
+    /// Enable or disable PIN-pad mode (`CKF_PROTECTED_AUTHENTICATION_PATH`).
+    PinPad {
+        /// `on` or `off`.
+        mode: String,
+    },
+    /// Enable or disable `CKA_ALWAYS_AUTHENTICATE` / `userConsent` on `CertFirma`.
+    AlwaysAuth {
+        /// `on` or `off`.
+        mode: String,
+    },
+    /// Reset PIN retries to max and clear lockout.
+    ResetPin,
+    /// Lock the user PIN immediately (`retries = 0`).
+    LockPin,
+    /// Set fault-injection mode (`none`, `corrupt-sig`, `remove-on-sign`, `general-error`, or `delay:<ms>`).
+    Fault {
+        /// Fault specification.
+        spec: String,
+    },
+    /// Hot-swap the virtual card to another built-in preset.
+    SwitchProfile {
+        /// Preset name (`dnie30-rsa2048`, `dnie40-rsa3072`, `dnie40-ecdsa-p256`, `dnie40-ecdsa-p384`, `expired-sign-cert`, `pin-pad-reader`).
+        preset: String,
+    },
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("dnie-sim error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init {
+            dir,
+            profile,
+            pin,
+            given_name,
+            surname,
+            idces,
+        } => {
+            let preset: Preset = profile
+                .parse()
+                .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?;
+            let mut cfg = CardConfig::from_preset(preset);
+            cfg.pin = pin;
+            if let Some(g) = given_name {
+                cfg.citizen.given_name = g;
+            }
+            if let Some(s) = surname {
+                cfg.citizen.surname = s;
+            }
+            if let Some(id) = idces {
+                cfg.citizen.serial_number = id;
+            }
+            cfg.validate().map_err(|e| e.to_string())?;
+            init_card_bundle(&dir, cfg).map_err(|e| e.to_string())?;
+            println!(
+                "Initialized synthetic DNIe card bundle in {}",
+                dir.display()
+            );
+            println!("  Config: {}", dir.join("card.toml").display());
+            println!("  Root CA: {}", dir.join("root-ca.pem").display());
+            Ok(())
+        }
+        Command::ExportCa { config, out } => {
+            let cfg = match config {
+                Some(path) => CardConfig::load_file(&path).map_err(|e| e.to_string())?,
+                None => CardConfig::default(),
+            };
+            let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
+            let pem = card.root_ca_pem().map_err(|e| e.to_string())?;
+            fs::write(&out, pem).map_err(|e| e.to_string())?;
+            println!("Exported synthetic Root CA PEM to {}", out.display());
+            Ok(())
+        }
+        Command::Vpcd {
+            host,
+            port,
+            config,
+            profile,
+            apdu_profile,
+            control_port,
+            pin_pad,
+        } => {
+            let mut cfg = match config {
+                Some(path) => CardConfig::load_file(&path).map_err(|e| e.to_string())?,
+                None => {
+                    let preset: Preset = profile
+                        .parse()
+                        .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?;
+                    CardConfig::from_preset(preset)
+                }
+            };
+            if pin_pad {
+                cfg.protected_auth_path = true;
+            }
+            let apdu_prof: ApduProfile = apdu_profile.parse()?;
+            let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
+            if let Some(cport) = control_port {
+                let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;
+                eprintln!("dnie-sim-vpcd: control server listening on {bound}");
+            }
+            let mut iso_card = Iso7816Card::new(card, apdu_prof);
+            connect_and_serve(&host, port, &mut iso_card).map_err(|e| e.to_string())
+        }
+        Command::Ctl { addr, action } => {
+            let req = match action {
+                CtlAction::Status => ControlRequest::Status,
+                CtlAction::Insert => ControlRequest::SetPresent { present: true },
+                CtlAction::Remove => ControlRequest::SetPresent { present: false },
+                CtlAction::PinPad { mode } => ControlRequest::SetPinPad {
+                    enabled: parse_on_off(&mode)?,
+                },
+                CtlAction::AlwaysAuth { mode } => ControlRequest::SetAlwaysAuthenticate {
+                    enabled: parse_on_off(&mode)?,
+                },
+                CtlAction::ResetPin => ControlRequest::ResetPin,
+                CtlAction::LockPin => ControlRequest::LockPin,
+                CtlAction::Fault { spec } => ControlRequest::SetFault {
+                    fault: parse_fault(&spec)?,
+                },
+                CtlAction::SwitchProfile { preset } => ControlRequest::SwitchProfile {
+                    preset: preset
+                        .parse()
+                        .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?,
+                },
+            };
+            let resp = send_control_command(&addr, &req).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .unwrap_or_else(|| "control command failed".into()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_on_off(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(format!("expected 'on' or 'off', got '{other}'")),
+    }
+}
+
+fn parse_fault(raw: &str) -> Result<FaultMode, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "none" {
+        return Ok(FaultMode::None);
+    }
+    if lower == "corrupt-sig" || lower == "corrupt_signature" {
+        return Ok(FaultMode::CorruptSignature);
+    }
+    if lower == "remove-on-sign" || lower == "remove_on_sign" {
+        return Ok(FaultMode::RemoveOnSign);
+    }
+    if lower == "general-error" || lower == "general_error" {
+        return Ok(FaultMode::GeneralError);
+    }
+    if let Some(ms_str) = lower.strip_prefix("delay:") {
+        let ms: u64 = ms_str
+            .parse()
+            .map_err(|_| format!("invalid delay milliseconds: '{ms_str}'"))?;
+        return Ok(FaultMode::DelayMs { ms });
+    }
+    Err(format!(
+        "unknown fault '{raw}' (expected none, corrupt-sig, remove-on-sign, general-error, or delay:<ms>)"
+    ))
+}

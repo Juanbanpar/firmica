@@ -1,0 +1,17 @@
+[package]
+name = "dnie-sim-vpcd"
+description = "Reusable ISO/IEC 7816-4 + PKCS#15 virtual smart card over vsmartcard vpcd TCP for stock OpenSC and PC/SC testing"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnie-sim-core.workspace = true
+openssl.workspace = true
+
+[dev-dependencies]
+openssl.workspace = true
+sha2.workspace = true

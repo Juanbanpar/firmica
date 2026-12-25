@@ -1,0 +1,831 @@
+//! Thread-safe virtual Spanish DNIe smart-card state machine: PIN/PUK retry counters,
+//! `CKA_ALWAYS_AUTHENTICATE` / PKCS#15 `userConsent`, real cryptographic signing, and
+//! runtime fault injection.
+
+use crate::{
+    pki::{CertificateBundle, PkiError},
+    profile::{CardConfig, Preset},
+};
+use openssl::{
+    ecdsa::EcdsaSig,
+    hash::MessageDigest,
+    md::{Md, MdRef},
+    nid::Nid,
+    pkey::{PKey, Private},
+    pkey_ctx::PkeyCtx,
+    rsa::{Padding, Rsa},
+    sign::{RsaPssSaltlen, Signer},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+/// Logical private-key / certificate slot on the simulated DNIe card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum KeySlot {
+    /// `CertAutenticacion` / `KprivAutenticacion` (`ID = 0x01`).
+    Authentication = 1,
+    /// `CertFirma` / `KprivFirmaDigital` (`ID = 0x02`).
+    Signature = 2,
+}
+
+/// Digest algorithm for RSA-PSS or pre-hashed signing operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DigestKind {
+    /// SHA-256 (32 bytes).
+    Sha256,
+    /// SHA-384 (48 bytes).
+    Sha384,
+    /// SHA-512 (64 bytes).
+    Sha512,
+}
+
+impl DigestKind {
+    fn to_openssl(self) -> MessageDigest {
+        match self {
+            Self::Sha256 => MessageDigest::sha256(),
+            Self::Sha384 => MessageDigest::sha384(),
+            Self::Sha512 => MessageDigest::sha512(),
+        }
+    }
+
+    fn to_md_ref(self) -> &'static MdRef {
+        match self {
+            Self::Sha256 => Md::sha256(),
+            Self::Sha384 => Md::sha384(),
+            Self::Sha512 => Md::sha512(),
+        }
+    }
+
+    /// Expected byte length of a precomputed digest.
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// Signing mechanism executed by [`VirtualCard::sign`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignMechanism {
+    /// Raw RSA PKCS#1 v1.5 over caller-supplied ASN.1 `DigestInfo` (`CKM_RSA_PKCS`).
+    RsaPkcsRawDigestInfo,
+    /// RSA PKCS#1 v1.5 hashing the message on-card (`CKM_SHA256_RSA_PKCS`).
+    RsaPkcsSha256,
+    /// RSA PKCS#1 v1.5 hashing the message on-card (`CKM_SHA384_RSA_PKCS`).
+    RsaPkcsSha384,
+    /// RSA PKCS#1 v1.5 hashing the message on-card (`CKM_SHA512_RSA_PKCS`).
+    RsaPkcsSha512,
+    /// Raw RSA-PSS over caller-supplied hash (`CKM_RSA_PKCS_PSS`).
+    RsaPssRawHash {
+        /// Hash and MGF1 digest algorithm.
+        digest: DigestKind,
+        /// Salt length in bytes.
+        salt_len: usize,
+    },
+    /// RSA-PSS hashing the message on-card (`CKM_SHA*_RSA_PKCS_PSS`).
+    RsaPssMessage {
+        /// Hash and MGF1 digest algorithm.
+        digest: DigestKind,
+        /// Salt length in bytes.
+        salt_len: usize,
+    },
+    /// Raw ECDSA over caller-supplied hash (`CKM_ECDSA`).
+    EcdsaRawHash,
+    /// ECDSA hashing the message on-card (`CKM_ECDSA_SHA256`).
+    EcdsaSha256,
+    /// ECDSA hashing the message on-card (`CKM_ECDSA_SHA384`).
+    EcdsaSha384,
+    /// ECDSA hashing the message on-card (`CKM_ECDSA_SHA512`).
+    EcdsaSha512,
+}
+
+/// Output wire encoding for ECDSA signatures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EcdsaEncoding {
+    /// Fixed-width `r || s` (IEEE P1363), required by OASIS PKCS#11 `CKM_ECDSA*`.
+    RawFixed,
+    /// ASN.1 DER `SEQUENCE { r INTEGER, s INTEGER }`, used by ISO 7816-4 / X.509.
+    Asn1Der,
+}
+
+/// Fault-injection mode controlled dynamically via [`crate::control`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum FaultMode {
+    /// Normal card behavior.
+    #[default]
+    None,
+    /// Mark the card removed immediately when a sign operation is attempted.
+    RemoveOnSign,
+    /// Flip a bit in the produced cryptographic signature to test client verification.
+    CorruptSignature,
+    /// Return a generic hardware/card failure on sign.
+    GeneralError,
+    /// Sleep `ms` milliseconds before signing (latency / timeout testing).
+    DelayMs {
+        /// Delay duration in milliseconds (clamped to 30_000 ms).
+        ms: u64,
+    },
+}
+
+/// Observable status snapshot returned by the control protocol.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CardStatus {
+    /// Active preset identifier.
+    pub preset: Preset,
+    /// Token label.
+    pub label: String,
+    /// Token serial.
+    pub serial: String,
+    /// Whether the card is currently inserted in the virtual slot.
+    pub card_present: bool,
+    /// Remaining wrong PIN attempts before lockout.
+    pub pin_retries_left: u8,
+    /// Maximum configured PIN attempts.
+    pub max_pin_retries: u8,
+    /// Whether the user PIN is locked (`pin_retries_left == 0`).
+    pub pin_locked: bool,
+    /// Whether user session authentication is active.
+    pub user_logged_in: bool,
+    /// Whether PIN-pad protected authentication path is enabled.
+    pub protected_auth_path: bool,
+    /// Whether `CertFirma` requires per-signature `ALWAYS_AUTHENTICATE` / `userConsent`.
+    pub always_authenticate_sign_key: bool,
+    /// Active fault-injection mode.
+    pub fault: FaultMode,
+    /// Total completed signatures in this card's lifetime.
+    pub sign_count: u64,
+}
+
+/// Errors produced by [`VirtualCard`] operations.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CardError {
+    /// Card is not currently inserted (`CKR_DEVICE_REMOVED` / `CKR_TOKEN_NOT_PRESENT`).
+    #[error("card is not present in the reader")]
+    NotPresent,
+    /// PIN is locked after exhausting retry attempts (`CKR_PIN_LOCKED` / `69 83`).
+    #[error("user PIN is locked")]
+    PinLocked,
+    /// Submitted PIN was incorrect; carries remaining retry count (`CKR_PIN_INCORRECT` / `63 Cx`).
+    #[error("PIN incorrect ({retries_left} retries remaining)")]
+    PinIncorrect {
+        /// Remaining attempts before lockout.
+        retries_left: u8,
+    },
+    /// User login required before accessing private keys (`CKR_USER_NOT_LOGGED_IN` / `69 82`).
+    #[error("user authentication required")]
+    NotLoggedIn,
+    /// `CKA_ALWAYS_AUTHENTICATE` / `userConsent` re-authentication required for this signature.
+    #[error("context-specific re-authentication required for signing key")]
+    ContextAuthRequired,
+    /// Requested mechanism is incompatible with the slot's key type or input length.
+    #[error("mechanism or input unsupported for selected key")]
+    UnsupportedMechanism,
+    /// Simulated or cryptographic hardware failure (`CKR_GENERAL_ERROR` / `6F 00`).
+    #[error("card cryptographic operation failed")]
+    HardwareFailure,
+}
+
+struct CardInner {
+    config: CardConfig,
+    bundle: CertificateBundle,
+    card_present: bool,
+    pin_retries_left: u8,
+    user_logged_in: bool,
+    context_authenticated: bool,
+    fault: FaultMode,
+    sign_count: u64,
+}
+
+/// DER-encoded certificates currently stored on the simulated card.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CardCertificates {
+    /// Synthetic Root CA (`AC RAIZ DNIE TEST`) DER bytes.
+    pub root_ca_der: Vec<u8>,
+    /// Synthetic Sub-CA (`AC DNIE 001 TEST`) DER bytes.
+    pub sub_ca_der: Vec<u8>,
+    /// `CertAutenticacion` leaf DER bytes.
+    pub auth_cert_der: Vec<u8>,
+    /// `CertFirma` leaf DER bytes.
+    pub sign_cert_der: Vec<u8>,
+}
+
+/// Shared, thread-safe virtual DNIe smart card instance.
+#[derive(Clone)]
+pub struct VirtualCard {
+    inner: Arc<Mutex<CardInner>>,
+}
+
+impl VirtualCard {
+    /// Construct a new [`VirtualCard`] from `config` (generating or loading its PKI bundle).
+    pub fn new(config: CardConfig) -> Result<Self, PkiError> {
+        let bundle = CertificateBundle::from_config(&config)?;
+        let card_present = config.card_present;
+        let pin_retries_left = config.max_pin_retries;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(CardInner {
+                config,
+                bundle,
+                card_present,
+                pin_retries_left,
+                user_logged_in: false,
+                context_authenticated: false,
+                fault: FaultMode::None,
+                sign_count: 0,
+            })),
+        })
+    }
+
+    /// Return a non-secret status snapshot of the virtual card.
+    pub fn status(&self) -> CardStatus {
+        let g = self.inner.lock().unwrap();
+        CardStatus {
+            preset: g.config.preset,
+            label: g.config.label.clone(),
+            serial: g.config.serial.clone(),
+            card_present: g.card_present,
+            pin_retries_left: g.pin_retries_left,
+            max_pin_retries: g.config.max_pin_retries,
+            pin_locked: g.pin_retries_left == 0,
+            user_logged_in: g.user_logged_in,
+            protected_auth_path: g.config.protected_auth_path,
+            always_authenticate_sign_key: g.config.always_authenticate_sign_key,
+            fault: g.fault,
+            sign_count: g.sign_count,
+        }
+    }
+
+    /// Clone the current [`CardConfig`].
+    pub fn config(&self) -> CardConfig {
+        self.inner.lock().unwrap().config.clone()
+    }
+
+    /// Whether the card is currently inserted in the reader.
+    pub fn is_present(&self) -> bool {
+        self.inner.lock().unwrap().card_present
+    }
+
+    /// Insert or remove the card; removal resets volatile login and context-auth states.
+    pub fn set_present(&self, present: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.card_present = present;
+        if !present {
+            g.user_logged_in = false;
+            g.context_authenticated = false;
+        }
+    }
+
+    /// Toggle simulated hardware PIN-pad mode (`CKF_PROTECTED_AUTHENTICATION_PATH`).
+    pub fn set_pin_pad(&self, enabled: bool) {
+        self.inner.lock().unwrap().config.protected_auth_path = enabled;
+    }
+
+    /// Toggle `CKA_ALWAYS_AUTHENTICATE` / PKCS#15 `userConsent` on `CertFirma`.
+    pub fn set_always_authenticate(&self, enabled: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .config
+            .always_authenticate_sign_key = enabled;
+    }
+
+    /// Set the active fault-injection mode.
+    pub fn set_fault(&self, fault: FaultMode) {
+        self.inner.lock().unwrap().fault = fault;
+    }
+
+    /// Reset PIN retries to `max_pin_retries` and clear lockout.
+    pub fn reset_pin(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.pin_retries_left = g.config.max_pin_retries;
+    }
+
+    /// Immediately lock the PIN (`pin_retries_left = 0`) and clear login state.
+    pub fn lock_pin(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.pin_retries_left = 0;
+        g.user_logged_in = false;
+        g.context_authenticated = false;
+    }
+
+    /// Hot-swap the virtual card to a different built-in [`Preset`].
+    pub fn switch_preset(&self, preset: Preset) -> Result<(), PkiError> {
+        let cfg = CardConfig::from_preset(preset);
+        let bundle = CertificateBundle::from_config(&cfg)?;
+        let mut g = self.inner.lock().unwrap();
+        g.pin_retries_left = cfg.max_pin_retries;
+        g.card_present = cfg.card_present;
+        g.config = cfg;
+        g.bundle = bundle;
+        g.user_logged_in = false;
+        g.context_authenticated = false;
+        g.fault = FaultMode::None;
+        Ok(())
+    }
+
+    /// Reset volatile card state (login + context auth) as on power-off/warm reset.
+    pub fn reset_volatile_state(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.user_logged_in = false;
+        g.context_authenticated = false;
+    }
+
+    /// Retrieve the DER-encoded Root CA, Sub-CA, `CertAutenticacion`, and `CertFirma`.
+    pub fn certificates_der(&self) -> Result<CardCertificates, CardError> {
+        let g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        Ok(CardCertificates {
+            root_ca_der: g.bundle.root_ca_der.clone(),
+            sub_ca_der: g.bundle.sub_ca_der.clone(),
+            auth_cert_der: g.bundle.auth_cert_der.clone(),
+            sign_cert_der: g.bundle.sign_cert_der.clone(),
+        })
+    }
+
+    /// Export the Root CA PEM (for loading into verifiers/browsers).
+    pub fn root_ca_pem(&self) -> Result<String, PkiError> {
+        self.inner.lock().unwrap().bundle.root_ca_pem()
+    }
+
+    /// Public key metadata for a key slot (`(is_rsa, bits, rsa_n, rsa_e, ec_params_der, ec_point_octet)`).
+    pub fn public_key_details(&self, slot: KeySlot) -> Result<PublicKeyDetails, CardError> {
+        let g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        let key = match slot {
+            KeySlot::Authentication => &g.bundle.auth_key,
+            KeySlot::Signature => &g.bundle.sign_key,
+        };
+        extract_public_key_details(key).map_err(|_| CardError::HardwareFailure)
+    }
+
+    /// Verify user PIN (or accept empty PIN when `protected_auth_path == true`).
+    pub fn verify_user_pin(&self, pin: Option<&[u8]>) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        check_pin_inner(&mut g, pin)?;
+        g.user_logged_in = true;
+        Ok(())
+    }
+
+    /// Clear user login and context-specific authentication state.
+    pub fn logout(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.user_logged_in = false;
+        g.context_authenticated = false;
+    }
+
+    /// Verify context-specific PIN for a single `CKA_ALWAYS_AUTHENTICATE` / `userConsent` signature.
+    pub fn verify_context_pin(&self, pin: Option<&[u8]>) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        check_pin_inner(&mut g, pin)?;
+        g.context_authenticated = true;
+        Ok(())
+    }
+
+    /// Unblock a locked user PIN using the PUK.
+    pub fn unblock_pin(&self, puk: &[u8], new_pin: &str) -> Result<(), CardError> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        if puk != g.config.puk.as_bytes()
+            || new_pin.len() < 4
+            || new_pin.len() > 16
+            || !new_pin.is_ascii()
+        {
+            return Err(CardError::PinIncorrect { retries_left: 0 });
+        }
+        g.config.pin = new_pin.to_owned();
+        g.pin_retries_left = g.config.max_pin_retries;
+        Ok(())
+    }
+
+    /// Check whether `slot` requires per-signature context re-authentication.
+    pub fn slot_requires_context_auth(&self, slot: KeySlot) -> bool {
+        let g = self.inner.lock().unwrap();
+        slot == KeySlot::Signature && g.config.always_authenticate_sign_key
+    }
+
+    /// Execute a cryptographic signature on `slot` with strict login, `ALWAYS_AUTHENTICATE`,
+    /// and fault-injection enforcement.
+    pub fn sign(
+        &self,
+        slot: KeySlot,
+        mechanism: SignMechanism,
+        input: &[u8],
+        ecdsa_encoding: EcdsaEncoding,
+    ) -> Result<Vec<u8>, CardError> {
+        let delay_ms;
+        let corrupt;
+        let key_pem;
+        {
+            let mut g = self.inner.lock().unwrap();
+            if !g.card_present {
+                return Err(CardError::NotPresent);
+            }
+            if !g.user_logged_in {
+                return Err(CardError::NotLoggedIn);
+            }
+            let needs_context = slot == KeySlot::Signature && g.config.always_authenticate_sign_key;
+            if needs_context && !g.context_authenticated {
+                return Err(CardError::ContextAuthRequired);
+            }
+            // Consume single-use context authentication immediately so retries require fresh auth.
+            if needs_context {
+                g.context_authenticated = false;
+            }
+            match g.fault {
+                FaultMode::RemoveOnSign => {
+                    g.card_present = false;
+                    g.user_logged_in = false;
+                    return Err(CardError::NotPresent);
+                }
+                FaultMode::GeneralError => return Err(CardError::HardwareFailure),
+                FaultMode::DelayMs { ms } => {
+                    delay_ms = ms.min(30_000);
+                    corrupt = false;
+                }
+                FaultMode::CorruptSignature => {
+                    delay_ms = 0;
+                    corrupt = true;
+                }
+                FaultMode::None => {
+                    delay_ms = 0;
+                    corrupt = false;
+                }
+            }
+            let key = match slot {
+                KeySlot::Authentication => &g.bundle.auth_key,
+                KeySlot::Signature => &g.bundle.sign_key,
+            };
+            key_pem = key
+                .private_key_to_pem_pkcs8()
+                .map_err(|_| CardError::HardwareFailure)?;
+            g.sign_count = g.sign_count.saturating_add(1);
+        }
+
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+
+        let key = PKey::private_key_from_pem(&key_pem).map_err(|_| CardError::HardwareFailure)?;
+        let mut sig = sign_with_key(&key, mechanism, input, ecdsa_encoding)?;
+        if corrupt && !sig.is_empty() {
+            let last = sig.len() - 1;
+            sig[last] ^= 0x01;
+        }
+        Ok(sig)
+    }
+}
+
+/// Public key material exported for PKCS#11 attributes (`CKA_MODULUS`, `CKA_EC_PARAMS`, etc.).
+#[derive(Clone, Debug)]
+pub enum PublicKeyDetails {
+    /// RSA public key parameters.
+    Rsa {
+        /// Key size in bits (2048 or 3072).
+        bits: u32,
+        /// Big-endian modulus `n`.
+        modulus: Vec<u8>,
+        /// Big-endian public exponent `e`.
+        public_exponent: Vec<u8>,
+    },
+    /// ECDSA public key parameters.
+    Ec {
+        /// Key size in bits (256 or 384).
+        bits: u32,
+        /// DER-encoded named curve OID (`CKA_EC_PARAMS`).
+        ec_params_der: Vec<u8>,
+        /// Uncompressed point `0x04 || X || Y` wrapped as DER OCTET STRING (`CKA_EC_POINT`).
+        ec_point_der_octet: Vec<u8>,
+    },
+}
+
+fn check_pin_inner(g: &mut CardInner, pin: Option<&[u8]>) -> Result<(), CardError> {
+    if !g.card_present {
+        return Err(CardError::NotPresent);
+    }
+    if g.pin_retries_left == 0 {
+        return Err(CardError::PinLocked);
+    }
+    let is_empty = pin.is_none_or(|p| p.is_empty());
+    if is_empty && g.config.protected_auth_path {
+        g.pin_retries_left = g.config.max_pin_retries;
+        return Ok(());
+    }
+    let supplied = pin.unwrap_or(&[]);
+    if supplied.len() == g.config.pin.len()
+        && openssl::memcmp::eq(supplied, g.config.pin.as_bytes())
+    {
+        g.pin_retries_left = g.config.max_pin_retries;
+        return Ok(());
+    }
+    g.pin_retries_left = g.pin_retries_left.saturating_sub(1);
+    if g.pin_retries_left == 0 {
+        g.user_logged_in = false;
+        g.context_authenticated = false;
+        Err(CardError::PinLocked)
+    } else {
+        Err(CardError::PinIncorrect {
+            retries_left: g.pin_retries_left,
+        })
+    }
+}
+
+fn extract_public_key_details(
+    key: &PKey<Private>,
+) -> Result<PublicKeyDetails, openssl::error::ErrorStack> {
+    if let Ok(rsa) = key.rsa() {
+        return Ok(PublicKeyDetails::Rsa {
+            bits: rsa.size() * 8,
+            modulus: rsa.n().to_vec(),
+            public_exponent: rsa.e().to_vec(),
+        });
+    }
+    if let Ok(ec) = key.ec_key() {
+        let group = ec.group();
+        let nid = group.curve_name().unwrap_or(Nid::X9_62_PRIME256V1);
+        let (bits, oid_str) = match nid {
+            Nid::SECP384R1 => (384, "1.3.132.0.34"),
+            _ => (256, "1.2.840.10045.3.1.7"),
+        };
+        let oid = der::asn1::ObjectIdentifier::new_unwrap(oid_str);
+        let ec_params_der = der::Encode::to_der(&oid).expect("valid curve OID");
+        let mut bn_ctx = openssl::bn::BigNumContext::new()?;
+        let uncompressed = ec.public_key().to_bytes(
+            group,
+            openssl::ec::PointConversionForm::UNCOMPRESSED,
+            &mut bn_ctx,
+        )?;
+        let mut ec_point_der_octet = Vec::with_capacity(uncompressed.len() + 3);
+        ec_point_der_octet.push(0x04);
+        if uncompressed.len() < 0x80 {
+            ec_point_der_octet.push(uncompressed.len() as u8);
+        } else {
+            ec_point_der_octet.push(0x81);
+            ec_point_der_octet.push(uncompressed.len() as u8);
+        }
+        ec_point_der_octet.extend_from_slice(&uncompressed);
+        return Ok(PublicKeyDetails::Ec {
+            bits,
+            ec_params_der,
+            ec_point_der_octet,
+        });
+    }
+    Err(openssl::error::ErrorStack::get())
+}
+
+fn sign_with_key(
+    key: &PKey<Private>,
+    mechanism: SignMechanism,
+    input: &[u8],
+    ecdsa_encoding: EcdsaEncoding,
+) -> Result<Vec<u8>, CardError> {
+    match mechanism {
+        SignMechanism::RsaPkcsRawDigestInfo => {
+            let rsa: Rsa<Private> = key.rsa().map_err(|_| CardError::UnsupportedMechanism)?;
+            let mod_len = rsa.size() as usize;
+            if input.is_empty() || input.len() + 11 > mod_len {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let mut out = vec![0u8; mod_len];
+            let written = rsa
+                .private_encrypt(input, &mut out, Padding::PKCS1)
+                .map_err(|_| CardError::HardwareFailure)?;
+            out.truncate(written);
+            Ok(out)
+        }
+        SignMechanism::RsaPkcsSha256
+        | SignMechanism::RsaPkcsSha384
+        | SignMechanism::RsaPkcsSha512 => {
+            if key.rsa().is_err() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let md = match mechanism {
+                SignMechanism::RsaPkcsSha256 => MessageDigest::sha256(),
+                SignMechanism::RsaPkcsSha384 => MessageDigest::sha384(),
+                _ => MessageDigest::sha512(),
+            };
+            let mut signer = Signer::new(md, key).map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .set_rsa_padding(Padding::PKCS1)
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .update(input)
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer.sign_to_vec().map_err(|_| CardError::HardwareFailure)
+        }
+        SignMechanism::RsaPssRawHash { digest, salt_len } => {
+            if key.rsa().is_err() || input.len() != digest.byte_len() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let mut ctx = PkeyCtx::new(key).map_err(|_| CardError::HardwareFailure)?;
+            ctx.sign_init().map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_signature_md(digest.to_md_ref())
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_padding(Padding::PKCS1_PSS)
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_mgf1_md(digest.to_md_ref())
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_pss_saltlen(RsaPssSaltlen::custom(salt_len as i32))
+                .map_err(|_| CardError::HardwareFailure)?;
+            let mut out = Vec::new();
+            ctx.sign_to_vec(input, &mut out)
+                .map_err(|_| CardError::HardwareFailure)?;
+            Ok(out)
+        }
+        SignMechanism::RsaPssMessage { digest, salt_len } => {
+            if key.rsa().is_err() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let mut signer =
+                Signer::new(digest.to_openssl(), key).map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .set_rsa_padding(Padding::PKCS1_PSS)
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .set_rsa_mgf1_md(digest.to_openssl())
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .set_rsa_pss_saltlen(RsaPssSaltlen::custom(salt_len as i32))
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer
+                .update(input)
+                .map_err(|_| CardError::HardwareFailure)?;
+            signer.sign_to_vec().map_err(|_| CardError::HardwareFailure)
+        }
+        SignMechanism::EcdsaRawHash
+        | SignMechanism::EcdsaSha256
+        | SignMechanism::EcdsaSha384
+        | SignMechanism::EcdsaSha512 => {
+            let ec = key.ec_key().map_err(|_| CardError::UnsupportedMechanism)?;
+            let coord_len = match ec.group().curve_name() {
+                Some(openssl::nid::Nid::SECP384R1) => 48usize,
+                _ => 32usize,
+            };
+            let digest_bytes: Vec<u8> = match mechanism {
+                SignMechanism::EcdsaRawHash => input.to_vec(),
+                SignMechanism::EcdsaSha256 => Sha256::digest(input).to_vec(),
+                SignMechanism::EcdsaSha384 => Sha384::digest(input).to_vec(),
+                SignMechanism::EcdsaSha512 => Sha512::digest(input).to_vec(),
+                _ => unreachable!(),
+            };
+            let sig = EcdsaSig::sign(&digest_bytes, &ec).map_err(|_| CardError::HardwareFailure)?;
+            match ecdsa_encoding {
+                EcdsaEncoding::Asn1Der => sig.to_der().map_err(|_| CardError::HardwareFailure),
+                EcdsaEncoding::RawFixed => {
+                    let r = sig
+                        .r()
+                        .to_vec_padded(coord_len as i32)
+                        .map_err(|_| CardError::HardwareFailure)?;
+                    let s = sig
+                        .s()
+                        .to_vec_padded(coord_len as i32)
+                        .map_err(|_| CardError::HardwareFailure)?;
+                    let mut raw = Vec::with_capacity(coord_len * 2);
+                    raw.extend_from_slice(&r);
+                    raw.extend_from_slice(&s);
+                    Ok(raw)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::sign::Verifier;
+    use openssl::x509::X509;
+
+    #[test]
+    fn enforces_pin_retries_lockout_puk_unblock_and_always_authenticate() {
+        let card = VirtualCard::new(CardConfig::default()).unwrap();
+
+        // Wrong PIN decrements 3 -> 2 -> 1 -> locked
+        assert_eq!(
+            card.verify_user_pin(Some(b"wrong")),
+            Err(CardError::PinIncorrect { retries_left: 2 })
+        );
+        assert_eq!(
+            card.verify_user_pin(Some(b"wrong")),
+            Err(CardError::PinIncorrect { retries_left: 1 })
+        );
+        assert_eq!(
+            card.verify_user_pin(Some(b"wrong")),
+            Err(CardError::PinLocked)
+        );
+        assert!(card.status().pin_locked);
+
+        // Unblock with PUK
+        card.unblock_pin(b"1234567890123456", "87654321").unwrap();
+        assert!(!card.status().pin_locked);
+        card.verify_user_pin(Some(b"87654321")).unwrap();
+
+        // Signing on CertFirma requires ALWAYS_AUTHENTICATE context login
+        assert_eq!(
+            card.sign(
+                KeySlot::Signature,
+                SignMechanism::RsaPkcsSha256,
+                b"hello",
+                EcdsaEncoding::RawFixed
+            ),
+            Err(CardError::ContextAuthRequired)
+        );
+
+        // Context login allows exactly ONE signature, then resets
+        card.verify_context_pin(Some(b"87654321")).unwrap();
+        let sig = card
+            .sign(
+                KeySlot::Signature,
+                SignMechanism::RsaPkcsSha256,
+                b"hello",
+                EcdsaEncoding::RawFixed,
+            )
+            .unwrap();
+        let certs = card.certificates_der().unwrap();
+        let pubkey = X509::from_der(&certs.sign_cert_der)
+            .unwrap()
+            .public_key()
+            .unwrap();
+        let mut verifier = Verifier::new(MessageDigest::sha256(), &pubkey).unwrap();
+        verifier.update(b"hello").unwrap();
+        assert!(verifier.verify(&sig).unwrap());
+
+        assert_eq!(
+            card.sign(
+                KeySlot::Signature,
+                SignMechanism::RsaPkcsSha256,
+                b"hello again",
+                EcdsaEncoding::RawFixed
+            ),
+            Err(CardError::ContextAuthRequired)
+        );
+    }
+
+    #[test]
+    fn pin_pad_and_ecdsa_p256_and_fault_injection_work() {
+        let mut cfg = CardConfig::from_preset(Preset::Dnie40EcdsaP256);
+        cfg.protected_auth_path = true;
+        let card = VirtualCard::new(cfg).unwrap();
+
+        // Empty PIN accepted in PIN-pad mode
+        card.verify_user_pin(None).unwrap();
+        card.verify_context_pin(None).unwrap();
+
+        let raw_sig = card
+            .sign(
+                KeySlot::Signature,
+                SignMechanism::EcdsaSha256,
+                b"ecdsa payload",
+                EcdsaEncoding::RawFixed,
+            )
+            .unwrap();
+        assert_eq!(raw_sig.len(), 64);
+
+        // Fault: corrupt signature fails verification
+        card.set_fault(FaultMode::CorruptSignature);
+        card.verify_context_pin(None).unwrap();
+        let bad = card
+            .sign(
+                KeySlot::Signature,
+                SignMechanism::EcdsaSha256,
+                b"ecdsa payload",
+                EcdsaEncoding::Asn1Der,
+            )
+            .unwrap();
+        let certs = card.certificates_der().unwrap();
+        let pubkey = X509::from_der(&certs.sign_cert_der)
+            .unwrap()
+            .public_key()
+            .unwrap();
+        let mut verifier = Verifier::new(MessageDigest::sha256(), &pubkey).unwrap();
+        verifier.update(b"ecdsa payload").unwrap();
+        assert!(!verifier.verify(&bad).unwrap_or(false));
+
+        // Fault: remove on sign marks card absent
+        card.set_fault(FaultMode::RemoveOnSign);
+        card.verify_context_pin(None).unwrap();
+        assert_eq!(
+            card.sign(
+                KeySlot::Signature,
+                SignMechanism::EcdsaSha256,
+                b"x",
+                EcdsaEncoding::RawFixed
+            ),
+            Err(CardError::NotPresent)
+        );
+        assert!(!card.is_present());
+    }
+}

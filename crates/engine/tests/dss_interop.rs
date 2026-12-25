@@ -535,42 +535,47 @@ fn run_openssl(args: &[&str]) {
 }
 
 fn prepare_dss_classpath(workspace_root: &Path) -> std::ffi::OsString {
-    let dss_project = workspace_root.join("tests/interop/dss");
-    let staging = workspace_root.join(".test-artifacts/dss-interop");
-    let classes_dir = staging.join("classes");
-    let deps_dir = staging.join("lib");
-    fs::create_dir_all(&classes_dir).unwrap();
-    fs::create_dir_all(&deps_dir).unwrap();
+    static CLASSPATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    CLASSPATH
+        .get_or_init(|| {
+            let dss_project = workspace_root.join("tests/interop/dss");
+            let staging = workspace_root.join(".test-artifacts/dss-interop");
+            let classes_dir = staging.join("classes");
+            let deps_dir = staging.join("lib");
+            fs::create_dir_all(&classes_dir).unwrap();
+            fs::create_dir_all(&deps_dir).unwrap();
 
-    let mvn = std::env::var("FIRMICA_MVN").unwrap_or_else(|_| "mvn".to_owned());
-    let output = Command::new(&mvn)
-        .current_dir(&dss_project)
-        .args([
-            "-B",
-            "-q",
-            "compile",
-            "dependency:copy-dependencies",
-            &format!("-Ddss.build.dir={}", staging.display()),
-            &format!("-DoutputDirectory={}", deps_dir.display()),
-            "-DincludeScope=runtime",
-        ])
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run Maven ({mvn}): {e}"));
-    assert!(
-        output.status.success(),
-        "Maven build for EU DSS interop harness failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+            let mvn = std::env::var("FIRMICA_MVN").unwrap_or_else(|_| "mvn".to_owned());
+            let output = Command::new(&mvn)
+                .current_dir(&dss_project)
+                .args([
+                    "-B",
+                    "-q",
+                    "compile",
+                    "dependency:copy-dependencies",
+                    &format!("-Ddss.build.dir={}", staging.display()),
+                    &format!("-DoutputDirectory={}", deps_dir.display()),
+                    "-DincludeScope=runtime",
+                ])
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run Maven ({mvn}): {e}"));
+            assert!(
+                output.status.success(),
+                "Maven build for EU DSS interop harness failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
 
-    let mut entries = vec![classes_dir];
-    for entry in fs::read_dir(&deps_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|e| e == "jar") {
-            entries.push(path);
-        }
-    }
-    std::env::join_paths(entries).unwrap()
+            let mut entries = vec![classes_dir];
+            for entry in fs::read_dir(&deps_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "jar") {
+                    entries.push(path);
+                }
+            }
+            std::env::join_paths(entries).unwrap()
+        })
+        .clone()
 }
 
 fn assert_firmica_valid(bytes: &[u8], original: Option<&[u8]>, label: &str) {
