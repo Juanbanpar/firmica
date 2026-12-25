@@ -4,9 +4,9 @@ use crate::{
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
-    AsicContainerKind, AsicFormatOptions, AsicSignatureFormat, CadesOptions, ContentMode,
-    CountersignTarget, Format, JadesFormatOptions, JadesSerialization, PdfOptions, SignOperation,
-    SignaturePolicy, TemplateFields, XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
+    AsicContainerKind, AsicFormatOptions, AsicSignatureFormat, CadesOptions, CbadesFormatOptions,
+    ContentMode, CountersignTarget, Format, JadesFormatOptions, JadesSerialization, PdfOptions,
+    SignOperation, SignaturePolicy, TemplateFields, XadesOptions, XmlMode, MAX_PDF_METADATA_BYTES,
 };
 use std::sync::Arc;
 
@@ -485,6 +485,14 @@ pub fn SignatureStep(
                 policy: prev.policy().cloned(),
                 ..JadesFormatOptions::new(JadesSerialization::Compact)
             }),
+            "cbades-attached" if desktop => Format::Cbades(CbadesFormatOptions {
+                policy: prev.policy().cloned(),
+                ..CbadesFormatOptions::new(false)
+            }),
+            "cbades-detached" if desktop => Format::Cbades(CbadesFormatOptions {
+                policy: prev.policy().cloned(),
+                ..CbadesFormatOptions::new(true)
+            }),
             _ => Format::cades(ContentMode::Attached),
         };
         visible.set(false);
@@ -514,6 +522,13 @@ pub fn SignatureStep(
             JadesSerialization::GeneralJson => "jades-general-json",
             JadesSerialization::Compact => "jades-compact",
         },
+        Format::Cbades(opts) => {
+            if opts.detached {
+                "cbades-detached"
+            } else {
+                "cbades-attached"
+            }
+        }
         _ => "attached",
     };
     let countersign_target = match &current {
@@ -690,6 +705,8 @@ pub fn SignatureStep(
                             option { value: "asice-xades", selected: format_value == "asice-xades", {tr(es, "Contenedor ASiC-E (XAdES, .asice)", "ASiC-E container (XAdES, .asice)")} }
                             option { value: "jades-json", selected: format_value == "jades-json", {tr(es, "JAdES JSON (.json)", "JAdES JSON (.json)")} }
                             option { value: "jades-compact", selected: format_value == "jades-compact", {tr(es, "JAdES compacto (.jws)", "JAdES Compact (.jws)")} }
+                            option { value: "cbades-attached", selected: format_value == "cbades-attached", {tr(es, "CB-AdES adjunto (.cose)", "Attached CB-AdES (.cose)")} }
+                            option { value: "cbades-detached", selected: format_value == "cbades-detached", {tr(es, "CB-AdES separado (.cose)", "Detached CB-AdES (.cose)")} }
                         }
                     }
                 }
@@ -768,6 +785,7 @@ pub fn SignatureStep(
                                 Format::Xades(opts) => opts.policy = policy,
                                 Format::Asic(opts) => opts.policy = policy,
                                 Format::Jades(opts) => opts.policy = policy,
+                                Format::Cbades(opts) => opts.policy = policy,
                                 _ => {}
                             }
                             emit_format(format, on_format_change, next, visible());

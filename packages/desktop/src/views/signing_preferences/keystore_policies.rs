@@ -139,6 +139,12 @@ pub(super) fn KeystoreAndPoliciesTab(
                     }
                     AppIcon { icon: Icon::Next }
                 }
+                Link { class: "settings-row", to: Route::CscSetup {},
+                    Item {
+                        label: tr(es, "Firma cualificada remota (CSC API v2)", "Remote QES signing (CSC API v2)").to_owned(),
+                    }
+                    AppIcon { icon: Icon::Next }
+                }
                 Link { class: "settings-row", to: Route::PublicCertificates {},
                     Item {
                         label: tr(es, "Ver e importar certificados", "Inspect & import certificates").to_owned(),

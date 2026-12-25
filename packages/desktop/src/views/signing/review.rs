@@ -37,6 +37,7 @@ pub(super) struct Details {
     tsa_url: Option<String>,
     tsa_digest: DigestAlgorithm,
     proxy_url: Option<String>,
+    remote_csc: Option<(String, String)>,
     documents: Vec<DocumentDetails>,
 }
 
@@ -47,6 +48,7 @@ impl Details {
         tsa_url: Option<&str>,
         tsa_digest: DigestAlgorithm,
         proxy_url: Option<String>,
+        remote_csc: Option<(String, String)>,
     ) -> Self {
         let first = reviews.first().expect("non-empty review batch");
         let certificate = first.certificate();
@@ -80,6 +82,7 @@ impl Details {
             tsa_url: tsa_url.map(ToOwned::to_owned),
             tsa_digest,
             proxy_url,
+            remote_csc,
             documents,
         }
     }
@@ -110,6 +113,7 @@ pub(super) fn Review(
         tsa_url,
         tsa_digest,
         proxy_url,
+        remote_csc,
         documents,
     } = details;
     let tsa_digest_label = match tsa_digest {
@@ -183,6 +187,12 @@ pub(super) fn Review(
                 dd { id: "sign-review-source", "{source}" }
                 dt { {tr(spanish, "Algoritmo de firma", "Signature algorithm")} }
                 dd { id: "sign-review-algorithm", {algorithm_name(chosen_algorithm)} }
+                if let Some((ref csc_name, ref csc_url)) = remote_csc {
+                    dt { {tr(spanish, "Proveedor remoto (CSC v2)", "Remote provider (CSC v2)")} }
+                    dd { id: "sign-review-csc", class: "technical-value wrap-value",
+                        "{csc_name} · {csc_url}"
+                    }
+                }
                 if let Some(url) = tsa_url.as_deref() {
                     dt { {tr(spanish, "Sello de tiempo (TSA)", "Timestamp authority (TSA)")} }
                     dd { id: "sign-review-tsa", class: "technical-value wrap-value",
@@ -424,6 +434,15 @@ pub(super) fn Review(
             }
             if has_enveloped_xml {
                 p { class: "supporting-text", {tr(spanish, "Se firma el XML canónico; los comentarios no se incluyen.", "Canonical XML is signed; comments are excluded.")} }
+            }
+            if let Some((_, ref csc_url)) = remote_csc {
+                Alert { id: "sign-review-csc-notice".to_owned(), variant: AlertVariant::Info,
+                    if spanish {
+                        "Firma cualificada remota (CSC API v2 / SCAL2): solo se enviará el resumen criptográfico de la firma (nunca el documento) a {csc_url}."
+                    } else {
+                        "Remote QES signing (CSC API v2 / SCAL2): only the cryptographic signature digest (never the document) will be transmitted to {csc_url}."
+                    }
+                }
             }
             if tsa_url.is_some() {
                 Alert { id: "sign-review-tsa-notice".to_owned(), variant: AlertVariant::Info,

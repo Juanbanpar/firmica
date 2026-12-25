@@ -13,8 +13,8 @@ mod invocation;
 mod linux_drop;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use desktop::{
-    browser_trust, cert_import, cli, cli_eidas2, handler_status, local_tls, ltv, module_config,
-    nss_config, signing, signing_config, tsa_config,
+    browser_trust, cert_import, cli, cli_eidas2, csc_config, csc_session, handler_status,
+    local_tls, ltv, module_config, nss_config, signing, signing_config, tsa_config,
 };
 mod views;
 
@@ -48,6 +48,9 @@ enum Route {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[route("/tsa")]
     TsaSetup {},
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[route("/csc")]
+    CscSetup {},
 }
 
 fn main() {
@@ -61,6 +64,8 @@ fn main() {
 fn App() -> Element {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     use_context_provider(views::SigningDrafts::new);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use_context_provider(views::CscSessionStore::new);
     #[cfg(target_os = "linux")]
     use_context_provider(linux_drop::install);
     let input = use_signal(|| None);
@@ -222,6 +227,7 @@ fn Verify() -> Element {
             on_check_trust: verification_check_trust,
             on_sync_lotl: verification_sync_lotl,
             on_upgrade_ltv: verification_upgrade_ltv,
+            on_probe_qwac: verification_probe_qwac,
         }
     }
 }
@@ -509,6 +515,53 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
     })
 }
 
+fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
+    Box::pin(async move {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let probe =
+                match firmica_net::probe_website_qwac(&req.website_url, proxy.as_ref()).await {
+                    Ok(p) => p,
+                    Err(firmica_net::QwacFetchError::InvalidUrl) => {
+                        return ui::QwacProbeOutcome::InvalidUrl;
+                    }
+                    Err(firmica_net::QwacFetchError::NonPublicAddress) => {
+                        return ui::QwacProbeOutcome::NonPublicAddress;
+                    }
+                    Err(_) => return ui::QwacProbeOutcome::Failed,
+                };
+            let mut policy = firmica_core::verification::EtsiValidationPolicy {
+                require_revocation_check: false,
+                ..firmica_core::verification::EtsiValidationPolicy::default()
+            };
+            if let Some(ref raw_trust) = req.trust_material {
+                if let Ok((anchors, tsls)) = ltv::load_trust_anchors_and_tsls(raw_trust) {
+                    policy.trust_anchors = anchors;
+                    policy.trusted_lists = tsls;
+                }
+            }
+            let input = firmica_core::verification::QwacValidationInput {
+                website_url: Some(probe.website_url),
+                tls_cert_chain_der: probe.tls_cert_chain_der,
+                tls_binding_jws: probe.tls_binding_jws,
+                tls_binding_url: probe.tls_binding_url.clone(),
+                ..firmica_core::verification::QwacValidationInput::default()
+            };
+            let report = firmica_core::verification::validate_qwac(&input, &policy);
+            ui::QwacProbeOutcome::Probed {
+                report: Box::new(report),
+                binding_url: probe.tls_binding_url,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = req;
+            ui::QwacProbeOutcome::Failed
+        }
+    })
+}
+
 fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult {
     Box::pin(async move {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -648,6 +701,17 @@ fn Settings() -> Element {
             Item { label: tr(es, "Sellado de tiempo (TSA)", "Timestamping (TSA)").to_owned() }
             AppIcon { icon: Icon::Next }
         }
+        Link { class: "settings-row", to: Route::CscSetup {},
+            Item {
+                label: tr(es, "Firma cualificada remota (CSC API v2)", "Remote QES signing (CSC API v2)").to_owned(),
+                description: tr(
+                    es,
+                    "Proveedores QTSP/RSSP remotos con OAuth 2.0 PKCE, PAR y SCAL2",
+                    "Remote QTSP/RSSP providers with OAuth 2.0 PKCE, PAR, and SCAL2",
+                ).to_owned(),
+            }
+            AppIcon { icon: Icon::Next }
+        }
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let providers = VNode::empty();
@@ -700,6 +764,12 @@ fn NssSetup() -> Element {
 #[component]
 fn TsaSetup() -> Element {
     rsx! { views::TsaSetup {} }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[component]
+fn CscSetup() -> Element {
+    rsx! { views::CscSetup {} }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

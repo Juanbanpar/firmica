@@ -1,3 +1,4 @@
+use super::eidas2::{QwacProbeRequest, QwacProbeResult, StandaloneEidas2Panel};
 use super::report::{
     etsi_indication_badge, etsi_qualification_badge, etsi_report_filename,
     etsi_sub_indication_label, find_matching_original_id, format_chain_status, format_json_report,
@@ -13,15 +14,10 @@ use crate::{
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
-    self, audit_pdfa, eaa, export_dss_simple_certificate_report_json,
-    export_dss_simple_certificate_report_xml, format_iso8601_time, parse_lote,
-    parse_validation_policy_xml, validate_certificate, validate_document,
-    validate_eaa_qualification, validate_qwac, validate_timestamp_token, AttestationStatus,
-    CertificateValidationReport, ChainStatus, DocumentSignature, DocumentValidationReport,
-    DssReportContext, EaaFormat, EaaQualificationInput, EaaValidationReport,
-    EtsiSignatureValidation, EtsiValidationPolicy, LoTESummary, PdfAAuditReport, PdfASeverity,
-    QualifiedTrustStatus, QwacValidationInput, QwacValidationReport, ReportExportOptions,
-    RevocationStatus, StandaloneTimestampValidationReport, ValidationModel, Verification,
+    self, format_iso8601_time, parse_validation_policy_xml, validate_document, ChainStatus,
+    DocumentSignature, DocumentValidationReport, DssReportContext, EtsiSignatureValidation,
+    EtsiValidationPolicy, QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
+    ValidationModel, Verification,
 };
 use firmica_signing::verification::Integrity;
 use std::path::PathBuf;
@@ -246,6 +242,7 @@ pub fn VerificationPage(
     #[props(default)] on_check_trust: Option<Callback<TrustCheckRequest, TrustCheckResult>>,
     #[props(default)] on_sync_lotl: Option<Callback<LotlSyncRequest, TrustCheckResult>>,
     #[props(default)] on_upgrade_ltv: Option<Callback<LtvUpgradeRequest, LtvUpgradeResult>>,
+    #[props(default)] on_probe_qwac: Option<Callback<QwacProbeRequest, QwacProbeResult>>,
 ) -> Element {
     let es = use_spanish();
     let mut incoming = use_verification_input();
@@ -266,14 +263,6 @@ pub fn VerificationPage(
     let mut policy_xml_state = use_signal(|| None::<(String, Vec<u8>)>);
     let mut policy_error = use_signal(|| false);
     let mut validation_model = use_signal(|| ValidationModel::Shell);
-    let mut standalone_cert = use_signal(|| None::<(String, CertificateValidationReport)>);
-    let mut standalone_ts = use_signal(|| None::<(String, StandaloneTimestampValidationReport)>);
-    let mut standalone_eaa =
-        use_signal(|| None::<(String, EaaValidationReport, Vec<(String, String)>)>);
-    let mut standalone_lote = use_signal(|| None::<(String, LoTESummary)>);
-    let mut standalone_qwac = use_signal(|| None::<(String, QwacValidationReport)>);
-    let mut standalone_pdfa = use_signal(|| None::<(String, PdfAAuditReport)>);
-    let mut standalone_error = use_signal(|| false);
 
     let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
         if inputs.is_empty() {
@@ -782,192 +771,6 @@ pub fn VerificationPage(
         });
     };
 
-    let mut inspect_standalone_artifact = move |is_timestamp: bool| {
-        if *busy.peek() {
-            return;
-        }
-        busy.set(true);
-        standalone_error.set(false);
-        let fut = on_pick.call(4 * 1024 * 1024);
-        spawn(async move {
-            match fut.await {
-                Ok(Some(doc)) => {
-                    let mut pol = policy_xml_state
-                        .peek()
-                        .as_ref()
-                        .and_then(|(_, raw)| parse_validation_policy_xml(raw).ok())
-                        .map(|p| p.policy)
-                        .unwrap_or_default();
-                    pol.validation_model = *validation_model.peek();
-                    pol.require_revocation_check = false;
-                    if is_timestamp {
-                        let rep = validate_timestamp_token(doc.bytes(), None, &pol);
-                        standalone_ts.set(Some((doc.name().to_owned(), rep)));
-                        standalone_cert.set(None);
-                        standalone_eaa.set(None);
-                        standalone_lote.set(None);
-                        standalone_qwac.set(None);
-                        standalone_pdfa.set(None);
-                    } else {
-                        let rep = validate_certificate(doc.bytes(), &[], &[], &[], &pol);
-                        standalone_cert.set(Some((doc.name().to_owned(), rep)));
-                        standalone_ts.set(None);
-                        standalone_eaa.set(None);
-                        standalone_lote.set(None);
-                        standalone_qwac.set(None);
-                        standalone_pdfa.set(None);
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => standalone_error.set(true),
-            }
-            busy.set(false);
-        });
-    };
-
-    let mut inspect_eidas2_artifact = move |kind: u8| {
-        if *busy.peek() {
-            return;
-        }
-        busy.set(true);
-        standalone_error.set(false);
-        let fut = on_pick.call(8 * 1024 * 1024);
-        spawn(async move {
-            match fut.await {
-                Ok(Some(doc)) => {
-                    let pol = EtsiValidationPolicy {
-                        require_revocation_check: false,
-                        ..EtsiValidationPolicy::default()
-                    };
-                    standalone_cert.set(None);
-                    standalone_ts.set(None);
-                    standalone_eaa.set(None);
-                    standalone_lote.set(None);
-                    standalone_qwac.set(None);
-                    standalone_pdfa.set(None);
-                    match kind {
-                        // 0 = EAA / PID (SD-JWT VC or ISO 18013-5 mdoc)
-                        0 => {
-                            let bytes = doc.bytes();
-                            let now = std::time::SystemTime::now();
-                            let parsed = if let Ok(text) = std::str::from_utf8(bytes) {
-                                if text.trim().contains('~') {
-                                    eaa::verify_sd_jwt(text.trim(), None, None, None).ok().map(
-                                        |sd| {
-                                            let claims = sd
-                                                .disclosed_claims
-                                                .iter()
-                                                .map(|(k, v)| (k.clone(), v.to_string()))
-                                                .collect::<Vec<_>>();
-                                            let rep = validate_eaa_qualification(
-                                                &EaaQualificationInput {
-                                                    format: EaaFormat::SdJwtVc,
-                                                    credential_type: sd
-                                                        .vct
-                                                        .unwrap_or_else(|| "SD-JWT".into()),
-                                                    signature_valid: true,
-                                                    holder_binding_valid: sd
-                                                        .key_binding
-                                                        .map(|k| k.sd_hash_matched),
-                                                    issuer_cert_der: sd.issuer_cert_der,
-                                                    issuer_chain_der: sd.issuer_chain_der,
-                                                    issued_at: sd.issued_at,
-                                                    not_before: sd.not_before,
-                                                    expires_at: sd.expires_at,
-                                                    attestation_status: AttestationStatus::Unknown,
-                                                    crls_der: Vec::new(),
-                                                    ocsps_der: Vec::new(),
-                                                    trusted_lists: &[],
-                                                    lotes: &[],
-                                                },
-                                                &pol,
-                                                now,
-                                            );
-                                            (rep, claims)
-                                        },
-                                    )
-                                } else {
-                                    None
-                                }
-                            } else {
-                                eaa::verify_mdoc(bytes, None, None)
-                                    .ok()
-                                    .and_then(|mut docs| docs.drain(..).next())
-                                    .map(|md| {
-                                        let claims = md
-                                            .attributes
-                                            .iter()
-                                            .map(|a| {
-                                                (
-                                                    format!(
-                                                        "{} / {}",
-                                                        a.namespace, a.element_identifier
-                                                    ),
-                                                    format!("{:?}", a.element_value),
-                                                )
-                                            })
-                                            .collect::<Vec<_>>();
-                                        let rep = validate_eaa_qualification(
-                                            &EaaQualificationInput {
-                                                format: EaaFormat::Mdoc,
-                                                credential_type: md.doc_type,
-                                                signature_valid: true,
-                                                holder_binding_valid: md.device_signed_verified,
-                                                issuer_cert_der: md.issuer_cert_der,
-                                                issuer_chain_der: md.issuer_chain_der,
-                                                issued_at: None,
-                                                not_before: None,
-                                                expires_at: None,
-                                                attestation_status: AttestationStatus::Unknown,
-                                                crls_der: Vec::new(),
-                                                ocsps_der: Vec::new(),
-                                                trusted_lists: &[],
-                                                lotes: &[],
-                                            },
-                                            &pol,
-                                            now,
-                                        );
-                                        (rep, claims)
-                                    })
-                            };
-                            if let Some((rep, claims)) = parsed {
-                                standalone_eaa.set(Some((doc.name().to_owned(), rep, claims)));
-                            } else {
-                                standalone_error.set(true);
-                            }
-                        }
-                        // 1 = LoTE / LoLoTE (ETSI TS 119 602 JSON/XML)
-                        1 => match parse_lote(doc.bytes()) {
-                            Ok(summary) => {
-                                standalone_lote.set(Some((doc.name().to_owned(), summary)));
-                            }
-                            Err(_) => standalone_error.set(true),
-                        },
-                        // 2 = QWAC certificate (1-QWAC / 2-QWAC offline check)
-                        2 => {
-                            let input = QwacValidationInput {
-                                tls_cert_chain_der: vec![doc.bytes().to_vec()],
-                                ..QwacValidationInput::default()
-                            };
-                            let rep = validate_qwac(&input, &pol);
-                            standalone_qwac.set(Some((doc.name().to_owned(), rep)));
-                        }
-                        // 3 = PDF/A-1/2/3/4 conformance audit (ISO 19005)
-                        _ => match audit_pdfa(doc.bytes()) {
-                            Ok(rep) => {
-                                standalone_pdfa.set(Some((doc.name().to_owned(), rep)));
-                            }
-                            Err(_) => standalone_error.set(true),
-                        },
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => standalone_error.set(true),
-            }
-            busy.set(false);
-        });
-    };
-
     let list = entries.read();
     let count = list.len();
     let current_index = if count == 0 {
@@ -976,6 +779,10 @@ pub fn VerificationPage(
         active_index().min(count - 1)
     };
     let active = list.get(current_index).cloned();
+    let active_pdf = active
+        .as_ref()
+        .filter(|e| e.document.is_pdf())
+        .map(|e| e.document.clone());
     let intact_count = list
         .iter()
         .filter(|e| is_entry_intact(e.result.as_ref()))
@@ -1655,244 +1462,14 @@ pub fn VerificationPage(
                     Some(Verification::NeedsOriginal) | None | Some(_) => VNode::empty(),
                 }
             }
-            Collapsible {
-                title: tr(es, "Inspección individual (X.509 / sello RFC 3161 / eIDAS 2.0 EAA, LoTE, QWAC)", "Standalone inspection (X.509 / RFC 3161 / eIDAS 2.0 EAA, LoTE, QWAC)").to_owned(),
-                div { class: "actions",
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-cert",
-                        disabled: busy(),
-                        onclick: move |_| inspect_standalone_artifact(false),
-                        {tr(es, "Inspeccionar certificado (.cer/.pem)…", "Inspect certificate (.cer/.pem)…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-ts",
-                        disabled: busy(),
-                        onclick: move |_| inspect_standalone_artifact(true),
-                        {tr(es, "Inspeccionar sello (.tsr/.tst)…", "Inspect timestamp (.tsr/.tst)…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-eaa",
-                        disabled: busy(),
-                        onclick: move |_| inspect_eidas2_artifact(0),
-                        {tr(es, "Inspeccionar EAA / PID (SD-JWT / mdoc)…", "Inspect EAA / PID (SD-JWT / mdoc)…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-lote",
-                        disabled: busy(),
-                        onclick: move |_| inspect_eidas2_artifact(1),
-                        {tr(es, "Inspeccionar LoTE / LoLoTE…", "Inspect LoTE / LoLoTE…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-qwac",
-                        disabled: busy(),
-                        onclick: move |_| inspect_eidas2_artifact(2),
-                        {tr(es, "Inspeccionar QWAC…", "Inspect QWAC…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-inspect-pdfa",
-                        disabled: busy(),
-                        onclick: move |_| inspect_eidas2_artifact(3),
-                        {tr(es, "Auditar PDF/A-1..4…", "Audit PDF/A-1..4…")}
-                    }
-                }
-                if standalone_error() {
-                    Alert { variant: AlertVariant::Destructive,
-                        {tr(es, "No se pudo leer el certificado o sello de tiempo.", "Could not read certificate or timestamp file.")}
-                    }
-                }
-                if let Some((ref cert_name, ref cert_rep)) = *standalone_cert.read() {
-                    Card {
-                        h3 { "{cert_name}" }
-                        p { class: "supporting-text",
-                            "{cert_rep.indication.dss_code()}"
-                            if let Some(sub) = cert_rep.sub_indication {
-                                " / {sub.dss_code()}"
-                            }
-                        }
-                        if let Some(ref s) = cert_rep.subject {
-                            p { class: "wrap-value", strong { {tr(es, "Titular: ", "Subject: ")} } "{s}" }
-                        }
-                        if let Some(ref i) = cert_rep.issuer {
-                            p { class: "wrap-value", strong { {tr(es, "Emisor: ", "Issuer: ")} } "{i}" }
-                        }
-                        if let Some(save_cb) = on_save_report {
-                            {
-                                let rep_xml = cert_rep.clone();
-                                let name_xml = cert_name.clone();
-                                let rep_json = cert_rep.clone();
-                                let name_json = cert_name.clone();
-                                rsx! {
-                                    div { class: "actions",
-                                        Button {
-                                            variant: ButtonVariant::Outline,
-                                            size: ButtonSize::Small,
-                                            disabled: busy(),
-                                            onclick: move |_| {
-                                                if let Ok(xml) = export_dss_simple_certificate_report_xml(&rep_xml, &ReportExportOptions::default()) {
-                                                    let rf = VerificationReportFile {
-                                                        filename: format!("{name_xml}-cert-report.xml"),
-                                                        extension: "xml".to_owned(),
-                                                        bytes: xml.into_bytes(),
-                                                    };
-                                                    busy.set(true);
-                                                    spawn(async move {
-                                                        save_notice.set(Some(save_cb.call(rf).await));
-                                                        busy.set(false);
-                                                    });
-                                                }
-                                            },
-                                            {tr(es, "Exportar SimpleCertificateReport XML…", "Export SimpleCertificateReport XML…")}
-                                        }
-                                        Button {
-                                            variant: ButtonVariant::Outline,
-                                            size: ButtonSize::Small,
-                                            disabled: busy(),
-                                            onclick: move |_| {
-                                                if let Ok(js) = export_dss_simple_certificate_report_json(&rep_json, &ReportExportOptions::default()) {
-                                                    let rf = VerificationReportFile {
-                                                        filename: format!("{name_json}-cert-report.json"),
-                                                        extension: "json".to_owned(),
-                                                        bytes: js.into_bytes(),
-                                                    };
-                                                    busy.set(true);
-                                                    spawn(async move {
-                                                        save_notice.set(Some(save_cb.call(rf).await));
-                                                        busy.set(false);
-                                                    });
-                                                }
-                                            },
-                                            {tr(es, "Exportar SimpleCertificateReport JSON…", "Export SimpleCertificateReport JSON…")}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((ref ts_name, ref ts_rep)) = *standalone_ts.read() {
-                    Card {
-                        h3 { "{ts_name}" }
-                        p { class: "supporting-text",
-                            "{ts_rep.indication.dss_code()}"
-                            if let Some(sub) = ts_rep.sub_indication {
-                                " / {sub.dss_code()}"
-                            }
-                            " · {ts_rep.timestamp_qualification.short_code()}"
-                        }
-                        if let Some(gt) = ts_rep.gen_time {
-                            p { strong { "GenTime: " } "{format_iso8601_time(gt)}" }
-                        }
-                        if let Some(ref tsa) = ts_rep.tsa_subject {
-                            p { class: "wrap-value", strong { "TSA: " } "{tsa}" }
-                        }
-                    }
-                }
-                if let Some((ref eaa_name, ref eaa_rep, ref claims)) = *standalone_eaa.read() {
-                    Card {
-                        h3 { "{eaa_name}" }
-                        div { class: "actions",
-                            Badge { variant: BadgeVariant::Secondary, "{eaa_rep.format.as_dss_label()}" }
-                            Badge { variant: BadgeVariant::Primary, "{eaa_rep.qualification.as_dss_code()}" }
-                            Badge { variant: BadgeVariant::Secondary, "{eaa_rep.indication.dss_code()}" }
-                        }
-                        p { class: "wrap-value",
-                            strong { {tr(es, "Tipo de credencial: ", "Credential type: ")} }
-                            "{eaa_rep.credential_type}"
-                        }
-                        p {
-                            strong { {tr(es, "Estado (Token Status List): ", "Status (Token Status List): ")} }
-                            "{eaa_rep.attestation_status.as_dss_str()}"
-                        }
-                        if !claims.is_empty() {
-                            dl { class: "details",
-                                for (k, v) in claims.iter() {
-                                    dt { "{k}" }
-                                    dd { class: "wrap-value", "{v}" }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((ref lote_name, ref lote)) = *standalone_lote.read() {
-                    Card {
-                        h3 { "{lote_name}" }
-                        p { class: "supporting-text",
-                            "{lote.format:?} · "
-                            {lote.scheme_territory.as_deref().unwrap_or("EU")}
-                            if let Some(seq) = lote.sequence_number {
-                                " · #{seq}"
-                            }
-                        }
-                        p {
-                            strong { {tr(es, "Entidades de confianza: ", "Trusted entities: ")} }
-                            "{lote.trusted_entities.len()}"
-                            " · "
-                            strong { {tr(es, "Punteros LoTE: ", "LoTE pointers: ")} }
-                            "{lote.other_pointers.len()}"
-                        }
-                    }
-                }
-                if let Some((ref qwac_name, ref qwac_rep)) = *standalone_qwac.read() {
-                    Card {
-                        h3 { "{qwac_name}" }
-                        div { class: "actions",
-                            Badge { variant: BadgeVariant::Primary, "{qwac_rep.profile.as_dss_id()}" }
-                            Badge { variant: BadgeVariant::Secondary, "{qwac_rep.indication.dss_code()}" }
-                        }
-                        if let Some(ref host) = qwac_rep.hostname {
-                            p { class: "wrap-value", strong { "Host: " } "{host}" }
-                        }
-                        if let Some(ref subj) = qwac_rep.certificate_subject {
-                            p { class: "wrap-value", strong { {tr(es, "Titular: ", "Subject: ")} } "{subj}" }
-                        }
-                        for err in qwac_rep.errors.iter() {
-                            p { class: "supporting-text", "{err}" }
-                        }
-                    }
-                }
-                if let Some((ref pdfa_name, ref pdfa_rep)) = *standalone_pdfa.read() {
-                    Card {
-                        h3 { "{pdfa_name}" }
-                        div { class: "actions",
-                            Badge {
-                                variant: if pdfa_rep.compliant { BadgeVariant::Success } else { BadgeVariant::Destructive },
-                                if pdfa_rep.compliant {
-                                    {tr(es, "PDF/A conforme", "PDF/A compliant")}
-                                } else {
-                                    {tr(es, "PDF/A no conforme", "PDF/A non-compliant")}
-                                }
-                            }
-                            Badge { variant: BadgeVariant::Secondary, {pdfa_rep.profile_label().unwrap_or("NOT_PDFA")} }
-                            Badge { variant: BadgeVariant::Secondary, "PDF {pdfa_rep.pdf_version}" }
-                        }
-                        p { class: "supporting-text",
-                            "{pdfa_rep.error_count()} errors · {pdfa_rep.warning_count()} warnings · {pdfa_rep.checked_fonts} fonts · {pdfa_rep.checked_annotations} annotations"
-                        }
-                        if !pdfa_rep.findings.is_empty() {
-                            dl { class: "details",
-                                for f in pdfa_rep.findings.iter().take(25) {
-                                    dt {
-                                        if f.severity == PdfASeverity::Error { "ERROR · " } else { "WARN · " }
-                                        "{f.clause}"
-                                    }
-                                    dd { class: "wrap-value", "{f.message}" }
-                                }
-                            }
-                        }
-                    }
-                }
+            StandaloneEidas2Panel {
+                es,
+                busy,
+                on_pick,
+                on_save_report,
+                on_probe_qwac,
+                save_notice,
+                active_pdf,
             }
         }
     }

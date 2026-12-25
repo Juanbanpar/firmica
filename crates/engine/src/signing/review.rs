@@ -136,6 +136,8 @@ impl SigningReview {
             Format::Asic(_) => None,
             #[cfg(feature = "jades")]
             Format::Jades(_) => None,
+            #[cfg(feature = "cbades")]
+            Format::Cbades(_) => None,
             _ => return Err(ApprovalError::UnsupportedFormat),
         };
         Ok(Self {

@@ -1328,6 +1328,31 @@ impl JadesFormatOptions {
     }
 }
 
+/// ETSI TS 119 152-1 CB-AdES (COSE/CBOR) format options bound to a document review.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CbadesFormatOptions {
+    /// When `true`, omits the payload from `COSE_Sign1` (`payload = null`) for detached signing.
+    pub detached: bool,
+    /// Optional COSE `content type` (label 3) media type string.
+    pub content_type: Option<String>,
+    /// Optional explicit ETSI signature policy (`sigPId`, label 266).
+    pub policy: Option<SignaturePolicy>,
+    /// Optional claimed signing production place (`sigPl`, label 263).
+    pub production_place: Option<SignatureProductionPlace>,
+}
+
+impl CbadesFormatOptions {
+    /// Construct CB-AdES options with the chosen attached/detached mode.
+    pub const fn new(detached: bool) -> Self {
+        Self {
+            detached,
+            content_type: None,
+            policy: None,
+            production_place: None,
+        }
+    }
+}
+
 /// Complete format choices bound to an immutable document review.
 // Held once per document; keeping PdfOptions unboxed avoids indirection at call sites.
 #[allow(clippy::large_enum_variant)]
@@ -1344,6 +1369,8 @@ pub enum Format {
     Asic(AsicFormatOptions),
     /// ETSI TS 119 182-1 JAdES-B-B / JAdES-B-T signature.
     Jades(JadesFormatOptions),
+    /// ETSI TS 119 152-1 CB-AdES (CBOR/COSE) signature.
+    Cbades(CbadesFormatOptions),
 }
 
 impl From<ContentMode> for Format {
@@ -1379,6 +1406,11 @@ impl Format {
         Self::Jades(JadesFormatOptions::new(serialization))
     }
 
+    /// Construct a CB-AdES (COSE/CBOR) signature format.
+    pub const fn cbades(detached: bool) -> Self {
+        Self::Cbades(CbadesFormatOptions::new(detached))
+    }
+
     /// Active signature policy, if any.
     pub fn policy(&self) -> Option<&SignaturePolicy> {
         match self {
@@ -1387,6 +1419,7 @@ impl Format {
             Self::Xades(options) => options.policy.as_ref(),
             Self::Asic(options) => options.policy.as_ref(),
             Self::Jades(options) => options.policy.as_ref(),
+            Self::Cbades(options) => options.policy.as_ref(),
         }
     }
 
@@ -1397,15 +1430,16 @@ impl Format {
             Self::Pades(options) => &options.claimed_roles,
             Self::Xades(options) => &options.claimed_roles,
             Self::Asic(options) => &options.claimed_roles,
-            Self::Jades(_) => &[],
+            Self::Jades(_) | Self::Cbades(_) => &[],
         }
     }
 
-    /// Claimed XAdES/FacturaE/JAdES signing production place, if any.
+    /// Claimed XAdES/FacturaE/JAdES/CB-AdES signing production place, if any.
     pub fn production_place(&self) -> Option<&SignatureProductionPlace> {
         match self {
             Self::Xades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Jades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
+            Self::Cbades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Cades(_) | Self::Pades(_) | Self::Asic(_) => None,
         }
     }
@@ -1449,6 +1483,13 @@ impl Format {
                 JadesSerialization::GeneralJson => "JAdES (General JSON)",
                 JadesSerialization::Compact => "JAdES (Compact)",
             },
+            Self::Cbades(options) => {
+                if options.detached {
+                    "CB-AdES (detached)"
+                } else {
+                    "CB-AdES (attached)"
+                }
+            }
         }
     }
     /// Suggested output extension, without a leading dot.
@@ -1465,6 +1506,7 @@ impl Format {
                 JadesSerialization::FlattenedJson | JadesSerialization::GeneralJson => "json",
                 JadesSerialization::Compact => "jws",
             },
+            Self::Cbades(_) => "cose",
         }
     }
 }

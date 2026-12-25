@@ -23,6 +23,7 @@ pub(super) enum CertificateSource {
     Pkcs12,
     Java,
     Pkcs8,
+    RemoteCsc,
     ChooseNative,
     Native(NativeSource),
 }
@@ -118,6 +119,7 @@ impl CertificateSource {
             Self::Pkcs12 | Self::ChooseNative => "file",
             Self::Java => "java",
             Self::Pkcs8 => "pkcs8",
+            Self::RemoteCsc => "csc",
             Self::Native(source) => source_value(source),
         }
     }
@@ -135,6 +137,11 @@ impl CertificateSource {
                 "Java keystore (JKS / JCEKS)",
             ),
             Self::Pkcs8 => tr(spanish, "Clave PKCS#8 cifrada", "Encrypted PKCS#8 key"),
+            Self::RemoteCsc => tr(
+                spanish,
+                "Firma remota (CSC API v2)",
+                "Remote QES (CSC API v2)",
+            ),
             Self::ChooseNative => tr(
                 spanish,
                 "Selecciona un origen local",
@@ -149,6 +156,7 @@ impl CertificateSource {
             Self::Pkcs12 => tr(spanish, "Archivo .p12", ".p12 file"),
             Self::Java => tr(spanish, "Almacén Java", "Java keystore"),
             Self::Pkcs8 => "PKCS#8",
+            Self::RemoteCsc => tr(spanish, "QES remoto (CSC)", "Remote QES (CSC)"),
             Self::ChooseNative => tr(spanish, "Origen local", "Local source"),
             Self::Native(NativeSource::AllLocal) => tr(spanish, "Todos", "All stores"),
             Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / DNIe", "Smart card"),
@@ -339,6 +347,7 @@ pub(super) fn SourcePicker(
         .map(CertificateSource::Native)
         .collect();
     primary.push(CertificateSource::Pkcs12);
+    primary.push(CertificateSource::RemoteCsc);
     let advanced = [CertificateSource::Java, CertificateSource::Pkcs8];
 
     rsx! {

@@ -296,9 +296,9 @@ pub(super) fn XadesTab(
                             draft.write().xades.mode = mode;
                             on_edit.call(());
                         },
-                        option { value: "detached", "XAdES Internally Detached" }
-                        option { value: "enveloped", "XAdES Enveloped" }
-                        option { value: "enveloping", "XAdES Enveloping" }
+                        option { value: "detached", {tr(es, "XAdES separado interno (Internally Detached)", "XAdES Internally Detached")} }
+                        option { value: "enveloped", {tr(es, "XAdES en el XML (Enveloped)", "XAdES Enveloped")} }
+                        option { value: "enveloping", {tr(es, "XAdES envolvente (Enveloping)", "XAdES Enveloping")} }
                     }
                 }
             }

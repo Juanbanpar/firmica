@@ -9,6 +9,10 @@ pub mod cli;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod cli_eidas2;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod csc_config;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod csc_session;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod handler_status;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local_tls;

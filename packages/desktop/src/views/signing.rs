@@ -128,7 +128,10 @@ pub fn LocalSigning(
     let mut chain_file = use_signal(|| None::<PathBuf>);
     let mut password = use_signal(SecretString::default);
     let mut context_pin = use_signal(|| None::<SecretString>);
+    let mut csc_otp = use_signal(|| None::<SecretString>);
+    let selected_csc = use_signal(|| None::<(String, String)>);
     let mut password_generation = use_signal(|| 0_u64);
+    let csc_store = try_use_context::<super::CscSessionStore>();
     let native_certificates = use_signal(|| native::Picker::for_source(initial_source.native()));
     let mut keystore = use_signal(|| None::<KeyStoreSelection>);
     let mut prepared = use_signal(|| None::<Prepared>);
@@ -322,7 +325,13 @@ pub fn LocalSigning(
     let reject_cancellation = cancelled.clone();
 
     let details = prepared.read().as_ref().map(|pending| {
-        let file = if pkcs8_mode {
+        let file = if source == CertificateSource::RemoteCsc {
+            tr(
+                spanish,
+                "Firma remota (CSC API v2)",
+                "Remote QES (CSC API v2)",
+            )
+        } else if pkcs8_mode {
             tr(spanish, "PKCS#8 cifrado", "Encrypted PKCS#8")
         } else if java_mode {
             tr(spanish, "Almacén Java", "Java keystore")
@@ -332,12 +341,16 @@ pub fn LocalSigning(
         let source = pending
             .native_source()
             .map_or(file, |store| native::source_label(store, spanish));
+        let remote_csc = pending
+            .remote_csc_info()
+            .map(|(n, u)| (n.to_owned(), u.to_owned()));
         Details::from_reviews(
             pending.reviews(),
             source,
             pending.tsa_url(),
             pending.tsa_digest(),
             pending.proxy_display(),
+            remote_csc,
         )
     });
     let text = status.read().text(external, spanish);
@@ -356,6 +369,8 @@ pub fn LocalSigning(
         certificate,
         password,
         context_pin,
+        csc_otp,
+        selected_csc,
         password_generation,
         native_certificates,
         keystore,
@@ -405,6 +420,7 @@ pub fn LocalSigning(
         }
         password.set(SecretString::default());
         context_pin.set(None);
+        csc_otp.set(None);
         *password_generation.write() += 1;
         input_source.set(next);
         native::load(
@@ -457,7 +473,26 @@ pub fn LocalSigning(
     };
 
     // Extract selected certificate preview info for Step 3 (Signature placement).
-    let selected_certificate_fields = if java_mode || source == CertificateSource::Pkcs12 {
+    let selected_csc_cred = (source == CertificateSource::RemoteCsc)
+        .then(|| {
+            let (pid, cid) = selected_csc.read().clone()?;
+            let store = csc_store?;
+            store
+                .all_credentials()
+                .into_iter()
+                .find(|(p, c)| p == &pid && c.credential_id == cid)
+                .map(|(_, c)| c)
+        })
+        .flatten();
+    let selected_certificate_fields = if let Some(ref cred) = selected_csc_cred {
+        firmica_validation::assess_document_signing(
+            &cred.certificate_der,
+            std::time::SystemTime::now(),
+        )
+        .ok()
+        .as_ref()
+        .map(template_fields_from_assessment)
+    } else if java_mode || source == CertificateSource::Pkcs12 {
         keystore
             .read()
             .as_ref()
@@ -466,7 +501,9 @@ pub fn LocalSigning(
     } else {
         native_certificates.read().selected_template_fields()
     };
-    let selected_certificate_label = if pkcs8_mode {
+    let selected_certificate_label = if let Some(ref cred) = selected_csc_cred {
+        Some(format!("{} (CSC v2)", cred.subject_display))
+    } else if pkcs8_mode {
         certificate
             .read()
             .as_ref()
@@ -521,6 +558,7 @@ pub fn LocalSigning(
         keystore.set(None);
         password.set(SecretString::default());
         context_pin.set(None);
+        csc_otp.set(None);
         *password_generation.write() += 1;
         status.set(Status::Idle);
         step.set(SigningStep::Document);
