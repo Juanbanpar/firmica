@@ -196,6 +196,12 @@ pub struct CardConfig {
     /// Whether `CertFirma` enforces `CKA_ALWAYS_AUTHENTICATE` / PKCS#15 `userConsent = 1`.
     #[serde(default = "default_true")]
     pub always_authenticate_sign_key: bool,
+    /// Opt-in support for legacy `CKM_SHA1_RSA_PKCS` signing (disabled by default).
+    #[serde(default)]
+    pub allow_legacy_sha1: bool,
+    /// Opt-in support for RSA PKCS#1 v1.5 decryption on `CertAutenticacion` (`C_Decrypt`).
+    #[serde(default)]
+    pub auth_key_decrypt: bool,
     /// Key algorithm used when generating synthetic keys.
     #[serde(default)]
     pub key_algorithm: KeyAlgorithm,
@@ -264,6 +270,8 @@ impl CardConfig {
             max_pin_retries: default_retries(),
             protected_auth_path: false,
             always_authenticate_sign_key: true,
+            allow_legacy_sha1: false,
+            auth_key_decrypt: false,
             key_algorithm: KeyAlgorithm::Rsa2048,
             citizen: CitizenIdentity::default(),
             sign_cert_expired: false,
@@ -325,6 +333,38 @@ impl CardConfig {
         Ok(())
     }
 
+    /// Load one or more slot configurations from a `.toml` or `.json` file.
+    ///
+    /// If the file contains a top-level `slots = [...]` array, every slot entry is loaded
+    /// and validated in order; otherwise the file is parsed as a single [`CardConfig`] for slot 0.
+    pub fn load_slots_file(path: &Path) -> Result<Vec<Self>, ProfileError> {
+        #[derive(Deserialize)]
+        struct MultiSlotFile {
+            slots: Vec<CardConfig>,
+        }
+        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        let multi: Option<MultiSlotFile> = if is_toml {
+            toml::from_str(&raw).ok()
+        } else {
+            serde_json::from_str(&raw).ok()
+        };
+        if let Some(m) = multi {
+            if !m.slots.is_empty() {
+                let mut out = m.slots;
+                for cfg in &mut out {
+                    cfg.validate()?;
+                    resolve_relative_paths(cfg, path);
+                }
+                return Ok(out);
+            }
+        }
+        Ok(vec![Self::load_file(path)?])
+    }
+
     /// Load a [`CardConfig`] from a `.json` or `.toml` file, resolving relative PEM paths
     /// against the configuration file's parent directory.
     pub fn load_file(path: &Path) -> Result<Self, ProfileError> {
@@ -339,21 +379,7 @@ impl CardConfig {
             serde_json::from_str(&raw).map_err(|e| ProfileError::Parse(e.to_string()))?
         };
         cfg.validate()?;
-        if let Some(base) = path.parent() {
-            let resolve = |opt: &mut Option<PathBuf>| {
-                if let Some(p) = opt {
-                    if p.is_relative() {
-                        *p = base.join(&*p);
-                    }
-                }
-            };
-            resolve(&mut cfg.files.root_ca_cert);
-            resolve(&mut cfg.files.sub_ca_cert);
-            resolve(&mut cfg.files.auth_cert);
-            resolve(&mut cfg.files.auth_key);
-            resolve(&mut cfg.files.sign_cert);
-            resolve(&mut cfg.files.sign_key);
-        }
+        resolve_relative_paths(&mut cfg, path);
         Ok(cfg)
     }
 
@@ -370,6 +396,24 @@ impl CardConfig {
             serde_json::to_string_pretty(self).map_err(|e| ProfileError::Parse(e.to_string()))?
         };
         fs::write(path, encoded).map_err(|e| ProfileError::Io(e.to_string()))
+    }
+}
+
+fn resolve_relative_paths(cfg: &mut CardConfig, config_path: &Path) {
+    if let Some(base) = config_path.parent() {
+        let resolve = |opt: &mut Option<PathBuf>| {
+            if let Some(p) = opt {
+                if p.is_relative() {
+                    *p = base.join(&*p);
+                }
+            }
+        };
+        resolve(&mut cfg.files.root_ca_cert);
+        resolve(&mut cfg.files.sub_ca_cert);
+        resolve(&mut cfg.files.auth_cert);
+        resolve(&mut cfg.files.auth_key);
+        resolve(&mut cfg.files.sign_cert);
+        resolve(&mut cfg.files.sign_key);
     }
 }
 

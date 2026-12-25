@@ -2,18 +2,31 @@
 //! `C_GetMechanismList` / `C_GetMechanismInfo` metadata.
 
 use cryptoki_sys::{
-    CKF_SIGN, CKG_MGF1_SHA256, CKG_MGF1_SHA384, CKG_MGF1_SHA512, CKM_ECDSA, CKM_ECDSA_SHA256,
-    CKM_ECDSA_SHA384, CKM_ECDSA_SHA512, CKM_RSA_PKCS, CKM_RSA_PKCS_PSS, CKM_SHA256,
-    CKM_SHA256_RSA_PKCS, CKM_SHA256_RSA_PKCS_PSS, CKM_SHA384, CKM_SHA384_RSA_PKCS,
-    CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512, CKM_SHA512_RSA_PKCS, CKM_SHA512_RSA_PKCS_PSS,
-    CKR_MECHANISM_INVALID, CKR_MECHANISM_PARAM_INVALID, CK_MECHANISM, CK_MECHANISM_INFO,
-    CK_MECHANISM_TYPE, CK_RSA_PKCS_PSS_PARAMS, CK_RV,
+    CKF_DECRYPT, CKF_SIGN, CKF_VERIFY, CKG_MGF1_SHA256, CKG_MGF1_SHA384, CKG_MGF1_SHA512,
+    CKM_ECDSA, CKM_ECDSA_SHA256, CKM_ECDSA_SHA384, CKM_ECDSA_SHA512, CKM_RSA_PKCS,
+    CKM_RSA_PKCS_PSS, CKM_SHA1_RSA_PKCS, CKM_SHA256, CKM_SHA256_RSA_PKCS, CKM_SHA256_RSA_PKCS_PSS,
+    CKM_SHA384, CKM_SHA384_RSA_PKCS, CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512, CKM_SHA512_RSA_PKCS,
+    CKM_SHA512_RSA_PKCS_PSS, CKR_MECHANISM_INVALID, CKR_MECHANISM_PARAM_INVALID, CK_MECHANISM,
+    CK_MECHANISM_INFO, CK_MECHANISM_TYPE, CK_RSA_PKCS_PSS_PARAMS, CK_RV,
 };
 use dnie_sim_core::{state::PublicKeyDetails, DigestKind, KeySlot, SignMechanism, VirtualCard};
 
 /// Mechanisms advertised for RSA-backed DNIe cards.
 pub(crate) const RSA_MECHANISMS: &[CK_MECHANISM_TYPE] = &[
     CKM_RSA_PKCS,
+    CKM_SHA256_RSA_PKCS,
+    CKM_SHA384_RSA_PKCS,
+    CKM_SHA512_RSA_PKCS,
+    CKM_RSA_PKCS_PSS,
+    CKM_SHA256_RSA_PKCS_PSS,
+    CKM_SHA384_RSA_PKCS_PSS,
+    CKM_SHA512_RSA_PKCS_PSS,
+];
+
+/// Mechanisms advertised for RSA-backed DNIe cards with opt-in legacy SHA-1 enabled.
+pub(crate) const RSA_MECHANISMS_WITH_SHA1: &[CK_MECHANISM_TYPE] = &[
+    CKM_RSA_PKCS,
+    CKM_SHA1_RSA_PKCS,
     CKM_SHA256_RSA_PKCS,
     CKM_SHA384_RSA_PKCS,
     CKM_SHA512_RSA_PKCS,
@@ -34,22 +47,30 @@ pub(crate) const EC_MECHANISMS: &[CK_MECHANISM_TYPE] = &[
 pub(crate) fn supported_mechanisms(card: &VirtualCard) -> &'static [CK_MECHANISM_TYPE] {
     match card.public_key_details(KeySlot::Signature) {
         Ok(PublicKeyDetails::Ec { .. }) => EC_MECHANISMS,
+        _ if card.config().allow_legacy_sha1 => RSA_MECHANISMS_WITH_SHA1,
         _ => RSA_MECHANISMS,
     }
 }
 
-pub(crate) fn mechanism_info(mech: CK_MECHANISM_TYPE) -> Option<CK_MECHANISM_INFO> {
-    if RSA_MECHANISMS.contains(&mech) {
+pub(crate) fn mechanism_info(
+    card: &VirtualCard,
+    mech: CK_MECHANISM_TYPE,
+) -> Option<CK_MECHANISM_INFO> {
+    if RSA_MECHANISMS_WITH_SHA1.contains(&mech) {
+        let mut flags = CKF_SIGN | CKF_VERIFY;
+        if mech == CKM_RSA_PKCS && card.config().auth_key_decrypt {
+            flags |= CKF_DECRYPT;
+        }
         Some(CK_MECHANISM_INFO {
             ulMinKeySize: 2048,
             ulMaxKeySize: 4096,
-            flags: CKF_SIGN,
+            flags,
         })
     } else if EC_MECHANISMS.contains(&mech) {
         Some(CK_MECHANISM_INFO {
             ulMinKeySize: 256,
             ulMaxKeySize: 384,
-            flags: CKF_SIGN,
+            flags: CKF_SIGN | CKF_VERIFY,
         })
     } else {
         None
@@ -69,6 +90,7 @@ pub(crate) unsafe fn parse_mechanism(mech: *const CK_MECHANISM) -> Result<SignMe
     let m = unsafe { &*mech };
     match m.mechanism {
         CKM_RSA_PKCS => Ok(SignMechanism::RsaPkcsRawDigestInfo),
+        CKM_SHA1_RSA_PKCS => Ok(SignMechanism::RsaPkcsSha1),
         CKM_SHA256_RSA_PKCS => Ok(SignMechanism::RsaPkcsSha256),
         CKM_SHA384_RSA_PKCS => Ok(SignMechanism::RsaPkcsSha384),
         CKM_SHA512_RSA_PKCS => Ok(SignMechanism::RsaPkcsSha512),

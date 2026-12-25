@@ -77,6 +77,8 @@ impl DigestKind {
 pub enum SignMechanism {
     /// Raw RSA PKCS#1 v1.5 over caller-supplied ASN.1 `DigestInfo` (`CKM_RSA_PKCS`).
     RsaPkcsRawDigestInfo,
+    /// Opt-in legacy RSA PKCS#1 v1.5 with SHA-1 (`CKM_SHA1_RSA_PKCS`, requires `allow_legacy_sha1`).
+    RsaPkcsSha1,
     /// RSA PKCS#1 v1.5 hashing the message on-card (`CKM_SHA256_RSA_PKCS`).
     RsaPkcsSha256,
     /// RSA PKCS#1 v1.5 hashing the message on-card (`CKM_SHA384_RSA_PKCS`).
@@ -523,6 +525,9 @@ impl VirtualCard {
             if !g.card_present {
                 return Err(CardError::NotPresent);
             }
+            if mechanism == SignMechanism::RsaPkcsSha1 && !g.config.allow_legacy_sha1 {
+                return Err(CardError::UnsupportedMechanism);
+            }
             if !g.user_logged_in {
                 return Err(CardError::NotLoggedIn);
             }
@@ -575,6 +580,62 @@ impl VirtualCard {
             sig[last] ^= 0x01;
         }
         Ok(sig)
+    }
+
+    /// Verify a signature against the public key of `slot` (`C_Verify`).
+    pub fn verify(
+        &self,
+        slot: KeySlot,
+        mechanism: SignMechanism,
+        input: &[u8],
+        signature: &[u8],
+        ecdsa_encoding: EcdsaEncoding,
+    ) -> Result<bool, CardError> {
+        let cert_der = {
+            let g = self.inner.lock().unwrap();
+            if !g.card_present {
+                return Err(CardError::NotPresent);
+            }
+            if mechanism == SignMechanism::RsaPkcsSha1 && !g.config.allow_legacy_sha1 {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            match slot {
+                KeySlot::Authentication => g.bundle.auth_cert_der.clone(),
+                KeySlot::Signature => g.bundle.sign_cert_der.clone(),
+            }
+        };
+        let cert =
+            openssl::x509::X509::from_der(&cert_der).map_err(|_| CardError::HardwareFailure)?;
+        let pubkey = cert.public_key().map_err(|_| CardError::HardwareFailure)?;
+        verify_with_key(&pubkey, mechanism, input, signature, ecdsa_encoding)
+    }
+
+    /// Decrypt RSA PKCS#1 v1.5 ciphertext with `slot` (`C_Decrypt`, opt-in on `Authentication`).
+    pub fn decrypt_rsa(&self, slot: KeySlot, ciphertext: &[u8]) -> Result<Vec<u8>, CardError> {
+        let key_pem = {
+            let g = self.inner.lock().unwrap();
+            if !g.card_present {
+                return Err(CardError::NotPresent);
+            }
+            if !g.user_logged_in {
+                return Err(CardError::NotLoggedIn);
+            }
+            if slot != KeySlot::Authentication || !g.config.auth_key_decrypt {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            g.bundle
+                .auth_key
+                .private_key_to_pem_pkcs8()
+                .map_err(|_| CardError::HardwareFailure)?
+        };
+        let key = PKey::private_key_from_pem(&key_pem).map_err(|_| CardError::HardwareFailure)?;
+        let rsa = key.rsa().map_err(|_| CardError::UnsupportedMechanism)?;
+        let mut out = vec![0u8; rsa.size() as usize];
+        let written = rsa
+            .private_decrypt(ciphertext, &mut out, Padding::PKCS1)
+            .map_err(|_| CardError::HardwareFailure)?;
+        out.truncate(written);
+        Ok(out)
     }
 }
 
@@ -702,13 +763,15 @@ fn sign_with_key(
             out.truncate(written);
             Ok(out)
         }
-        SignMechanism::RsaPkcsSha256
+        SignMechanism::RsaPkcsSha1
+        | SignMechanism::RsaPkcsSha256
         | SignMechanism::RsaPkcsSha384
         | SignMechanism::RsaPkcsSha512 => {
             if key.rsa().is_err() {
                 return Err(CardError::UnsupportedMechanism);
             }
             let md = match mechanism {
+                SignMechanism::RsaPkcsSha1 => MessageDigest::sha1(),
                 SignMechanism::RsaPkcsSha256 => MessageDigest::sha256(),
                 SignMechanism::RsaPkcsSha384 => MessageDigest::sha384(),
                 _ => MessageDigest::sha512(),
@@ -795,6 +858,116 @@ fn sign_with_key(
                     Ok(raw)
                 }
             }
+        }
+    }
+}
+
+fn verify_with_key(
+    pubkey: &PKey<openssl::pkey::Public>,
+    mechanism: SignMechanism,
+    input: &[u8],
+    signature: &[u8],
+    ecdsa_encoding: EcdsaEncoding,
+) -> Result<bool, CardError> {
+    use openssl::sign::Verifier;
+    match mechanism {
+        SignMechanism::RsaPkcsRawDigestInfo => {
+            let rsa = pubkey.rsa().map_err(|_| CardError::UnsupportedMechanism)?;
+            let mut out = vec![0u8; rsa.size() as usize];
+            match rsa.public_decrypt(signature, &mut out, Padding::PKCS1) {
+                Ok(n) => Ok(&out[..n] == input),
+                Err(_) => Ok(false),
+            }
+        }
+        SignMechanism::RsaPkcsSha1
+        | SignMechanism::RsaPkcsSha256
+        | SignMechanism::RsaPkcsSha384
+        | SignMechanism::RsaPkcsSha512 => {
+            if pubkey.rsa().is_err() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let md = match mechanism {
+                SignMechanism::RsaPkcsSha1 => MessageDigest::sha1(),
+                SignMechanism::RsaPkcsSha256 => MessageDigest::sha256(),
+                SignMechanism::RsaPkcsSha384 => MessageDigest::sha384(),
+                _ => MessageDigest::sha512(),
+            };
+            let mut v = Verifier::new(md, pubkey).map_err(|_| CardError::HardwareFailure)?;
+            v.set_rsa_padding(Padding::PKCS1)
+                .map_err(|_| CardError::HardwareFailure)?;
+            v.update(input).map_err(|_| CardError::HardwareFailure)?;
+            v.verify(signature).map_err(|_| CardError::HardwareFailure)
+        }
+        SignMechanism::RsaPssRawHash { digest, salt_len } => {
+            if pubkey.rsa().is_err() || input.len() != digest.byte_len() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let mut ctx = PkeyCtx::new(pubkey).map_err(|_| CardError::HardwareFailure)?;
+            ctx.verify_init().map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_signature_md(digest.to_md_ref())
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_padding(Padding::PKCS1_PSS)
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_mgf1_md(digest.to_md_ref())
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.set_rsa_pss_saltlen(RsaPssSaltlen::custom(salt_len as i32))
+                .map_err(|_| CardError::HardwareFailure)?;
+            ctx.verify(input, signature)
+                .map_err(|_| CardError::HardwareFailure)
+        }
+        SignMechanism::RsaPssMessage { digest, salt_len } => {
+            if pubkey.rsa().is_err() {
+                return Err(CardError::UnsupportedMechanism);
+            }
+            let mut v = Verifier::new(digest.to_openssl(), pubkey)
+                .map_err(|_| CardError::HardwareFailure)?;
+            v.set_rsa_padding(Padding::PKCS1_PSS)
+                .map_err(|_| CardError::HardwareFailure)?;
+            v.set_rsa_mgf1_md(digest.to_openssl())
+                .map_err(|_| CardError::HardwareFailure)?;
+            v.set_rsa_pss_saltlen(RsaPssSaltlen::custom(salt_len as i32))
+                .map_err(|_| CardError::HardwareFailure)?;
+            v.update(input).map_err(|_| CardError::HardwareFailure)?;
+            v.verify(signature).map_err(|_| CardError::HardwareFailure)
+        }
+        SignMechanism::EcdsaRawHash
+        | SignMechanism::EcdsaSha256
+        | SignMechanism::EcdsaSha384
+        | SignMechanism::EcdsaSha512 => {
+            let ec = pubkey
+                .ec_key()
+                .map_err(|_| CardError::UnsupportedMechanism)?;
+            let digest_bytes: Vec<u8> = match mechanism {
+                SignMechanism::EcdsaRawHash => input.to_vec(),
+                SignMechanism::EcdsaSha256 => Sha256::digest(input).to_vec(),
+                SignMechanism::EcdsaSha384 => Sha384::digest(input).to_vec(),
+                SignMechanism::EcdsaSha512 => Sha512::digest(input).to_vec(),
+                _ => unreachable!(),
+            };
+            let sig = match ecdsa_encoding {
+                EcdsaEncoding::Asn1Der => match EcdsaSig::from_der(signature) {
+                    Ok(s) => s,
+                    Err(_) => return Ok(false),
+                },
+                EcdsaEncoding::RawFixed => {
+                    if signature.len() < 2 || !signature.len().is_multiple_of(2) {
+                        return Ok(false);
+                    }
+                    let half = signature.len() / 2;
+                    let Ok(r) = openssl::bn::BigNum::from_slice(&signature[..half]) else {
+                        return Ok(false);
+                    };
+                    let Ok(s) = openssl::bn::BigNum::from_slice(&signature[half..]) else {
+                        return Ok(false);
+                    };
+                    match EcdsaSig::from_private_components(r, s) {
+                        Ok(sig) => sig,
+                        Err(_) => return Ok(false),
+                    }
+                }
+            };
+            sig.verify(&digest_bytes, &ec)
+                .map_err(|_| CardError::HardwareFailure)
         }
     }
 }
