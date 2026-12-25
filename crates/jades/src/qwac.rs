@@ -53,12 +53,21 @@ pub struct TlsCertificateBinding {
     pub bound_certificate_digests: Vec<Vec<u8>>,
     /// Corresponding `sigD.pars` identifiers (one per bound TLS certificate).
     pub bound_certificate_uris: Vec<String>,
+    /// Whether `sigD.hashV` digests were computed over Base64URL-encoded certificate bytes
+    /// (`b64: true`/omitted per ETSI TS 119 182-1 §5.2.8.3.2 & ETSI TS 119 411-5) rather than
+    /// raw DER bytes (`b64: false`).
+    pub b64_encoded: bool,
 }
 
 impl TlsCertificateBinding {
     /// Returns `true` when `tls_cert_der` matches one of the digests covered by `sigD.hashV`.
     pub fn covers_certificate(&self, tls_cert_der: &[u8]) -> bool {
-        let actual = self.digest_algorithm.digest(tls_cert_der);
+        let actual = if self.b64_encoded {
+            let b64 = B64_URL.encode(tls_cert_der);
+            self.digest_algorithm.digest(b64.as_bytes())
+        } else {
+            self.digest_algorithm.digest(tls_cert_der)
+        };
         self.bound_certificate_digests
             .iter()
             .any(|expected| expected == &actual)
@@ -114,7 +123,10 @@ pub fn sign_tls_certificate_binding(
     let mut hash_v = Vec::with_capacity(tls_certificates_der.len());
     for (idx, cert_der) in tls_certificates_der.iter().enumerate() {
         pars.push(Value::String(format!("tls-cert-{idx}")));
-        let d = digest_algorithm.digest(cert_der);
+        // ETSI TS 119 182-1 §5.2.8.3.2: with default `b64: true` (omitted), `ObjectIdByURIHash`
+        // hashes the Base64URL encoding of each detached document.
+        let b64_doc = B64_URL.encode(cert_der);
+        let d = digest_algorithm.digest(b64_doc.as_bytes());
         hash_v.push(Value::String(B64_URL.encode(d)));
     }
     let mut sig_d = Map::new();
@@ -312,6 +324,8 @@ pub fn verify_tls_certificate_binding(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
+    let b64_encoded = obj.get("b64").and_then(Value::as_bool).unwrap_or(true);
+
     Ok(TlsCertificateBinding {
         algorithm: resolved_alg,
         qwac2_certificate_der: leaf_der,
@@ -322,6 +336,7 @@ pub fn verify_tls_certificate_binding(
         digest_algorithm,
         bound_certificate_digests,
         bound_certificate_uris,
+        b64_encoded,
     })
 }
 

@@ -3588,10 +3588,9 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
             archive_timestamp_input, sign_sign1, CbadesOptions, CbadesValidationData,
         },
         eaa::{
-            create_cwt_status_list, create_jwt_status_list, issue_mdoc_device_response,
-            issue_mdoc_issuer_signed, issue_sd_jwt, verify_mdoc, verify_sd_jwt, verify_status_list,
-            MdocIssueOptions, MdocValidityInfo, SdJwtIssueOptions, SdJwtStatusReference,
-            TokenStatusValue,
+            create_cwt_status_list, create_jwt_status_list, issue_mdoc_issuer_signed, issue_sd_jwt,
+            verify_mdoc, verify_sd_jwt, verify_status_list, MdocIssueOptions, MdocValidityInfo,
+            SdJwtIssueOptions, SdJwtStatusReference, TokenStatusValue,
         },
         parse_verified_lote, sign_tls_certificate_binding, PdfAFlavor,
     };
@@ -3747,7 +3746,7 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
         sd_jwt_path.display()
     ));
 
-    // ── C. Firmica -> EU DSS 6.5.2: ISO/IEC 18013-5 mdoc (IssuerSigned & DeviceResponse) ──
+    // ── C. Firmica -> EU DSS 6.5.2: ISO/IEC 18013-5 mdoc (IssuerSigned & DeviceResponse + DeviceSigned) ──
     let mut mdoc_ns = BTreeMap::new();
     mdoc_ns.insert(
         "eu.europa.ec.eudi.pid.1".into(),
@@ -3764,6 +3763,33 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
             ),
         ],
     );
+    let signer_x509 = openssl::x509::X509::from_der(&ec_cert_der).unwrap();
+    let signer_ec = signer_x509.public_key().unwrap().ec_key().unwrap();
+    let mut bn_ctx = openssl::bn::BigNumContext::new().unwrap();
+    let mut x_bn = openssl::bn::BigNum::new().unwrap();
+    let mut y_bn = openssl::bn::BigNum::new().unwrap();
+    signer_ec
+        .public_key()
+        .affine_coordinates(signer_ec.group(), &mut x_bn, &mut y_bn, &mut bn_ctx)
+        .unwrap();
+    let device_cose_key = ciborium::Value::Map(vec![
+        (
+            firmica_engine::cbades::cose::cbor_int(1),
+            firmica_engine::cbades::cose::cbor_int(2),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-1),
+            firmica_engine::cbades::cose::cbor_int(1),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-2),
+            ciborium::Value::Bytes(x_bn.to_vec_padded(32).unwrap()),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-3),
+            ciborium::Value::Bytes(y_bn.to_vec_padded(32).unwrap()),
+        ),
+    ]);
     let mdoc_opts = MdocIssueOptions {
         doc_type: "eu.europa.ec.eudi.pid.1".into(),
         digest_algorithm: DigestAlgorithm::Sha256,
@@ -3774,7 +3800,7 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
             expected_update: None,
         },
         namespaces: mdoc_ns,
-        device_key_cose: None,
+        device_key_cose: Some(device_cose_key),
         status_reference: None,
     };
     let mdoc_issuer_signed = issue_mdoc_issuer_signed(&mut signer, alg, &mdoc_opts).unwrap();
@@ -3789,13 +3815,97 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
         mdoc_is_path.display()
     ));
 
-    let mdoc_dev_resp = issue_mdoc_device_response(&mut signer, alg, &mdoc_opts).unwrap();
-    assert_eq!(verify_mdoc(&mdoc_dev_resp, None, None).unwrap().len(), 1);
+    // Full ISO/IEC 18013-5 DeviceResponse presentation with DeviceSigned + SessionTranscript.
+    let transcript_val = ciborium::Value::Array(vec![
+        ciborium::Value::Null,
+        ciborium::Value::Null,
+        ciborium::Value::Text("firmica-dss-interop-handover".into()),
+    ]);
+    let transcript_cbor = firmica_engine::cbades::cose::encode_cbor(&transcript_val).unwrap();
+    let empty_dev_ns = ciborium::Value::Tag(
+        24,
+        Box::new(ciborium::Value::Bytes(
+            firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(Vec::new())).unwrap(),
+        )),
+    );
+    let dev_auth_struct = ciborium::Value::Array(vec![
+        ciborium::Value::Text("DeviceAuthentication".into()),
+        transcript_val,
+        ciborium::Value::Text("eu.europa.ec.eudi.pid.1".into()),
+        empty_dev_ns.clone(),
+    ]);
+    let dev_auth_tagged = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Tag(
+        24,
+        Box::new(ciborium::Value::Bytes(
+            firmica_engine::cbades::cose::encode_cbor(&dev_auth_struct).unwrap(),
+        )),
+    ))
+    .unwrap();
+    let dev_prot = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(vec![(
+        firmica_engine::cbades::cose::cbor_int(firmica_engine::cbades::cose::HDR_ALG),
+        firmica_engine::cbades::cose::cbor_int(firmica_engine::cbades::cose::ALG_ES256),
+    )]))
+    .unwrap();
+    let dev_sig_struct =
+        firmica_engine::cbades::cose::build_sig_structure_sign1(&dev_prot, &[], &dev_auth_tagged)
+            .unwrap();
+    let dev_sig_bytes =
+        firmica_engine::cbades::cose::sign_cose_input(&mut signer, alg, &dev_sig_struct).unwrap();
+    let dev_cose_untagged = ciborium::Value::Array(vec![
+        ciborium::Value::Bytes(dev_prot),
+        ciborium::Value::Map(Vec::new()),
+        ciborium::Value::Null,
+        ciborium::Value::Bytes(dev_sig_bytes),
+    ]);
+    let device_signed = ciborium::Value::Map(vec![
+        (ciborium::Value::Text("nameSpaces".into()), empty_dev_ns),
+        (
+            ciborium::Value::Text("deviceAuth".into()),
+            ciborium::Value::Map(vec![(
+                ciborium::Value::Text("deviceSignature".into()),
+                dev_cose_untagged,
+            )]),
+        ),
+    ]);
+    let issuer_signed_val =
+        firmica_engine::cbades::cose::decode_cbor_bounded(&mdoc_issuer_signed).unwrap();
+    let mdoc_doc_val = ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Text("docType".into()),
+            ciborium::Value::Text("eu.europa.ec.eudi.pid.1".into()),
+        ),
+        (
+            ciborium::Value::Text("issuerSigned".into()),
+            issuer_signed_val,
+        ),
+        (ciborium::Value::Text("deviceSigned".into()), device_signed),
+    ]);
+    let mdoc_dev_resp = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Text("version".into()),
+            ciborium::Value::Text("1.0".into()),
+        ),
+        (
+            ciborium::Value::Text("documents".into()),
+            ciborium::Value::Array(vec![mdoc_doc_val]),
+        ),
+        (
+            ciborium::Value::Text("status".into()),
+            firmica_engine::cbades::cose::cbor_int(0),
+        ),
+    ]))
+    .unwrap();
+    let verified_dr = verify_mdoc(&mdoc_dev_resp, Some(&transcript_cbor), None).unwrap();
+    assert_eq!(verified_dr.len(), 1);
+    assert_eq!(verified_dr[0].device_signed_verified, Some(true));
     let mdoc_dr_path = run_dir.join("firmica-device-response.mdoc.cbor");
+    let mdoc_transcript_path = run_dir.join("firmica-session-transcript.cbor");
     fs::write(&mdoc_dr_path, &mdoc_dev_resp).unwrap();
+    fs::write(&mdoc_transcript_path, &transcript_cbor).unwrap();
     manifest.push(format!(
-        "MDOC_DEVICE_RESPONSE\tfirmica-mdoc-device-response\t{}\t\t",
-        mdoc_dr_path.display()
+        "MDOC_DEVICE_RESPONSE\tfirmica-mdoc-device-response\t{}\t{}\t",
+        mdoc_dr_path.display(),
+        mdoc_transcript_path.display()
     ));
 
     // ── D. Firmica -> EU DSS 6.5.2: JWT & CWT Token Status Lists ──

@@ -4,6 +4,7 @@ import eu.europa.esig.dss.attestation.mdoc.creation.MdocPayloadParameters;
 import eu.europa.esig.dss.attestation.mdoc.creation.MdocService;
 import eu.europa.esig.dss.attestation.mdoc.validation.MdocDeviceResponseDocumentValidator;
 import eu.europa.esig.dss.attestation.mdoc.validation.MdocIssuerSignedDocumentValidator;
+import eu.europa.esig.dss.attestation.mdoc.validation.MdocValidationParameters;
 import eu.europa.esig.dss.attestation.revocation.cwt.validation.statuslist.CWTTokenStatusListValidator;
 import eu.europa.esig.dss.attestation.revocation.jwt.validation.statuslist.JWTTokenStatusListValidator;
 import eu.europa.esig.dss.attestation.sd.jwt.creation.SDJWTPayloadParameters;
@@ -161,8 +162,8 @@ public final class DssEidas2Interop {
                 switch (kind) {
                     case "CBADES" -> validateCbades(verifier, label, artifactPath, extra1, extra2);
                     case "SD_JWT" -> validateSdJwt(verifier, label, artifactPath);
-                    case "MDOC_ISSUER_SIGNED" -> validateMdoc(verifier, label, artifactPath, false);
-                    case "MDOC_DEVICE_RESPONSE" -> validateMdoc(verifier, label, artifactPath, true);
+                    case "MDOC_ISSUER_SIGNED" -> validateMdoc(verifier, label, artifactPath, false, "");
+                    case "MDOC_DEVICE_RESPONSE" -> validateMdoc(verifier, label, artifactPath, true, extra1);
                     case "JWT_STATUS_LIST" -> validateStatusList(label, artifactPath, false);
                     case "CWT_STATUS_LIST" -> validateStatusList(label, artifactPath, true);
                     case "JSON_LOTE" -> validateLoTE(label, artifactPath, extra1, false);
@@ -259,11 +260,21 @@ public final class DssEidas2Interop {
             CommonCertificateVerifier verifier,
             String label,
             Path mdocPath,
-            boolean deviceResponse) {
+            boolean deviceResponse,
+            String sessionTranscriptPath) {
         DSSDocument doc = new FileDocument(mdocPath.toFile());
-        SignedDocumentValidator validator = deviceResponse
-                ? new MdocDeviceResponseDocumentValidator(doc)
-                : new MdocIssuerSignedDocumentValidator(doc);
+        SignedDocumentValidator validator;
+        if (deviceResponse) {
+            MdocDeviceResponseDocumentValidator dr = new MdocDeviceResponseDocumentValidator(doc);
+            if (!sessionTranscriptPath.isEmpty()) {
+                MdocValidationParameters params = new MdocValidationParameters();
+                params.setSessionTranscript(new FileDocument(new File(sessionTranscriptPath)));
+                dr.setAttestationValidationParameters(params);
+            }
+            validator = dr;
+        } else {
+            validator = new MdocIssuerSignedDocumentValidator(doc);
+        }
         validator.setCertificateVerifier(verifier);
         Reports reports = validator.validateDocument();
         DiagnosticData diag = reports.getDiagnosticData();
@@ -277,7 +288,7 @@ public final class DssEidas2Interop {
                     + " valid=" + sig.isSignatureValid());
         }
         System.out.println("PASS [" + label + "] mdoc(" + (deviceResponse ? "DeviceResponse" : "IssuerSigned")
-                + ") intact=true valid=true");
+                + ") intact=true valid=true sigs=" + sigs.size());
     }
 
     private static void validateStatusList(String label, Path listPath, boolean cwt) throws Exception {

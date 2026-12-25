@@ -549,7 +549,47 @@ fn check_file_structure(
         }
         if part == 1 {
             check_pdfa1_object_limits(obj_id, obj, findings);
+        } else if part == 2 || part == 3 {
+            check_pdfa23_string_limits(obj_id, obj, part, findings);
         }
+    }
+}
+
+fn check_pdfa23_string_limits(
+    obj_id: ObjectId,
+    obj: &Object,
+    part: u8,
+    findings: &mut Vec<PdfAFinding>,
+) {
+    match obj {
+        Object::String(bytes, _) if bytes.len() > 32_767 => {
+            findings.push(PdfAFinding {
+                clause: format!("ISO 19005-{part} §6.1.13"),
+                category: PdfACategory::FileStructure,
+                severity: PdfASeverity::Error,
+                object_id: Some(obj_id),
+                message: format!(
+                    "String length {} exceeds PDF/A-{part} limit of 32767 bytes",
+                    bytes.len()
+                ),
+            });
+        }
+        Object::Array(arr) => {
+            for item in arr {
+                check_pdfa23_string_limits(obj_id, item, part, findings);
+            }
+        }
+        Object::Dictionary(d) => {
+            for (_, v) in d.iter() {
+                check_pdfa23_string_limits(obj_id, v, part, findings);
+            }
+        }
+        Object::Stream(s) => {
+            for (_, v) in s.dict.iter() {
+                check_pdfa23_string_limits(obj_id, v, part, findings);
+            }
+        }
+        _ => {}
     }
 }
 
