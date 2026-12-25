@@ -24,6 +24,7 @@ import eu.europa.esig.dss.enumerations.DigestAlgorithm;
 import eu.europa.esig.dss.enumerations.Indication;
 import eu.europa.esig.dss.enumerations.JWSSerializationType;
 import eu.europa.esig.dss.enumerations.RevocationOrigin;
+import eu.europa.esig.dss.enumerations.SigDMechanism;
 import eu.europa.esig.dss.enumerations.SignatureAlgorithm;
 import eu.europa.esig.dss.enumerations.SignatureLevel;
 import eu.europa.esig.dss.enumerations.SignaturePackaging;
@@ -616,6 +617,9 @@ public final class DssEidas2Interop {
         params.setDigestAlgorithm(DigestAlgorithm.SHA256);
         params.setSignatureLevel(level);
         params.setSignaturePackaging(packaging);
+        if (packaging == SignaturePackaging.DETACHED) {
+            params.setSigDMechanism(SigDMechanism.NO_SIG_D);
+        }
         params.setCoseStructureType(COSEStructureType.COSE_SIGN1);
         params.setTagged(Boolean.TRUE);
         params.setIncludeCertificateChain(true);
