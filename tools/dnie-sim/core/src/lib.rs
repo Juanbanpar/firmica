@@ -14,14 +14,17 @@ pub mod control;
 pub mod pki;
 pub mod profile;
 pub mod state;
+pub mod trace;
 
 pub use control::{send_control_command, spawn_control_server, ControlRequest, ControlResponse};
 pub use pki::{
     init_card_bundle, CertificateBundle, DNIE_AUTH_POLICY_OID, DNIE_SIGN_POLICY_OID,
-    QC_COMPLIANCE_OID, QC_QSCD_OID, QC_STATEMENTS_OID, QC_TYPE_ESIGN_OID, QC_TYPE_OID,
+    FNMT_CERES_POLICY_OID, QC_COMPLIANCE_OID, QC_QSCD_OID, QC_STATEMENTS_OID, QC_TYPE_ESIGN_OID,
+    QC_TYPE_OID,
 };
-pub use profile::{CardConfig, CitizenIdentity, KeyAlgorithm, Preset, ProfileError};
+pub use profile::{CardConfig, CitizenIdentity, KeyAlgorithm, PaceCurve, Preset, ProfileError};
 pub use state::{
     CardCertificates, CardError, CardStatus, DigestKind, EcdsaEncoding, FaultMode, KeySlot,
     SignMechanism, VirtualCard,
 };
+pub use trace::{apdu_ins_name, format_apdu_for_trace, TraceConfig, TraceEvent, TraceSink};

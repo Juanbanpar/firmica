@@ -9,8 +9,11 @@ use crate::{
     state, ActiveSign, C_GetFunctionList, SessionState,
 };
 use cryptoki_sys::*;
-use dnie_sim_core::{CardError, EcdsaEncoding, KeySlot};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use dnie_sim_core::{CardError, EcdsaEncoding, KeySlot, TraceEvent, TraceSink};
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    time::Instant,
+};
 
 pub(crate) static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     version: CK_VERSION {
@@ -136,6 +139,7 @@ unsafe extern "C" fn c_initialize(_p_init_args: CK_VOID_PTR) -> CK_RV {
         }
         st.slots = slots;
         st.sessions.clear();
+        st.trace = TraceSink::from_env();
         st.initialized = true;
         CKR_OK
     })
@@ -599,45 +603,63 @@ unsafe extern "C" fn c_login(
         } else {
             Some(unsafe { std::slice::from_raw_parts(p_pin, ul_pin_len as usize) })
         };
-        match user_type {
+        let started = Instant::now();
+        let rv = match user_type {
             CKU_USER => {
                 if card.status().user_logged_in {
-                    return CKR_USER_ALREADY_LOGGED_IN;
-                }
-                match card.verify_user_pin(pin) {
-                    Ok(()) => CKR_OK,
-                    Err(e) => map_card_error(e),
+                    CKR_USER_ALREADY_LOGGED_IN
+                } else {
+                    match card.verify_user_pin(pin) {
+                        Ok(()) => CKR_OK,
+                        Err(e) => map_card_error(e),
+                    }
                 }
             }
             CKU_SO => {
                 if !sess.read_write {
-                    return CKR_SESSION_READ_ONLY_EXISTS;
-                }
-                if card.is_so_logged_in() {
-                    return CKR_USER_ALREADY_LOGGED_IN;
-                }
-                let Some(puk) = pin else {
-                    return CKR_PIN_INCORRECT;
-                };
-                match card.verify_so_puk(puk) {
-                    Ok(()) => CKR_OK,
-                    Err(e) => map_card_error(e),
+                    CKR_SESSION_READ_ONLY_EXISTS
+                } else if card.is_so_logged_in() {
+                    CKR_USER_ALREADY_LOGGED_IN
+                } else if let Some(puk) = pin {
+                    match card.verify_so_puk(puk) {
+                        Ok(()) => CKR_OK,
+                        Err(e) => map_card_error(e),
+                    }
+                } else {
+                    CKR_PIN_INCORRECT
                 }
             }
             CKU_CONTEXT_SPECIFIC => {
                 if !card.status().user_logged_in {
-                    return CKR_USER_NOT_LOGGED_IN;
-                }
-                if sess.active_sign.is_none() {
-                    return CKR_OPERATION_NOT_INITIALIZED;
-                }
-                match card.verify_context_pin(pin) {
-                    Ok(()) => CKR_OK,
-                    Err(e) => map_card_error(e),
+                    CKR_USER_NOT_LOGGED_IN
+                } else if sess.active_sign.is_none() {
+                    CKR_OPERATION_NOT_INITIALIZED
+                } else {
+                    match card.verify_context_pin(pin) {
+                        Ok(()) => CKR_OK,
+                        Err(e) => map_card_error(e),
+                    }
                 }
             }
             _ => CKR_USER_TYPE_INVALID,
+        };
+        if st.trace.is_enabled() {
+            let role = match user_type {
+                CKU_USER => "USER",
+                CKU_SO => "SO",
+                CKU_CONTEXT_SPECIFIC => "CONTEXT_SPECIFIC",
+                _ => "OTHER",
+            };
+            let detail = format!("slot={} user={role} pin=<redacted>", sess.slot_id);
+            st.trace.record(&TraceEvent {
+                interface: "pkcs11".to_owned(),
+                op: "C_Login".to_owned(),
+                detail,
+                status: format!("0x{rv:08X}"),
+                duration_us: started.elapsed().as_micros() as u64,
+            });
         }
+        rv
     })
 }
 
@@ -1026,28 +1048,42 @@ unsafe extern "C" fn c_sign(
             (card, slot, mechanism)
         };
 
+        let started = Instant::now();
         let data = if ul_data_len == 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(p_data, ul_data_len as usize) }
         };
-        match card.sign(slot, mechanism, data, EcdsaEncoding::RawFixed) {
+        let rv = match card.sign(slot, mechanism, data, EcdsaEncoding::RawFixed) {
             Ok(sig) => {
                 let cap = unsafe { *pul_signature_len } as usize;
                 if cap < sig.len() {
                     unsafe {
                         *pul_signature_len = sig.len() as CK_ULONG;
                     }
-                    return CKR_BUFFER_TOO_SMALL;
+                    CKR_BUFFER_TOO_SMALL
+                } else {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sig.as_ptr(), p_signature, sig.len());
+                        *pul_signature_len = sig.len() as CK_ULONG;
+                    }
+                    CKR_OK
                 }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(sig.as_ptr(), p_signature, sig.len());
-                    *pul_signature_len = sig.len() as CK_ULONG;
-                }
-                CKR_OK
             }
             Err(e) => map_card_error(e),
+        };
+        if let Ok(st) = state().lock() {
+            if st.trace.is_enabled() {
+                st.trace.record(&TraceEvent {
+                    interface: "pkcs11".to_owned(),
+                    op: "C_Sign".to_owned(),
+                    detail: format!("key={slot:?} mech={mechanism:?} input_len={}", data.len()),
+                    status: format!("0x{rv:08X}"),
+                    duration_us: started.elapsed().as_micros() as u64,
+                });
+            }
         }
+        rv
     })
 }
 

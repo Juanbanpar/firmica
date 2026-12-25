@@ -26,6 +26,10 @@ pub enum Preset {
     PinPadReader,
     /// DNIe 4.0 contactless NFC card requiring 6-digit CAN + BSI TR-03110 PACE (`brainpoolP256r1`).
     Dnie40PaceNfc,
+    /// Spanish FNMT CERES smart card (non-DNIe qualified cert, no `CKA_ALWAYS_AUTHENTICATE`).
+    FnmtCeres,
+    /// DNIe 3.0 card with CRL Distribution Point and OCSP AIA extensions for revocation testing.
+    Dnie30Revoked,
 }
 
 impl Preset {
@@ -38,6 +42,8 @@ impl Preset {
         Self::ExpiredSignCert,
         Self::PinPadReader,
         Self::Dnie40PaceNfc,
+        Self::FnmtCeres,
+        Self::Dnie30Revoked,
     ];
 
     /// Canonical CLI/config kebab-case name.
@@ -50,6 +56,8 @@ impl Preset {
             Self::ExpiredSignCert => "expired-sign-cert",
             Self::PinPadReader => "pin-pad-reader",
             Self::Dnie40PaceNfc => "dnie40-pace-nfc",
+            Self::FnmtCeres => "fnmt-ceres",
+            Self::Dnie30Revoked => "dnie30-revoked",
         }
     }
 }
@@ -66,6 +74,8 @@ impl FromStr for Preset {
             "expired" | "expired-sign-cert" | "expired_sign_cert" => Ok(Self::ExpiredSignCert),
             "pin-pad" | "pin-pad-reader" | "pin_pad_reader" | "pinpad" => Ok(Self::PinPadReader),
             "dnie40-pace-nfc" | "dnie40_pace_nfc" | "pace-nfc" | "nfc" => Ok(Self::Dnie40PaceNfc),
+            "fnmt" | "fnmt-ceres" | "fnmt_ceres" | "ceres" => Ok(Self::FnmtCeres),
+            "revoked" | "dnie30-revoked" | "dnie30_revoked" => Ok(Self::Dnie30Revoked),
             _ => Err(ProfileError::UnknownPreset(s.to_owned())),
         }
     }
@@ -211,6 +221,15 @@ pub struct CardConfig {
     /// Emit an expired `CertFirma` certificate for negative validation testing.
     #[serde(default)]
     pub sign_cert_expired: bool,
+    /// Optional CRL Distribution Point URI embedded in `CertFirma` (`2.5.29.31`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crl_distribution_point: Option<String>,
+    /// Optional OCSP responder URI embedded in `CertFirma` AIA (`1.3.6.1.5.5.7.1.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocsp_url: Option<String>,
+    /// Optional deterministic seed for reproducible certificate serial numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     /// Whether the card starts inserted in the reader slot.
     #[serde(default = "default_true")]
     pub card_present: bool,
@@ -275,6 +294,9 @@ impl CardConfig {
             key_algorithm: KeyAlgorithm::Rsa2048,
             citizen: CitizenIdentity::default(),
             sign_cert_expired: false,
+            crl_distribution_point: None,
+            ocsp_url: None,
+            seed: None,
             card_present: true,
             files: CustomPkiFiles::default(),
         };
@@ -311,6 +333,20 @@ impl CardConfig {
                 cfg.key_algorithm = KeyAlgorithm::Rsa3072;
                 cfg.require_pace = true;
                 cfg.pace_curve = PaceCurve::BrainpoolP256r1;
+            }
+            Preset::FnmtCeres => {
+                cfg.label = "FNMT CERES SIM".to_owned();
+                cfg.manufacturer = "FNMT-RCM (TEST)".to_owned();
+                cfg.model = "CERES 4.30 SIM".to_owned();
+                cfg.serial = "FNMTCERES001".to_owned();
+                cfg.always_authenticate_sign_key = false;
+            }
+            Preset::Dnie30Revoked => {
+                cfg.model = "DNIe 3.0 REV".to_owned();
+                cfg.serial = "DNIESIM00REV".to_owned();
+                cfg.crl_distribution_point =
+                    Some("http://127.0.0.1:18080/crls/dnie-test.crl".to_owned());
+                cfg.ocsp_url = Some("http://127.0.0.1:18080/ocsp".to_owned());
             }
         }
         cfg

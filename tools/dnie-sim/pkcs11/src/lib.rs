@@ -26,7 +26,7 @@ use cryptoki_sys::{
     CKR_ARGUMENTS_BAD, CKR_OK, CK_FUNCTION_LIST, CK_FUNCTION_LIST_PTR_PTR, CK_OBJECT_HANDLE, CK_RV,
     CK_SESSION_HANDLE, CK_SLOT_ID,
 };
-use dnie_sim_core::{CardConfig, KeySlot, Preset, SignMechanism, VirtualCard};
+use dnie_sim_core::{CardConfig, KeySlot, Preset, SignMechanism, TraceSink, VirtualCard};
 use std::{
     collections::HashMap,
     path::Path,
@@ -65,6 +65,7 @@ pub(crate) struct ModuleState {
     pub(crate) sessions: HashMap<CK_SESSION_HANDLE, SessionState>,
     pub(crate) next_session: CK_SESSION_HANDLE,
     pub(crate) control_started: bool,
+    pub(crate) trace: TraceSink,
 }
 
 impl ModuleState {
@@ -75,6 +76,7 @@ impl ModuleState {
             sessions: HashMap::new(),
             next_session: 1,
             control_started: false,
+            trace: TraceSink::from_env(),
         }
     }
 

@@ -14,10 +14,10 @@ use crate::{
     pkcs15::{encode_fcp, Pkcs15Filesystem, ISOAPPLET_AID, PKCS15_AID},
 };
 use dnie_sim_core::{
-    state::PublicKeyDetails, CardError, DigestKind, EcdsaEncoding, KeySlot, SignMechanism,
-    VirtualCard,
+    apdu_ins_name, format_apdu_for_trace, state::PublicKeyDetails, CardError, DigestKind,
+    EcdsaEncoding, KeySlot, SignMechanism, TraceConfig, TraceEvent, TraceSink, VirtualCard,
 };
-use std::str::FromStr;
+use std::{str::FromStr, time::Instant};
 
 /// Standard contactless/virtual ISO 7816-4 T=1 ATR used by OpenSC `IsoApplet` over `vpcd`.
 pub const ISOAPPLET_ATR: &[u8] = &[0x3B, 0x80, 0x80, 0x01, 0x01];
@@ -86,6 +86,7 @@ pub struct Iso7816Card {
     pending_response: Vec<u8>,
     chained_cmd: Option<ChainedCommand>,
     pace: PaceCardState,
+    trace: TraceSink,
 }
 
 impl Iso7816Card {
@@ -102,7 +103,14 @@ impl Iso7816Card {
             pending_response: Vec::new(),
             chained_cmd: None,
             pace: PaceCardState::new(curve),
+            trace: TraceSink::new(TraceConfig::Off),
         }
+    }
+
+    /// Attach a [`TraceSink`] to log every Command/Response APDU with safe secret redaction.
+    pub fn with_trace(mut self, trace: TraceSink) -> Self {
+        self.trace = trace;
+        self
     }
 
     /// Access the underlying shared [`VirtualCard`].
@@ -150,14 +158,31 @@ impl Iso7816Card {
 
     /// Process one raw ISO/IEC 7816-4 Command APDU and return the raw Response APDU bytes.
     pub fn process_apdu(&mut self, raw: &[u8]) -> Vec<u8> {
-        if !self.card.is_present() {
-            return ResponseApdu::status(SW_UNKNOWN).to_bytes();
-        }
-        let cmd = match CommandApdu::parse(raw) {
-            Ok(c) => c,
-            Err(sw) => return ResponseApdu::status(sw).to_bytes(),
+        let started = Instant::now();
+        let resp = if !self.card.is_present() {
+            ResponseApdu::status(SW_UNKNOWN)
+        } else {
+            match CommandApdu::parse(raw) {
+                Ok(c) => self.dispatch(&c),
+                Err(sw) => ResponseApdu::status(sw),
+            }
         };
-        let resp = self.dispatch(&cmd);
+        if self.trace.is_enabled() {
+            let op = raw
+                .get(1)
+                .map(|&ins| apdu_ins_name(ins))
+                .unwrap_or("INVALID")
+                .to_owned();
+            let detail = format_apdu_for_trace(raw, self.trace.redact_secrets());
+            let status = format!("{:02X}{:02X}", resp.sw[0], resp.sw[1]);
+            self.trace.record(&TraceEvent {
+                interface: "apdu".to_owned(),
+                op,
+                detail,
+                status,
+                duration_us: started.elapsed().as_micros() as u64,
+            });
+        }
         resp.to_bytes()
     }
 
