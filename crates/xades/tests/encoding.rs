@@ -253,8 +253,8 @@ fn xmlsec_independently_verifies_all_placements_rsa_ec_and_rejects_tampering() {
 fn offline_verifier_checks_all_local_xades_placements() {
     use firmica_signing::verification::Integrity;
     for &algorithm in SignatureAlgorithm::ALL {
-        if algorithm == SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 {
-            // Pure-Rust SoftwareKey supports brainpoolP512r1 verification only.
+        if algorithm == SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 || algorithm.is_pqc() {
+            // Brainpool P-512r1 is verify-only in SoftwareKey; PQC is tested in `firmica-engine`.
             continue;
         }
         let mut key = key(algorithm);

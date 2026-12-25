@@ -215,10 +215,11 @@ FIRMICA_DEB="$PWD/target/dx/firmica/bundle/linux/deb/firmica_0.1.0_amd64.deb" \
 
 ### Dependency audits
 
-CI runs `cargo audit --deny unsound` against both lockfiles (`fuzz/Cargo.lock` has zero exceptions; the main workspace retains two explicit Dioxus 0.7 / Wry transitive exceptions):
+CI runs `cargo audit --deny unsound` against both lockfiles (`fuzz/Cargo.lock` has zero exceptions; the main workspace retains three explicit Dioxus 0.7 / Wry / Tao transitive exceptions):
 
 - **RUSTSEC-2024-0429 (`glib 0.18.5`)** — required by Dioxus Desktop's GTK 3 / WebKitGTK bindings (`VariantStrIter` is unused by Firmica; fix starts at `glib 0.20`).
 - **RUSTSEC-2026-0097 (`rand 0.7.3`)** — pulled at build time by Wry's Android HTML parser (`kuchikiki` → `phf_codegen` using fixed-seed `SmallRng`; fix starts at `rand 0.8.6`).
+- **RUSTSEC-2026-0717 (`tao 0.34.8`)** — required by pinned `dioxus-desktop 0.7.10` (null-pointer dereference when no X11 display can be opened; fix starts at `tao 0.37.2`, which is incompatible with Dioxus 0.7).
 
 ## Contributing, Security & License
 

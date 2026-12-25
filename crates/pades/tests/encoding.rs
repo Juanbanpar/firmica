@@ -176,8 +176,8 @@ fn verify(bytes: &[u8]) -> bool {
 #[test]
 fn rsa_and_ec_incremental_signatures_preserve_revisions_and_verify_with_openssl() {
     for &algorithm in SignatureAlgorithm::ALL {
-        if algorithm == SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 {
-            // Pure-Rust SoftwareKey supports brainpoolP512r1 verification only.
+        if algorithm == SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512 || algorithm.is_pqc() {
+            // Brainpool P-512r1 is verify-only in SoftwareKey; PQC is tested in `firmica-engine`.
             continue;
         }
         let mut key = key(algorithm);
