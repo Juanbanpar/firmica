@@ -566,6 +566,7 @@ public final class DssEidas2Interop {
         MdocPayloadParameters mdocPayload = new MdocPayloadParameters();
         mdocPayload.setDocType("eu.europa.ec.eudi.pid.1");
         mdocPayload.setDigestAlgorithm(DigestAlgorithm.SHA256);
+        mdocPayload.setDeviceKey(ecCert);
         mdocPayload.setSigned(now);
         mdocPayload.setValidFrom(new Date(now.getTime() - 60_000L));
         mdocPayload.setValidUntil(new Date(now.getTime() + 86_400_000L));
