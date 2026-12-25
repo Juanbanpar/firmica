@@ -164,9 +164,16 @@ where
         return Err(PadesError::Encoding);
     }
     let mut doc = parse_for_timestamp_with_password(pdf, password)?;
-    let forbid_version_bump =
-        inspect_pdfa_document(&doc).is_some_and(|p: PdfAProfile| p.forbids_version_bump());
-    let reserve: usize = 64 * 1024;
+    let pdfa_profile = inspect_pdfa_document(&doc);
+    let forbid_version_bump = pdfa_profile
+        .as_ref()
+        .is_some_and(|p| p.forbids_version_bump());
+    // ISO 19005-2/-3 §6.1.13 limits PDF strings (including /Contents) to 32,767 bytes.
+    let reserve: usize = if pdfa_profile.is_some_and(|p| p.part <= 3) {
+        32_000
+    } else {
+        64 * 1024
+    };
     let root = doc.trailer.get(b"Root")?.as_reference()?;
     let mut catalog = doc.catalog()?.clone();
     let mut acroform = dictionary_value(&doc, &catalog, b"AcroForm")?;
@@ -306,12 +313,23 @@ where
         .as_ref()
         .and_then(|s| s.policy_document.as_ref())
         .map_or(0, Vec::len);
-    let default_reserve = std::iter::once(&identity.certificate_der)
+    let mut default_reserve = std::iter::once(&identity.certificate_der)
         .chain(&identity.additional_certificates)
         .map(Vec::len)
         .sum::<usize>()
         + extra_reserve
         + policy_store_extra;
+    // ISO 19005-2/-3 §6.1.13 (PDF/A-2 and PDF/A-3) caps PDF string objects at 32,767 bytes
+    // (ISO 19005-1 §6.1.12 caps at 65,535 bytes). Keep automatic /Contents reservations within
+    // 32,767 bytes on PDF/A-1/2/3 inputs so signed PDF/A files stay veraPDF-compliant.
+    if options.reserved_contents_bytes.is_none()
+        && crate::pdfa::inspect_pdfa_with_password(pdf, password)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.part <= 3)
+    {
+        default_reserve = default_reserve.min(32_767);
+    }
     let reserve = resolve_reserved_bytes(options.reserved_contents_bytes, default_reserve)?;
 
     let (output, sig_obj_num) =

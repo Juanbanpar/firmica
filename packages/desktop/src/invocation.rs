@@ -118,6 +118,8 @@ enum LocalCommand {
     VerifyEaa(crate::cli_eidas2::VerifyEaaArgs),
     /// Sign a payload as ETSI TS 119 152-1 CB-AdES (COSE_Sign1) using a PKCS#12 keystore.
     SignCbades(crate::cli_eidas2::SignCbadesArgs),
+    /// Audit a PDF document against ISO 19005-1/-2/-3/-4 (PDF/A-1/2/3/4) conformance rules.
+    VerifyPdfa(crate::cli_eidas2::VerifyPdfaArgs),
 }
 
 enum BrowserTls {
@@ -193,6 +195,9 @@ pub fn launch(app: fn() -> Element) -> Result<(), String> {
             }
             LocalCommand::SignCbades(cb_args) => {
                 crate::cli_eidas2::execute_sign_cbades(cb_args).map_err(|e| e.to_string())
+            }
+            LocalCommand::VerifyPdfa(pdfa_args) => {
+                crate::cli_eidas2::execute_verify_pdfa(pdfa_args).map_err(|e| e.to_string())
             }
         };
     }

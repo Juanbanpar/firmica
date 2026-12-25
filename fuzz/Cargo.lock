@@ -912,6 +912,7 @@ dependencies = [
  "flate2",
  "lopdf",
  "read-fonts",
+ "roxmltree",
  "secrecy",
  "thiserror",
 ]

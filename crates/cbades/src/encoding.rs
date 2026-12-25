@@ -5,10 +5,14 @@ use crate::{
     cose::{
         as_i128, build_sig_structure_sign, build_sig_structure_sign1, cbor_int, cose_alg_id,
         cose_hash_alg_id, decode_cbor_bounded, encode_cbor, encode_x5chain, map_get_int,
-        sign_cose_input, HDR_ALG, HDR_CBADES_SIG_PID, HDR_CBADES_SIG_PL, HDR_CBADES_SIG_T,
-        HDR_CBADES_SR_CMS, HDR_CBADES_U_HEADERS, HDR_CONTENT_TYPE, HDR_CRIT, HDR_KID, HDR_X5CHAIN,
-        HDR_X5T, TAG_COSE_SIGN, TAG_COSE_SIGN1, TAG_EPOCH_TIME, UHDR_ARC_TST, UHDR_C_SIG,
-        UHDR_SIG_TST, UHDR_VAL_DATA,
+        sign_cose_input, CWT_CLAIM_IAT, HDR_ALG, HDR_CBADES_SIG_PID, HDR_CBADES_SIG_PL,
+        HDR_CBADES_SR_CMS, HDR_CBADES_U_HEADERS, HDR_CONTENT_TYPE, HDR_CWT_CLAIMS, HDR_KID,
+        HDR_X5CHAIN, HDR_X5T, OID_ID, PKI_OB_VAL, R_VALS_CRL_VALS, R_VALS_OCSP_VALS,
+        SIG_PL_ADDRESS_COUNTRY, SIG_PL_ADDRESS_LOCALITY, SIG_PL_ADDRESS_REGION, SIG_PL_POSTAL_CODE,
+        SIG_P_ID_DIG_ALG_VAL, SIG_P_ID_ID, SIG_P_ID_SIG_P_QUALS, SIG_P_QUAL_SP_URI, SR_CM_COMM_ID,
+        TAG_COSE_SIGN, TAG_COSE_SIGN1, TST_CONTAINER_TST_TOKENS, TST_TOKEN_VAL, UHDR_ARC_TST,
+        UHDR_C_SIG, UHDR_SIG_TST, UHDR_VAL_DATA, VAL_DATA_R_VALS, VAL_DATA_X_VALS,
+        X509_OR_OTHER_X509_CERT,
     },
     error::CbadesError,
 };
@@ -126,9 +130,9 @@ pub fn add_signature_timestamp(
         return Err(CbadesError::InvalidTimestamp);
     }
     let tst_container = Value::Map(vec![(
-        Value::Text("tstTokens".into()),
+        cbor_int(TST_CONTAINER_TST_TOKENS),
         Value::Array(vec![Value::Map(vec![(
-            Value::Text("val".into()),
+            cbor_int(TST_TOKEN_VAL),
             Value::Bytes(timestamp_token_der.to_vec()),
         )])]),
     )]);
@@ -157,11 +161,16 @@ pub fn add_validation_data(
     let mut val_map = Vec::new();
     if !data.certificates_der.is_empty() {
         val_map.push((
-            Value::Text("xVals".into()),
+            cbor_int(VAL_DATA_X_VALS),
             Value::Array(
                 data.certificates_der
                     .iter()
-                    .map(|c| Value::Bytes(c.clone()))
+                    .map(|c| {
+                        Value::Map(vec![(
+                            cbor_int(X509_OR_OTHER_X509_CERT),
+                            Value::Map(vec![(cbor_int(PKI_OB_VAL), Value::Bytes(c.clone()))]),
+                        )])
+                    })
                     .collect(),
             ),
         ));
@@ -170,27 +179,27 @@ pub fn add_validation_data(
         let mut r_map = Vec::new();
         if !data.crls_der.is_empty() {
             r_map.push((
-                Value::Text("crlVals".into()),
+                cbor_int(R_VALS_CRL_VALS),
                 Value::Array(
                     data.crls_der
                         .iter()
-                        .map(|c| Value::Bytes(c.clone()))
+                        .map(|c| Value::Map(vec![(cbor_int(PKI_OB_VAL), Value::Bytes(c.clone()))]))
                         .collect(),
                 ),
             ));
         }
         if !data.ocsps_der.is_empty() {
             r_map.push((
-                Value::Text("ocspVals".into()),
+                cbor_int(R_VALS_OCSP_VALS),
                 Value::Array(
                     data.ocsps_der
                         .iter()
-                        .map(|o| Value::Bytes(o.clone()))
+                        .map(|o| Value::Map(vec![(cbor_int(PKI_OB_VAL), Value::Bytes(o.clone()))]))
                         .collect(),
                 ),
             ));
         }
-        val_map.push((Value::Text("rVals".into()), Value::Map(r_map)));
+        val_map.push((cbor_int(VAL_DATA_R_VALS), Value::Map(r_map)));
     }
 
     append_u_header(&mut unprotected_map, UHDR_VAL_DATA, Value::Map(val_map))?;
@@ -200,8 +209,9 @@ pub fn add_validation_data(
 /// Compute the deterministic archive-timestamp message imprint input bytes for upgrading
 /// a CB-AdES `COSE_Sign1` to **CB-AdES-B-LTA** (or adding a renewal `arcTst`).
 ///
-/// Concatenates the protected header bytes, payload bytes (from `detached_payload` when detached),
-/// COSE signature value bytes, and the CBOR encoding of every preceding `uHeaders` entry in order.
+/// Serializes the ETSI TS 119 152-1 V1.1.1 CBOR archive-timestamp input array:
+/// `["Signature1", body_protected, h'', payload, signature, ...preceding_uHeaders]`
+/// (with trailing `h''` when `uHeaders` is empty).
 pub fn archive_timestamp_input(
     cbades_bytes: &[u8],
     detached_payload: Option<&[u8]>,
@@ -214,7 +224,14 @@ pub fn archive_timestamp_input(
         _ => return Err(CbadesError::InvalidOptions),
     };
     let u_entries = extract_u_headers(&unprotected_map)?;
-    compute_arc_tst_input(&protected_bytes, effective_payload, &sig_bytes, &u_entries)
+    compute_arc_tst_input(
+        "Signature1",
+        &protected_bytes,
+        None,
+        effective_payload,
+        &sig_bytes,
+        &u_entries,
+    )
 }
 
 /// Upgrade a CB-AdES `COSE_Sign1` to **CB-AdES-B-LTA** (or append a renewal archive timestamp)
@@ -236,9 +253,9 @@ pub fn add_archive_timestamp(
     let (protected_bytes, mut unprotected_map, payload_val, sig_bytes) =
         decode_sign1_parts(cbades_bytes)?;
     let arc_container = Value::Map(vec![(
-        Value::Text("tstTokens".into()),
+        cbor_int(TST_CONTAINER_TST_TOKENS),
         Value::Array(vec![Value::Map(vec![(
-            Value::Text("val".into()),
+            cbor_int(TST_TOKEN_VAL),
             Value::Bytes(archive_tst_der.to_vec()),
         )])]),
     )]);
@@ -368,20 +385,29 @@ fn build_cose_signature_entry(
 }
 
 pub(crate) fn compute_arc_tst_input(
-    protected_bytes: &[u8],
+    context: &str,
+    body_protected: &[u8],
+    sign_protected: Option<&[u8]>,
     payload: &[u8],
     sig_bytes: &[u8],
     preceding_u_headers: &[Value],
 ) -> Result<Vec<u8>, CbadesError> {
-    let mut input =
-        Vec::with_capacity(protected_bytes.len() + payload.len() + sig_bytes.len() + 64);
-    input.extend_from_slice(protected_bytes);
-    input.extend_from_slice(payload);
-    input.extend_from_slice(sig_bytes);
-    for entry in preceding_u_headers {
-        input.extend_from_slice(&encode_cbor(entry)?);
+    let mut arr = Vec::with_capacity(6 + preceding_u_headers.len());
+    arr.push(Value::Text(context.into()));
+    arr.push(Value::Bytes(body_protected.to_vec()));
+    if let Some(sp) = sign_protected {
+        arr.push(Value::Bytes(sp.to_vec()));
     }
-    Ok(input)
+    // external_aad is empty byte string.
+    arr.push(Value::Bytes(Vec::new()));
+    arr.push(Value::Bytes(payload.to_vec()));
+    arr.push(Value::Bytes(sig_bytes.to_vec()));
+    if preceding_u_headers.is_empty() {
+        arr.push(Value::Bytes(Vec::new()));
+    } else {
+        arr.extend(preceding_u_headers.iter().cloned());
+    }
+    encode_cbor(&Value::Array(arr))
 }
 
 fn validate_key_certs(key: &dyn SigningKey) -> Result<(Vec<u8>, Vec<Vec<u8>>), CbadesError> {
@@ -431,7 +457,6 @@ fn build_cbades_headers(
     ]);
 
     let mut protected = vec![(cbor_int(HDR_ALG), cbor_int(alg_id))];
-    let mut crit = vec![cbor_int(HDR_CBADES_SIG_T)];
 
     if let Some(ref cty) = options.content_type {
         let trimmed = cty.trim();
@@ -456,10 +481,13 @@ fn build_cbades_headers(
         unprotected.push((cbor_int(HDR_X5CHAIN), encode_x5chain(&all_certs)));
     }
 
-    // `sigT` (label 260): CBOR Tag 1 Unix epoch seconds.
+    // ETSI TS 119 152-1 V1.1.1 claimed signing time via RFC 9597 CWT Claims (`15: { 6: iat }`).
     protected.push((
-        cbor_int(HDR_CBADES_SIG_T),
-        Value::Tag(TAG_EPOCH_TIME, Box::new(cbor_int(i128::from(iat_secs)))),
+        cbor_int(HDR_CWT_CLAIMS),
+        Value::Map(vec![(
+            cbor_int(CWT_CLAIM_IAT),
+            cbor_int(i128::from(iat_secs)),
+        )]),
     ));
 
     if !options.commitments.is_empty() {
@@ -468,57 +496,68 @@ fn build_cbades_headers(
             .iter()
             .map(|c| {
                 Value::Map(vec![(
-                    Value::Text("commId".into()),
-                    Value::Text(c.identifier.clone()),
+                    cbor_int(SR_CM_COMM_ID),
+                    Value::Map(vec![(cbor_int(OID_ID), Value::Text(c.identifier.clone()))]),
                 )])
             })
             .collect();
         protected.push((cbor_int(HDR_CBADES_SR_CMS), Value::Array(arr)));
-        crit.push(cbor_int(HDR_CBADES_SR_CMS));
     }
 
     if let Some(ref place) = options.production_place {
         let mut p_map = Vec::new();
+        if let Some(ref v) = place.country_name {
+            p_map.push((cbor_int(SIG_PL_ADDRESS_COUNTRY), Value::Text(v.clone())));
+        }
         if let Some(ref v) = place.city {
-            p_map.push((
-                Value::Text("addressLocality".into()),
-                Value::Text(v.clone()),
-            ));
+            p_map.push((cbor_int(SIG_PL_ADDRESS_LOCALITY), Value::Text(v.clone())));
         }
         if let Some(ref v) = place.state_or_province {
-            p_map.push((Value::Text("addressRegion".into()), Value::Text(v.clone())));
+            p_map.push((cbor_int(SIG_PL_ADDRESS_REGION), Value::Text(v.clone())));
         }
         if let Some(ref v) = place.postal_code {
-            p_map.push((Value::Text("postalCode".into()), Value::Text(v.clone())));
-        }
-        if let Some(ref v) = place.country_name {
-            p_map.push((Value::Text("addressCountry".into()), Value::Text(v.clone())));
+            p_map.push((cbor_int(SIG_PL_POSTAL_CODE), Value::Text(v.clone())));
         }
         if !p_map.is_empty() {
             protected.push((cbor_int(HDR_CBADES_SIG_PL), Value::Map(p_map)));
-            crit.push(cbor_int(HDR_CBADES_SIG_PL));
         }
     }
 
     if let Some(ref policy) = options.policy {
         let mut pol_map = vec![(
-            Value::Text("id".into()),
-            Value::Text(policy.identifier.clone()),
+            cbor_int(SIG_P_ID_ID),
+            Value::Map(vec![(
+                cbor_int(OID_ID),
+                Value::Text(policy.identifier.clone()),
+            )]),
         )];
         if !policy.hash.is_empty() {
+            let digest_alg = match policy.hash_algorithm {
+                firmica_signing::format::PolicyDigestAlgorithm::Sha1 => DigestAlgorithm::Sha1,
+                firmica_signing::format::PolicyDigestAlgorithm::Sha256 => DigestAlgorithm::Sha256,
+                firmica_signing::format::PolicyDigestAlgorithm::Sha384 => DigestAlgorithm::Sha384,
+                firmica_signing::format::PolicyDigestAlgorithm::Sha512 => DigestAlgorithm::Sha512,
+            };
+            let hash_alg_id = cose_hash_alg_id(digest_alg)?;
             pol_map.push((
-                Value::Text("hashVal".into()),
-                Value::Bytes(policy.hash.clone()),
+                cbor_int(SIG_P_ID_DIG_ALG_VAL),
+                Value::Array(vec![
+                    cbor_int(hash_alg_id),
+                    Value::Bytes(policy.hash.clone()),
+                ]),
             ));
         }
         if let Some(ref uri) = policy.qualifier {
-            pol_map.push((Value::Text("spUri".into()), Value::Text(uri.clone())));
+            pol_map.push((
+                cbor_int(SIG_P_ID_SIG_P_QUALS),
+                Value::Array(vec![Value::Map(vec![(
+                    cbor_int(SIG_P_QUAL_SP_URI),
+                    Value::Text(uri.clone()),
+                )])]),
+            ));
         }
         protected.push((cbor_int(HDR_CBADES_SIG_PID), Value::Map(pol_map)));
-        crit.push(cbor_int(HDR_CBADES_SIG_PID));
     }
-
-    protected.push((cbor_int(HDR_CRIT), Value::Array(crit)));
 
     let protected_bytes = encode_cbor(&Value::Map(protected))?;
     Ok((protected_bytes, unprotected))
@@ -575,7 +614,10 @@ fn append_u_header(
     key: i128,
     value: Value,
 ) -> Result<(), CbadesError> {
-    let entry = Value::Map(vec![(cbor_int(key), value)]);
+    // ETSI TS 119 152-1 V1.1.1 §4.5: each `uHeaders` component is a CBOR byte string
+    // wrapping a single-entry CBOR map `{ key: value }` (`bstr .cbor { key => value }`).
+    let wrapped_bytes = encode_cbor(&Value::Map(vec![(cbor_int(key), value)]))?;
+    let entry = Value::Bytes(wrapped_bytes);
     if let Some((_, existing)) = unprotected
         .iter_mut()
         .find(|(k, _)| as_i128(k) == Some(HDR_CBADES_U_HEADERS))

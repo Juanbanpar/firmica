@@ -3070,7 +3070,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     let cert_rep = validate_certificate(
         &pem_to_der(&pki.signer_cert_pem),
         &[],
-        &[pki.crl_der.clone()],
+        std::slice::from_ref(&pki.crl_der),
         &[],
         &etsi_policy,
     );
@@ -3301,5 +3301,1010 @@ fn firmica_cross_validates_eu_dss_6_5_2_generated_signatures() {
     assert!(
         verified_count >= 35,
         "Expected >= 35 reverse-interop fixtures, got {verified_count}"
+    );
+}
+
+#[cfg(all(feature = "cbades", feature = "eaa"))]
+fn build_valid_srgb_icc_profile() -> Vec<u8> {
+    // Minimal spec-compliant ICC v2.1.0 sRGB RGB Display profile (9 required tags per ICC.1)
+    // so both Firmica's PDF/A auditor and EU DSS 6.5.2 / veraPDF accept it cleanly.
+    let mut header = vec![0u8; 128];
+    header[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes()); // v2.1.0
+    header[12..16].copy_from_slice(b"mntr"); // Display device class
+    header[16..20].copy_from_slice(b"RGB "); // Data color space
+    header[20..24].copy_from_slice(b"XYZ "); // PCS
+                                             // Creation date: 2026-01-01 00:00:00
+    header[24..26].copy_from_slice(&2026u16.to_be_bytes());
+    header[26..28].copy_from_slice(&1u16.to_be_bytes());
+    header[28..30].copy_from_slice(&1u16.to_be_bytes());
+    header[36..40].copy_from_slice(b"acsp"); // Profile file signature
+                                             // PCS illuminant D50 (0.9642, 1.0000, 0.8249)
+    header[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+    header[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    header[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+
+    let mut desc_data = Vec::new();
+    desc_data.extend_from_slice(b"desc");
+    desc_data.extend_from_slice(&0u32.to_be_bytes());
+    let ascii = b"sRGB\0";
+    desc_data.extend_from_slice(&(ascii.len() as u32).to_be_bytes());
+    desc_data.extend_from_slice(ascii);
+    // Unicode language code (4) + count (4) + ScriptCode code (2) + count (1) + 67 bytes
+    desc_data.extend_from_slice(&[0u8; 78]);
+
+    let mut cprt_data = Vec::new();
+    cprt_data.extend_from_slice(b"text");
+    cprt_data.extend_from_slice(&0u32.to_be_bytes());
+    cprt_data.extend_from_slice(b"Public Domain\0");
+
+    let make_xyz = |x: u32, y: u32, z: u32| -> Vec<u8> {
+        let mut v = Vec::with_capacity(20);
+        v.extend_from_slice(b"XYZ ");
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&x.to_be_bytes());
+        v.extend_from_slice(&y.to_be_bytes());
+        v.extend_from_slice(&z.to_be_bytes());
+        v
+    };
+    let wtpt_data = make_xyz(0x0000_F6D6, 0x0001_0000, 0x0000_D32D);
+    let rxyz_data = make_xyz(0x0000_6FA2, 0x0000_38F5, 0x0000_0390);
+    let gxyz_data = make_xyz(0x0000_6299, 0x0000_B785, 0x0000_18DA);
+    let bxyz_data = make_xyz(0x0000_24A0, 0x0000_0F84, 0x0000_B6CF);
+
+    let mut trc_data = Vec::new();
+    trc_data.extend_from_slice(b"curv");
+    trc_data.extend_from_slice(&0u32.to_be_bytes());
+    trc_data.extend_from_slice(&1u32.to_be_bytes());
+    trc_data.extend_from_slice(&0x0233u16.to_be_bytes()); // gamma 2.2 (u8Fixed8Number)
+
+    // Tag table: 9 tags -> 4 + 9 * 12 = 112 bytes, tag data starts at offset 128 + 112 = 240.
+    let mut data_section = Vec::new();
+    let base_offset = 128 + 4 + 9 * 12;
+    let mut append_tag_data = |payload: &[u8]| -> (u32, u32) {
+        while data_section.len() % 4 != 0 {
+            data_section.push(0);
+        }
+        let off = (base_offset + data_section.len()) as u32;
+        data_section.extend_from_slice(payload);
+        (off, payload.len() as u32)
+    };
+
+    let (desc_off, desc_len) = append_tag_data(&desc_data);
+    let (cprt_off, cprt_len) = append_tag_data(&cprt_data);
+    let (wtpt_off, wtpt_len) = append_tag_data(&wtpt_data);
+    let (rxyz_off, rxyz_len) = append_tag_data(&rxyz_data);
+    let (gxyz_off, gxyz_len) = append_tag_data(&gxyz_data);
+    let (bxyz_off, bxyz_len) = append_tag_data(&bxyz_data);
+    let (trc_off, trc_len) = append_tag_data(&trc_data);
+    while data_section.len() % 4 != 0 {
+        data_section.push(0);
+    }
+
+    let tags: [([u8; 4], u32, u32); 9] = [
+        (*b"desc", desc_off, desc_len),
+        (*b"cprt", cprt_off, cprt_len),
+        (*b"wtpt", wtpt_off, wtpt_len),
+        (*b"rXYZ", rxyz_off, rxyz_len),
+        (*b"gXYZ", gxyz_off, gxyz_len),
+        (*b"bXYZ", bxyz_off, bxyz_len),
+        (*b"rTRC", trc_off, trc_len),
+        (*b"gTRC", trc_off, trc_len),
+        (*b"bTRC", trc_off, trc_len),
+    ];
+
+    let total_len = (base_offset + data_section.len()) as u32;
+    header[0..4].copy_from_slice(&total_len.to_be_bytes());
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (sig, off, len) in tags {
+        out.extend_from_slice(&sig);
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out.extend_from_slice(&data_section);
+    out
+}
+
+#[cfg(all(feature = "cbades", feature = "eaa"))]
+fn build_verapdf_compliant_pdfa(part: u8, conformance: &str, pdf_version: &str) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version(pdf_version);
+    if part == 1 {
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    }
+
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {},
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+
+    let xmp = format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+         <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n\
+         <pdfaid:part>{part}</pdfaid:part>\n\
+         <pdfaid:conformance>{conformance}</pdfaid:conformance>\n\
+         </rdf:Description>\n\
+         </rdf:RDF>\n\
+         </x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>"
+    );
+    let metadata_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "Metadata",
+            "Subtype" => "XML",
+        },
+        xmp.into_bytes(),
+    ));
+
+    let icc_bytes = build_valid_srgb_icc_profile();
+    let icc_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, icc_bytes));
+    let output_intent_id = doc.add_object(dictionary! {
+        "Type" => "OutputIntent",
+        "S" => "GTS_PDFA1",
+        "OutputConditionIdentifier" => Object::string_literal("sRGB"),
+        "DestOutputProfile" => icc_id,
+    });
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Metadata" => metadata_id,
+        "OutputIntents" => vec![output_intent_id.into()],
+    });
+    doc.trailer.set("Root", catalog_id);
+    let doc_id = b"0123456789ABCDEF".to_vec();
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(doc_id.clone(), lopdf::StringFormat::Hexadecimal),
+            Object::String(doc_id, lopdf::StringFormat::Hexadecimal),
+        ]),
+    );
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    // Ensure ISO 19005 §6.1.2 4-byte binary comment immediately follows %PDF-x.y header.
+    let expected_hdr = format!("%PDF-{pdf_version}\n");
+    if out.starts_with(expected_hdr.as_bytes())
+        && !out[expected_hdr.len()..].starts_with(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3])
+    {
+        // Re-save after inserting binary comment isn't safe for xref offsets unless offsets shift,
+        // so construct via lopdf::Document::save_modern or shift xref offsets cleanly.
+        let mut patched = Vec::with_capacity(out.len() + 6);
+        patched.extend_from_slice(expected_hdr.as_bytes());
+        patched.extend_from_slice(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
+        patched.extend_from_slice(&out[expected_hdr.len()..]);
+        // Re-load and save? No, lopdf strips comments on save. Instead, shift xref offsets by +6!
+        if part == 1 {
+            out = shift_classic_xref_offsets(&patched, 6);
+        }
+    }
+    out
+}
+
+#[cfg(all(feature = "cbades", feature = "eaa"))]
+fn shift_classic_xref_offsets(pdf: &[u8], delta: usize) -> Vec<u8> {
+    let text = String::from_utf8_lossy(pdf);
+    let Some(xref_pos) = text.rfind("\nxref\n") else {
+        return pdf.to_vec();
+    };
+    let xref_start = xref_pos + 1;
+    let Some(trailer_rel) = text[xref_start..].find("\ntrailer") else {
+        return pdf.to_vec();
+    };
+    let trailer_start = xref_start + trailer_rel;
+    let mut rebuilt = Vec::with_capacity(pdf.len() + 32);
+    rebuilt.extend_from_slice(&pdf[..xref_start]);
+    rebuilt.extend_from_slice(b"xref\n");
+    for line in text[xref_start + 5..trailer_start].lines() {
+        let bytes = line.as_bytes();
+        if bytes.len() >= 18 && bytes[10] == b' ' && bytes[16] == b' ' && bytes[17] == b'n' {
+            if let Ok(off) = line[..10].parse::<usize>() {
+                rebuilt
+                    .extend_from_slice(format!("{:010}{}\n", off + delta, &line[10..]).as_bytes());
+                continue;
+            }
+        }
+        rebuilt.extend_from_slice(line.as_bytes());
+        rebuilt.push(b'\n');
+    }
+    let trailer_tail = &text[trailer_start + 1..];
+    if let Some(sx_rel) = trailer_tail.find("startxref\n") {
+        rebuilt.extend_from_slice(&trailer_tail.as_bytes()[..sx_rel]);
+        rebuilt.extend_from_slice(format!("startxref\n{xref_start}\n%%EOF\n").as_bytes());
+        rebuilt
+    } else {
+        pdf.to_vec()
+    }
+}
+
+#[cfg(all(feature = "cbades", feature = "eaa"))]
+fn sign_compact_jws_for_lote(
+    signer: &mut SoftwareKey,
+    alg: SignatureAlgorithm,
+    payload_bytes: &[u8],
+) -> String {
+    use base64::{
+        engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL},
+        Engine,
+    };
+    use firmica_engine::SigningKey;
+    let id = signer.identity();
+    let mut x5c = vec![B64_STD.encode(&id.certificate_der)];
+    for extra in &id.additional_certificates {
+        x5c.push(B64_STD.encode(extra));
+    }
+    let iat = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let header = serde_json::json!({
+        "alg": "ES256",
+        "typ": "jose+json",
+        "cty": "application/json",
+        "iat": iat,
+        "x5c": x5c,
+        "x5t#S256": B64_URL.encode(firmica_signing::certificate_fingerprint(&id.certificate_der)),
+    });
+    let prot_b64 = B64_URL.encode(serde_json::to_vec(&header).unwrap());
+    let pay_b64 = B64_URL.encode(payload_bytes);
+    let signing_input = format!("{prot_b64}.{pay_b64}");
+    let input_kind =
+        firmica_engine::SigningCapability::preferred_input(signer.capabilities(), alg).unwrap();
+    let raw_sig = input_kind
+        .sign_message(signer, alg, signing_input.as_bytes())
+        .unwrap();
+    let fixed_sig =
+        firmica_engine::cbades::cose::encode_cose_signature(alg, &raw_sig.value).unwrap();
+    format!("{signing_input}.{}", B64_URL.encode(fixed_sig))
+}
+
+#[cfg(all(feature = "cbades", feature = "eaa"))]
+#[test]
+#[ignore = "requires Java 17+, Maven (mvn), and OpenSSL CLI; bidirectional eIDAS 2.0 + veraPDF PDF/A interop with official EU DSS 6.5.2"]
+fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
+    use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
+    use firmica_engine::{
+        audit_pdfa, audit_pdfa_against,
+        cbades::{
+            add_archive_timestamp, add_signature_timestamp, add_validation_data,
+            archive_timestamp_input, sign_sign1, CbadesOptions, CbadesValidationData,
+        },
+        eaa::{
+            create_cwt_status_list, create_jwt_status_list, issue_mdoc_issuer_signed, issue_sd_jwt,
+            verify_mdoc, verify_sd_jwt, verify_status_list, MdocIssueOptions, MdocValidityInfo,
+            SdJwtIssueOptions, SdJwtStatusReference, TokenStatusValue,
+        },
+        parse_verified_lote, sign_tls_certificate_binding, PdfAFlavor,
+    };
+    use std::collections::BTreeMap;
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run_dir = workspace_root.join(".test-artifacts/dss-interop/eidas2");
+    if run_dir.exists() {
+        fs::remove_dir_all(&run_dir).unwrap();
+    }
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let (pki, mut signer) = SyntheticPki::create(&run_dir.join("pki"));
+    let ca_der_path = run_dir.join("ca.der");
+    let ec_cert_der = pem_to_der(&pki.signer_cert_pem);
+    let ec_cert_path = run_dir.join("ec_signer.der");
+    let ec_key_path = run_dir.join("ec_signer.pk8.der");
+    let crl_path = run_dir.join("ca.crl");
+    let bin_path = run_dir.join("input.bin");
+    fs::write(&ca_der_path, &pki.ca_cert_der).unwrap();
+    fs::write(&ec_cert_path, &ec_cert_der).unwrap();
+    fs::write(&ec_key_path, &pki.signer_pkcs8_der).unwrap();
+    fs::write(&crl_path, &pki.crl_der).unwrap();
+    fs::write(&bin_path, BINARY_DOC).unwrap();
+
+    let alg = SignatureAlgorithm::EcdsaP256Sha256;
+    let now = SystemTime::now();
+    let mut manifest: Vec<String> = Vec::new();
+
+    // ── A. Firmica -> EU DSS 6.5.2: CB-AdES B-B (attached & detached), B-T, B-LT, B-LTA ──
+    let cb_b = sign_sign1(&mut signer, BINARY_DOC, alg, &CbadesOptions::default(), now).unwrap();
+    assert_firmica_valid(&cb_b, None, "firmica-cbades-b-att");
+    let cb_b_path = run_dir.join("firmica-cbades-b-att.cbor");
+    fs::write(&cb_b_path, &cb_b).unwrap();
+    manifest.push(format!(
+        "CBADES\tfirmica-cbades-b-att\t{}\tCB_AdES_BASELINE_B\t",
+        cb_b_path.display()
+    ));
+
+    let cb_b_det = sign_sign1(
+        &mut signer,
+        BINARY_DOC,
+        alg,
+        &CbadesOptions {
+            detached: true,
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_firmica_valid(&cb_b_det, Some(BINARY_DOC), "firmica-cbades-b-det");
+    let cb_b_det_path = run_dir.join("firmica-cbades-b-det.cbor");
+    fs::write(&cb_b_det_path, &cb_b_det).unwrap();
+    manifest.push(format!(
+        "CBADES\tfirmica-cbades-b-det\t{}\tCB_AdES_BASELINE_B\t{}",
+        cb_b_det_path.display(),
+        bin_path.display()
+    ));
+
+    // Upgrade to B-T, B-LT, B-LTA using local OpenSSL RFC 3161 TSA
+    let extract_sig = |cbor: &[u8]| -> Vec<u8> {
+        match firmica_engine::cbades::cose::decode_cbor_bounded(cbor).unwrap() {
+            ciborium::Value::Tag(18, inner) => {
+                inner.into_array().unwrap()[3].clone().into_bytes().unwrap()
+            }
+            _ => panic!("expected Tag 18 COSE_Sign1"),
+        }
+    };
+    let issue_tst_token = |data: &[u8]| -> Vec<u8> {
+        let req =
+            firmica_cades::build_timestamp_request(DigestAlgorithm::Sha256, data, 777).unwrap();
+        let resp = pki.issue_rfc3161_reply(&req).unwrap();
+        firmica_cades::extract_verified_timestamp_token(&resp, data, 777).unwrap()
+    };
+
+    let sig_tst = issue_tst_token(&extract_sig(&cb_b));
+    let cb_t = add_signature_timestamp(&cb_b, &sig_tst).unwrap();
+    assert_firmica_valid(&cb_t, None, "firmica-cbades-t-att");
+    let cb_t_path = run_dir.join("firmica-cbades-t-att.cbor");
+    fs::write(&cb_t_path, &cb_t).unwrap();
+    manifest.push(format!(
+        "CBADES\tfirmica-cbades-t-att\t{}\tCB_AdES_BASELINE_T\t",
+        cb_t_path.display()
+    ));
+
+    let cb_lt = add_validation_data(
+        &cb_t,
+        &CbadesValidationData {
+            certificates_der: vec![pki.ca_cert_der.clone(), pem_to_der(&pki.tsa_cert_pem)],
+            crls_der: vec![pki.crl_der.clone()],
+            ocsps_der: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_firmica_valid(&cb_lt, None, "firmica-cbades-lt-att");
+    let cb_lt_path = run_dir.join("firmica-cbades-lt-att.cbor");
+    fs::write(&cb_lt_path, &cb_lt).unwrap();
+    manifest.push(format!(
+        "CBADES\tfirmica-cbades-lt-att\t{}\tCB_AdES_BASELINE_LT\t",
+        cb_lt_path.display()
+    ));
+
+    let arc_in = archive_timestamp_input(&cb_lt, None).unwrap();
+    let arc_tst = issue_tst_token(&arc_in);
+    let cb_lta = add_archive_timestamp(&cb_lt, None, &arc_tst).unwrap();
+    assert_firmica_valid(&cb_lta, None, "firmica-cbades-lta-att");
+    let cb_lta_path = run_dir.join("firmica-cbades-lta-att.cbor");
+    fs::write(&cb_lta_path, &cb_lta).unwrap();
+    manifest.push(format!(
+        "CBADES\tfirmica-cbades-lta-att\t{}\tCB_AdES_BASELINE_LTA\t",
+        cb_lta_path.display()
+    ));
+
+    // ── B. Firmica -> EU DSS 6.5.2: SD-JWT VC (`dc+sd-jwt`) ──
+    let sd_jwt = issue_sd_jwt(
+        &mut signer,
+        alg,
+        &SdJwtIssueOptions {
+            typ: "dc+sd-jwt".into(),
+            vct: "urn:eu.europa.ec.eudi:pid:1".into(),
+            issuer: "https://issuer.firmica.example".into(),
+            subject: Some("did:example:ana".into()),
+            issued_at: now - Duration::from_secs(60),
+            expires_at: Some(now + Duration::from_secs(86_400)),
+            sd_alg: DigestAlgorithm::Sha256,
+            plain_claims: serde_json::Map::new(),
+            selective_claims: vec![
+                (
+                    "given_name".into(),
+                    serde_json::json!("Ana"),
+                    "salt-given-name-01".into(),
+                ),
+                (
+                    "family_name".into(),
+                    serde_json::json!("Lopez"),
+                    "salt-family-name-02".into(),
+                ),
+            ],
+            holder_jwk: None,
+            status_reference: Some(SdJwtStatusReference {
+                uri: "https://status.firmica.example/list.jwt".into(),
+                index: 0,
+            }),
+            decoy_count: 1,
+        },
+    )
+    .unwrap();
+    assert!(verify_sd_jwt(&sd_jwt, None, None, None).is_ok());
+    let sd_jwt_path = run_dir.join("firmica-pid.sdjwt");
+    fs::write(&sd_jwt_path, sd_jwt.as_bytes()).unwrap();
+    manifest.push(format!(
+        "SD_JWT\tfirmica-sd-jwt-vc\t{}\t\t",
+        sd_jwt_path.display()
+    ));
+
+    // ── C. Firmica -> EU DSS 6.5.2: ISO/IEC 18013-5 mdoc (IssuerSigned & DeviceResponse + DeviceSigned) ──
+    let mut mdoc_ns = BTreeMap::new();
+    mdoc_ns.insert(
+        "eu.europa.ec.eudi.pid.1".into(),
+        vec![
+            (
+                "given_name".into(),
+                ciborium::Value::Text("Ana".into()),
+                vec![0x11; 16],
+            ),
+            (
+                "family_name".into(),
+                ciborium::Value::Text("Lopez".into()),
+                vec![0x22; 16],
+            ),
+        ],
+    );
+    let signer_x509 = openssl::x509::X509::from_der(&ec_cert_der).unwrap();
+    let signer_ec = signer_x509.public_key().unwrap().ec_key().unwrap();
+    let mut bn_ctx = openssl::bn::BigNumContext::new().unwrap();
+    let mut x_bn = openssl::bn::BigNum::new().unwrap();
+    let mut y_bn = openssl::bn::BigNum::new().unwrap();
+    signer_ec
+        .public_key()
+        .affine_coordinates(signer_ec.group(), &mut x_bn, &mut y_bn, &mut bn_ctx)
+        .unwrap();
+    let device_cose_key = ciborium::Value::Map(vec![
+        (
+            firmica_engine::cbades::cose::cbor_int(1),
+            firmica_engine::cbades::cose::cbor_int(2),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-1),
+            firmica_engine::cbades::cose::cbor_int(1),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-2),
+            ciborium::Value::Bytes(x_bn.to_vec_padded(32).unwrap()),
+        ),
+        (
+            firmica_engine::cbades::cose::cbor_int(-3),
+            ciborium::Value::Bytes(y_bn.to_vec_padded(32).unwrap()),
+        ),
+    ]);
+    let mdoc_opts = MdocIssueOptions {
+        doc_type: "eu.europa.ec.eudi.pid.1".into(),
+        digest_algorithm: DigestAlgorithm::Sha256,
+        validity_info: MdocValidityInfo {
+            signed: "2026-01-01T00:00:00Z".into(),
+            valid_from: "2026-01-01T00:00:00Z".into(),
+            valid_until: "2030-01-01T00:00:00Z".into(),
+            expected_update: None,
+        },
+        namespaces: mdoc_ns,
+        device_key_cose: Some(device_cose_key),
+        status_reference: None,
+    };
+    let mdoc_issuer_signed = issue_mdoc_issuer_signed(&mut signer, alg, &mdoc_opts).unwrap();
+    assert_eq!(
+        verify_mdoc(&mdoc_issuer_signed, None, None).unwrap().len(),
+        1
+    );
+    let mdoc_is_path = run_dir.join("firmica-issuer-signed.mdoc.cbor");
+    fs::write(&mdoc_is_path, &mdoc_issuer_signed).unwrap();
+    manifest.push(format!(
+        "MDOC_ISSUER_SIGNED\tfirmica-mdoc-issuer-signed\t{}\t\t",
+        mdoc_is_path.display()
+    ));
+
+    // Full ISO/IEC 18013-5 DeviceResponse presentation with DeviceSigned + SessionTranscript.
+    let transcript_val = ciborium::Value::Array(vec![
+        ciborium::Value::Null,
+        ciborium::Value::Null,
+        ciborium::Value::Text("firmica-dss-interop-handover".into()),
+    ]);
+    let transcript_cbor = firmica_engine::cbades::cose::encode_cbor(&transcript_val).unwrap();
+    let empty_dev_ns = ciborium::Value::Tag(
+        24,
+        Box::new(ciborium::Value::Bytes(
+            firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(Vec::new())).unwrap(),
+        )),
+    );
+    let dev_auth_struct = ciborium::Value::Array(vec![
+        ciborium::Value::Text("DeviceAuthentication".into()),
+        transcript_val,
+        ciborium::Value::Text("eu.europa.ec.eudi.pid.1".into()),
+        empty_dev_ns.clone(),
+    ]);
+    let dev_auth_tagged = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Tag(
+        24,
+        Box::new(ciborium::Value::Bytes(
+            firmica_engine::cbades::cose::encode_cbor(&dev_auth_struct).unwrap(),
+        )),
+    ))
+    .unwrap();
+    let dev_prot = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(vec![(
+        firmica_engine::cbades::cose::cbor_int(firmica_engine::cbades::cose::HDR_ALG),
+        firmica_engine::cbades::cose::cbor_int(firmica_engine::cbades::cose::ALG_ES256),
+    )]))
+    .unwrap();
+    let dev_sig_struct =
+        firmica_engine::cbades::cose::build_sig_structure_sign1(&dev_prot, &[], &dev_auth_tagged)
+            .unwrap();
+    let dev_sig_bytes =
+        firmica_engine::cbades::cose::sign_cose_input(&mut signer, alg, &dev_sig_struct).unwrap();
+    let dev_cose_untagged = ciborium::Value::Array(vec![
+        ciborium::Value::Bytes(dev_prot),
+        ciborium::Value::Map(Vec::new()),
+        ciborium::Value::Null,
+        ciborium::Value::Bytes(dev_sig_bytes),
+    ]);
+    let device_signed = ciborium::Value::Map(vec![
+        (ciborium::Value::Text("nameSpaces".into()), empty_dev_ns),
+        (
+            ciborium::Value::Text("deviceAuth".into()),
+            ciborium::Value::Map(vec![(
+                ciborium::Value::Text("deviceSignature".into()),
+                dev_cose_untagged,
+            )]),
+        ),
+    ]);
+    let issuer_signed_val =
+        firmica_engine::cbades::cose::decode_cbor_bounded(&mdoc_issuer_signed).unwrap();
+    let mdoc_doc_val = ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Text("docType".into()),
+            ciborium::Value::Text("eu.europa.ec.eudi.pid.1".into()),
+        ),
+        (
+            ciborium::Value::Text("issuerSigned".into()),
+            issuer_signed_val,
+        ),
+        (ciborium::Value::Text("deviceSigned".into()), device_signed),
+    ]);
+    let mdoc_dev_resp = firmica_engine::cbades::cose::encode_cbor(&ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Text("version".into()),
+            ciborium::Value::Text("1.0".into()),
+        ),
+        (
+            ciborium::Value::Text("documents".into()),
+            ciborium::Value::Array(vec![mdoc_doc_val]),
+        ),
+        (
+            ciborium::Value::Text("status".into()),
+            firmica_engine::cbades::cose::cbor_int(0),
+        ),
+    ]))
+    .unwrap();
+    let verified_dr = verify_mdoc(&mdoc_dev_resp, Some(&transcript_cbor), None).unwrap();
+    assert_eq!(verified_dr.len(), 1);
+    assert_eq!(verified_dr[0].device_signed_verified, Some(true));
+    let mdoc_dr_path = run_dir.join("firmica-device-response.mdoc.cbor");
+    let mdoc_transcript_path = run_dir.join("firmica-session-transcript.cbor");
+    fs::write(&mdoc_dr_path, &mdoc_dev_resp).unwrap();
+    fs::write(&mdoc_transcript_path, &transcript_cbor).unwrap();
+    manifest.push(format!(
+        "MDOC_DEVICE_RESPONSE\tfirmica-mdoc-device-response\t{}\t{}\t",
+        mdoc_dr_path.display(),
+        mdoc_transcript_path.display()
+    ));
+
+    // ── D. Firmica -> EU DSS 6.5.2: JWT & CWT Token Status Lists ──
+    let statuses = [
+        TokenStatusValue::Valid,
+        TokenStatusValue::Invalid,
+        TokenStatusValue::Suspended,
+        TokenStatusValue::Valid,
+    ];
+    let jwt_sl = create_jwt_status_list(
+        &mut signer,
+        alg,
+        "https://status.firmica.example/list.jwt",
+        &statuses,
+        2,
+        now - Duration::from_secs(60),
+        Some(now + Duration::from_secs(86_400)),
+        Some(3600),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_status_list(jwt_sl.as_bytes(), None)
+            .unwrap()
+            .status_at(2),
+        Some(TokenStatusValue::Suspended)
+    );
+    let jwt_sl_path = run_dir.join("firmica-status-list.jwt");
+    fs::write(&jwt_sl_path, jwt_sl.as_bytes()).unwrap();
+    manifest.push(format!(
+        "JWT_STATUS_LIST\tfirmica-jwt-status-list\t{}\t\t",
+        jwt_sl_path.display()
+    ));
+
+    let cwt_sl = create_cwt_status_list(
+        &mut signer,
+        alg,
+        "https://status.firmica.example/list.cwt",
+        &statuses,
+        2,
+        now - Duration::from_secs(60),
+        Some(now + Duration::from_secs(86_400)),
+        Some(3600),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_status_list(&cwt_sl, None).unwrap().status_at(1),
+        Some(TokenStatusValue::Invalid)
+    );
+    let cwt_sl_path = run_dir.join("firmica-status-list.cwt");
+    fs::write(&cwt_sl_path, &cwt_sl).unwrap();
+    manifest.push(format!(
+        "CWT_STATUS_LIST\tfirmica-cwt-status-list\t{}\t\t",
+        cwt_sl_path.display()
+    ));
+
+    // ── E. Firmica -> EU DSS 6.5.2: Signed JSON LoTE & Signed XML LoTE ──
+    let cert_b64 = B64_STD.encode(&ec_cert_der);
+    let json_lote_payload = serde_json::json!({
+        "LoTE": {
+            "ListAndSchemeInformation": {
+                "LoTEVersionIdentifier": 1,
+                "LoTESequenceNumber": 42,
+                "LoTEType": "http://uri.etsi.org/19602/LoTEType/EUPIDProvidersList",
+                "SchemeOperatorName": [{"lang": "en", "value": "Firmica Synthetic LoTE Operator"}],
+                "SchemeName": [{"lang": "en", "value": "Synthetic ES PID Providers"}],
+                "SchemeTerritory": "ES",
+                "ListIssueDateTime": "2026-01-01T00:00:00Z",
+                "NextUpdate": "2030-01-01T00:00:00Z"
+            },
+            "TrustedEntitiesList": [{
+                "TrustedEntityInformation": {
+                    "TEName": [{"lang": "en", "value": "Synthetic ES PID Issuer"}]
+                },
+                "TrustedEntityServices": [{
+                    "ServiceInformation": {
+                        "ServiceName": [{"lang": "en", "value": "PID Issuance Service"}],
+                        "ServiceTypeIdentifier": "http://uri.etsi.org/19602/SvcType/PID/Issuance",
+                        "ServiceStatus": "http://uri.etsi.org/19602/SvcStatus/notified",
+                        "StatusStartingTime": "2026-01-01T00:00:00Z",
+                        "ServiceDigitalIdentity": {
+                            "X509Certificates": [{"val": cert_b64}]
+                        }
+                    }
+                }]
+            }]
+        }
+    });
+    let signed_json_lote = sign_compact_jws_for_lote(
+        &mut signer,
+        alg,
+        &serde_json::to_vec(&json_lote_payload).unwrap(),
+    );
+    let lote_anchors = vec![TrustAnchor::from_der(ec_cert_der.clone()).unwrap()];
+    let parsed_json_lote = parse_verified_lote(signed_json_lote.as_bytes(), &lote_anchors, now)
+        .expect("Firmica should verify its own signed JSON LoTE");
+    assert_eq!(parsed_json_lote.sequence_number, Some(42));
+    let json_lote_path = run_dir.join("firmica-lote.jws");
+    fs::write(&json_lote_path, signed_json_lote.as_bytes()).unwrap();
+    manifest.push(format!(
+        "JSON_LOTE\tfirmica-json-lote\t{}\t{}\t",
+        json_lote_path.display(),
+        ec_cert_path.display()
+    ));
+
+    let xml_lote_unsigned = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <ListOfTrustedEntities xmlns=\"http://uri.etsi.org/019602/v1#\" LOTETag=\"http://uri.etsi.org/19602/LOTETag\">\n\
+           <ListAndSchemeInformation>\n\
+             <LoTEVersionIdentifier>1</LoTEVersionIdentifier>\n\
+             <LoTESequenceNumber>42</LoTESequenceNumber>\n\
+             <LoTEType>http://uri.etsi.org/19602/LoTEType/EUPIDProvidersList</LoTEType>\n\
+             <SchemeOperatorName><Name xml:lang=\"en\">Firmica Synthetic LoTE Operator</Name></SchemeOperatorName>\n\
+             <SchemeOperatorAddress>\n\
+               <PostalAddresses><PostalAddress xml:lang=\"en\"><StreetAddress>Calle Mayor 1</StreetAddress><Locality>Madrid</Locality><CountryName>ES</CountryName></PostalAddress></PostalAddresses>\n\
+               <ElectronicAddress><URI xml:lang=\"en\">mailto:ops@firmica.example</URI></ElectronicAddress>\n\
+             </SchemeOperatorAddress>\n\
+             <SchemeName><Name xml:lang=\"en\">Synthetic ES PID Providers</Name></SchemeName>\n\
+             <SchemeInformationURI><URI xml:lang=\"en\">https://lote.firmica.example/info</URI></SchemeInformationURI>\n\
+             <StatusDeterminationApproach>http://uri.etsi.org/19602/StatusDetn/EUappropriate</StatusDeterminationApproach>\n\
+             <SchemeTerritory>ES</SchemeTerritory>\n\
+             <ListIssueDateTime>2026-01-01T00:00:00Z</ListIssueDateTime>\n\
+             <NextUpdate><dateTime>2030-01-01T00:00:00Z</dateTime></NextUpdate>\n\
+           </ListAndSchemeInformation>\n\
+           <TrustedEntitiesList>\n\
+             <TrustedEntity>\n\
+               <TrustedEntityInformation>\n\
+                 <TEName><Name xml:lang=\"en\">Synthetic ES PID Issuer</Name></TEName>\n\
+               </TrustedEntityInformation>\n\
+               <TrustedEntityServices>\n\
+                 <TrustedEntityService>\n\
+                   <ServiceInformation>\n\
+                     <ServiceName><Name xml:lang=\"en\">PID Issuance Service</Name></ServiceName>\n\
+                     <ServiceDigitalIdentity><X509Certificate>{cert_b64}</X509Certificate></ServiceDigitalIdentity>\n\
+                     <ServiceTypeIdentifier>http://uri.etsi.org/19602/SvcType/PID/Issuance</ServiceTypeIdentifier>\n\
+                     <ServiceStatus>http://uri.etsi.org/19602/SvcStatus/notified</ServiceStatus>\n\
+                     <StatusStartingTime>2026-01-01T00:00:00Z</StatusStartingTime>\n\
+                   </ServiceInformation>\n\
+                 </TrustedEntityService>\n\
+               </TrustedEntityServices>\n\
+             </TrustedEntity>\n\
+           </TrustedEntitiesList>\n\
+         </ListOfTrustedEntities>"
+    );
+    let signed_xml_lote = sign(
+        "lote.xml",
+        xml_lote_unsigned.into_bytes(),
+        &mut signer,
+        alg,
+        Format::xades(XmlMode::Enveloped),
+    )
+    .unwrap();
+    let parsed_xml_lote = parse_verified_lote(&signed_xml_lote, &lote_anchors, now)
+        .expect("Firmica should verify its own signed XML LoTE");
+    assert_eq!(parsed_xml_lote.sequence_number, Some(42));
+    let xml_lote_path = run_dir.join("firmica-lote.xml");
+    fs::write(&xml_lote_path, &signed_xml_lote).unwrap();
+    manifest.push(format!(
+        "XML_LOTE\tfirmica-xml-lote\t{}\t{}\t",
+        xml_lote_path.display(),
+        ec_cert_path.display()
+    ));
+
+    // ── F. Firmica -> EU DSS 6.5.2: 2-QWAC TLS-Certificate-Binding-v1 (`QWACValidator`) ──
+    let binding_jws = sign_tls_certificate_binding(
+        &mut signer,
+        alg,
+        &[ec_cert_der.as_slice()],
+        DigestAlgorithm::Sha256,
+        now - Duration::from_secs(60),
+        now + Duration::from_secs(86_400),
+        None,
+    )
+    .unwrap();
+    let binding_path = run_dir.join("firmica-tls-binding.jws");
+    fs::write(&binding_path, binding_jws.as_bytes()).unwrap();
+    manifest.push(format!(
+        "QWAC_2_BINDING\tfirmica-qwac2-tls-binding\t{}\t{}\thttps://qwac.firmica.example",
+        binding_path.display(),
+        ec_cert_path.display()
+    ));
+
+    // ── G. Firmica <-> EU DSS 6.5.2 `dss-pdfa` (veraPDF) PDF/A conformance cross-check ──
+    let pdfa_1b = build_verapdf_compliant_pdfa(1, "B", "1.4");
+    let firmica_1b = audit_pdfa(&pdfa_1b).unwrap();
+    assert!(
+        firmica_1b.compliant,
+        "Firmica PDF/A auditor expected compliant 1b: {:?}",
+        firmica_1b.findings
+    );
+    assert_eq!(firmica_1b.target_flavor, Some(PdfAFlavor::PdfA1b));
+    let pdfa_1b_path = run_dir.join("firmica-pdfa-1b.pdf");
+    fs::write(&pdfa_1b_path, &pdfa_1b).unwrap();
+    manifest.push(format!(
+        "PDFA\tfirmica-pdfa-1b\t{}\ttrue\t1b",
+        pdfa_1b_path.display()
+    ));
+
+    let pdfa_2b = build_verapdf_compliant_pdfa(2, "B", "1.7");
+    let firmica_2b = audit_pdfa(&pdfa_2b).unwrap();
+    assert!(
+        firmica_2b.compliant,
+        "Firmica PDF/A auditor expected compliant 2b: {:?}",
+        firmica_2b.findings
+    );
+    let pdfa_2b_path = run_dir.join("firmica-pdfa-2b.pdf");
+    fs::write(&pdfa_2b_path, &pdfa_2b).unwrap();
+    manifest.push(format!(
+        "PDFA\tfirmica-pdfa-2b\t{}\ttrue\t2b",
+        pdfa_2b_path.display()
+    ));
+
+    // PAdES-signed PDF/A-2b must remain compliant under BOTH Firmica AND veraPDF!
+    let pdfa_2b_signed = sign(
+        "pdfa2b.pdf",
+        pdfa_2b,
+        &mut signer,
+        alg,
+        Format::Pades(PdfOptions::default()),
+    )
+    .unwrap();
+    let firmica_2b_signed = audit_pdfa(&pdfa_2b_signed).unwrap();
+    assert!(
+        firmica_2b_signed.compliant,
+        "Firmica PDF/A auditor expected PAdES-signed PDF/A-2b to remain compliant: {:?}",
+        firmica_2b_signed.findings
+    );
+    let pdfa_2b_signed_path = run_dir.join("firmica-pdfa-2b-signed.pdf");
+    fs::write(&pdfa_2b_signed_path, &pdfa_2b_signed).unwrap();
+    manifest.push(format!(
+        "PDFA\tfirmica-pdfa-2b-pades-signed\t{}\ttrue\t2b",
+        pdfa_2b_signed_path.display()
+    ));
+
+    // Non-PDF/A fixture must fail under BOTH Firmica AND veraPDF!
+    let firmica_non_pdfa = audit_pdfa_against(PDF, PdfAFlavor::PdfA2b).unwrap();
+    assert!(!firmica_non_pdfa.compliant);
+    let non_pdfa_path = run_dir.join("firmica-non-pdfa.pdf");
+    fs::write(&non_pdfa_path, PDF).unwrap();
+    manifest.push(format!(
+        "PDFA\tfirmica-non-pdfa\t{}\tfalse\t",
+        non_pdfa_path.display()
+    ));
+
+    let manifest_path = run_dir.join("eidas2-validate-manifest.tsv");
+    fs::write(&manifest_path, manifest.join("\n") + "\n").unwrap();
+
+    // ── Run Mode 1: Firmica -> EU DSS 6.5.2 ──
+    let classpath = prepare_dss_classpath(&workspace_root);
+    let val_out = Command::new("java")
+        .arg("-cp")
+        .arg(&classpath)
+        .arg("firmica.interop.DssEidas2Interop")
+        .arg("validate")
+        .arg(&ca_der_path)
+        .arg(&manifest_path)
+        .output()
+        .expect("failed to execute DssEidas2Interop validate");
+    let val_stdout = String::from_utf8_lossy(&val_out.stdout);
+    let val_stderr = String::from_utf8_lossy(&val_out.stderr);
+    println!("{val_stdout}");
+    assert!(
+        val_out.status.success(),
+        "EU DSS 6.5.2 eIDAS 2.0 & PDF/A forward validation failed!\nstdout:\n{val_stdout}\nstderr:\n{val_stderr}"
+    );
+
+    // ── Run Mode 2: EU DSS 6.5.2 -> Firmica reverse generation ──
+    let gen_dir = run_dir.join("dss-generated");
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::write(gen_dir.join("input.bin"), BINARY_DOC).unwrap();
+
+    let gen_out = Command::new("java")
+        .arg("-cp")
+        .arg(&classpath)
+        .arg("firmica.interop.DssEidas2Interop")
+        .arg("generate")
+        .arg(&gen_dir)
+        .arg(&ca_der_path)
+        .arg(&ec_cert_path)
+        .arg(&ec_key_path)
+        .arg(&crl_path)
+        .arg(&pki.tsa_conf)
+        .arg(&pki.tsa_cert_pem)
+        .arg(&pki.tsa_key_pem)
+        .arg(&pki.ca_cert_pem)
+        .output()
+        .expect("failed to execute DssEidas2Interop generate");
+    let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
+    let gen_stderr = String::from_utf8_lossy(&gen_out.stderr);
+    println!("{gen_stdout}");
+    assert!(
+        gen_out.status.success(),
+        "EU DSS 6.5.2 eIDAS 2.0 reverse generation failed!\nstdout:\n{gen_stdout}\nstderr:\n{gen_stderr}"
+    );
+
+    // Cross-verify official EU DSS 6.5.2 eIDAS 2.0 XML policy files in Firmica!
+    let qwac_policy_xml = fs::read(gen_dir.join("dss-qwac-constraint.xml")).unwrap();
+    let parsed_qwac_pol = firmica_validation::parse_validation_policy_xml(&qwac_policy_xml)
+        .expect("Firmica should parse official EU DSS 6.5.2 qwac-constraint.xml");
+    assert!(parsed_qwac_pol.name.is_some());
+
+    let eaa_policy_xml = fs::read(gen_dir.join("dss-eaa-constraint.xml")).unwrap();
+    let parsed_eaa_pol = firmica_validation::parse_validation_policy_xml(&eaa_policy_xml)
+        .expect("Firmica should parse official EU DSS 6.5.2 eaa-constraint.xml");
+    assert!(parsed_eaa_pol.name.is_some());
+
+    let etsi_policy = EtsiValidationPolicy {
+        validation_time: SystemTime::now() + Duration::from_secs(60),
+        trust_anchors: vec![TrustAnchor::from_der(pki.ca_cert_der.clone()).unwrap()],
+        ..EtsiValidationPolicy::default()
+    };
+
+    let gen_manifest = fs::read_to_string(gen_dir.join("eidas2-generated-manifest.tsv")).unwrap();
+    let mut reverse_passed = 0usize;
+    for line in gen_manifest.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let kind = cols[0];
+        let label = cols[1];
+        let path = Path::new(cols[2]);
+        let detached = cols[3];
+        let dss_format = cols[4];
+        let dss_ind = cols[5];
+        let dss_sub = cols[6];
+        let dss_combined = if dss_sub.is_empty() {
+            dss_ind.to_owned()
+        } else {
+            format!("{dss_ind}/{dss_sub}")
+        };
+        let bytes = fs::read(path).unwrap();
+
+        match kind {
+            "CBADES" => {
+                let orig = if detached.is_empty() {
+                    None
+                } else {
+                    Some(fs::read(detached).unwrap())
+                };
+                assert_firmica_valid(&bytes, orig.as_deref(), label);
+                let rep = validate_document(&bytes, orig.as_deref(), &etsi_policy);
+                assert!(
+                    !rep.signatures.is_empty(),
+                    "[{label}] Firmica validate_document returned 0 signatures"
+                );
+                let sig = &rep.signatures[0];
+                let firmica_combined = match sig.sub_indication {
+                    Some(sub) => format!("{}/{}", sig.indication.dss_code(), sub.dss_code()),
+                    None => sig.indication.dss_code().to_owned(),
+                };
+                assert_eq!(
+                    firmica_combined, dss_combined,
+                    "[{label}] ({dss_format}) CB-AdES indication mismatch: DSS={dss_combined} vs Firmica={firmica_combined} ({:?})",
+                    sig.errors
+                );
+                println!("REVERSE PASS [{label}] format={dss_format} ind={firmica_combined}");
+                reverse_passed += 1;
+            }
+            "SD_JWT" => {
+                let text = String::from_utf8(bytes).unwrap();
+                let verified = verify_sd_jwt(&text, None, None, None)
+                    .unwrap_or_else(|e| panic!("[{label}] Firmica verify_sd_jwt failed: {e:?}"));
+                assert_eq!(
+                    verified
+                        .disclosed_claims
+                        .get("given_name")
+                        .and_then(|v| v.as_str()),
+                    Some("Elena")
+                );
+                assert_eq!(
+                    verified
+                        .disclosed_claims
+                        .get("family_name")
+                        .and_then(|v| v.as_str()),
+                    Some("Vazquez")
+                );
+                println!("REVERSE PASS [{label}] SD-JWT VC claims verified");
+                reverse_passed += 1;
+            }
+            "MDOC" => {
+                let docs = verify_mdoc(&bytes, None, None)
+                    .unwrap_or_else(|e| panic!("[{label}] Firmica verify_mdoc failed: {e:?}"));
+                assert_eq!(docs.len(), 1);
+                assert_eq!(docs[0].doc_type, "eu.europa.ec.eudi.pid.1");
+                assert!(docs[0]
+                    .attributes
+                    .iter()
+                    .any(|a| a.element_identifier == "given_name"));
+                println!("REVERSE PASS [{label}] ISO 18013-5 mdoc verified");
+                reverse_passed += 1;
+            }
+            other => panic!("unexpected reverse eIDAS 2.0 kind: {other}"),
+        }
+    }
+    assert!(
+        reverse_passed >= 7,
+        "Expected >= 7 reverse eIDAS 2.0 fixtures, got {reverse_passed}"
+    );
+    println!(
+        "Reverse EU DSS 6.5.2 -> Firmica eIDAS 2.0 summary: {reverse_passed} passed, 0 failed"
     );
 }

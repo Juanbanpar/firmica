@@ -93,6 +93,7 @@ pub fn pades_verify(input: &[u8]) -> bool {
     }
     let verified = firmica_pades::verify(input).is_ok();
     let dss = firmica_pades::inspect_dss(input).is_ok();
+    let _ = firmica_pades::audit_pdfa(input);
     verified && dss
 }
 

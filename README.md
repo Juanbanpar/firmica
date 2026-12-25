@@ -98,7 +98,7 @@ For UI-only hot reload without the staged key worker, run `cargo xtask preview` 
 
 Open **Verify** (or click **Verify file** after signing) to inspect one or up to 20 CAdES, PAdES, XAdES, ASiC-S/ASiC-E, and JAdES files offline—including automatic pairing of detached signatures with co-selected originals, multi-signature and countersignature trees, embedded RFC 3161 timestamps and Evidence Records, PDF `/DSS` LTV badges and Shadow-Attack incremental-update classification, recognized Spanish AGE and FacturaE 3.0/3.1 policies, claimed roles, production place, PDF `/Reason`/`/Location`/`/ContactInfo`, certificate validity and `QcType` metadata, standalone certificate/timestamp inspection, and private Markdown/JSON/ETSI/EU DSS report export. On desktop, the collapsible **Trust (CA / TSL) & LTV upgrade (opt-in)** panel also lets you select a validation model (`Shell`/`Chain`/`Hybrid`), load a custom EU DSS `constraint.xml` policy, verify chains against a local CA bundle or ETSI TS 119 612 eIDAS Trusted List (including EU LOTL sync), explicitly authorize online OCSP/CRL revocation lookups to displayed URLs, export ETSI TS 119 102-2 and EU DSS reports (`DiagnosticData`, `DetailedReport`, `SimpleReport`), and upgrade signed PAdES, CAdES, XAdES, ASiC, or JAdES files to **B-LT** / **B-LTA**.
 
-### Headless CLI (`firmica sign`, `sign-cbades`, `verify`, `verify-cert`, `verify-timestamp`, `verify-er`, `verify-lote`, `verify-qwac`, `create-qwac2-binding`, `verify-eaa`)
+### Headless CLI (`firmica sign`, `sign-cbades`, `verify`, `verify-cert`, `verify-timestamp`, `verify-er`, `verify-pdfa`, `verify-lote`, `verify-qwac`, `create-qwac2-binding`, `verify-eaa`)
 
 Desktop builds expose headless signing and validation subcommands for automation and CI pipelines. Private keys remain isolated in `firmica-key-worker`, passphrases are read only via `--password-env`, `--password-stdin`, or `--empty-password` (never command-line arguments), outputs are written privately (`0600`) without overwriting existing files, and verification runs strictly offline unless `--check-revocation`, `--aia-fetch`, or `--sync-lotl` is explicitly passed:
 
@@ -119,6 +119,7 @@ firmica verify document-signed.pdf --trust-anchor ca-bundle.pem --check-revocati
 firmica verify-cert signer.pem --trust-anchor ca.pem --crl ca.crl --report-simple-cert cert-report.xml
 firmica verify-timestamp token.tst --data document.pdf --trust-anchor tsa-ca.pem --json
 firmica verify-er record.ers --data document.pdf --trust-anchor tsa-ca.pem --json
+firmica verify-pdfa document-signed.pdf --profile 2b --json
 firmica sign-cbades payload.bin -o payload.cbor --pkcs12 signer.p12 --password-env SIGNER_PIN
 firmica verify-lote pid-providers.json --signer ec-lote.pem --json
 firmica verify-qwac server-cert.pem --website-url https://bank.example.eu --binding binding.jws --tsl es-tsl.xml
@@ -193,7 +194,7 @@ cargo test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
 # AutoFirma 1.9.1 reference CAdES comparison (Java 17+):
 cargo test --locked -p firmica-cades --test encoding autofirma_reference -- --ignored --test-threads=1
 
-# Bidirectional EU eSignature DSS 6.5.2 cross-validation (206 fixtures: 155 Firmica -> DSS + 51 DSS -> Firmica under official constraint.xml; Java 17+ & Maven):
+# Bidirectional EU eSignature DSS 6.5.2 cross-validation (classic AdES, eIDAS 2.0 CB-AdES/LoTE/SD-JWT/mdoc/Status Lists/QWAC, and veraPDF PDF/A under official policies; Java 17+ & Maven):
 cargo test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture
 
 # Desktop companion-worker signing, batch export, NSS, and SoftHSM2 PKCS#11:

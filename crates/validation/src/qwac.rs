@@ -573,7 +573,8 @@ fn evaluate_tls_binding(
             .push("unsupported or malformed binding JWS algorithm/signature".into());
     }
 
-    // Verify sigD covers tls_leaf_der
+    // Verify sigD covers tls_leaf_der (respecting RFC 7797 `b64` default = true per ETSI TS 119 182-1 §5.2.8.3.2).
+    let b64_encoded = header.get("b64").and_then(Value::as_bool).unwrap_or(true);
     if let Some(sig_d) = header.get("sigD").and_then(Value::as_object) {
         let mid_ok = sig_d
             .get("mId")
@@ -585,7 +586,11 @@ fn evaluate_tls_binding(
             .and_then(parse_jades_hash_m);
         if mid_ok {
             if let Some(d_alg) = digest_alg {
-                let actual_digest = d_alg.digest(tls_leaf_der);
+                let actual_digest = if b64_encoded {
+                    d_alg.digest(B64_URL.encode(tls_leaf_der).as_bytes())
+                } else {
+                    d_alg.digest(tls_leaf_der)
+                };
                 if let Some(hash_v) = sig_d.get("hashV").and_then(Value::as_array) {
                     check.covers_tls_certificate = hash_v.iter().any(|v| {
                         v.as_str()

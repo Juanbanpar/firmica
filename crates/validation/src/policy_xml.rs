@@ -457,6 +457,24 @@ impl Default for EidasConstraints {
     }
 }
 
+/// Parsed `<PDFAConstraints>` section of EU DSS `constraint.xml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PdfAConstraints {
+    /// Acceptable ISO 19005 PDF/A profile labels (e.g. `"PDF/A-1B"`, `"PDF/A-2B"`, `"PDF/A-4"`).
+    pub acceptable_profiles: MultiValueConstraint,
+    /// Enforcement level requiring the PDF to pass full ISO 19005 PDF/A compliance checks.
+    pub compliant: ConstraintLevel,
+}
+
+impl Default for PdfAConstraints {
+    fn default() -> Self {
+        Self {
+            acceptable_profiles: MultiValueConstraint::ignored(),
+            compliant: ConstraintLevel::Ignore,
+        }
+    }
+}
+
 /// Aggregated extended EU DSS `constraint.xml` sections attached to [`EtsiValidationPolicy`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExtendedPolicyConstraints {
@@ -466,6 +484,8 @@ pub struct ExtendedPolicyConstraints {
     pub policy_description: Option<String>,
     /// `<ContainerConstraints>` rules.
     pub container: ContainerConstraints,
+    /// `<PDFAConstraints>` rules.
+    pub pdfa: PdfAConstraints,
     /// `<SignatureConstraints>` rules.
     pub signature: SignaturePolicyConstraints,
     /// `<CounterSignatureConstraints>` rules.
@@ -599,6 +619,18 @@ pub fn parse_validation_policy_xml(
     // 9. <eIDAS>
     if let Some(eidas) = child_element(root, "eIDAS") {
         parse_eidas_constraints(eidas, &mut policy)?;
+    }
+
+    // 10. <PDFAConstraints>
+    if let Some(pdfa_node) = child_element(root, "PDFAConstraints") {
+        if let Some(n) = child_element(pdfa_node, "AcceptablePDFAProfiles") {
+            policy.extended.pdfa.acceptable_profiles = parse_multi_value_constraint(n)?;
+        }
+        if let Some(n) = child_element(pdfa_node, "PDFACompliant") {
+            if let Some(lvl) = parse_opt_level(n)? {
+                policy.extended.pdfa.compliant = lvl;
+            }
+        }
     }
 
     Ok(ParsedValidationPolicy {

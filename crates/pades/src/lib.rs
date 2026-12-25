@@ -29,6 +29,7 @@ mod fields;
 mod font;
 mod modification;
 mod pdfa;
+mod pdfa_audit;
 mod preflight;
 mod revision;
 mod verification;
@@ -66,6 +67,10 @@ pub use modification::{
     PdfModificationKind, PdfModificationReport, PdfVisualPageDiff,
 };
 pub use pdfa::{inspect_pdfa, inspect_pdfa_with_password, PdfAConformance, PdfAProfile};
+pub use pdfa_audit::{
+    audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, pdfa_audit_summary_fields,
+    PdfAAuditReport, PdfACategory, PdfAFinding, PdfAFlavor, PdfASeverity,
+};
 pub use preflight::{
     preflight, preflight_with_password, resolve_pages, resolve_pages_with_password,
 };
