@@ -19,13 +19,75 @@ use openssl::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::{
+    collections::BTreeMap,
+    str::FromStr,
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// RFC 5280 §5.3.1 CRLReason code for simulated certificate revocation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RevocationReason {
+    /// Unspecified (`0`).
+    Unspecified,
+    /// Key compromise (`1`).
+    KeyCompromise,
+    /// Affiliation changed (`3`).
+    AffiliationChanged,
+    /// Superseded (`4`).
+    Superseded,
+    /// Cessation of operation (`5`).
+    #[default]
+    CessationOfOperation,
+    /// Certificate hold (`6`).
+    CertificateHold,
+}
+
+impl RevocationReason {
+    /// RFC 5280 enumerated integer value.
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Unspecified => 0,
+            Self::KeyCompromise => 1,
+            Self::AffiliationChanged => 3,
+            Self::Superseded => 4,
+            Self::CessationOfOperation => 5,
+            Self::CertificateHold => 6,
+        }
+    }
+}
+
+impl FromStr for RevocationReason {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unspecified" => Ok(Self::Unspecified),
+            "key-compromise" | "key_compromise" => Ok(Self::KeyCompromise),
+            "affiliation-changed" | "affiliation_changed" => Ok(Self::AffiliationChanged),
+            "superseded" => Ok(Self::Superseded),
+            "cessation-of-operation" | "cessation_of_operation" | "cessation" => {
+                Ok(Self::CessationOfOperation)
+            }
+            "certificate-hold" | "certificate_hold" | "hold" => Ok(Self::CertificateHold),
+            other => Err(format!("unknown revocation reason '{other}'")),
+        }
+    }
+}
+
+/// Active revocation record for one certificate slot on a [`VirtualCard`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RevocationEntry {
+    /// Unix timestamp (seconds since 1970-01-01T00:00:00Z) when the slot was revoked.
+    pub revoked_at_unix: u64,
+    /// RFC 5280 reason code.
+    pub reason: RevocationReason,
+}
+
 /// Logical private-key / certificate slot on the simulated DNIe card.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum KeySlot {
     /// `CertAutenticacion` / `KprivAutenticacion` (`ID = 0x01`).
@@ -165,6 +227,9 @@ pub struct CardStatus {
     pub fault: FaultMode,
     /// Total completed signatures in this card's lifetime.
     pub sign_count: u64,
+    /// Certificate slots currently marked revoked in the live CRL/OCSP responder.
+    #[serde(default)]
+    pub revoked_slots: Vec<KeySlot>,
 }
 
 /// Errors produced by [`VirtualCard`] operations.
@@ -210,6 +275,8 @@ struct CardInner {
     fault: FaultMode,
     sign_count: u64,
     slot_event_seq: u64,
+    revoked: BTreeMap<KeySlot, RevocationEntry>,
+    crl_number: u64,
 }
 
 /// DER-encoded certificates currently stored on the simulated card.
@@ -238,6 +305,20 @@ impl VirtualCard {
         let bundle = CertificateBundle::from_config(&config)?;
         let card_present = config.card_present;
         let pin_retries_left = config.max_pin_retries;
+        let mut revoked = BTreeMap::new();
+        if config.preset == Preset::Dnie30Revoked {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1_700_000_000);
+            revoked.insert(
+                KeySlot::Signature,
+                RevocationEntry {
+                    revoked_at_unix: now_unix.saturating_sub(3600),
+                    reason: RevocationReason::CessationOfOperation,
+                },
+            );
+        }
         Ok(Self {
             inner: Arc::new(Mutex::new(CardInner {
                 config,
@@ -250,6 +331,8 @@ impl VirtualCard {
                 fault: FaultMode::None,
                 sign_count: 0,
                 slot_event_seq: 0,
+                revoked,
+                crl_number: 1,
             })),
             slot_event_cv: Arc::new(Condvar::new()),
         })
@@ -271,7 +354,47 @@ impl VirtualCard {
             always_authenticate_sign_key: g.config.always_authenticate_sign_key,
             fault: g.fault,
             sign_count: g.sign_count,
+            revoked_slots: g.revoked.keys().copied().collect(),
         }
+    }
+
+    /// Mark `slot` as revoked in the live CRL/OCSP responder state.
+    pub fn revoke(&self, slot: KeySlot, reason: RevocationReason) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        let mut g = self.inner.lock().unwrap();
+        g.revoked.insert(
+            slot,
+            RevocationEntry {
+                revoked_at_unix: now_unix,
+                reason,
+            },
+        );
+        g.crl_number = g.crl_number.saturating_add(1);
+    }
+
+    /// Clear any revocation record for `slot` in the live CRL/OCSP responder state.
+    pub fn unrevoke(&self, slot: KeySlot) {
+        let mut g = self.inner.lock().unwrap();
+        if g.revoked.remove(&slot).is_some() {
+            g.crl_number = g.crl_number.saturating_add(1);
+        }
+    }
+
+    /// Return the current revocation entry for `slot`, if revoked.
+    pub fn revocation_entry(&self, slot: KeySlot) -> Option<RevocationEntry> {
+        self.inner.lock().unwrap().revoked.get(&slot).copied()
+    }
+
+    /// Return all currently revoked slots alongside the current monotonic CRL number.
+    pub fn revocation_snapshot(&self) -> (u64, Vec<(KeySlot, RevocationEntry)>) {
+        let g = self.inner.lock().unwrap();
+        (
+            g.crl_number,
+            g.revoked.iter().map(|(&k, &v)| (k, v)).collect(),
+        )
     }
 
     /// Clone the current [`CardConfig`].
@@ -361,6 +484,85 @@ impl VirtualCard {
         g.pin_retries_left = 0;
         g.user_logged_in = false;
         g.context_authenticated = false;
+    }
+
+    /// Return the synthetic ICAO 9303 CSCA certificate DER (`CSCA ESPANA TEST`).
+    pub fn csca_cert_der(&self) -> Vec<u8> {
+        self.inner.lock().unwrap().bundle.csca_cert_der.clone()
+    }
+
+    /// Return the synthetic ICAO 9303 Document Signer certificate DER (`DS DNIE TEST`).
+    pub fn ds_cert_der(&self) -> Vec<u8> {
+        self.inner.lock().unwrap().bundle.ds_cert_der.clone()
+    }
+
+    /// Sign CMS `EF.SOD` signed attributes with the synthetic Document Signer private key
+    /// (`RSASSA-PKCS1-v1_5` with SHA-256).
+    pub fn sign_ds_pkcs1_sha256(&self, data: &[u8]) -> Result<Vec<u8>, CardError> {
+        let g = self.inner.lock().unwrap();
+        let mut signer = Signer::new(MessageDigest::sha256(), &g.bundle.ds_key)
+            .map_err(|_| CardError::HardwareFailure)?;
+        signer
+            .update(data)
+            .map_err(|_| CardError::HardwareFailure)?;
+        signer.sign_to_vec().map_err(|_| CardError::HardwareFailure)
+    }
+
+    /// Return the DER `SubjectPublicKeyInfo` of the Active Authentication key (`EF.DG15`).
+    pub fn aa_spki_der(&self) -> Result<Vec<u8>, CardError> {
+        let g = self.inner.lock().unwrap();
+        g.bundle
+            .aa_key
+            .public_key_to_der()
+            .map_err(|_| CardError::HardwareFailure)
+    }
+
+    /// Perform ICAO Doc 9303 Part 11 Active Authentication (`INTERNAL AUTHENTICATE` `00 88`)
+    /// using ISO/IEC 9796-2 Scheme 1 message recovery with SHA-256 (trailer `0x34 0xCC`).
+    pub fn sign_active_auth(&self, challenge: &[u8; 8]) -> Result<Vec<u8>, CardError> {
+        let g = self.inner.lock().unwrap();
+        if !g.card_present {
+            return Err(CardError::NotPresent);
+        }
+        let rsa = g
+            .bundle
+            .aa_key
+            .rsa()
+            .map_err(|_| CardError::HardwareFailure)?;
+        let k = rsa.size() as usize;
+        if k < 128 {
+            return Err(CardError::HardwareFailure);
+        }
+        // ISO/IEC 9796-2 Scheme 1 with SHA-256 (2-byte trailer 0x34 0xCC):
+        // block = 0x6A || M1 (k - 35 bytes) || SHA-256(M1 || RND.IFD) (32 bytes) || 0x34 || 0xCC
+        let m1_len = k - 1 - 32 - 2;
+        let mut m1 = vec![0u8; m1_len];
+        openssl::rand::rand_bytes(&mut m1).map_err(|_| CardError::HardwareFailure)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&m1);
+        hasher.update(challenge);
+        let digest = hasher.finalize();
+
+        let mut block = Vec::with_capacity(k);
+        block.push(0x6A);
+        block.extend_from_slice(&m1);
+        block.extend_from_slice(&digest);
+        block.push(0x34);
+        block.push(0xCC);
+        debug_assert_eq!(block.len(), k);
+
+        let mut sig = vec![0u8; k];
+        let written = rsa
+            .private_encrypt(&block, &mut sig, Padding::NONE)
+            .map_err(|_| CardError::HardwareFailure)?;
+        sig.truncate(written);
+        Ok(sig)
+    }
+
+    /// Run a read-only closure against the card's internal [`CertificateBundle`].
+    pub fn with_bundle<R>(&self, f: impl FnOnce(&CertificateBundle) -> R) -> R {
+        let g = self.inner.lock().unwrap();
+        f(&g.bundle)
     }
 
     /// Hot-swap the virtual card to a different built-in [`Preset`].

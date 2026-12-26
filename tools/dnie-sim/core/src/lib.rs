@@ -13,6 +13,7 @@
 pub mod control;
 pub mod pki;
 pub mod profile;
+pub mod revocation;
 pub mod state;
 pub mod trace;
 
@@ -23,8 +24,9 @@ pub use pki::{
     QC_TYPE_OID,
 };
 pub use profile::{CardConfig, CitizenIdentity, KeyAlgorithm, PaceCurve, Preset, ProfileError};
+pub use revocation::{build_crl_der, handle_ocsp_request_der, spawn_ca_http_server};
 pub use state::{
     CardCertificates, CardError, CardStatus, DigestKind, EcdsaEncoding, FaultMode, KeySlot,
-    SignMechanism, VirtualCard,
+    RevocationEntry, RevocationReason, SignMechanism, VirtualCard,
 };
 pub use trace::{apdu_ins_name, format_apdu_for_trace, TraceConfig, TraceEvent, TraceSink};

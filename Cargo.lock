@@ -2079,51 +2079,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dnie-sim"
-version = "0.1.0"
-dependencies = [
- "clap",
- "dnie-sim-core",
- "dnie-sim-vpcd",
- "serde_json",
-]
-
-[[package]]
-name = "dnie-sim-core"
-version = "0.1.0"
-dependencies = [
- "der 0.7.10",
- "openssl",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
- "x509-cert 0.2.5",
-]
-
-[[package]]
-name = "dnie-sim-pkcs11"
-version = "0.1.0"
-dependencies = [
- "cryptoki",
- "cryptoki-sys",
- "dnie-sim-core",
- "openssl",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "dnie-sim-vpcd"
-version = "0.1.0"
-dependencies = [
- "dnie-sim-core",
- "openssl",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

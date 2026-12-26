@@ -47,13 +47,15 @@ fn workspace_debug_bin(name: &str) -> PathBuf {
         .parent()
         .and_then(|p| p.parent())
         .expect("workspace root");
-    let bin = root.join("target/debug").join(name);
-    assert!(
-        bin.is_file(),
-        "missing built binary `{}` — run `cargo build --locked -p firmica-key-worker -p dnie-sim` first",
-        bin.display()
-    );
-    bin
+    for candidate in [
+        root.join("tools/dnie-sim/target/debug").join(name),
+        root.join("target/debug").join(name),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("missing built binary `{name}` — build firmica-key-worker and tools/dnie-sim first");
 }
 
 fn spawn_vpcd_sim(profile: &str, apdu_profile: &str) -> ChildGuard {
