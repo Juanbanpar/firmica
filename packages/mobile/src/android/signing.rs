@@ -258,6 +258,7 @@ impl Activity {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_nfc_available(&self) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread() else {
             return false;
@@ -270,6 +271,108 @@ impl Activity {
             Err(_) => {
                 let _ = env.exception_clear();
                 false
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn nfc_hardware_state(&self) -> i32 {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return 0;
+        };
+        let res = env
+            .call_method(self.object.as_obj(), "nfcHardwareState", "()I", &[])
+            .and_then(|v| v.i());
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = env.exception_clear();
+                0
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_nfc_settings(&self) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            if env
+                .call_method(self.object.as_obj(), "openNfcSettings", "()V", &[])
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn app_files_dir(&self) -> Option<std::path::PathBuf> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let res = env.with_local_frame(4, |env| {
+            let value = env
+                .call_method(
+                    self.object.as_obj(),
+                    "appFilesDir",
+                    "()Ljava/lang/String;",
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let s: String = env.get_string(&JString::from(value))?.into();
+            Ok::<_, jni::errors::Error>((!s.is_empty()).then(|| std::path::PathBuf::from(s)))
+        });
+        match res {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_device_secure(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return false;
+        };
+        let res = env
+            .call_method(self.object.as_obj(), "isDeviceSecure", "()Z", &[])
+            .and_then(|v| v.z());
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn managed_identity_count(&self) -> usize {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return 0;
+        };
+        let res = env
+            .call_method(self.object.as_obj(), "managedIdentityCount", "()I", &[])
+            .and_then(|v| v.i());
+        match res {
+            Ok(v) => v.max(0) as usize,
+            Err(_) => {
+                let _ = env.exception_clear();
+                0
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn return_to_browser(&self) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            if env
+                .call_method(self.object.as_obj(), "returnToBrowser", "()V", &[])
+                .is_err()
+            {
+                let _ = env.exception_clear();
             }
         }
     }

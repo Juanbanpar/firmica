@@ -63,14 +63,18 @@ pub async fn export_named(name: &str, bytes: Vec<u8>) -> Result<(), PickerError>
 }
 
 fn staged_name(name: &str) -> Result<CString, PickerError> {
-    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
-    if name.len() > 255
-        || name.contains(['/', '\\'])
+    let trimmed = name.trim();
+    let extension = trimmed.rsplit_once('.').map(|(_, extension)| extension);
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
         || extension.and_then(export_filename).is_none()
     {
         return Err(PickerError::Unavailable);
     }
-    CString::new(name).map_err(|_| PickerError::Unavailable)
+    CString::new(trimmed).map_err(|_| PickerError::Unavailable)
 }
 
 /// Present a preview or the system share sheet for a private copy of a signed file.
@@ -95,10 +99,19 @@ async fn export_staged(name: CString, bytes: Vec<u8>) -> Result<(), PickerError>
 }
 
 fn export_filename(extension: &str) -> Option<&'static CStr> {
-    match extension {
+    match extension.to_ascii_lowercase().as_str() {
         "csig" => Some(c"signed.csig"),
         "pdf" => Some(c"signed.pdf"),
         "xsig" => Some(c"signed.xsig"),
+        "asics" => Some(c"signed.asics"),
+        "asice" => Some(c"signed.asice"),
+        "jws" => Some(c"signed.jws"),
+        "json" => Some(c"signed.json"),
+        "cose" => Some(c"signed.cose"),
+        "xml" => Some(c"report.xml"),
+        "md" => Some(c"report.md"),
+        "p7s" => Some(c"signed.p7s"),
+        "p7m" => Some(c"signed.p7m"),
         _ => None,
     }
 }

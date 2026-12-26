@@ -4,11 +4,7 @@
 use crate::android::signing::Activity;
 use firmica_dnie::{ApduTransport, DnieError};
 use firmica_signing::{SigningError, SigningKey};
-use jni::{
-    objects::{JObject, JValue},
-    sys::jlong,
-    JNIEnv,
-};
+use jni::{objects::JObject, sys::jlong, JNIEnv};
 use mobile::nfc_dnie::{
     discover_dnie_on_transport, with_nfc_signing_key, NfcDnieCertificate, NfcDnieError,
 };
@@ -41,12 +37,40 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_reportNfcTagStatus(
     }
 }
 
-/// Returns `true` when Android reports an enabled NFC adapter.
-pub(crate) fn available() -> bool {
+/// Reported Android NFC hardware/adapter state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NfcHardwareState {
+    /// Device lacks NFC hardware.
+    Unsupported,
+    /// NFC hardware is present but turned off in Android settings.
+    Disabled,
+    /// NFC hardware is present and enabled.
+    Enabled,
+}
+
+/// Inspect Android NFC hardware and enabled state.
+pub(crate) fn hardware_state() -> NfcHardwareState {
     let Some(activity) = Activity::current() else {
-        return false;
+        return NfcHardwareState::Unsupported;
     };
-    activity.is_nfc_available()
+    match activity.nfc_hardware_state() {
+        2 => NfcHardwareState::Enabled,
+        1 => NfcHardwareState::Disabled,
+        _ => NfcHardwareState::Unsupported,
+    }
+}
+
+/// Open Android's NFC Settings screen so the user can turn NFC on in one tap.
+pub(crate) fn open_settings() {
+    if let Some(activity) = Activity::current() {
+        activity.open_nfc_settings();
+    }
+}
+
+/// Returns `true` when Android reports an enabled NFC adapter.
+#[allow(dead_code)]
+pub(crate) fn available() -> bool {
+    hardware_state() == NfcHardwareState::Enabled
 }
 
 struct AndroidIsoDepTransport {

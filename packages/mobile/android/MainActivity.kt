@@ -5,12 +5,16 @@ import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.IsoDep
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.KeyChain
 import android.os.Build
 import android.os.Bundle
@@ -482,6 +486,42 @@ class MainActivity : WryActivity() {
         if (!signingRequestActive(request)) return@runOnUiThread
         try {
             val keyguard = getSystemService(KeyguardManager::class.java)
+            if (keyguard == null || !keyguard.isDeviceSecure) {
+                reportSigningResult(request, SCREEN_LOCK_REQUIRED, null, null, null)
+                return@runOnUiThread
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val prompt = BiometricPrompt.Builder(this)
+                    .setTitle("Firmica")
+                    .setSubtitle(
+                        text(
+                            spanish,
+                            "Autorizar el uso del certificado importado",
+                            "Authorize the imported signing certificate",
+                        )
+                    )
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                    .build()
+                val cancelSignal = CancellationSignal()
+                prompt.authenticate(
+                    cancelSignal,
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            reportSigningResult(request, AUTHORIZED, null, null, null)
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            val cancelled = errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                            reportSigningResult(request, if (cancelled) CANCELLED else FAILED, null, null, null)
+                        }
+                    },
+                )
+                return@runOnUiThread
+            }
             val intent = keyguard.createConfirmDeviceCredentialIntent(
                 "Firmica",
                 text(spanish, "Autorizar el uso de la identidad importada", "Authorize the imported signing identity"),
@@ -512,6 +552,12 @@ class MainActivity : WryActivity() {
         return aliases.mapNotNull { readEntry(store, it) }.sortedBy { it.label }
     }
 
+    private fun extractCommonName(dn: String): String {
+        val clean = dn.filterNot(Char::isISOControl)
+        val match = Regex("(?:^|,)\\s*CN=([^,]+)").find(clean)
+        return (match?.groupValues?.getOrNull(1)?.trim() ?: clean).take(120)
+    }
+
     private fun readEntry(store: KeyStore, alias: String): SigningEntry? {
         if (!store.isKeyEntry(alias)) return null
         val chain = store.getCertificateChain(alias) ?: return null
@@ -519,12 +565,14 @@ class MainActivity : WryActivity() {
         val certificates = Array(chain.size) { chain[it] as X509Certificate }
         val leaf = certificates[0]
         signingKeys.algorithm(leaf) ?: return null
-        val fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
-            .joinToString("") { "%02X".format(it) }
-        val label = leaf.subjectX500Principal.name.filterNot(Char::isISOControl).take(200)
-        val displayAlias = if (alias.startsWith(MANAGED_PREFIX)) alias.takeLast(12) else alias
-        val entryLabel = displayAlias.filterNot(Char::isISOControl).take(100)
-        return SigningEntry(alias, certificates, "$label\n$entryLabel · $fingerprint")
+        val holder = extractCommonName(leaf.subjectX500Principal.name)
+        val issuer = extractCommonName(leaf.issuerX500Principal.name)
+        val expiry = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+            .format(leaf.notAfter)
+        val shortFp = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+            .take(4).joinToString("") { "%02X".format(it) }
+        return SigningEntry(alias, certificates, "$holder\n$issuer · $expiry · #$shortFp")
     }
 
     private fun reportIdentity(request: Long, entry: SigningEntry, managed: Boolean, imported: Boolean = false): Boolean {
@@ -610,6 +658,40 @@ class MainActivity : WryActivity() {
     private fun isNfcAvailable(): Boolean {
         val adapter = NfcAdapter.getDefaultAdapter(this) ?: return false
         return adapter.isEnabled
+    }
+
+    @Suppress("unused")
+    private fun nfcHardwareState(): Int {
+        val adapter = NfcAdapter.getDefaultAdapter(this) ?: return 0
+        return if (adapter.isEnabled) 2 else 1
+    }
+
+    @Suppress("unused")
+    private fun openNfcSettings() = runOnUiThread {
+        try {
+            startActivity(Intent(Settings.ACTION_NFC_SETTINGS))
+        } catch (_: RuntimeException) {
+            runCatching { startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+        }
+    }
+
+    @Suppress("unused")
+    private fun appFilesDir(): String = filesDir.absolutePath
+
+    @Suppress("unused")
+    private fun isDeviceSecure(): Boolean =
+        runCatching { getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true }.getOrDefault(false)
+
+    @Suppress("unused")
+    private fun managedIdentityCount(): Int = runCatching {
+        synchronized(managedLock) {
+            managedStore().aliases().asSequence().count { it.startsWith(MANAGED_PREFIX) }
+        }
+    }.getOrDefault(0)
+
+    @Suppress("unused")
+    private fun returnToBrowser() = runOnUiThread {
+        moveTaskToBack(true)
     }
 
     @Suppress("unused")
@@ -997,7 +1079,10 @@ internal object ManagedSigningKeys {
             )
             .setUserAuthenticationRequired(true)
         if (Build.VERSION.SDK_INT >= 30) {
-            protection.setUserAuthenticationParameters(AUTH_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL)
+            protection.setUserAuthenticationParameters(
+                AUTH_SECONDS,
+                KeyProperties.AUTH_DEVICE_CREDENTIAL or KeyProperties.AUTH_BIOMETRIC_STRONG,
+            )
         } else {
             @Suppress("DEPRECATION")
             protection.setUserAuthenticationValidityDurationSeconds(AUTH_SECONDS)

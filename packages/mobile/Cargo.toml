@@ -18,9 +18,13 @@ dioxus = { workspace = true, features = ["router"], optional = true }
 ui = { workspace = true, optional = true, features = ["local-signing"] }
 firmica-core = { workspace = true, optional = true }
 firmica-dnie.workspace = true
+firmica-engine = { workspace = true, optional = true }
+firmica-net = { workspace = true, optional = true }
 firmica-protocol = { workspace = true, optional = true }
 firmica-signing = { workspace = true, features = ["verification"] }
+firmica-validation.workspace = true
 secrecy.workspace = true
+serde_json.workspace = true
 sha2_11 = { package = "sha2", version = "0.11.1" }
 thiserror.workspace = true
 x509-cert.workspace = true
@@ -32,6 +36,8 @@ mobile = [
     "dep:dioxus",
     "dioxus/mobile",
     "dep:firmica-core",
+    "dep:firmica-engine",
+    "dep:firmica-net",
     "dep:firmica-protocol",
     "dep:firmica-transport",
     "dep:ui",
@@ -42,7 +48,7 @@ mobile = [
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 firmica-core = { workspace = true, optional = true, features = ["signing"] }
 firmica-protocol = { workspace = true, optional = true, features = ["mobile"] }
-firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
+firmica-transport = { workspace = true, optional = true, features = ["mobile", "tsa"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 tokio = { workspace = true, optional = true }
@@ -57,8 +63,12 @@ security-framework.workspace = true
 security-framework-sys.workspace = true
 
 [dev-dependencies]
+firmica-core = { workspace = true, features = ["signing"] }
+firmica-engine.workspace = true
+firmica-net.workspace = true
 firmica-protocol = { workspace = true, features = ["mobile"] }
-firmica-transport = { workspace = true, features = ["mobile"] }
+firmica-transport = { workspace = true, features = ["mobile", "tsa"] }
+tempfile.workspace = true
 tokio.workspace = true
 jni.workspace = true
 cesu8.workspace = true
