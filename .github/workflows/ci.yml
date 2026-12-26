@@ -81,7 +81,9 @@ jobs:
         run: |
           cargo +stable build --locked -p dnie-sim-pkcs11
           cargo +stable test --locked -p dnie-sim-pkcs11 --test ecosystem_interop -- --include-ignored --nocapture
-          sudo systemctl restart pcscd || sudo /usr/sbin/pcscd
+          sudo systemctl stop pcscd.socket pcscd.service || true
+          sudo /usr/sbin/pcscd --disable-polkit
+          sleep 0.5
           cargo +stable test --locked -p dnie-sim-vpcd --test opensc_pcsc_interop -- --ignored --nocapture
       - name: Cross-validate all AdES formats and B-LTA profiles with official EU DSS 6.5.2
         run: cargo +stable test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture

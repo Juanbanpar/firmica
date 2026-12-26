@@ -29,4 +29,4 @@ COPY --from=builder /src/target/release/libdnie_sim_pkcs11.so /usr/local/lib/lib
 ENV DNIE_SIM_PROFILE=dnie30-rsa2048
 EXPOSE 35999 35965
 
-ENTRYPOINT ["/bin/sh", "-c", "pcscd && sleep 0.5 && exec dnie-sim vpcd --profile \"$DNIE_SIM_PROFILE\" --control-port 35999 --trace \"$@\"", "--"]
+ENTRYPOINT ["/bin/sh", "-c", "pcscd --disable-polkit && sleep 0.5 && exec dnie-sim vpcd --profile \"$DNIE_SIM_PROFILE\" --control-port 35999 --trace \"$@\"", "--"]

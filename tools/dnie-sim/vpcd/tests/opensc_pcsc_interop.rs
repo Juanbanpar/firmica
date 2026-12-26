@@ -6,7 +6,7 @@
 //! cargo test --locked -p dnie-sim-vpcd --test opensc_pcsc_interop -- --ignored --nocapture
 //! ```
 
-use dnie_sim_core::{CardConfig, Preset, VirtualCard};
+use dnie_sim_core::{CardConfig, Preset, TraceConfig, TraceSink, VirtualCard};
 use dnie_sim_vpcd::{connect_and_serve, ApduProfile, Iso7816Card};
 use std::{
     path::{Path, PathBuf},
@@ -61,7 +61,11 @@ fn live_pcscd_vpcd_and_stock_opensc_discover_and_sign() {
     let sign_cert_der = card.certificates_der().unwrap().sign_cert_der;
     let vpcd_card = card.clone();
     thread::spawn(move || {
-        let mut iso = Iso7816Card::new(vpcd_card, ApduProfile::IsoAppletPkcs15);
+        let mut iso = Iso7816Card::new(vpcd_card, ApduProfile::IsoAppletPkcs15).with_trace(
+            TraceSink::new(TraceConfig::Stderr {
+                redact_secrets: true,
+            }),
+        );
         let _ = connect_and_serve(&vpcd_host, vpcd_port, &mut iso);
     });
 
