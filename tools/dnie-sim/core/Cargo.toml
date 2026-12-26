@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 der = { workspace = true, features = ["oid"] }
 openssl.workspace = true
 serde.workspace = true
