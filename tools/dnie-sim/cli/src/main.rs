@@ -88,6 +88,9 @@ enum Command {
         /// Optional loopback HTTP port for live CRL (`/crls/dnie-test.crl`) & OCSP (`/ocsp`).
         #[arg(long)]
         ca_server_port: Option<u16>,
+        /// Optional path to write the ephemeral synthetic CWA-14890 test CVCA keyset JSON.
+        #[arg(long)]
+        export_cwa_keyset: Option<PathBuf>,
         /// Enable PIN-pad protected authentication path.
         #[arg(long)]
         pin_pad: bool,
@@ -282,6 +285,7 @@ fn run() -> Result<(), String> {
             apdu_profile,
             control_port,
             ca_server_port,
+            export_cwa_keyset,
             pin_pad,
             trace,
             trace_json,
@@ -300,6 +304,10 @@ fn run() -> Result<(), String> {
                 cfg.protected_auth_path = true;
             }
             let apdu_prof: ApduProfile = apdu_profile.parse()?;
+            if let Some(ref keyset_path) = export_cwa_keyset {
+                let json = dnie_sim_vpcd::cwa14890::TestCwaKeySet::shared().export_json();
+                std::fs::write(keyset_path, json).map_err(|e| e.to_string())?;
+            }
             let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
             if let Some(cport) = control_port {
                 let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;

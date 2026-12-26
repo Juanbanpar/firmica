@@ -60,11 +60,17 @@ fn workspace_debug_bin(name: &str) -> PathBuf {
 }
 
 fn spawn_vpcd_sim(profile: &str, apdu_profile: &str) -> ChildGuard {
+    spawn_vpcd_sim_with_args(profile, apdu_profile, &[])
+}
+
+fn spawn_vpcd_sim_with_args(profile: &str, apdu_profile: &str, extra_args: &[&str]) -> ChildGuard {
     let sim = workspace_debug_bin("dnie-sim");
-    let mut child = Command::new(&sim)
-        .args(["vpcd", "--profile", profile, "--apdu-profile", apdu_profile])
+    let mut cmd = Command::new(&sim);
+    cmd.args(["vpcd", "--profile", profile, "--apdu-profile", apdu_profile])
+        .args(extra_args)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
         .spawn()
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", sim.display()));
 
@@ -276,6 +282,111 @@ fn direct_pcsc_nfc_pace_prompts_for_can_rejects_wrong_can_and_signs_over_sm() {
         checks[0].algorithm,
         Some(SignatureAlgorithm::RsaPkcs1v15Sha256)
     );
+    assert_eq!(
+        checks[0].certificate_der.as_deref(),
+        Some(sign_cert.identity().certificate_der.as_slice())
+    );
+}
+
+#[test]
+#[ignore = "requires live pcscd, vsmartcard-vpcd, firmica-key-worker built with --features test-cwa-keyset, and dnie-sim"]
+fn direct_pcsc_contact_dnie_cwa14890_mutual_auth_zlib_cert_and_sm_signs_without_opensc() {
+    let keyset_path =
+        std::env::temp_dir().join(format!("firmica-cwa-keyset-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&keyset_path);
+    let keyset_str = keyset_path.to_str().expect("utf8 path").to_owned();
+    let _sim = spawn_vpcd_sim_with_args(
+        "dnie30-rsa2048",
+        "dnie-cwa14890",
+        &["--export-cwa-keyset", &keyset_str],
+    );
+    assert!(
+        keyset_path.is_file(),
+        "dnie-sim must export synthetic CWA-14890 keyset JSON"
+    );
+    // Test-only environment variable honored solely when firmica-key-worker is compiled with `--features test-cwa-keyset`.
+    std::env::set_var("FIRMICA_TEST_CWA_KEYSET", &keyset_path);
+
+    let worker = workspace_debug_bin("firmica-key-worker");
+    let provider = PcscDnieProvider::new(worker.clone()).unwrap();
+
+    // 1. Discovery runs full CEN CWA-14890 mutual auth, 3DES-CBC/Retail-MAC SM, and DNIe zlib decompression
+    let (candidates, pace_prompts) = provider.discover_with_can(None, &|| false).unwrap();
+    assert!(pace_prompts.is_empty());
+    assert_eq!(
+        candidates.len(),
+        2,
+        "expected CertAutenticacion + CertFirma via contact CWA-14890 SM"
+    );
+    for c in &candidates {
+        assert_eq!(c.authentication(), Authentication::Pin);
+        assert_eq!(c.pin_retries_left(), Some(3));
+    }
+
+    let sign_cert = candidates
+        .iter()
+        .find(|c| {
+            PcscDnieProvider::selection_label(c).is_some_and(|label| label.contains("CertFirma"))
+        })
+        .expect("expected CertFirma over CWA-14890 SM")
+        .clone();
+
+    let mut registry = Registry::default();
+    registry
+        .register(PcscDnieProvider::new(worker).unwrap())
+        .unwrap();
+
+    // 2. Wrong PIN over CWA-14890 SM decrements retry counter (3 -> 2)
+    let bad_err = match registry.open(
+        Selection::Candidate(&sign_cert),
+        Credentials::PcscDnie {
+            pin: SecretString::from("00000000"),
+            can: None,
+        },
+    ) {
+        Ok(_) => panic!("wrong PIN must fail over CWA-14890 SM"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        bad_err,
+        Error::Worker(WorkerError::TokenPinIncorrect {
+            retries_left: Some(2)
+        })
+    );
+
+    // 3. Valid PIN signs CAdES-B-B over 2-key 3DES-CBC + Retail MAC SM
+    let mut session = registry
+        .open(
+            Selection::Candidate(&sign_cert),
+            Credentials::PcscDnie {
+                pin: SecretString::from("12345678"),
+                can: None,
+            },
+        )
+        .unwrap();
+    let payload = b"Zero-OpenSC contact DNIe CWA-14890 Secure Messaging CAdES payload";
+    let cms = sign(
+        &mut session,
+        payload,
+        SigningOptions {
+            algorithm: SignatureAlgorithm::RsaPkcs1v15Sha256,
+            mode: ContentMode::Attached,
+            signing_time: SystemTime::now(),
+            policy: None,
+            claimed_roles: Vec::new(),
+        },
+    )
+    .unwrap();
+    session.close().unwrap();
+
+    std::env::remove_var("FIRMICA_TEST_CWA_KEYSET");
+    let _ = std::fs::remove_file(&keyset_path);
+
+    let Verification::Signatures(checks) = verify(&cms, None).unwrap() else {
+        panic!("expected embedded CAdES signature checks");
+    };
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].status, Integrity::Valid);
     assert_eq!(
         checks[0].certificate_der.as_deref(),
         Some(sign_cert.identity().certificate_der.as_slice())

@@ -10,9 +10,11 @@ repository.workspace = true
 
 [features]
 fuzzing = []
+test-cwa-keyset = ["firmica-dnie/test-cwa-keyset"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 firmica-certificates.workspace = true
+firmica-dnie = { workspace = true, features = ["cwa14890"] }
 firmica-signing.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
@@ -22,7 +24,6 @@ foreign-types = "0.3"
 cesu8.workspace = true
 der = { workspace = true, features = ["derive", "oid"] }
 pem-rfc7468.workspace = true
-flate2.workspace = true
 pcsc.workspace = true
 pkcs11-client.workspace = true
 libloading = "0.8"

@@ -238,7 +238,7 @@ impl Iso7816Card {
             if cmd.ins == 0x2A && cmd.p1 == 0x00 && cmd.p2 == 0xAE {
                 return self.cwa.handle_verify_certificate(&cmd.data);
             }
-            if cmd.ins == 0x22 && cmd.p1 == 0xC1 && cmd.p2 == 0xA4 {
+            if cmd.ins == 0x22 && (cmd.p1 == 0xC1 || cmd.p1 == 0x81) && cmd.p2 == 0xA4 {
                 return self.cwa.handle_mse_set_at(&cmd.data);
             }
             if cmd.ins == 0x84 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {

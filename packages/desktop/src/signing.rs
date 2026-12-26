@@ -682,6 +682,71 @@ impl Prepared {
             .map_err(|_| Error::Response)
     }
 
+    /// Execute a browser remote server-assisted triphase batch (`batchpresignerurl` /
+    /// `batchpostsignerurl`), confirm provider cleanup before returning any output,
+    /// and encode the bounded [`BatchResponse`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_remote_triphase_batch_for_browser_if_active(
+        mut self,
+        format: firmica_protocol::signing::RemoteBatchFormat,
+        raw_batch: Vec<u8>,
+        presigner_url: String,
+        postsigner_url: String,
+        algorithm: SignatureAlgorithm,
+        need_cert: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BatchResponse, Error> {
+        let native_deadline = self
+            .native_source
+            .filter(|source| {
+                !matches!(
+                    source,
+                    native::NativeSource::Pkcs11 | native::NativeSource::DniePcsc
+                )
+            })
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(120));
+        let expired = || native_deadline.is_some_and(|end| std::time::Instant::now() >= end);
+        let inactive = || cancelled() || expired();
+
+        let mut session = self.session.take().expect("live session");
+        let certificate = session.identity().certificate_der.clone();
+        let net_format = match format {
+            firmica_protocol::signing::RemoteBatchFormat::Json => {
+                firmica_net::TriphaseBatchFormat::Json
+            }
+            firmica_protocol::signing::RemoteBatchFormat::Xml => {
+                firmica_net::TriphaseBatchFormat::Xml
+            }
+        };
+        let client = firmica_net::TriphaseBatchClient::new(None);
+        let execution = if cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            client
+                .execute_remote_batch_blocking(
+                    net_format,
+                    &raw_batch,
+                    &presigner_url,
+                    &postsigner_url,
+                    algorithm,
+                    &mut session.cancellable_with(inactive),
+                    &inactive,
+                )
+                .map_err(|err| match err {
+                    firmica_net::TriphaseError::Cancelled => Error::Cancelled,
+                    _ => Error::Response,
+                })
+        };
+        let cleanup = session.close().map_err(Error::Provider);
+        cleanup?;
+        let raw_result = execution?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        BatchResponse::from_raw_triphase(&raw_result, need_cert.then_some(certificate.as_slice()))
+            .map_err(|_| Error::Response)
+    }
+
     fn sign_all_bytes(
         mut self,
         cancelled: &dyn Fn() -> bool,

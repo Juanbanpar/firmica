@@ -2504,6 +2504,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-dnie"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "bp256",
+ "cbc",
+ "der 0.7.10",
+ "elliptic-curve",
+ "firmica-cades",
+ "firmica-pades",
+ "firmica-signing",
+ "flate2",
+ "getrandom 0.4.3",
+ "openssl",
+ "p256",
+ "p384",
+ "rsa",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "signature",
+ "subtle",
+ "thiserror 2.0.21",
+ "x509-cert 0.2.5",
+]
+
+[[package]]
 name = "firmica-eaa"
 version = "0.1.0"
 dependencies = [
@@ -2577,8 +2607,8 @@ dependencies = [
  "firmica-cades",
  "firmica-certificates",
  "firmica-core",
+ "firmica-dnie",
  "firmica-signing",
- "flate2",
  "foreign-types 0.3.2",
  "libc",
  "libloading 0.8.9",
@@ -2607,6 +2637,7 @@ dependencies = [
  "firmica-validation",
  "openssl",
  "reqwest",
+ "roxmltree",
  "secrecy",
  "serde",
  "serde_json",
@@ -4553,6 +4584,7 @@ dependencies = [
  "core-foundation",
  "dioxus",
  "firmica-core",
+ "firmica-dnie",
  "firmica-protocol",
  "firmica-signing",
  "firmica-transport",
@@ -4560,6 +4592,7 @@ dependencies = [
  "secrecy",
  "security-framework",
  "security-framework-sys",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
  "ui",

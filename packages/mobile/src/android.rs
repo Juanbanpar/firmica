@@ -1,5 +1,7 @@
 //! JNI boundary called only by the Dioxus MainActivity override.
 
+#[cfg(target_os = "android")]
+pub(crate) mod nfc;
 mod request;
 #[cfg(target_os = "android")]
 pub(crate) mod signing;

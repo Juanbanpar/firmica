@@ -1,3 +1,4 @@
+use super::nfc_dnie::NfcDniePanel;
 use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::android::signing::{Action, Activity, AndroidKey, Failure, Reply};
 use crate::browser_signing::LocalDraft;
@@ -376,6 +377,39 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                         {tr(es, "Eliminar importado…", "Delete imported…")}
                                     }
                                 }
+                            }
+                            NfcDniePanel {
+                                es,
+                                busy,
+                                document: snapshot.clone(),
+                                format: format(),
+                                on_signed: move |(filename, bytes): (String, Vec<u8>)| {
+                                    let Some(activity) = Activity::current() else {
+                                        status.set(Status::Failed);
+                                        return;
+                                    };
+                                    let mime = match format() {
+                                        Format::Pades(_) => "application/pdf",
+                                        _ => "application/octet-stream",
+                                    };
+                                    spawn(async move {
+                                        match activity
+                                            .request(Action::Export {
+                                                filename: &filename,
+                                                mime,
+                                                bytes: &bytes,
+                                            })
+                                            .await
+                                        {
+                                            Ok(Reply::Exported(output)) => {
+                                                let name = output.clone().unwrap_or(filename);
+                                                status.set(Status::Saved(output, SelectedDocument::new(name, bytes)));
+                                            }
+                                            Err(err) => status.set(err.into()),
+                                            _ => status.set(Status::Failed),
+                                        }
+                                    });
+                                },
                             }
                             ContinueSigning { es, disabled: busy || key.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
                         }

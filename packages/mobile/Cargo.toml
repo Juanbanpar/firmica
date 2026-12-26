@@ -17,7 +17,13 @@ required-features = ["mobile"]
 dioxus = { workspace = true, features = ["router"], optional = true }
 ui = { workspace = true, optional = true, features = ["local-signing"] }
 firmica-core = { workspace = true, optional = true }
+firmica-dnie.workspace = true
 firmica-protocol = { workspace = true, optional = true }
+firmica-signing = { workspace = true, features = ["verification"] }
+secrecy.workspace = true
+sha2_11 = { package = "sha2", version = "0.11.1" }
+thiserror.workspace = true
+x509-cert.workspace = true
 
 [features]
 default = ["mobile"]
@@ -39,8 +45,6 @@ firmica-protocol = { workspace = true, optional = true, features = ["mobile"] }
 firmica-transport = { workspace = true, optional = true, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-x509-cert.workspace = true
-firmica-signing.workspace = true
 tokio = { workspace = true, optional = true }
 jni.workspace = true
 cesu8.workspace = true
@@ -49,12 +53,8 @@ cesu8.workspace = true
 core-foundation.workspace = true
 tokio = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
-firmica-signing.workspace = true
-secrecy.workspace = true
 security-framework.workspace = true
 security-framework-sys.workspace = true
-thiserror.workspace = true
-x509-cert.workspace = true
 
 [dev-dependencies]
 firmica-protocol = { workspace = true, features = ["mobile"] }

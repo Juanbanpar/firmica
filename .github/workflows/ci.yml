@@ -44,6 +44,10 @@ jobs:
         run: |
           cargo +stable test --locked -p firmica-net --doc
           cargo +stable test --locked -p firmica-net
+      - name: Verify pure-Rust firmica-dnie crate (default and CWA-14890 features)
+        run: |
+          cargo +stable test --locked -p firmica-dnie
+          cargo +stable test --locked -p firmica-dnie --all-features
       - name: Verify publishable crate tarballs (dry-run, no publish)
         run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net
       - name: Verify standalone DNIe simulator workspace (core, PKCS#11 cdylib, vpcd, CLI)
@@ -80,15 +84,17 @@ jobs:
           cargo +stable test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
       - name: Compare CAdES with AutoFirma and verify with SpongyCastle
         run: cargo +stable test --locked -p firmica-cades --test encoding autofirma_reference -- --ignored --test-threads=1
-      - name: Verify DNIe simulator live interop (Mozilla NSS, Java SunPKCS11, pcscd + vpcd + OpenSC, zero-OpenSC PC/SC, and Docker)
+      - name: Verify DNIe simulator live interop (Mozilla NSS, Java SunPKCS11, pcscd + vpcd + OpenSC, zero-OpenSC PC/SC PACE & CWA-14890, NFC-bridge, live CRL/OCSP revocation, and Docker)
         run: |
           cargo +stable build --locked --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-pkcs11 -p dnie-sim
           cargo +stable test --locked --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-pkcs11 --test ecosystem_interop -- --include-ignored --nocapture
+          cargo +stable test --locked -p firmica-dnie --test nfc_bridge_live -- --ignored --nocapture
+          cargo +stable test --locked -p firmica-validation --test dnie_sim_revocation_live -- --ignored --nocapture
           sudo systemctl stop pcscd.socket pcscd.service || true
           sudo /usr/sbin/pcscd --disable-polkit
           sleep 0.5
           cargo +stable test --locked --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-vpcd --test opensc_pcsc_interop -- --ignored --nocapture
-          cargo +stable build --locked -p firmica-key-worker
+          cargo +stable build --locked -p firmica-key-worker --features test-cwa-keyset
           cargo +stable test --locked -p firmica-providers --test pcsc_dnie_live -- --ignored --test-threads=1 --nocapture
           docker build -f tools/dnie-sim/Dockerfile -t dnie-sim:ci tools/dnie-sim
       - name: Cross-validate all AdES formats and B-LTA profiles with official EU DSS 6.5.2
@@ -265,6 +271,9 @@ jobs:
           fi
           FIRMICA_TEST_WORKER="$GITHUB_WORKSPACE/target/debug/firmica-key-worker$WORKER_SUFFIX" cargo +stable test --locked -p desktop --test desktop_signing -- --ignored --test-threads=1
           cargo +stable test --locked -p desktop --test dnie_simulator -- --ignored --test-threads=1
+          if [[ "${{ runner.os }}" == Linux ]]; then
+            cargo +stable test --locked -p mobile --test nfc_dnie_mobile -- --ignored --nocapture
+          fi
       - name: Save native store signature fixtures for independent verification
         if: runner.os != 'Linux' && !matrix.package_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

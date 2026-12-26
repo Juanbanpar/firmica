@@ -204,18 +204,40 @@ impl Operations {
                         }],
                         request.sign().algorithm(),
                     )),
-                    BrowserRequest::Batch(request) => Some((
-                        request
-                            .items()
-                            .iter()
-                            .map(|item| DocumentInput {
-                                name: item.id().to_owned(),
-                                bytes: item.document().to_vec(),
-                                format: item.format().clone(),
-                            })
-                            .collect(),
-                        request.algorithm(),
-                    )),
+                    BrowserRequest::Batch(request) => {
+                        let docs = if let Some(remote) = request.remote() {
+                            let summary = format!(
+                                "Remote triphase batch ({} items)\nPre-signer: {}\nPost-signer: {}\nItems: {}",
+                                remote.items().len(),
+                                remote.presigner_url(),
+                                remote.postsigner_url(),
+                                remote
+                                    .items()
+                                    .iter()
+                                    .map(|item| format!("{} ({})", item.id, item.format_name))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                            vec![DocumentInput {
+                                name: "Remote triphase batch / Lote trifásico remoto".into(),
+                                bytes: summary.into_bytes(),
+                                format: firmica_signing::format::Format::cades(
+                                    firmica_signing::format::ContentMode::Detached,
+                                ),
+                            }]
+                        } else {
+                            request
+                                .items()
+                                .iter()
+                                .map(|item| DocumentInput {
+                                    name: item.id().to_owned(),
+                                    bytes: item.document().to_vec(),
+                                    format: item.format().clone(),
+                                })
+                                .collect()
+                        };
+                        Some((docs, request.algorithm()))
+                    }
                     BrowserRequest::DeferredSign(_)
                     | BrowserRequest::DeferredSignAndSave(_)
                     | BrowserRequest::Intermediate(_)

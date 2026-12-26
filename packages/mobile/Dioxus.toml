@@ -19,3 +19,9 @@ min_sdk = 28
 [ios.plist]
 MinimumOSVersion = "14.0"
 NSFaceIDUsageDescription = "Authorize Firmica to sign with the certificate you reviewed."
+NFCReaderUsageDescription = "Read and sign documents with your contactless Spanish DNIe 3.0/4.0."
+"com.apple.developer.nfc.readersession.iso7816.select-identifiers" = [
+    "E828BD080F",
+    "A0000002471001",
+    "F276A288BCFBA69D34F31001",
+]
