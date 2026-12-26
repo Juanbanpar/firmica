@@ -117,6 +117,8 @@ impl Registry {
                     Credentials::None => Authentication::None,
                     Credentials::Password(_) => Authentication::Password,
                     Credentials::Token { .. } => Authentication::Pin,
+                    Credentials::PcscDnie { can: Some(_), .. } => Authentication::PinAndCan,
+                    Credentials::PcscDnie { can: None, .. } => Authentication::Pin,
                 };
                 (None, authentication)
             }
