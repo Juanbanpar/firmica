@@ -198,13 +198,17 @@ pub(crate) fn NfcDniePanel(
             let approved = review.approve();
             #[cfg(target_os = "android")]
             let signed = crate::android::nfc::sign_with_dnie(cert, can_val, pin_val, move |key| {
-                approved.sign(key)
+                approved
+                    .sign(key)
+                    .map_err(|_| firmica_signing::SigningError::BackendFailure)
             })
             .await;
             #[cfg(target_os = "ios")]
             let signed = tokio::task::spawn_blocking(move || {
                 mobile::ios::nfc::sign_with_dnie(&cert, can_val, pin_val, es, move |key| {
-                    approved.sign(key)
+                    approved
+                        .sign(key)
+                        .map_err(|_| firmica_signing::SigningError::BackendFailure)
                 })
             })
             .await
