@@ -272,6 +272,7 @@ impl KeyStoreSelection {
                 name,
                 bytes: document,
                 format,
+                pdf_password: None,
             }],
             password,
             algorithm,

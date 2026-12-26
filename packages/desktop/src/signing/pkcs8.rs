@@ -52,6 +52,7 @@ impl Prepared {
                 name,
                 bytes: document,
                 format,
+                pdf_password: None,
             }],
             paths,
             password,

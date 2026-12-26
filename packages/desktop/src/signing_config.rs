@@ -10,11 +10,13 @@
 
 use crate::local_tls::{self, app_config};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use firmica_core::preferences::{OverwriteBehavior, SignatureLevel, ValidationModelPreference};
 use firmica_net::{validate_csc_base_url, validate_lote_url};
 use firmica_signing::{
     format::{
         is_valid_claimed_role, is_valid_oid, is_valid_pdf_metadata, is_valid_policy_text,
-        supports_appearance_text, CadesOptions, ContentMode, CountersignTarget, Format, PdfOptions,
+        supports_appearance_text, AsicContainerKind, AsicSignatureFormat, CadesOptions,
+        ContentMode, CountersignTarget, Format, JadesSerialization, PdfOptions,
         PolicyDigestAlgorithm, SignOperation, SignaturePolicy, SignatureProductionPlace,
         XadesOptions, XmlMode,
     },
@@ -32,8 +34,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Current `config.toml` schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current `config.toml` schema version (accepts both v1 and v2 on load).
+pub const SCHEMA_VERSION: u32 = 2;
 const FILE: &str = "config.toml";
 const LOCK: &str = "config.lock";
 const MAX_IMPORT_BYTES: usize = 256 * 1024;
@@ -83,6 +85,24 @@ pub enum FileFormatChoice {
     XadesDetached,
     /// Spanish FacturaE enveloped XAdES-EPES (FacturaE XML only).
     Facturae,
+    /// ASiC-S container with CAdES signature.
+    AsicSCades,
+    /// ASiC-S container with XAdES signature.
+    AsicSXades,
+    /// ASiC-E container with CAdES signature.
+    AsicECades,
+    /// ASiC-E container with XAdES signature.
+    AsicEXades,
+    /// JAdES Flattened JSON Serialization.
+    JadesFlattened,
+    /// JAdES General JSON Serialization.
+    JadesGeneral,
+    /// JAdES Compact Serialization.
+    JadesCompact,
+    /// CB-AdES COSE_Sign1 attached signature.
+    CbadesAttached,
+    /// CB-AdES COSE_Sign1 detached signature.
+    CbadesDetached,
 }
 
 impl FileFormatChoice {
@@ -95,7 +115,21 @@ impl FileFormatChoice {
             Self::XadesEnveloping => "xades_enveloping",
             Self::XadesDetached => "xades_detached",
             Self::Facturae => "facturae",
+            Self::AsicSCades => "asic_s_cades",
+            Self::AsicSXades => "asic_s_xades",
+            Self::AsicECades => "asic_e_cades",
+            Self::AsicEXades => "asic_e_xades",
+            Self::JadesFlattened => "jades_flattened",
+            Self::JadesGeneral => "jades_general",
+            Self::JadesCompact => "jades_compact",
+            Self::CbadesAttached => "cbades_attached",
+            Self::CbadesDetached => "cbades_detached",
         }
+    }
+
+    /// Whether this choice is valid for arbitrary binary files (non-PDF / non-XML).
+    pub const fn is_general_binary_format(self) -> bool {
+        !matches!(self, Self::Pades | Self::XadesEnveloped | Self::Facturae)
     }
 }
 
@@ -183,6 +217,8 @@ pub enum DefaultKeystoreSource {
     DniePcsc,
     /// Local PKCS#12 / PFX file.
     Pkcs12,
+    /// Remote Cloud QES (CSC API v2).
+    RemoteCsc,
 }
 
 impl DefaultKeystoreSource {
@@ -195,6 +231,69 @@ impl DefaultKeystoreSource {
             Self::Pkcs11 => "pkcs11",
             Self::DniePcsc => "dnie_pcsc",
             Self::Pkcs12 => "pkcs12",
+            Self::RemoteCsc => "remote_csc",
+        }
+    }
+}
+
+/// `[general]` everyday user experience and output defaults.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeneralConfig {
+    /// Keep the selected certificate across sequential local signatures until changed.
+    pub remember_last_certificate: bool,
+    /// Output filename template supporting `{stem}`, `{ext}`, `{format}`, `{date}`.
+    pub output_filename_template: String,
+    /// Optional default output directory path (empty = ask in file dialog).
+    pub default_output_dir: String,
+    /// Behavior when the destination filename already exists (`auto_increment` or `fail`).
+    pub overwrite_behavior: OverwriteBehavior,
+    /// Default target AdES conformance level (`baseline_b`, `baseline_t`, `baseline_lt`, `baseline_lta`).
+    pub default_level: SignatureLevel,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            remember_last_certificate: true,
+            output_filename_template: "{stem}-signed.{ext}".into(),
+            default_output_dir: String::new(),
+            overwrite_behavior: OverwriteBehavior::AutoIncrement,
+            default_level: SignatureLevel::BaselineB,
+        }
+    }
+}
+
+/// `[verification]` persisted trust store, EU LOTL, and ETSI validation defaults.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerificationConfig {
+    /// Default ETSI validation path model (`shell`, `chain`, `hybrid`).
+    pub default_validation_model: ValidationModelPreference,
+    /// Default 2-letter EU/EEA Member State territory code for LOTL sync (e.g. `"ES"`).
+    pub lotl_territory: String,
+    /// Fetch missing intermediate CA certificates via AIA `caIssuers` during trust checks & LTV.
+    pub auto_aia_fetch: bool,
+    /// Default state of the "Fetch online revocation (OCSP / CRL)" checkbox.
+    pub online_revocation_default: bool,
+    /// Persisted local paths to CA / Trusted List files (`.pem`, `.cer`, `.der`, `.xml`).
+    pub trusted_anchor_paths: Vec<String>,
+    /// Persisted local paths to EU OJ LOTL signer certificates and optional pivot XMLs.
+    pub lotl_signer_paths: Vec<String>,
+    /// Optional local path to a default ETSI / DSS XML validation policy.
+    pub default_policy_xml_path: String,
+}
+
+impl Default for VerificationConfig {
+    fn default() -> Self {
+        Self {
+            default_validation_model: ValidationModelPreference::Shell,
+            lotl_territory: "ES".into(),
+            auto_aia_fetch: true,
+            online_revocation_default: false,
+            trusted_anchor_paths: Vec::new(),
+            lotl_signer_paths: Vec::new(),
+            default_policy_xml_path: String::new(),
         }
     }
 }
@@ -250,6 +349,10 @@ pub struct FormatsConfig {
     pub ooxml: FileFormatChoice,
     /// Default format for ODF LibreOffice/OpenOffice documents (`.odt`, `.ods`, `.odp`).
     pub odf: FileFormatChoice,
+    /// Default format for `.json` documents.
+    pub json: FileFormatChoice,
+    /// Default format for `.cbor` binary documents.
+    pub cbor: FileFormatChoice,
     /// Default format for all other binary files.
     pub other: FileFormatChoice,
 }
@@ -262,6 +365,8 @@ impl Default for FormatsConfig {
             facturae: FileFormatChoice::Facturae,
             ooxml: FileFormatChoice::Cades,
             odf: FileFormatChoice::Cades,
+            json: FileFormatChoice::Cades,
+            cbor: FileFormatChoice::Cades,
             other: FileFormatChoice::Cades,
         }
     }
@@ -397,6 +502,8 @@ pub struct KeystoreConfig {
     pub show_expired: bool,
     /// Enable direct PC/SC Spanish DNIe support (contact CWA-14890 & contactless NFC PACE, no OpenSC required).
     pub enable_direct_dnie_pcsc: bool,
+    /// Allow selecting connected remote CSC API v2 cloud certificates for browser invocations.
+    pub allow_csc_for_browser: bool,
 }
 
 impl Default for KeystoreConfig {
@@ -410,6 +517,7 @@ impl Default for KeystoreConfig {
             only_qualified: false,
             show_expired: false,
             enable_direct_dnie_pcsc: true,
+            allow_csc_for_browser: false,
         }
     }
 }
@@ -501,6 +609,8 @@ pub struct CustomPolicyEntry {
 pub struct Eidas2Config {
     /// Allow NIST FIPS 204 ML-DSA and FIPS 205 SLH-DSA post-quantum algorithms during validation.
     pub allow_pqc_algorithms: bool,
+    /// Require online revocation checking during live QWAC website probes.
+    pub qwac_require_revocation: bool,
     /// Optional public `https://` ETSI TS 119 602 LoTE / LoLoTE URLs for opt-in refresh.
     pub lote_urls: Vec<String>,
     /// Optional local path to an ETSI TS 119 322 XML/JSON cryptographic suite catalog.
@@ -511,6 +621,7 @@ impl Default for Eidas2Config {
     fn default() -> Self {
         Self {
             allow_pqc_algorithms: true,
+            qwac_require_revocation: false,
             lote_urls: Vec::new(),
             crypto_suite_path: String::new(),
         }
@@ -561,8 +672,12 @@ impl Default for CscConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SigningConfig {
-    /// Configuration schema version (must be `1`).
+    /// Configuration schema version (`1` or `2`; saved as `2`).
     pub schema_version: u32,
+    /// Everyday UX, output naming, and default signature level settings.
+    pub general: GeneralConfig,
+    /// Persisted trust anchors, EU LOTL, AIA, and ETSI validation defaults.
+    pub verification: VerificationConfig,
     /// Cryptographic algorithm and key-strength agility settings.
     pub crypto: CryptoConfig,
     /// Per-file-type default signing formats.
@@ -593,6 +708,8 @@ impl Default for SigningConfig {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            general: GeneralConfig::default(),
+            verification: VerificationConfig::default(),
             crypto: CryptoConfig::default(),
             formats: FormatsConfig::default(),
             pades: PadesConfig {
@@ -613,10 +730,16 @@ impl Default for SigningConfig {
 }
 
 impl SigningConfig {
-    /// Parse and strictly validate a `config.toml` document.
+    /// Parse and strictly validate a `config.toml` document (accepting v1 and v2).
     pub fn from_toml_str(source: &str) -> Result<Self, SigningConfigError> {
         let mut parsed: Self =
             toml::from_str(source).map_err(|e| SigningConfigError::Parse(e.to_string()))?;
+        if parsed.schema_version == 1 {
+            parsed.schema_version = SCHEMA_VERSION;
+            if parsed.tsa.enabled && parsed.general.default_level == SignatureLevel::BaselineB {
+                parsed.general.default_level = SignatureLevel::BaselineT;
+            }
+        }
         if parsed.pades.policy.trim().is_empty() {
             parsed.pades.policy = "none".into();
         }
@@ -629,17 +752,49 @@ impl SigningConfig {
         if parsed.facturae.policy.trim().is_empty() {
             parsed.facturae.policy = "facturae_31".into();
         }
+        if parsed.general.output_filename_template.trim().is_empty() {
+            parsed.general.output_filename_template = "{stem}-signed.{ext}".into();
+        }
+        if parsed.verification.lotl_territory.trim().is_empty() {
+            parsed.verification.lotl_territory = "ES".into();
+        }
         parsed.validate()?;
         Ok(parsed)
     }
 
     /// Validate all sections, algorithms, policies, metadata bounds, TSA URL, and proxy rules.
     pub fn validate(&self) -> Result<(), SigningConfigError> {
-        if self.schema_version != SCHEMA_VERSION {
+        if !matches!(self.schema_version, 1 | SCHEMA_VERSION) {
             return Err(SigningConfigError::Validation(format!(
-                "unsupported schema_version {} (expected {SCHEMA_VERSION})",
+                "unsupported schema_version {} (expected 1 or {SCHEMA_VERSION})",
                 self.schema_version
             )));
+        }
+        let tpl = self.general.output_filename_template.trim();
+        if tpl.is_empty()
+            || tpl.len() > 160
+            || tpl.contains('/')
+            || tpl.contains('\\')
+            || tpl.contains("..")
+            || tpl.chars().any(char::is_control)
+        {
+            return Err(SigningConfigError::Validation(
+                "general.output_filename_template must be a safe single filename without path separators".into(),
+            ));
+        }
+        let territory = self.verification.lotl_territory.trim();
+        if territory.len() != 2 || !territory.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(SigningConfigError::Validation(
+                "verification.lotl_territory must be a 2-letter ISO country code (e.g. ES)".into(),
+            ));
+        }
+        if self.verification.trusted_anchor_paths.len() > 32
+            || self.verification.lotl_signer_paths.len() > 32
+        {
+            return Err(SigningConfigError::Validation(
+                "verification trust anchor / LOTL signer path lists cannot exceed 32 entries"
+                    .into(),
+            ));
         }
         parse_digest_id(&self.crypto.preferred_digest, "crypto.preferred_digest")?;
         parse_digest_id(&self.crypto.tsa_digest, "crypto.tsa_digest")?;
@@ -665,50 +820,40 @@ impl SigningConfig {
         }
 
         // Validate format choices per file category.
-        if !matches!(
-            self.formats.pdf,
-            FileFormatChoice::Pades
-                | FileFormatChoice::Cades
-                | FileFormatChoice::XadesEnveloping
-                | FileFormatChoice::XadesDetached
-        ) {
+        if !(self.formats.pdf == FileFormatChoice::Pades
+            || self.formats.pdf.is_general_binary_format())
+        {
             return Err(SigningConfigError::Validation(
-                "formats.pdf must be pades, cades, xades_enveloping, or xades_detached".into(),
+                "formats.pdf must be pades or a general binary signature format".into(),
             ));
         }
-        if !matches!(
-            self.formats.xml,
-            FileFormatChoice::XadesEnveloped
-                | FileFormatChoice::XadesEnveloping
-                | FileFormatChoice::XadesDetached
-                | FileFormatChoice::Cades
-        ) {
+        if !(self.formats.xml == FileFormatChoice::XadesEnveloped
+            || self.formats.xml.is_general_binary_format())
+        {
             return Err(SigningConfigError::Validation(
-                "formats.xml must be xades_enveloped, xades_enveloping, xades_detached, or cades"
-                    .into(),
+                "formats.xml must be xades_enveloped or a general signature format".into(),
             ));
         }
-        if !matches!(
+        if !(matches!(
             self.formats.facturae,
-            FileFormatChoice::Facturae | FileFormatChoice::XadesEnveloped | FileFormatChoice::Cades
-        ) {
+            FileFormatChoice::Facturae | FileFormatChoice::XadesEnveloped
+        ) || self.formats.facturae.is_general_binary_format())
+        {
             return Err(SigningConfigError::Validation(
-                "formats.facturae must be facturae, xades_enveloped, or cades".into(),
+                "formats.facturae must be facturae, xades_enveloped, or a general signature format"
+                    .into(),
             ));
         }
         for (name, choice) in [
             ("formats.ooxml", self.formats.ooxml),
             ("formats.odf", self.formats.odf),
+            ("formats.json", self.formats.json),
+            ("formats.cbor", self.formats.cbor),
             ("formats.other", self.formats.other),
         ] {
-            if !matches!(
-                choice,
-                FileFormatChoice::Cades
-                    | FileFormatChoice::XadesEnveloping
-                    | FileFormatChoice::XadesDetached
-            ) {
+            if !choice.is_general_binary_format() {
                 return Err(SigningConfigError::Validation(format!(
-                    "{name} must be cades, xades_enveloping, or xades_detached"
+                    "{name} cannot use a PDF-only or XML-only format"
                 )));
             }
         }
@@ -1080,7 +1225,120 @@ impl SigningConfig {
             FileFormatChoice::XadesEnveloped => self.build_xades_format(XmlMode::Enveloped),
             FileFormatChoice::XadesEnveloping => self.build_xades_format(XmlMode::Enveloping),
             FileFormatChoice::XadesDetached => self.build_xades_format(XmlMode::Detached),
+            FileFormatChoice::AsicSCades => {
+                Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Cades)
+            }
+            FileFormatChoice::AsicSXades => {
+                Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Xades)
+            }
+            FileFormatChoice::AsicECades => {
+                Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades)
+            }
+            FileFormatChoice::AsicEXades => {
+                Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Xades)
+            }
+            FileFormatChoice::JadesFlattened => Format::jades(JadesSerialization::FlattenedJson),
+            FileFormatChoice::JadesGeneral => Format::jades(JadesSerialization::GeneralJson),
+            FileFormatChoice::JadesCompact => Format::jades(JadesSerialization::Compact),
+            FileFormatChoice::CbadesAttached => Format::cbades(false),
+            FileFormatChoice::CbadesDetached => Format::cbades(true),
         }
+    }
+
+    /// Return the effective default [`SignatureLevel`] for local signing.
+    pub fn effective_signature_level(&self) -> SignatureLevel {
+        if self.general.default_level == SignatureLevel::BaselineB && self.tsa.enabled {
+            SignatureLevel::BaselineT
+        } else {
+            self.general.default_level
+        }
+    }
+
+    /// Return the configured default output directory when non-empty and an existing directory.
+    pub fn default_output_directory(&self) -> Option<PathBuf> {
+        let trimmed = self.general.default_output_dir.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        path.is_dir().then_some(path)
+    }
+
+    /// Render a sanitized output filename using `general.output_filename_template`
+    /// (`{stem}`, `{ext}`, `{format}`, `{date}`).
+    pub fn suggested_output_filename(&self, input_name: &str, format: &Format) -> String {
+        let extension = format.extension();
+        let format_tag = match format {
+            Format::Pades(_) => "pades",
+            Format::Cades(_) => "cades",
+            Format::Xades(opts) if opts.facturae => "facturae",
+            Format::Xades(_) => "xades",
+            Format::Asic(opts) => match opts.kind {
+                AsicContainerKind::Simple => "asics",
+                AsicContainerKind::Extended => "asice",
+            },
+            Format::Jades(_) => "jades",
+            Format::Cbades(_) => "cbades",
+            _ => "signed",
+        };
+        let date_ymd = der::DateTime::from_system_time(std::time::SystemTime::now())
+            .map(|dt| format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day()))
+            .unwrap_or_else(|_| "signed".to_owned());
+        let base = input_name.rsplit(['/', '\\']).next().unwrap_or("document");
+        let stem = match base.rsplit_once('.') {
+            Some((s, _)) if !s.is_empty() => s,
+            _ => base,
+        };
+        let clean_ext = extension.trim_start_matches('.');
+        let raw = self
+            .general
+            .output_filename_template
+            .replace("{stem}", stem)
+            .replace("{ext}", clean_ext)
+            .replace("{format}", format_tag)
+            .replace("{date}", &date_ymd);
+        let sanitized: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | '\0') && !c.is_control())
+            .collect();
+        let trimmed = sanitized.trim().trim_matches('.');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            format!("document-signed.{clean_ext}")
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    /// When `general.overwrite_behavior == OverwriteBehavior::AutoIncrement` and `path`
+    /// already exists, return a non-colliding sibling (`{stem}-2.{ext}`, etc.).
+    /// Never overwrites or removes existing files or symlinks.
+    pub fn resolve_non_colliding_path(&self, path: &Path) -> PathBuf {
+        if self.general.overwrite_behavior != OverwriteBehavior::AutoIncrement {
+            return path.to_path_buf();
+        }
+        if std::fs::symlink_metadata(path).is_err() && !path.exists() {
+            return path.to_path_buf();
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document-signed");
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        };
+        for counter in 2..=9999_usize {
+            let next_name = match ext {
+                Some(e) => format!("{stem}-{counter}.{e}"),
+                None => format!("{stem}-{counter}"),
+            };
+            let candidate = parent.join(next_name);
+            if std::fs::symlink_metadata(&candidate).is_err() && !candidate.exists() {
+                return candidate;
+            }
+        }
+        path.to_path_buf()
     }
 
     fn build_xades_format(&self, mode: XmlMode) -> Format {
@@ -1129,6 +1387,8 @@ impl SigningConfig {
             Some("docx" | "xlsx" | "pptx") => self.formats.ooxml,
             Some("odt" | "ods" | "odp") => self.formats.odf,
             Some("xml" | "xsig") => self.formats.xml,
+            Some("json" | "jws") => self.formats.json,
+            Some("cbor" | "cose") => self.formats.cbor,
             _ => self.formats.other,
         }
     }
@@ -1148,6 +1408,84 @@ impl SigningConfig {
         );
         let _ = writeln!(out, "# or configure it from the desktop UI.");
         let _ = writeln!(out, "schema_version = {}", self.schema_version);
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "[general]");
+        let _ = writeln!(
+            out,
+            "remember_last_certificate = {}",
+            self.general.remember_last_certificate
+        );
+        let _ = writeln!(
+            out,
+            "output_filename_template = {}  # supports {{stem}}, {{ext}}, {{format}}, {{date}}",
+            toml_str(&self.general.output_filename_template)
+        );
+        let _ = writeln!(
+            out,
+            "default_output_dir = {}",
+            toml_str(&self.general.default_output_dir)
+        );
+        let _ = writeln!(
+            out,
+            "overwrite_behavior = {}  # \"auto_increment\" | \"fail\"",
+            toml_str(match self.general.overwrite_behavior {
+                OverwriteBehavior::AutoIncrement => "auto_increment",
+                OverwriteBehavior::Fail => "fail",
+            })
+        );
+        let _ = writeln!(
+            out,
+            "default_level = {}       # \"baseline_b\" | \"baseline_t\" | \"baseline_lt\" | \"baseline_lta\"",
+            toml_str(match self.general.default_level {
+                SignatureLevel::BaselineB => "baseline_b",
+                SignatureLevel::BaselineT => "baseline_t",
+                SignatureLevel::BaselineLt => "baseline_lt",
+                SignatureLevel::BaselineLta => "baseline_lta",
+            })
+        );
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "[verification]");
+        let _ = writeln!(
+            out,
+            "default_validation_model = {}  # \"shell\" | \"chain\" | \"hybrid\"",
+            toml_str(match self.verification.default_validation_model {
+                ValidationModelPreference::Shell => "shell",
+                ValidationModelPreference::Chain => "chain",
+                ValidationModelPreference::Hybrid => "hybrid",
+            })
+        );
+        let _ = writeln!(
+            out,
+            "lotl_territory = {}            # 2-letter EU/EEA country code (e.g. \"ES\")",
+            toml_str(&self.verification.lotl_territory)
+        );
+        let _ = writeln!(
+            out,
+            "auto_aia_fetch = {}            # fetch missing intermediate CAs via AIA caIssuers",
+            self.verification.auto_aia_fetch
+        );
+        let _ = writeln!(
+            out,
+            "online_revocation_default = {}",
+            self.verification.online_revocation_default
+        );
+        let _ = writeln!(
+            out,
+            "trusted_anchor_paths = {}",
+            toml_str_array(&self.verification.trusted_anchor_paths)
+        );
+        let _ = writeln!(
+            out,
+            "lotl_signer_paths = {}",
+            toml_str_array(&self.verification.lotl_signer_paths)
+        );
+        let _ = writeln!(
+            out,
+            "default_policy_xml_path = {}",
+            toml_str(&self.verification.default_policy_xml_path)
+        );
         let _ = writeln!(out);
 
         let _ = writeln!(out, "[crypto]");
@@ -1211,12 +1549,22 @@ impl SigningConfig {
         );
         let _ = writeln!(
             out,
-            "odf = {}              # \"cades\" | \"xades_enveloping\" | \"xades_detached\"",
+            "odf = {}              # \"cades\" | \"asic_s_cades\" | \"asic_e_cades\" | ...",
             toml_str(self.formats.odf.as_str())
         );
         let _ = writeln!(
             out,
-            "other = {}            # \"cades\" | \"xades_enveloping\" | \"xades_detached\"",
+            "json = {}             # \"cades\" | \"jades_flattened\" | \"jades_general\" | \"jades_compact\" | ...",
+            toml_str(self.formats.json.as_str())
+        );
+        let _ = writeln!(
+            out,
+            "cbor = {}             # \"cades\" | \"cbades_attached\" | \"cbades_detached\" | ...",
+            toml_str(self.formats.cbor.as_str())
+        );
+        let _ = writeln!(
+            out,
+            "other = {}            # \"cades\" | \"asic_s_cades\" | \"asic_e_cades\" | ...",
             toml_str(self.formats.other.as_str())
         );
         let _ = writeln!(out);
@@ -1352,7 +1700,7 @@ impl SigningConfig {
         let _ = writeln!(out, "[keystore]");
         let _ = writeln!(
             out,
-            "default_source = {}     # \"auto\" | \"system\" | \"nss\" | \"dnie_pcsc\" | \"pkcs11\" | \"pkcs12\"",
+            "default_source = {}     # \"auto\" | \"system\" | \"nss\" | \"dnie_pcsc\" | \"pkcs11\" | \"pkcs12\" | \"remote_csc\"",
             toml_str(self.keystore.default_source.as_str())
         );
         let _ = writeln!(
@@ -1364,6 +1712,11 @@ impl SigningConfig {
             out,
             "enable_direct_dnie_pcsc = {}",
             self.keystore.enable_direct_dnie_pcsc
+        );
+        let _ = writeln!(
+            out,
+            "allow_csc_for_browser = {}",
+            self.keystore.allow_csc_for_browser
         );
         let _ = writeln!(
             out,
@@ -1404,6 +1757,11 @@ impl SigningConfig {
             out,
             "allow_pqc_algorithms = {} # ML-DSA (FIPS 204) and SLH-DSA (FIPS 205)",
             self.eidas2.allow_pqc_algorithms
+        );
+        let _ = writeln!(
+            out,
+            "qwac_require_revocation = {}",
+            self.eidas2.qwac_require_revocation
         );
         let _ = writeln!(
             out,
@@ -1482,13 +1840,28 @@ pub fn config_path() -> Result<PathBuf, local_tls::Error> {
 /// Load `config.toml` from private per-user storage.
 ///
 /// When `config.toml` does not exist yet, returns [`SigningConfig::default`] migrated
-/// with any legacy `tsa-config.json` endpoint/enabled preference.
+/// with any legacy `tsa-config.json` and `csc-config.json` preferences.
 pub fn load() -> Result<SigningConfig, SigningConfigError> {
     let Some(bytes) = app_config::read(FILE)? else {
         let mut defaults = SigningConfig::default();
         if let Ok(legacy_tsa) = crate::tsa_config::load() {
             defaults.tsa.enabled = legacy_tsa.enabled;
             defaults.tsa.url = legacy_tsa.url.unwrap_or_default();
+            if legacy_tsa.enabled {
+                defaults.general.default_level = SignatureLevel::BaselineT;
+            }
+        }
+        if let Ok(legacy_csc) = crate::csc_config::load() {
+            if let Some(first) = legacy_csc.profiles.first() {
+                defaults.csc.enabled = true;
+                defaults.csc.endpoint_url = first.base_url.clone();
+                defaults.csc.client_id = first.client_id.clone();
+                defaults.csc.oauth_authorize_url =
+                    first.oauth_authorize_url.clone().unwrap_or_default();
+                defaults.csc.oauth_token_url = first.oauth_token_url.clone().unwrap_or_default();
+                defaults.csc.oauth_par_url = first.oauth_par_url.clone().unwrap_or_default();
+                defaults.csc.scope = first.scope.clone();
+            }
         }
         return Ok(defaults);
     };
@@ -1881,7 +2254,9 @@ mod tests {
         let defaults = SigningConfig::default();
         defaults.validate().unwrap();
         let toml_text = defaults.to_commented_toml();
-        assert!(toml_text.contains("schema_version = 1"));
+        assert!(toml_text.contains("schema_version = 2"));
+        assert!(toml_text.contains("[general]"));
+        assert!(toml_text.contains("[verification]"));
         assert!(toml_text.contains("[crypto]"));
         assert!(toml_text.contains("[formats]"));
         assert!(toml_text.contains("[pades]"));
@@ -1893,6 +2268,35 @@ mod tests {
         assert!(toml_text.contains("[network.proxy]"));
         let reparsed = SigningConfig::from_toml_str(&toml_text).unwrap();
         assert_eq!(reparsed, defaults);
+
+        // Legacy v1 TOML upgrades seamlessly to v2.
+        let v1_toml =
+            "schema_version = 1\n[tsa]\nenabled = true\nurl = \"https://tsa.example.org/tsr\"\n";
+        let upgraded = SigningConfig::from_toml_str(v1_toml).unwrap();
+        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
+        assert_eq!(upgraded.general.default_level, SignatureLevel::BaselineT);
+    }
+
+    #[test]
+    fn output_filename_template_and_auto_increment_resolve_safely() {
+        let mut cfg = SigningConfig::default();
+        let pdf_fmt = Format::Pades(PdfOptions::default());
+        assert_eq!(
+            cfg.suggested_output_filename("contrato.pdf", &pdf_fmt),
+            "contrato-signed.pdf"
+        );
+        cfg.general.output_filename_template = "{stem}_{format}.{ext}".into();
+        assert_eq!(
+            cfg.suggested_output_filename("/tmp/contrato.pdf", &pdf_fmt),
+            "contrato_pades.pdf"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("contrato-signed.pdf");
+        fs::write(&first, b"existing").unwrap();
+        let resolved = cfg.resolve_non_colliding_path(&first);
+        assert_eq!(resolved, dir.path().join("contrato-signed-2.pdf"));
+        cfg.general.overwrite_behavior = OverwriteBehavior::Fail;
+        assert_eq!(cfg.resolve_non_colliding_path(&first), first);
     }
 
     #[test]

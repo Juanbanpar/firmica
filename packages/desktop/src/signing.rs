@@ -27,6 +27,7 @@ pub struct DocumentInput {
     pub name: String,
     pub bytes: Vec<u8>,
     pub format: Format,
+    pub pdf_password: Option<secrecy::SecretString>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -240,6 +241,7 @@ pub struct Prepared {
     native_source: Option<native::NativeSource>,
     tsa_url: Option<String>,
     tsa_digest: DigestAlgorithm,
+    signature_level: firmica_core::preferences::SignatureLevel,
     proxy: Option<ProxyConfig>,
 }
 
@@ -271,13 +273,14 @@ impl Prepared {
         }
         let mut reviews = Vec::with_capacity(documents.len());
         for document in documents {
-            match SigningReview::prepare(
+            match SigningReview::prepare_with_pdf_password(
                 document.name,
                 document.bytes,
                 session.identity(),
                 session.capabilities(),
                 algorithm,
                 document.format,
+                document.pdf_password,
             ) {
                 Ok(review) => reviews.push(review),
                 Err(error) => {
@@ -292,6 +295,7 @@ impl Prepared {
             native_source: None,
             tsa_url: None,
             tsa_digest: DigestAlgorithm::Sha256,
+            signature_level: firmica_core::preferences::SignatureLevel::BaselineB,
             proxy: None,
         })
     }
@@ -350,6 +354,31 @@ impl Prepared {
         Ok(self)
     }
 
+    /// Attach an explicit HTTP/HTTPS proxy (used for TSA and remote triphase batch requests).
+    pub fn with_proxy(mut self, proxy: Option<ProxyConfig>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    /// Bind the requested AdES conformance level (`B-B`, `B-T`, `B-LT`, `B-LTA`).
+    pub fn with_signature_level(
+        mut self,
+        level: firmica_core::preferences::SignatureLevel,
+    ) -> Self {
+        self.signature_level = level;
+        self
+    }
+
+    /// Target AdES conformance level bound to this review session.
+    pub fn signature_level(&self) -> firmica_core::preferences::SignatureLevel {
+        self.signature_level
+    }
+
+    /// Active explicit proxy configuration, if any.
+    pub fn proxy(&self) -> Option<ProxyConfig> {
+        self.proxy.clone()
+    }
+
     pub fn tsa_url(&self) -> Option<&str> {
         self.tsa_url.as_deref()
     }
@@ -401,27 +430,24 @@ impl Prepared {
         save_new(path, &signature, cancelled)
     }
 
-    /// Sign `all_files` (whose first entry must match the reviewed primary document hash)
-    /// into one multi-file ETSI ASiC-E container, confirm worker cleanup before publication,
-    /// and save atomically without overwriting existing files.
-    pub fn sign_asic_e_multi_file_and_save(
+    /// Sign all reviewed documents, confirm worker/provider cleanup, and return the
+    /// raw signed bytes without publishing to disk yet. Used when chaining post-signing
+    /// B-LT / B-LTA validation data embedding before atomic publication.
+    pub fn sign_to_bytes(self, cancelled: &AtomicBool) -> Result<Vec<Vec<u8>>, Error> {
+        let (_, signatures) = self.sign_all_bytes(&|| cancelled.load(Ordering::Acquire))?;
+        Ok(signatures)
+    }
+
+    /// Sign `all_files` into one multi-file ETSI ASiC-E container, confirm worker
+    /// cleanup, and return the container bytes without publishing to disk yet.
+    pub fn sign_asic_e_multi_file_to_bytes(
         mut self,
         all_files: Vec<(String, Vec<u8>)>,
-        path: &Path,
         cancelled: &AtomicBool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<u8>, Error> {
         if self.reviews.len() != 1 || all_files.is_empty() {
             self.cancel()?;
             return Err(Error::Save);
-        }
-        let destination = match path.try_exists() {
-            Ok(true) => Err(Error::DestinationExists),
-            Err(_) => Err(Error::Save),
-            Ok(false) => Ok(()),
-        };
-        if let Err(error) = destination {
-            self.cancel()?;
-            return Err(error);
         }
         let review = self.reviews.pop().expect("single review");
         let Format::Asic(asic_opts) = review.format().clone() else {
@@ -485,7 +511,28 @@ impl Prepared {
         };
         let cleanup = session.close().map_err(Error::Provider);
         cleanup?;
-        let container = signed?;
+        signed
+    }
+
+    /// Sign `all_files` (whose first entry must match the reviewed primary document hash)
+    /// into one multi-file ETSI ASiC-E container, confirm worker cleanup before publication,
+    /// and save atomically without overwriting existing files.
+    pub fn sign_asic_e_multi_file_and_save(
+        self,
+        all_files: Vec<(String, Vec<u8>)>,
+        path: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        let destination = match path.try_exists() {
+            Ok(true) => Err(Error::DestinationExists),
+            Err(_) => Err(Error::Save),
+            Ok(false) => Ok(()),
+        };
+        if let Err(error) = destination {
+            self.cancel()?;
+            return Err(error);
+        }
+        let container = self.sign_asic_e_multi_file_to_bytes(all_files, cancelled)?;
         save_new(path, &container, cancelled)
     }
 
@@ -718,7 +765,7 @@ impl Prepared {
                 firmica_net::TriphaseBatchFormat::Xml
             }
         };
-        let client = firmica_net::TriphaseBatchClient::new(None);
+        let client = firmica_net::TriphaseBatchClient::new(self.proxy.clone());
         let execution = if cancelled() {
             Err(Error::Cancelled)
         } else {
@@ -1001,6 +1048,57 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<SecretBox<Vec<u8>>, Err
     }
     bytes.expose_secret_mut().truncate(length);
     Ok(bytes)
+}
+
+/// Resolve non-colliding batch output paths in `directory` using the user's configured
+/// filename template and collision policy (`auto_increment` or `fail`).
+pub fn resolve_batch_output_paths(
+    directory: &Path,
+    reviews: &[SigningReview],
+    cfg: &crate::signing_config::SigningConfig,
+) -> Result<Vec<PathBuf>, Error> {
+    if !std::fs::metadata(directory)
+        .map_err(|_| Error::Save)?
+        .is_dir()
+    {
+        return Err(Error::Save);
+    }
+    let mut used = HashSet::with_capacity(reviews.len());
+    let mut paths = Vec::with_capacity(reviews.len());
+    for review in reviews {
+        let base = cfg.suggested_output_filename(review.document_name(), review.format());
+        let initial = cfg.resolve_non_colliding_path(&directory.join(&base));
+        let mut candidate_name = initial
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&base)
+            .to_owned();
+        let (stem, ext) = match candidate_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_owned(), Some(e.to_owned())),
+            _ => (candidate_name.clone(), None),
+        };
+        let mut counter = 2_usize;
+        while !used.insert(candidate_name.to_ascii_lowercase()) {
+            candidate_name = match &ext {
+                Some(e) => format!("{stem}-{counter}.{e}"),
+                None => format!("{stem}-{counter}"),
+            };
+            counter += 1;
+        }
+        paths.push(directory.join(candidate_name));
+    }
+    Ok(paths)
+}
+
+/// Atomically publish a batch of signed buffers to `destinations` in `directory`
+/// without overwriting any existing file or symlink.
+pub fn save_batch_private_files(
+    directory: &Path,
+    destinations: &[PathBuf],
+    signatures: &[Vec<u8>],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    save_all_new(directory, destinations, signatures, cancelled)
 }
 
 fn batch_output_paths(directory: &Path, reviews: &[SigningReview]) -> Result<Vec<PathBuf>, Error> {
