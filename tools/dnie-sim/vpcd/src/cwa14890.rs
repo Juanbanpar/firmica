@@ -854,7 +854,15 @@ fn iso9796_2_sign_block(block: &[u8], key: &Rsa<openssl::pkey::Private>) -> Vec<
         .private_encrypt(block, &mut sig, Padding::NONE)
         .expect("RSA private op");
     sig.truncate(n);
-    sig
+    // ISO/IEC 9796-2 / CEN CWA-14890 normalization: `min(s, n - s)` guarantees
+    // `s < n/2 < 2^(8*k - 1) <= n_other` for any peer RSA modulus of the same bit length.
+    let s_bn = BigNum::from_slice(&sig).expect("sig bn");
+    let mut alt = BigNum::new().expect("alt bn");
+    alt.checked_sub(key.n(), &s_bn).expect("n - s");
+    let chosen = if alt < s_bn { &alt } else { &s_bn };
+    chosen
+        .to_vec_padded(k as i32)
+        .expect("padded min(s, n - s)")
 }
 
 fn iso9796_2_recover(sig: &[u8], pub_key: &Rsa<openssl::pkey::Public>) -> Result<Vec<u8>, String> {
@@ -1079,4 +1087,47 @@ fn encode_apdu_bytes(cla: u8, ins: u8, p1: u8, p2: u8, data: &[u8], le: Option<u
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso9796_2_min_normalization_always_fits_any_peer_modulus() {
+        let signer = Rsa::generate(1024).expect("signer key");
+        let peer = Rsa::generate(1024).expect("peer key");
+        let signer_pub = rsa_from_pub(&signer.n().to_vec(), &signer.e().to_vec()).expect("pub");
+        let peer_pub = rsa_from_pub(&peer.n().to_vec(), &peer.e().to_vec()).expect("peer pub");
+
+        for i in 0..25u8 {
+            let mut block = [0u8; 128];
+            block[0] = 0x6A;
+            rand_bytes(&mut block[1..127]).expect("rand");
+            block[1] = i;
+            block[127] = 0xBC;
+
+            let sig = iso9796_2_sign_block(&block, &signer);
+            assert_eq!(sig.len(), 128);
+            assert!(
+                sig[0] < 0x80,
+                "min(s, n - s) must always clear MSB so it fits any 1024-bit peer modulus"
+            );
+
+            let mut enc = vec![0u8; 128];
+            let n = peer_pub
+                .public_encrypt(&sig, &mut enc, Padding::NONE)
+                .expect("peer public_encrypt must never fail with DATA_TOO_LARGE_FOR_MODULUS");
+            enc.truncate(n);
+
+            let mut dec = vec![0u8; 128];
+            let m = peer
+                .private_decrypt(&enc, &mut dec, Padding::NONE)
+                .expect("peer decrypt");
+            dec.truncate(m);
+
+            let recovered = iso9796_2_recover(&dec, &signer_pub).expect("recover");
+            assert_eq!(recovered.as_slice(), &block);
+        }
+    }
 }

@@ -26,6 +26,7 @@ use firmica_providers::{
 use firmica_signing::{verification::Integrity, SignatureAlgorithm};
 use secrecy::SecretString;
 use std::{
+    io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
@@ -60,13 +61,39 @@ fn workspace_debug_bin(name: &str) -> PathBuf {
 
 fn spawn_vpcd_sim(profile: &str, apdu_profile: &str) -> ChildGuard {
     let sim = workspace_debug_bin("dnie-sim");
-    let child = Command::new(&sim)
+    let mut child = Command::new(&sim)
         .args(["vpcd", "--profile", profile, "--apdu-profile", apdu_profile])
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", sim.display()));
-    thread::sleep(Duration::from_millis(900));
+
+    // Wait until keygen completes and `dnie-sim-vpcd` actually connects to `vpcd`,
+    // then allow `pcscd` to poll the virtual card insertion before discovery starts.
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read dnie-sim stderr");
+        if n == 0 {
+            panic!(
+                "dnie-sim vpcd exited before connecting to vpcd (profile={profile}, apdu_profile={apdu_profile})"
+            );
+        }
+        eprint!("{line}");
+        if line.contains("connected to vpcd") {
+            break;
+        }
+    }
+    thread::spawn(move || {
+        let mut buf = String::new();
+        while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+            eprint!("{buf}");
+            buf.clear();
+        }
+    });
+    thread::sleep(Duration::from_millis(600));
     ChildGuard(child)
 }
 
