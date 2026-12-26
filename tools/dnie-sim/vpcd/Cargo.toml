@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 dnie-sim-core.workspace = true
+flate2.workspace = true
 openssl.workspace = true
 
 [dev-dependencies]

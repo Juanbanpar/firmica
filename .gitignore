@@ -10,6 +10,7 @@
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
+/tools/dnie-sim/target/
 
 /node_modules/
 

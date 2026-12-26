@@ -3,7 +3,10 @@
 //! PKCS#15 AppDF with `EF.ODF`, `EF.TokenInfo`, `EF.AODF`, `EF.PrKDF`, `EF.PuKDF`, `EF.CDF`,
 //! and raw DER certificates/SPKIs).
 
-use crate::emrtd::EmrtdFiles;
+use crate::{
+    cwa14890::{compress_dnie_cert, TestCwaKeySet},
+    emrtd::EmrtdFiles,
+};
 use dnie_sim_core::{state::PublicKeyDetails, KeySlot, VirtualCard};
 use openssl::x509::X509;
 use std::collections::BTreeMap;
@@ -31,8 +34,14 @@ pub struct Pkcs15Filesystem {
 
 impl Pkcs15Filesystem {
     /// Build a complete ISO/IEC 7816-15 PKCS#15 filesystem from `card`'s current configuration
-    /// and synthetic DNIe PKI bundle.
+    /// and synthetic DNIe PKI bundle (uncompressed DER certificates for standard `IsoApplet`).
     pub fn from_card(card: &VirtualCard) -> Option<Self> {
+        Self::from_card_with_compression(card, false)
+    }
+
+    /// Build a PKCS#15 filesystem, optionally storing certificates in Spanish DNIe
+    /// 8-byte-header zlib-compressed format (for `ApduProfile::DnieCwa14890`).
+    pub fn from_card_with_compression(card: &VirtualCard, compress_certs: bool) -> Option<Self> {
         let cfg = card.config();
         let certs = card.certificates_der().ok()?;
         let (sub_ca_der, auth_der, sign_der) =
@@ -80,28 +89,42 @@ impl Pkcs15Filesystem {
         // 3F00/5015/3300..3301: Public key SPKI files
         files.insert(vec![0x3F, 0x00, 0x50, 0x15, 0x33, 0x00], auth_spki);
         files.insert(vec![0x3F, 0x00, 0x50, 0x15, 0x33, 0x01], sign_spki);
-        // 3F00/5015/3400..3402: Raw DER X.509 certificates
-        files.insert(vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x00], auth_der);
-        files.insert(vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x01], sign_der);
-        files.insert(vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x02], sub_ca_der);
+        // 3F00/5015/3400..3402: Raw DER or Spanish DNIe 8-byte-header zlib-compressed X.509 certificates
+        let store_cert = |der: Vec<u8>| {
+            if compress_certs {
+                compress_dnie_cert(&der)
+            } else {
+                der
+            }
+        };
+        files.insert(
+            vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x00],
+            store_cert(auth_der),
+        );
+        files.insert(
+            vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x01],
+            store_cert(sign_der),
+        );
+        files.insert(
+            vec![0x3F, 0x00, 0x50, 0x15, 0x34, 0x02],
+            store_cert(sub_ca_der),
+        );
 
-        // Optional DNIe CWA-14890 synthetic placeholder slots (3F00/601F, 3F00/6020) for raw APDU tools
-        files.insert(
-            vec![0x3F, 0x00, 0x60, 0x1F],
-            b"DNIE-SIM-ICC-CVC-TEST".to_vec(),
-        );
-        files.insert(
-            vec![0x3F, 0x00, 0x60, 0x20],
-            b"DNIE-SIM-CA-CVC-TEST".to_vec(),
-        );
+        // Authentic ISO/IEC 9796-2 test CVCs (3F00/601F C_CV_ICC, 3F00/6020 C_CV_CA) for CWA-14890
+        let cwa_ks = TestCwaKeySet::shared();
+        files.insert(vec![0x3F, 0x00, 0x60, 0x1F], cwa_ks.c_cv_icc.clone());
+        files.insert(vec![0x3F, 0x00, 0x60, 0x20], cwa_ks.c_cv_ca.clone());
 
         // Contactless ICAO 9303 eMRTD / DNIe 3.0 & 4.0 PACE + identity data groups
-        let emrtd = EmrtdFiles::from_config(&cfg);
+        let emrtd = EmrtdFiles::from_card(card)?;
         files.insert(vec![0x3F, 0x00, 0x01, 0x1C], emrtd.ef_card_access);
         files.insert(vec![0x3F, 0x00, 0x01, 0x1E], emrtd.ef_com);
         files.insert(vec![0x3F, 0x00, 0x01, 0x01], emrtd.ef_dg1);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x02], emrtd.ef_dg2);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x07], emrtd.ef_dg7);
         files.insert(vec![0x3F, 0x00, 0x01, 0x0B], emrtd.ef_dg11);
         files.insert(vec![0x3F, 0x00, 0x01, 0x0D], emrtd.ef_dg13);
+        files.insert(vec![0x3F, 0x00, 0x01, 0x0F], emrtd.ef_dg15);
         files.insert(vec![0x3F, 0x00, 0x01, 0x1D], emrtd.ef_sod);
 
         Some(Self {

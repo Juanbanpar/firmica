@@ -1,11 +1,8 @@
 [workspace]
 resolver = "2"
+exclude = ["tools/dnie-sim"]
 members = [
     "tools/xtask",
-    "tools/dnie-sim/core",
-    "tools/dnie-sim/pkcs11",
-    "tools/dnie-sim/vpcd",
-    "tools/dnie-sim/cli",
     "packages/ui",
     "packages/web",
     "packages/desktop",
@@ -41,8 +38,6 @@ repository = "https://github.com/Juanbanpar/firmica"
 dioxus = { version = "=0.7.10" }
 
 # Workspace crates
-dnie-sim-core = { path = "tools/dnie-sim/core" }
-dnie-sim-vpcd = { path = "tools/dnie-sim/vpcd" }
 ui = { path = "packages/ui" }
 firmica-protocol = { path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
@@ -71,8 +66,6 @@ cesu8 = "1.1"
 ciborium = "0.2.2"
 clap = { version = "4", features = ["derive"] }
 core-foundation = "0.10.1"
-cryptoki = "0.12.1"
-cryptoki-sys = "0.5.0"
 crypto-bigint = { version = "0.7.11", default-features = false }
 der = { version = "0.7", features = ["std"] }
 dsa = { version = "0.7.0", default-features = false, features = ["pkcs8", "hazmat"] }

@@ -3,7 +3,7 @@
 
 use crate::{
     profile::Preset,
-    state::{CardStatus, FaultMode, VirtualCard},
+    state::{CardStatus, FaultMode, KeySlot, RevocationReason, VirtualCard},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,6 +51,18 @@ pub enum ControlRequest {
         /// Target preset.
         preset: Preset,
     },
+    /// Revoke a certificate slot in the live CRL/OCSP responder.
+    Revoke {
+        /// Target certificate slot (`Authentication` or `Signature`).
+        slot: KeySlot,
+        /// RFC 5280 CRLReason code.
+        reason: RevocationReason,
+    },
+    /// Clear revocation on a certificate slot in the live CRL/OCSP responder.
+    Unrevoke {
+        /// Target certificate slot (`Authentication` or `Signature`).
+        slot: KeySlot,
+    },
 }
 
 /// Control response returned by the virtual card server.
@@ -81,6 +93,8 @@ pub fn apply_control(card: &VirtualCard, req: ControlRequest) -> ControlResponse
                 error = Some(err.to_string());
             }
         }
+        ControlRequest::Revoke { slot, reason } => card.revoke(slot, reason),
+        ControlRequest::Unrevoke { slot } => card.unrevoke(slot),
     }
     ControlResponse {
         ok: error.is_none(),

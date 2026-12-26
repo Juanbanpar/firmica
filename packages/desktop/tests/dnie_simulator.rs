@@ -22,6 +22,13 @@ use std::{
 };
 
 fn find_artifact(filename: &str) -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = manifest.parent().and_then(|p| p.parent()) {
+        let standalone = root.join("tools/dnie-sim/target/debug").join(filename);
+        if standalone.is_file() {
+            return standalone;
+        }
+    }
     let exe = std::env::current_exe().expect("test binary path");
     for ancestor in exe.ancestors() {
         let candidate = ancestor.join(filename);
@@ -29,8 +36,14 @@ fn find_artifact(filename: &str) -> PathBuf {
             return candidate;
         }
     }
+    if let Some(root) = manifest.parent().and_then(|p| p.parent()) {
+        let root_target = root.join("target/debug").join(filename);
+        if root_target.is_file() {
+            return root_target;
+        }
+    }
     panic!(
-        "missing built artifact `{filename}` under target directory; run `cargo build -p firmica-key-worker -p dnie-sim-pkcs11` first"
+        "missing built artifact `{filename}` under target directory; build firmica-key-worker and tools/dnie-sim first"
     );
 }
 

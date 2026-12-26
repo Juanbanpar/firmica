@@ -9,7 +9,8 @@ use crate::{
         SW_REF_DATA_NOT_FOUND, SW_SECURITY_NOT_SATISFIED, SW_UNKNOWN, SW_WRONG_DATA,
         SW_WRONG_LENGTH, SW_WRONG_P1P2,
     },
-    emrtd::EMRTD_AID,
+    cwa14890::CwaCardState,
+    emrtd::{td1_mrz_info, EMRTD_AID},
     pace::PaceCardState,
     pkcs15::{encode_fcp, Pkcs15Filesystem, ISOAPPLET_AID, PKCS15_AID},
 };
@@ -36,9 +37,13 @@ pub enum ApduProfile {
     #[default]
     IsoAppletPkcs15,
     /// DNIe 3.0 ATR (`3B:7F:96:...6A:44:4E:49:65...`) + `3F00/5015` filesystem + `601F`/`6020`
-    /// placeholder slots for raw APDU testing.
+    /// test CVCs for raw APDU inspection without mandatory Secure Messaging.
     DnieRaw,
-    /// Contactless DNIe 3.0 / 4.0 NFC mode requiring CAN + BSI TR-03110 PACE Secure Messaging
+    /// Contact Spanish DNIe 3.0 / 4.0 CEN CWA-14890 Secure Messaging responder (synthetic
+    /// test-CVCA ISO 9796-2 CVCs, 2-key 3DES-CBC + Retail MAC SM, and DNIe 8-byte-header
+    /// zlib-compressed certificates).
+    DnieCwa14890,
+    /// Contactless DNIe 3.0 / 4.0 NFC mode requiring CAN/MRZ + BSI TR-03110 PACE Secure Messaging
     /// before accessing eMRTD data groups or PKCS#15 signing objects (`EF.CardAccess` `01 1C`
     /// remains readable pre-PACE).
     DnieNfcPace,
@@ -51,9 +56,10 @@ impl FromStr for ApduProfile {
         match s.trim().to_ascii_lowercase().as_str() {
             "isoapplet" | "isoapplet-pkcs15" | "pkcs15" => Ok(Self::IsoAppletPkcs15),
             "dnie-raw" | "dnie" => Ok(Self::DnieRaw),
+            "dnie-cwa14890" | "cwa14890" | "cwa" => Ok(Self::DnieCwa14890),
             "dnie-nfc-pace" | "pace" | "nfc" => Ok(Self::DnieNfcPace),
             other => Err(format!(
-                "unknown APDU profile '{other}' (expected 'isoapplet-pkcs15', 'dnie-raw', or 'dnie-nfc-pace')"
+                "unknown APDU profile '{other}' (expected 'isoapplet-pkcs15', 'dnie-raw', 'dnie-cwa14890', or 'dnie-nfc-pace')"
             )),
         }
     }
@@ -86,6 +92,7 @@ pub struct Iso7816Card {
     pending_response: Vec<u8>,
     chained_cmd: Option<ChainedCommand>,
     pace: PaceCardState,
+    cwa: CwaCardState,
     trace: TraceSink,
 }
 
@@ -103,6 +110,7 @@ impl Iso7816Card {
             pending_response: Vec::new(),
             chained_cmd: None,
             pace: PaceCardState::new(curve),
+            cwa: CwaCardState::new(),
             trace: TraceSink::new(TraceConfig::Off),
         }
     }
@@ -142,6 +150,7 @@ impl Iso7816Card {
         self.pending_response.clear();
         self.chained_cmd = None;
         self.pace.reset();
+        self.cwa.reset();
         self.card.reset_volatile_state();
     }
 
@@ -152,8 +161,17 @@ impl Iso7816Card {
         }
         match self.profile {
             ApduProfile::IsoAppletPkcs15 => ISOAPPLET_ATR,
-            ApduProfile::DnieRaw | ApduProfile::DnieNfcPace => DNIE30_RAW_ATR,
+            ApduProfile::DnieRaw | ApduProfile::DnieCwa14890 | ApduProfile::DnieNfcPace => {
+                DNIE30_RAW_ATR
+            }
         }
+    }
+
+    fn filesystem(&self) -> Option<Pkcs15Filesystem> {
+        Pkcs15Filesystem::from_card_with_compression(
+            &self.card,
+            self.profile == ApduProfile::DnieCwa14890,
+        )
     }
 
     /// Process one raw ISO/IEC 7816-4 Command APDU and return the raw Response APDU bytes.
@@ -192,14 +210,59 @@ impl Iso7816Card {
             self.pending_response.clear();
         }
 
+        // DNIe proprietary chip serial read (90 B8 00 00 07)
+        if cmd.cla == 0x90 && cmd.ins == 0xB8 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
+            return self.cwa.handle_get_chip_serial();
+        }
+
+        // Contact DNIe CEN CWA-14890 mutual authentication and 3DES-CBC/Retail-MAC SM
+        if self.profile == ApduProfile::DnieCwa14890 {
+            if cmd.is_secure_messaging() {
+                let Some(sm) = self.cwa.session_mut() else {
+                    return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
+                };
+                let plain_cmd = match sm.unwrap_command(cmd) {
+                    Ok(c) => c,
+                    Err(sw) => return ResponseApdu::status(sw),
+                };
+                let plain_resp = self.dispatch_plaintext(&plain_cmd, true);
+                return self
+                    .cwa
+                    .session_mut()
+                    .expect("CWA SM active")
+                    .wrap_response(&plain_resp);
+            }
+            if cmd.ins == 0x22 && cmd.p1 == 0x81 && cmd.p2 == 0xB6 {
+                return self.cwa.handle_mse_set_verify(&cmd.data);
+            }
+            if cmd.ins == 0x2A && cmd.p1 == 0x00 && cmd.p2 == 0xAE {
+                return self.cwa.handle_verify_certificate(&cmd.data);
+            }
+            if cmd.ins == 0x22 && cmd.p1 == 0xC1 && cmd.p2 == 0xA4 {
+                return self.cwa.handle_mse_set_at(&cmd.data);
+            }
+            if cmd.ins == 0x84 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
+                return self.cwa.handle_get_challenge();
+            }
+            if cmd.ins == 0x82 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
+                return self.cwa.handle_external_authenticate(&cmd.data);
+            }
+            if cmd.ins == 0x88 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
+                return self.cwa.handle_internal_authenticate(&cmd.data);
+            }
+        }
+
         // PACE handshake commands (MSE:Set AT = 00 22 C1 A4, GENERAL AUTHENTICATE = 10/00 86)
         // must be handled before generic command chaining because PACE uses CLA=0x10 on steps 1..3.
         if cmd.ins == 0x22 && cmd.p1 == 0xC1 && cmd.p2 == 0xA4 {
             return self.pace.handle_mse_set_at(&cmd.data);
         }
         if cmd.ins == 0x86 && cmd.p1 == 0x00 && cmd.p2 == 0x00 {
-            let can = self.card.config().can;
-            return self.pace.handle_general_authenticate(&can, &cmd.data);
+            let cfg = self.card.config();
+            let mrz_seed = td1_mrz_info(&cfg).pace_key_seed();
+            return self
+                .pace
+                .handle_general_authenticate(&cfg.can, &mrz_seed, &cmd.data);
         }
 
         // Transparently unwrap ISO 7816-4 Secure Messaging (CLA = 0x0C) when PACE is active.
@@ -242,6 +305,12 @@ impl Iso7816Card {
 
     fn dispatch_plaintext(&mut self, cmd: &CommandApdu, via_sm: bool) -> ResponseApdu {
         if self.requires_pace() && !via_sm && !self.is_pre_pace_allowed(cmd) {
+            return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
+        }
+        if self.profile == ApduProfile::DnieCwa14890
+            && !via_sm
+            && matches!(cmd.ins, 0x20 | 0x24 | 0x2C | 0x22 | 0x2A)
+        {
             return ResponseApdu::status(SW_SECURITY_NOT_SATISFIED);
         }
 
@@ -305,12 +374,13 @@ impl Iso7816Card {
             0x2A => self.handle_pso(cmd),
             0xC0 => self.handle_get_response(cmd),
             0x84 => self.handle_get_challenge(cmd),
+            0x88 => self.handle_internal_authenticate(cmd),
             _ => ResponseApdu::status(SW_INS_NOT_SUPPORTED),
         }
     }
 
     fn handle_select(&mut self, cmd: &CommandApdu) -> ResponseApdu {
-        let Some(fs) = Pkcs15Filesystem::from_card(&self.card) else {
+        let Some(fs) = self.filesystem() else {
             return ResponseApdu::status(SW_UNKNOWN);
         };
         let want_fcp = (cmd.p2 & 0x0C) != 0x0C;
@@ -442,7 +512,7 @@ impl Iso7816Card {
         let Some(ref ef_path) = self.selected_ef else {
             return ResponseApdu::status(SW_CONDITIONS_NOT_SATISFIED);
         };
-        let Some(fs) = Pkcs15Filesystem::from_card(&self.card) else {
+        let Some(fs) = self.filesystem() else {
             return ResponseApdu::status(SW_UNKNOWN);
         };
         let Some(content) = fs.get_file(ef_path) else {
@@ -690,6 +760,31 @@ impl Iso7816Card {
             return ResponseApdu::status(SW_UNKNOWN);
         }
         ResponseApdu::ok(buf)
+    }
+
+    fn handle_internal_authenticate(&mut self, cmd: &CommandApdu) -> ResponseApdu {
+        // ICAO Doc 9303 Part 11 Active Authentication: 00 88 00 00 08 <RND.IFD> 00
+        if cmd.p1 != 0x00 || cmd.p2 != 0x00 {
+            return ResponseApdu::status(SW_WRONG_P1P2);
+        }
+        let Ok(challenge): Result<[u8; 8], _> = cmd.data.as_slice().try_into() else {
+            return ResponseApdu::status(SW_WRONG_LENGTH);
+        };
+        let sig = match self.card.sign_active_auth(&challenge) {
+            Ok(s) => s,
+            Err(_) => return ResponseApdu::status(SW_UNKNOWN),
+        };
+        let max_first = cmd.le.unwrap_or(256);
+        if sig.len() <= max_first {
+            ResponseApdu::ok(sig)
+        } else {
+            let first = sig[..max_first].to_vec();
+            self.pending_response = sig[max_first..].to_vec();
+            ResponseApdu {
+                data: first,
+                sw: sw_bytes_remaining(self.pending_response.len()),
+            }
+        }
     }
 }
 

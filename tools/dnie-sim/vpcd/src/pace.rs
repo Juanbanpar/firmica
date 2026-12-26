@@ -25,6 +25,9 @@ type BerTlv<'a> = (u8, &'a [u8], &'a [u8]);
 pub const OID_PACE_ECDH_GM_AES_CBC_CMAC_128: &[u8] =
     &[0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04, 0x02, 0x02];
 
+/// Password reference byte for MRZ-based PACE (`0x01`) per BSI TR-03110.
+pub const PACE_PWD_REF_MRZ: u8 = 0x01;
+
 /// Password reference byte for the 6-digit CAN (Card Access Number) per TR-03110.
 pub const PACE_PWD_REF_CAN: u8 = 0x02;
 
@@ -282,7 +285,9 @@ pub struct PaceCardState {
 
 enum PaceStage {
     Idle,
-    MseSelected,
+    MseSelected {
+        pwd_ref: u8,
+    },
     NonceSent {
         nonce_s: [u8; 16],
     },
@@ -323,32 +328,43 @@ impl PaceCardState {
         self.sm.as_mut()
     }
 
-    /// Handle `MSE:Set AT` (`00 22 C1 A4`) selecting `id-PACE-ECDH-GM-AES-CBC-CMAC-128` + CAN.
+    /// Handle `MSE:Set AT` (`00 22 C1 A4`) selecting `id-PACE-ECDH-GM-AES-CBC-CMAC-128` + MRZ (`0x01`) or CAN (`0x02`).
     pub fn handle_mse_set_at(&mut self, data: &[u8]) -> ResponseApdu {
         let Ok(tlvs) = parse_ber_tlvs(data) else {
             return ResponseApdu::status(SW_WRONG_DATA);
         };
         let mut oid_ok = false;
-        let mut pwd_ok = false;
+        let mut pwd_ref: Option<u8> = None;
         for (tag, val, _) in tlvs {
             match tag {
                 0x80 if val == OID_PACE_ECDH_GM_AES_CBC_CMAC_128 => oid_ok = true,
-                0x83 if val == [PACE_PWD_REF_CAN] => pwd_ok = true,
+                0x83 if val == [PACE_PWD_REF_MRZ] => pwd_ref = Some(PACE_PWD_REF_MRZ),
+                0x83 if val == [PACE_PWD_REF_CAN] => pwd_ref = Some(PACE_PWD_REF_CAN),
                 0x84 if val == [self.curve.parameter_id()] => {}
                 0x84 => return ResponseApdu::status(SW_WRONG_DATA),
                 _ => {}
             }
         }
-        if !oid_ok || !pwd_ok {
+        let Some(pwd_ref) = pwd_ref else {
+            return ResponseApdu::status(SW_WRONG_DATA);
+        };
+        if !oid_ok {
             return ResponseApdu::status(SW_WRONG_DATA);
         }
-        self.stage = PaceStage::MseSelected;
+        self.stage = PaceStage::MseSelected { pwd_ref };
         self.sm = None;
         ResponseApdu::status(SW_OK)
     }
 
     /// Handle one step of `GENERAL AUTHENTICATE` (`10/00 86 00 00`).
-    pub fn handle_general_authenticate(&mut self, can: &str, data: &[u8]) -> ResponseApdu {
+    ///
+    /// Supports both CAN (`pwd_ref = 0x02`) and MRZ (`pwd_ref = 0x01`, using `mrz_seed`).
+    pub fn handle_general_authenticate(
+        &mut self,
+        can: &str,
+        mrz_seed: &[u8; 20],
+        data: &[u8],
+    ) -> ResponseApdu {
         let Ok(outer) = parse_ber_tlvs(data) else {
             return ResponseApdu::status(SW_WRONG_DATA);
         };
@@ -364,7 +380,7 @@ impl PaceCardState {
 
         let current = std::mem::replace(&mut self.stage, PaceStage::Idle);
         match current {
-            PaceStage::MseSelected => {
+            PaceStage::MseSelected { pwd_ref } => {
                 // Step 1: empty 7C -> send encrypted nonce s (Tag 0x80)
                 if !inner.is_empty() {
                     return ResponseApdu::status(SW_WRONG_DATA);
@@ -373,7 +389,11 @@ impl PaceCardState {
                 if rand_bytes(&mut nonce_s).is_err() {
                     return ResponseApdu::status(SW_CONDITIONS_NOT_SATISFIED);
                 }
-                let k_pi = pace_kdf(can.as_bytes(), 3);
+                let k_pi = if pwd_ref == PACE_PWD_REF_MRZ {
+                    pace_kdf(mrz_seed, 3)
+                } else {
+                    pace_kdf(can.as_bytes(), 3)
+                };
                 let z = aes128_cbc_encrypt_nopad(&k_pi, &[0u8; 16], &nonce_s);
                 self.stage = PaceStage::NonceSent { nonce_s };
                 ResponseApdu::ok(tlv(0x7C, &tlv(0x80, &z)))
@@ -461,9 +481,34 @@ impl PaceCardState {
 pub struct PaceClient;
 
 impl PaceClient {
-    /// Execute the full 4-step PACE-ECDH-GM handshake with `can` over `transceive`.
+    /// Execute the full 4-step PACE-ECDH-GM handshake with a 6-digit `can` over `transceive`.
     pub fn establish<F>(
         can: &str,
+        curve: PaceCurve,
+        transceive: F,
+    ) -> Result<SecureMessagingSession, String>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        Self::establish_with_secret(PACE_PWD_REF_CAN, can.as_bytes(), curve, transceive)
+    }
+
+    /// Execute the full 4-step PACE-ECDH-GM handshake using the 20-byte MRZ password seed
+    /// (`SHA-1(doc_num || check || dob || check || doe || check)`, `pwd_ref = 0x01`).
+    pub fn establish_with_mrz<F>(
+        mrz_seed: &[u8; 20],
+        curve: PaceCurve,
+        transceive: F,
+    ) -> Result<SecureMessagingSession, String>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        Self::establish_with_secret(PACE_PWD_REF_MRZ, mrz_seed, curve, transceive)
+    }
+
+    fn establish_with_secret<F>(
+        pwd_ref: u8,
+        secret: &[u8],
         curve: PaceCurve,
         mut transceive: F,
     ) -> Result<SecureMessagingSession, String>
@@ -473,7 +518,7 @@ impl PaceClient {
         // 1. MSE:Set AT (00 22 C1 A4)
         let mut mse_data = Vec::new();
         mse_data.extend_from_slice(&tlv(0x80, OID_PACE_ECDH_GM_AES_CBC_CMAC_128));
-        mse_data.extend_from_slice(&tlv(0x83, &[PACE_PWD_REF_CAN]));
+        mse_data.extend_from_slice(&tlv(0x83, &[pwd_ref]));
         mse_data.extend_from_slice(&tlv(0x84, &[curve.parameter_id()]));
         let mse_apdu = encode_apdu_bytes(0x00, 0x22, 0xC1, 0xA4, &mse_data, None);
         expect_ok(&transceive(&mse_apdu)?, "MSE:Set AT")?;
@@ -488,7 +533,7 @@ impl PaceClient {
         if enc_nonce.len() != 16 {
             return Err("PACE Step 1 encrypted nonce must be 16 bytes".to_owned());
         }
-        let k_pi = pace_kdf(can.as_bytes(), 3);
+        let k_pi = pace_kdf(secret, 3);
         let nonce_s = aes128_cbc_decrypt_nopad(&k_pi, &[0u8; 16], &enc_nonce);
 
         // 3. Step 2: Generic Mapping key exchange
@@ -917,7 +962,7 @@ mod tests {
                 let parsed = CommandApdu::parse(apdu).map_err(|sw| format!("{sw:02X?}"))?;
                 let resp = match parsed.ins {
                     0x22 => card.handle_mse_set_at(&parsed.data),
-                    0x86 => card.handle_general_authenticate(can, &parsed.data),
+                    0x86 => card.handle_general_authenticate(can, &[0u8; 20], &parsed.data),
                     _ => ResponseApdu::status(SW_WRONG_LENGTH),
                 };
                 Ok(resp.to_bytes())

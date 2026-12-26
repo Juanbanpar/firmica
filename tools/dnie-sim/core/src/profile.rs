@@ -150,6 +150,9 @@ pub struct CustomPkiFiles {
     /// Intermediate CA certificate PEM path (`AC DNIE 001 TEST`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_ca_cert: Option<PathBuf>,
+    /// Intermediate CA private key PEM path (optional; enables live CRL/OCSP signing in `ca-server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_ca_key: Option<PathBuf>,
     /// `CertAutenticacion` X.509 certificate PEM path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_cert: Option<PathBuf>,
@@ -446,6 +449,7 @@ fn resolve_relative_paths(cfg: &mut CardConfig, config_path: &Path) {
         };
         resolve(&mut cfg.files.root_ca_cert);
         resolve(&mut cfg.files.sub_ca_cert);
+        resolve(&mut cfg.files.sub_ca_key);
         resolve(&mut cfg.files.auth_cert);
         resolve(&mut cfg.files.auth_key);
         resolve(&mut cfg.files.sign_cert);
