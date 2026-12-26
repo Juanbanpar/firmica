@@ -45,7 +45,12 @@ fn debian_payload_and_desktop_entry() {
         .lines()
         .find_map(|line| line.strip_prefix("Depends: "))
         .expect("no runtime dependency metadata");
-    for prefix in ["libc6 (>= ", "libwebkit2gtk-4.1-0", "libssl"] {
+    for prefix in [
+        "libc6 (>= ",
+        "libwebkit2gtk-4.1-0",
+        "libssl",
+        "libpcsclite1",
+    ] {
         assert!(
             dependencies.split(", ").any(|dep| dep.starts_with(prefix)),
             "missing {prefix} in {dependencies}"
