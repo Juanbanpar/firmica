@@ -727,6 +727,27 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
                             pdf_coverage_description(later, sig.pdf_later_revision_kind, es)
                         );
                     }
+                    if let Some(chain_text) = format_chain_status(&sig.trust.chain, es) {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {chain_text}",
+                            tr(es, "Cadena de certificados", "Certificate chain")
+                        );
+                    }
+                    if let Some(rev_text) = format_revocation_status(&sig.trust.revocation, es) {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {rev_text}",
+                            tr(es, "Estado de revocación", "Revocation status")
+                        );
+                    }
+                    if let Some(tsl_text) = format_qualified_trust(&sig.trust.qualified_trust, es) {
+                        let _ = writeln!(
+                            out,
+                            "- **{}**: {tsl_text}",
+                            tr(es, "Lista de confianza (TSL)", "Trusted list (TSL)")
+                        );
+                    }
                     if let Some(alg) = sig.check.algorithm {
                         let _ = writeln!(
                             out,
@@ -765,12 +786,24 @@ pub(super) fn format_markdown_report(items: &[VerifiedDocumentReport<'_>], es: b
 }
 
 pub(super) fn format_json_report(items: &[VerifiedDocumentReport<'_>]) -> String {
+    let any_trust_checked = items.iter().any(|item| {
+        if let Verification::Signatures(checks) = item.verification {
+            checks.iter().any(|sig| {
+                format_chain_status(&sig.trust.chain, false).is_some()
+                    || format_revocation_status(&sig.trust.revocation, false).is_some()
+                    || format_qualified_trust(&sig.trust.qualified_trust, false).is_some()
+            })
+        } else {
+            false
+        }
+    });
+    let scope_note = if any_trust_checked {
+        "Includes explicit certificate trust, revocation, or TSL evaluation where reported per signature."
+    } else {
+        "Local cryptographic integrity check only; certificate/TSA trust chains, revocation, and legal qualification were not verified."
+    };
     let mut out = String::from("{\n  \"schema_version\": 1,\n");
-    let _ = writeln!(
-        out,
-        "  \"scope_note\": {},",
-        json_str("Local cryptographic integrity check only; certificate/TSA trust chains, revocation, and legal qualification are not verified.")
-    );
+    let _ = writeln!(out, "  \"scope_note\": {},", json_str(scope_note));
     out.push_str("  \"documents\": [\n");
     for (idx, item) in items.iter().enumerate() {
         out.push_str("    {\n");

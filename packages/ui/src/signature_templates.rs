@@ -56,9 +56,11 @@ fn builtin_templates(es: bool) -> [(&'static str, &'static str); 3] {
     }
 }
 
-fn placeholders(es: bool) -> [(&'static str, &'static str); 7] {
+fn placeholders(es: bool) -> [(&'static str, &'static str); 12] {
     [
         (tr(es, "Titular", "Holder"), "$$SUBJECTCN$$"),
+        (tr(es, "Nombre", "Given name"), "$$GIVENNAME$$"),
+        (tr(es, "Apellidos", "Surname"), "$$SURNAME$$"),
         (tr(es, "Emisor", "Issuer"), "$$ISSUERCN$$"),
         (
             tr(es, "Fecha", "Date"),
@@ -72,6 +74,9 @@ fn placeholders(es: bool) -> [(&'static str, &'static str); 7] {
         (tr(es, "Organización", "Organization"), "$$SUBJECTO$$"),
         (tr(es, "ID / NIF", "Subject ID"), "$$SUBJECTSERIAL$$"),
         (tr(es, "Nº serie", "Cert serial"), "$$CERTSERIAL$$"),
+        (tr(es, "Motivo", "Reason"), "$$REASON$$"),
+        (tr(es, "Ubicación", "Location"), "$$LOCATION$$"),
+        (tr(es, "Contacto", "Contact"), "$$CONTACTINFO$$"),
     ]
 }
 
@@ -123,10 +128,7 @@ fn upsert_template(items: &mut Vec<SavedTemplate>, name: String, body: String) {
 }
 
 fn preview_date() -> TemplateDate {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::platform::now_unix_secs();
     // Civil date from Unix seconds (Howard Hinnant's algorithm, UTC).
     let days = (now / 86_400) as i64;
     let secs_of_day = now % 86_400;
@@ -185,6 +187,7 @@ pub(crate) fn TemplateEditor(
     es: bool,
     mut body: Signal<String>,
     certificate: Option<TemplateFields>,
+    #[props(default)] allow_unicode: bool,
 ) -> Element {
     let mut saved = use_signal(Vec::<SavedTemplate>::new);
     let mut default_id = use_signal(|| None::<String>);
@@ -196,7 +199,11 @@ pub(crate) fn TemplateEditor(
     });
 
     let current_body = body();
-    let valid_text = firmica_pades::supports_appearance_text(&current_body);
+    let valid_text = if allow_unicode {
+        current_body.lines().count() <= 8 && current_body.len() <= MAX_BODY_LEN
+    } else {
+        firmica_pades::supports_appearance_text(&current_body)
+    };
     let rendered = preview_template_text(&current_body, es, certificate.as_ref());
     let builtins = builtin_templates(es);
 

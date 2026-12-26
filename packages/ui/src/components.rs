@@ -298,8 +298,14 @@ pub fn Alert(
 
 /// Expandable disclosure section.
 #[component]
-pub fn Collapsible(title: String, #[props(default)] class: String, children: Element) -> Element {
-    let mut open = use_signal(|| false);
+pub fn Collapsible(
+    title: String,
+    #[props(default)] class: String,
+    #[props(default)] default_open: bool,
+    children: Element,
+) -> Element {
+    let mut open = use_signal(move || default_open);
+    let panel_id = use_hook(|| format!("dx-col-{}", crate::platform::now_unix_millis()));
     let state = if open() { "open" } else { "closed" };
     rsx! {
         div { class: "dx-collapsible {class}", "data-slot": "collapsible", "data-state": state,
@@ -308,12 +314,13 @@ pub fn Collapsible(title: String, #[props(default)] class: String, children: Ele
                 class: "dx-collapsible-trigger",
                 "data-slot": "collapsible-trigger",
                 "aria-expanded": if open() { "true" } else { "false" },
+                "aria-controls": "{panel_id}",
                 onclick: move |_| open.toggle(),
                 span { "{title}" }
                 AppIcon { icon: Icon::ChevronDown }
             }
             if open() {
-                div { class: "dx-collapsible-content", "data-slot": "collapsible-content",
+                div { id: "{panel_id}", class: "dx-collapsible-content", "data-slot": "collapsible-content",
                     {children}
                 }
             }
@@ -324,13 +331,15 @@ pub fn Collapsible(title: String, #[props(default)] class: String, children: Ele
 #[derive(Clone, Copy)]
 struct TabsState {
     active: Signal<String>,
+    order: Signal<Vec<String>>,
 }
 
-/// Tabbed section container.
+/// Tabbed section container with roving tabindex and arrow-key navigation.
 #[component]
 pub fn Tabs(default_value: String, #[props(default)] class: String, children: Element) -> Element {
     let active = use_signal(|| default_value);
-    use_context_provider(|| TabsState { active });
+    let order = use_signal(Vec::<String>::new);
+    use_context_provider(|| TabsState { active, order });
     rsx! {
         div { class: "dx-tabs {class}", "data-slot": "tabs", {children} }
     }
@@ -348,17 +357,54 @@ pub fn TabList(#[props(default)] class: String, children: Element) -> Element {
 #[component]
 pub fn TabTrigger(value: String, #[props(default)] class: String, children: Element) -> Element {
     let mut state = use_context::<TabsState>();
+    let reg_value = value.clone();
+    use_effect(move || {
+        let mut list = state.order.write();
+        if !list.iter().any(|v| v == &reg_value) {
+            list.push(reg_value.clone());
+        }
+    });
     let selected = state.active.read().as_str() == value.as_str();
     let target = value.clone();
+    let key_value = value.clone();
+    let trigger_id = format!("tab-trigger-{value}");
+    let panel_id = format!("tab-panel-{value}");
     rsx! {
         button {
+            id: "{trigger_id}",
             r#type: "button",
             role: "tab",
+            tabindex: if selected { "0" } else { "-1" },
             class: "dx-tabs-trigger {class}",
             "data-slot": "tabs-trigger",
             "data-state": if selected { "active" } else { "inactive" },
             "aria-selected": if selected { "true" } else { "false" },
+            "aria-controls": "{panel_id}",
             onclick: move |_| state.active.set(target.clone()),
+            onkeydown: move |event: KeyboardEvent| {
+                let list = state.order.read().clone();
+                if list.is_empty() {
+                    return;
+                }
+                let Some(idx) = list.iter().position(|v| v == &key_value) else {
+                    return;
+                };
+                let next_idx = match event.key() {
+                    Key::ArrowRight => Some((idx + 1) % list.len()),
+                    Key::ArrowLeft => Some((idx + list.len() - 1) % list.len()),
+                    Key::Home => Some(0),
+                    Key::End => Some(list.len() - 1),
+                    _ => None,
+                };
+                if let Some(ni) = next_idx {
+                    event.prevent_default();
+                    let next_val = list[ni].clone();
+                    state.active.set(next_val.clone());
+                    let _ = document::eval(&format!(
+                        "document.getElementById('tab-trigger-{next_val}')?.focus();"
+                    ));
+                }
+            },
             {children}
         }
     }
@@ -371,7 +417,16 @@ pub fn TabContent(value: String, #[props(default)] class: String, children: Elem
     if state.active.read().as_str() != value.as_str() {
         return VNode::empty();
     }
+    let trigger_id = format!("tab-trigger-{value}");
+    let panel_id = format!("tab-panel-{value}");
     rsx! {
-        div { class: "dx-tabs-content {class}", role: "tabpanel", "data-slot": "tabs-content", {children} }
+        div {
+            id: "{panel_id}",
+            class: "dx-tabs-content {class}",
+            role: "tabpanel",
+            "aria-labelledby": "{trigger_id}",
+            "data-slot": "tabs-content",
+            {children}
+        }
     }
 }

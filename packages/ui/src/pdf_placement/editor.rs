@@ -11,8 +11,9 @@ use crate::{
 };
 use dioxus::{document::Eval, prelude::*};
 use firmica_signing::format::{
-    Appearance, AppearanceStyle, DrawingPosition, EmbeddedFontData, SignatureTemplate,
-    TemplateFields, TextHorizontalAlign, MAX_EMBEDDED_FONT_BYTES,
+    Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition,
+    EmbeddedFontData, PdfOptions, SignatureTemplate, TemplateFields, TextHorizontalAlign,
+    MAX_EMBEDDED_FONT_BYTES,
 };
 use std::collections::BTreeMap;
 
@@ -104,6 +105,19 @@ fn PlacementEditor(
             .unwrap_or_default()
     });
     let mut show_border = use_signal(|| initial.as_ref().is_some_and(|entry| entry.style.border));
+    let mut font_family = use_signal(|| {
+        initial
+            .as_ref()
+            .map(|entry| entry.style.font_family)
+            .unwrap_or_default()
+    });
+    let mut font_style = use_signal(|| {
+        initial
+            .as_ref()
+            .map(|entry| entry.style.font_style)
+            .unwrap_or_default()
+    });
+    let mut overlap_count = use_signal(|| 0usize);
     let mut rotation = use_signal(|| {
         initial
             .as_ref()
@@ -216,6 +230,7 @@ fn PlacementEditor(
     };
 
     let mut too_many_placements = use_signal(|| false);
+    let doc_for_overlap = document.clone();
     use_effect(move || {
         let emit_none = |clear_appearance: bool| {
             if clear_appearance {
@@ -261,6 +276,8 @@ fn PlacementEditor(
             style: AppearanceStyle {
                 drawing_position: drawing_position(),
                 border: show_border(),
+                font_family: font_family(),
+                font_style: font_style(),
                 rotation: rotation(),
                 opacity_percent: (opacity_percent() < 100).then_some(opacity_percent()),
                 horizontal_align: horizontal_align(),
@@ -281,6 +298,17 @@ fn PlacementEditor(
             PlacementBuild::Ready(appearance) => {
                 if *too_many_placements.peek() {
                     too_many_placements.set(false);
+                }
+                let opts = PdfOptions {
+                    appearance: Some(appearance.clone()),
+                    ..PdfOptions::default()
+                };
+                let overlaps =
+                    firmica_pades::detect_placement_overlaps(doc_for_overlap.bytes(), &opts)
+                        .map(|items| items.len())
+                        .unwrap_or(0);
+                if *overlap_count.peek() != overlaps {
+                    overlap_count.set(overlaps);
                 }
                 if let Some(handler) = on_blueprint {
                     handler.call(Some(blueprint));
@@ -861,6 +889,43 @@ fn PlacementEditor(
                                             }
                                         }
                                         div { class: "page-summary-block",
+                                            span { class: "field-sublabel", {tr(es, "Tipografía estándar PDF", "Standard PDF font")} }
+                                            div { class: "chip-row",
+                                                for (fam, label) in [
+                                                    (AppearanceFont::Helvetica, "Helvetica"),
+                                                    (AppearanceFont::Times, "Times"),
+                                                    (AppearanceFont::Courier, "Courier"),
+                                                ] {
+                                                    Button {
+                                                        key: "font-{label}",
+                                                        variant: if font_family() == fam { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                        size: ButtonSize::Small,
+                                                        onclick: move |_| font_family.set(fam),
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "page-summary-block",
+                                            span { class: "field-sublabel", {tr(es, "Estilo de texto", "Font style")} }
+                                            div { class: "chip-row",
+                                                for (st, label) in [
+                                                    (AppearanceFontStyle::Normal, tr(es, "Normal", "Normal")),
+                                                    (AppearanceFontStyle::Bold, tr(es, "Negrita", "Bold")),
+                                                    (AppearanceFontStyle::Italic, tr(es, "Cursiva", "Italic")),
+                                                    (AppearanceFontStyle::BoldItalic, tr(es, "Negrita cursiva", "Bold italic")),
+                                                ] {
+                                                    Button {
+                                                        key: "fstyle-{label}",
+                                                        variant: if font_style() == st { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                        size: ButtonSize::Small,
+                                                        onclick: move |_| font_style.set(st),
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "page-summary-block",
                                             span { class: "field-sublabel", {tr(es, "Fuente TrueType/OpenType incrustada (Unicode / PDF/A)", "Embedded TrueType/OpenType font (Unicode / PDF/A)")} }
                                             input {
                                                 r#type: "file",
@@ -949,8 +1014,22 @@ fn PlacementEditor(
                                     label: tr(es, "Mostrar texto en la firma", "Show text in signature").to_owned(),
                                     on_change: move |checked| include_text.set(checked),
                                 }
+                                if overlap_count() > 0 {
+                                    Alert { variant: AlertVariant::Warning,
+                                        {tr(
+                                            es,
+                                            "Atención: la caja de firma se solapa con otra firma o anotación existente en esta página.",
+                                            "Heads up: this signature box overlaps an existing signature or annotation on this page.",
+                                        )}
+                                    }
+                                }
                                 if include_text() {
-                                    TemplateEditor { es, body: template_body, certificate: certificate.clone() }
+                                    TemplateEditor {
+                                        es,
+                                        body: template_body,
+                                        certificate: certificate.clone(),
+                                        allow_unicode: embedded_font().is_some(),
+                                    }
                                 }
                             }
 

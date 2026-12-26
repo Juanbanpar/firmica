@@ -178,7 +178,7 @@ pub(super) fn StandaloneEidas2Panel(
         spawn(async move {
             match fut.await {
                 Ok(Some(doc)) => {
-                    let now = SystemTime::now();
+                    let now = crate::platform::now_system_time();
                     let (policy, tsls, lotes) = load_optional_trust_lists(trust_raw.as_deref());
                     let parsed_sl = status_list_raw
                         .as_deref()
@@ -365,7 +365,7 @@ pub(super) fn StandaloneEidas2Panel(
         spawn(async move {
             match fut.await {
                 Ok(Some(doc)) => {
-                    let now = SystemTime::now();
+                    let now = crate::platform::now_system_time();
                     let result = if let Some(ref raw_signer) = signer_raw {
                         let anchors: Vec<TrustAnchor> = decode_certs_pem_or_der(raw_signer)
                             .into_iter()
@@ -1010,6 +1010,15 @@ pub(super) fn StandaloneEidas2Panel(
                                             }
                                         }
                                     }
+                                    if lote.trusted_entities.len() > 25 {
+                                        p { class: "supporting-text",
+                                            if es {
+                                                "Mostrando 25 de {lote.trusted_entities.len()} entidades (exporta el informe para ver la lista completa)."
+                                            } else {
+                                                "Showing 25 of {lote.trusted_entities.len()} entities (export the report for the full list)."
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if on_save_report.is_some() {
@@ -1148,6 +1157,15 @@ pub(super) fn StandaloneEidas2Panel(
                                         dd { class: "wrap-value", "{f.message}" }
                                     }
                                 }
+                                if pdfa_rep.findings.len() > 40 {
+                                    p { class: "supporting-text",
+                                        if es {
+                                            "Mostrando 40 de {pdfa_rep.findings.len()} hallazgos (exporta el informe para ver todos)."
+                                        } else {
+                                            "Showing 40 of {pdfa_rep.findings.len()} findings (export the report to inspect all)."
+                                        }
+                                    }
+                                }
                             }
                             if on_save_report.is_some() {
                                 {
@@ -1277,6 +1295,51 @@ pub(super) fn StandaloneEidas2Panel(
                             }
                             if let Some(ref tsa) = ts_rep.tsa_subject {
                                 p { class: "wrap-value", strong { "TSA: " } "{tsa}" }
+                            }
+                            if on_save_report.is_some() {
+                                {
+                                    let stem = sanitize_stem(ts_name);
+                                    let stem_j = stem.clone();
+                                    let summary_md = format!(
+                                        "# Timestamp report: {ts_name}\n\n- Indication: `{}`{}\n- Qualification: `{}`\n- Generation time: {}\n- TSA: {}\n",
+                                        ts_rep.indication.dss_code(),
+                                        ts_rep.sub_indication.map(|s| format!(" / `{}`", s.dss_code())).unwrap_or_default(),
+                                        ts_rep.timestamp_qualification.short_code(),
+                                        ts_rep.gen_time.map(format_iso8601_time).unwrap_or_else(|| "unknown".to_owned()),
+                                        ts_rep.tsa_subject.as_deref().unwrap_or("unknown"),
+                                    );
+                                    let summary_json = format!(
+                                        "{{\"filename\":{:?},\"indication\":{:?},\"sub_indication\":{:?},\"qualification\":{:?},\"generation_time\":{:?},\"tsa_subject\":{:?}}}\n",
+                                        ts_name,
+                                        ts_rep.indication.dss_code(),
+                                        ts_rep.sub_indication.map(|s| s.dss_code()),
+                                        ts_rep.timestamp_qualification.short_code(),
+                                        ts_rep.gen_time.map(format_iso8601_time),
+                                        ts_rep.tsa_subject.as_deref(),
+                                    );
+                                    rsx! {
+                                        div { class: "actions",
+                                            Button {
+                                                variant: ButtonVariant::Outline,
+                                                size: ButtonSize::Small,
+                                                disabled: busy(),
+                                                onclick: move |_| {
+                                                    trigger_save(format!("{stem}-timestamp-report.md"), "md", summary_md.as_bytes().to_vec());
+                                                },
+                                                {tr(es, "Exportar informe (.md)…", "Export report (.md)…")}
+                                            }
+                                            Button {
+                                                variant: ButtonVariant::Outline,
+                                                size: ButtonSize::Small,
+                                                disabled: busy(),
+                                                onclick: move |_| {
+                                                    trigger_save(format!("{stem_j}-timestamp-report.json"), "json", summary_json.as_bytes().to_vec());
+                                                },
+                                                {tr(es, "Exportar JSON…", "Export JSON…")}
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
