@@ -146,8 +146,16 @@ impl Drop for Lease {
 }
 
 impl Pending {
+    #[allow(dead_code)]
     pub(crate) fn authorize(
         self,
+    ) -> Result<(MobileSession, Lease), firmica_transport::mobile::Error> {
+        self.authorize_with_proxy(None)
+    }
+
+    pub(crate) fn authorize_with_proxy(
+        self,
+        proxy: Option<firmica_transport::ProxyConfig>,
     ) -> Result<(MobileSession, Lease), firmica_transport::mobile::Error> {
         let storage = self.invocation.storage().clone();
         let endpoints = match self.invocation.payload() {
@@ -156,7 +164,8 @@ impl Pending {
                 EndpointPair::new(storage, source.servlet().clone())
             }
         };
-        let session = MobileSession::authorize(self.invocation, &endpoints, self.received)?;
+        let session =
+            MobileSession::authorize(self.invocation, &endpoints, self.received)?.with_proxy(proxy);
         Ok((session, self.lease))
     }
 }

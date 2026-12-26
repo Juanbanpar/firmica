@@ -1,13 +1,17 @@
-use super::nfc_dnie::NfcDniePanel;
+use super::nfc_dnie::{
+    error_message as nfc_error_message, NfcDniePinInput, NfcDnieSelection, NfcDnieSelector,
+};
 use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::android::signing::{Action, Activity, AndroidKey, Failure, Reply};
 use crate::browser_signing::LocalDraft;
 use dioxus::{dioxus_core::Task, prelude::*};
-use firmica_core::signing::SigningReview;
+use firmica_core::preferences::SignatureLevel;
+use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_signing::{
     format::{ContentMode, Format},
-    SigningKey,
+    DigestAlgorithm, SigningKey,
 };
+use secrecy::{ExposeSecret, SecretString};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -17,9 +21,70 @@ use std::{
     },
 };
 use ui::{
-    tr, Button, ButtonVariant, Card, ContinueSigning, SelectedDocument, SignatureStep,
-    SigningLayout, SigningStep,
+    tr, Alert, AlertVariant, Button, ButtonVariant, Card, ContinueSigning, SelectedDocument,
+    SignatureStep, SigningLayout, SigningStep,
 };
+
+enum SelectedIdentity {
+    Android(AndroidKey),
+    NfcDnie(NfcDnieSelection),
+}
+
+impl SelectedIdentity {
+    fn identity(&self) -> firmica_signing::CertificateIdentity {
+        match self {
+            Self::Android(k) => k.identity().clone(),
+            Self::NfcDnie(n) => n.cert.identity(),
+        }
+    }
+
+    fn capabilities(&self) -> &[firmica_signing::SigningCapability] {
+        match self {
+            Self::Android(k) => k.capabilities(),
+            Self::NfcDnie(n) => &n.cert.capabilities,
+        }
+    }
+
+    fn algorithm(&self) -> firmica_signing::SignatureAlgorithm {
+        match self {
+            Self::Android(k) => k.algorithm(),
+            Self::NfcDnie(n) => n.cert.default_algorithm,
+        }
+    }
+
+    fn holder(&self) -> String {
+        match self {
+            Self::Android(k) => k.holder(),
+            Self::NfcDnie(n) => n.cert.holder_display(),
+        }
+    }
+
+    fn source_name(&self, es: bool) -> &'static str {
+        match self {
+            Self::Android(k) if k.managed() => tr(es, "PKCS#12 importado", "Imported PKCS#12"),
+            Self::Android(_) => "Android KeyChain",
+            Self::NfcDnie(_) => tr(es, "DNIe 3.0 / 4.0 (NFC)", "Spanish DNIe 3.0 / 4.0 (NFC)"),
+        }
+    }
+
+    fn nfc_retries_left(&self) -> Option<u8> {
+        match self {
+            Self::NfcDnie(n) => n.cert.pin_retries_left,
+            Self::Android(_) => None,
+        }
+    }
+
+    fn is_nfc(&self) -> bool {
+        matches!(self, Self::NfcDnie(_))
+    }
+}
+
+fn load_android_prefs() -> firmica_core::preferences::AppPreferences {
+    Activity::current()
+        .and_then(|a| a.app_files_dir())
+        .and_then(|dir| mobile::config::load_from_dir(&dir).ok())
+        .unwrap_or_default()
+}
 
 #[component]
 pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
@@ -30,12 +95,14 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let mut document = use_signal(|| None::<SelectedDocument>);
     let mut step = use_signal(|| SigningStep::Document);
     let mut draft = use_signal(|| None::<LocalDraft>);
-    let mut key = use_signal(|| None::<AndroidKey>);
-    let mut review = use_signal(|| None::<(SigningReview, AndroidKey)>);
+    let mut key = use_signal(|| None::<SelectedIdentity>);
+    let mut review = use_signal(|| None::<(SigningReview, SelectedIdentity)>);
     let mut format = use_signal(|| Format::cades(ContentMode::Attached));
     let mut operation = use_signal(|| None::<(Task, Arc<AtomicBool>)>);
     let mut acknowledged = use_signal(|| false);
     let mut preview_ready = use_signal(|| false);
+    let mut nfc_pin = use_signal(String::new);
+    let mut nfc_pin_gen = use_signal(|| 0_u64);
     let mut status = use_signal(|| Status::Idle);
     let signing_view = use_hook(|| Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>)));
     let await_signing_view = signing_view.clone();
@@ -68,7 +135,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         let task = spawn(async move {
             match activity.request(action).await {
                 Ok(Reply::Identity(selected)) => {
-                    key.set(Some(selected));
+                    key.set(Some(SelectedIdentity::Android(selected)));
                     status.set(Status::Idle);
                 }
                 Ok(Reply::Document(selected)) => {
@@ -79,11 +146,13 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     status.set(Status::Idle);
                 }
                 Ok(Reply::Imported(selected)) => {
-                    key.set(Some(selected));
+                    key.set(Some(SelectedIdentity::Android(selected)));
                     status.set(Status::Imported);
                 }
                 Ok(Reply::Deleted) => {
-                    key.write().take_if(|selected| selected.managed());
+                    key.write().take_if(
+                        |selected| matches!(selected, SelectedIdentity::Android(k) if k.managed()),
+                    );
                     status.set(Status::Deleted);
                 }
                 Err(error) => status.set(Status::from(error)),
@@ -118,10 +187,11 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         let task = spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let (name, bytes) = input.into_signing_input();
+                let identity = selected.identity();
                 match SigningReview::prepare(
                     name,
                     bytes,
-                    selected.identity(),
+                    &identity,
                     selected.capabilities(),
                     selected.algorithm(),
                     mode,
@@ -136,21 +206,30 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     preview_ready.set(pending.0.pdf_preview().is_none());
                     review.set(Some(pending));
                     acknowledged.set(false);
+                    nfc_pin.set(String::new());
+                    *nfc_pin_gen.write() += 1;
                     status.set(Status::Idle);
                 }
                 Ok(Err((error, selected))) => {
                     key.set(Some(selected));
                     if matches!(
                         error,
-                        firmica_core::signing::ApprovalError::CertificateRestricted(_)
-                            | firmica_core::signing::ApprovalError::UnsupportedAlgorithm
+                        ApprovalError::CertificateRestricted(_)
+                            | ApprovalError::UnsupportedAlgorithm
                     ) {
                         step.set(SigningStep::Certificate);
                     }
-                    status.set(Status::ReviewFailed);
+                    status.set(Status::ReviewError(review_error_text(&error, es)));
                 }
                 Err(_) => {
-                    status.set(Status::ReviewFailed);
+                    status.set(Status::ReviewError(
+                        tr(
+                            es,
+                            "El documento o el certificado no cumplen las condiciones de firma.",
+                            "The document or certificate does not meet the signing requirements.",
+                        )
+                        .to_owned(),
+                    ));
                 }
             }
             operation.set(None);
@@ -159,11 +238,80 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         status.set(Status::Waiting);
     };
 
+    let mut export_signed_bytes = move |signed_doc: SelectedDocument, is_pdf: bool| {
+        if operation.peek().is_some() {
+            return;
+        }
+        let Some(activity) = Activity::current() else {
+            result_error.set(true);
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mime = if is_pdf {
+            "application/pdf"
+        } else {
+            "application/octet-stream"
+        };
+        let filename = signed_doc.name().to_owned();
+        let bytes = signed_doc.bytes().to_vec();
+        let task = spawn(async move {
+            match activity
+                .request(Action::Export {
+                    filename: &filename,
+                    mime,
+                    bytes: &bytes,
+                })
+                .await
+            {
+                Ok(Reply::Exported(output)) => {
+                    let name = output.clone().unwrap_or(filename);
+                    status.set(Status::Saved {
+                        output,
+                        saved_to_disk: true,
+                        document: SelectedDocument::new(name, bytes),
+                    });
+                }
+                Err(Failure::Cancelled) => {
+                    status.set(Status::Saved {
+                        output: None,
+                        saved_to_disk: false,
+                        document: signed_doc,
+                    });
+                }
+                Err(_) | Ok(_) => {
+                    result_error.set(true);
+                    status.set(Status::Saved {
+                        output: None,
+                        saved_to_disk: false,
+                        document: signed_doc,
+                    });
+                }
+            }
+            operation.set(None);
+        });
+        operation.set(Some((task, cancelled)));
+    };
+
     let sign = move |_| {
         if !acknowledged() || operation.peek().is_some() {
             return;
         }
-        let Some((pending, mut key)) = review.write().take() else {
+        let is_nfc = review
+            .peek()
+            .as_ref()
+            .is_some_and(|(_, selected)| selected.is_nfc());
+        if is_nfc && nfc_pin.peek().is_empty() {
+            status.set(Status::NfcMessage(
+                tr(
+                    es,
+                    "Introduce el PIN de tu DNIe antes de firmar.",
+                    "Enter your DNIe PIN before signing.",
+                )
+                .to_owned(),
+            ));
+            return;
+        }
+        let Some((pending, selected_id)) = review.write().take() else {
             return;
         };
         let Some(activity) = Activity::current() else {
@@ -171,72 +319,236 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             return;
         };
         acknowledged.set(false);
-        let format = pending.format().clone();
-        let filename = ui::signed_filename(pending.document_name(), format.extension());
+        let pin_secret = if is_nfc {
+            let raw = std::mem::take(&mut *nfc_pin.write());
+            *nfc_pin_gen.write() += 1;
+            Some(SecretString::from(raw))
+        } else {
+            None
+        };
+        let fmt = pending.format().clone();
+        let filename = ui::signed_filename(pending.document_name(), fmt.extension());
+        let prefs = load_android_prefs();
+        let level = prefs.signing.default_level;
+        let tsa_url = mobile::config::active_tsa_url(&prefs);
+        let proxy = mobile::config::active_proxy(&prefs);
         let cancelled = Arc::new(AtomicBool::new(false));
         let signing = cancelled.clone();
         let mounted = mounted.clone();
-        let (view_ready, wait_for_view) = tokio::sync::oneshot::channel();
-        *await_signing_view.borrow_mut() = Some(view_ready);
-        let worker = tokio::spawn(async move {
-            if !matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_view).await,
-                Ok(Ok(()))
-            ) {
-                return Status::Failed;
-            }
-            if let Err(error) = key.authorize(es).await {
-                return error.into();
-            }
-            key.begin_signing(signing.clone());
-            let signed = tokio::task::spawn_blocking(move || pending.approve().sign(&mut key));
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), signed).await;
-            match outcome {
-                Ok(Ok(Ok(bytes)))
-                    if !signing.load(Ordering::Acquire)
-                        && mounted.load(Ordering::Acquire)
-                        && activity.active() =>
-                {
-                    let mime = match format {
-                        Format::Pades(_) => "application/pdf",
-                        // Android can append its preferred extension for a known MIME type.
-                        Format::Cades(_)
-                        | Format::Xades(_)
-                        | Format::Asic(_)
-                        | Format::Jades(_)
-                        | _ => "application/octet-stream",
-                    };
-                    match activity
-                        .request(Action::Export {
-                            filename: &filename,
-                            mime,
-                            bytes: &bytes,
-                        })
-                        .await
-                    {
-                        Ok(Reply::Exported(output)) => {
-                            let name = output.clone().unwrap_or(filename);
-                            Status::Saved(output, SelectedDocument::new(name, bytes))
+
+        match selected_id {
+            SelectedIdentity::Android(mut android_key) => {
+                let (view_ready, wait_for_view) = tokio::sync::oneshot::channel();
+                *await_signing_view.borrow_mut() = Some(view_ready);
+                let worker = tokio::spawn(async move {
+                    if !matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_view)
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        return Status::Failed;
+                    }
+                    if let Err(error) = android_key.authorize(es).await {
+                        return error.into();
+                    }
+                    android_key.begin_signing(signing.clone());
+                    let tsa_for_sign = tsa_url.clone();
+                    let proxy_for_sign = proxy.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    let signed = tokio::task::spawn_blocking(move || {
+                        sign_approved_with_optional_tsa(
+                            pending,
+                            &mut android_key,
+                            tsa_for_sign.as_deref(),
+                            proxy_for_sign.as_ref(),
+                            &handle,
+                        )
+                    });
+                    let outcome =
+                        tokio::time::timeout(std::time::Duration::from_secs(120), signed).await;
+                    match outcome {
+                        Ok(Ok(Ok(mut bytes)))
+                            if !signing.load(Ordering::Acquire)
+                                && mounted.load(Ordering::Acquire)
+                                && activity.active() =>
+                        {
+                            if level.requires_ltv() {
+                                let archive_tsa = (level == SignatureLevel::BaselineLta)
+                                    .then_some(tsa_url)
+                                    .flatten();
+                                if let Ok(upgraded) = mobile::verify::upgrade_document_ltv(
+                                    bytes.clone(),
+                                    None,
+                                    Vec::new(),
+                                    true,
+                                    archive_tsa,
+                                    DigestAlgorithm::Sha256,
+                                    proxy,
+                                )
+                                .await
+                                {
+                                    bytes = upgraded;
+                                }
+                            }
+                            let mime = match fmt {
+                                Format::Pades(_) => "application/pdf",
+                                _ => "application/octet-stream",
+                            };
+                            match activity
+                                .request(Action::Export {
+                                    filename: &filename,
+                                    mime,
+                                    bytes: &bytes,
+                                })
+                                .await
+                            {
+                                Ok(Reply::Exported(output)) => {
+                                    let name = output.clone().unwrap_or(filename);
+                                    Status::Saved {
+                                        output,
+                                        saved_to_disk: true,
+                                        document: SelectedDocument::new(name, bytes),
+                                    }
+                                }
+                                Err(Failure::Cancelled) => Status::Saved {
+                                    output: None,
+                                    saved_to_disk: false,
+                                    document: SelectedDocument::new(filename, bytes),
+                                },
+                                Err(_) | Ok(_) => Status::Saved {
+                                    output: None,
+                                    saved_to_disk: false,
+                                    document: SelectedDocument::new(filename, bytes),
+                                },
+                            }
                         }
-                        Err(error) => error.into(),
+                        Err(_) => {
+                            signing.store(true, Ordering::Release);
+                            Status::Cancelled
+                        }
                         _ => Status::Failed,
                     }
-                }
-                Err(_) => {
-                    signing.store(true, Ordering::Release);
-                    Status::Cancelled
-                }
-                _ => Status::Failed,
+                });
+                let abort = AbortWhenDropped(worker.abort_handle());
+                let task = spawn(async move {
+                    let _abort = abort;
+                    status.set(worker.await.unwrap_or(Status::Failed));
+                    operation.set(None);
+                });
+                operation.set(Some((task, cancelled)));
+                status.set(Status::Signing);
             }
-        });
-        let abort = AbortWhenDropped(worker.abort_handle());
-        let task = spawn(async move {
-            let _abort = abort;
-            status.set(worker.await.unwrap_or(Status::Failed));
-            operation.set(None);
-        });
-        operation.set(Some((task, cancelled)));
-        status.set(Status::Signing);
+            SelectedIdentity::NfcDnie(sel) => {
+                let pin_val = pin_secret.expect("checked non-empty PIN");
+                let can_val = SecretString::from(sel.can.expose_secret().to_owned());
+                let cert_clone = sel.cert.clone();
+                let sel_for_retry = sel.clone();
+                let doc_snapshot = document.peek().clone();
+                let fmt_for_retry = fmt.clone();
+                let task = spawn(async move {
+                    let tsa_for_sign = tsa_url.clone();
+                    let proxy_for_sign = proxy.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    let signed = crate::android::nfc::sign_with_dnie(
+                        cert_clone,
+                        can_val,
+                        pin_val,
+                        move |nfc_key| {
+                            sign_approved_with_optional_tsa(
+                                pending,
+                                nfc_key,
+                                tsa_for_sign.as_deref(),
+                                proxy_for_sign.as_ref(),
+                                &handle,
+                            )
+                            .map_err(|_| firmica_signing::SigningError::BackendFailure)
+                        },
+                    )
+                    .await;
+                    match signed {
+                        Ok(mut bytes) => {
+                            if level.requires_ltv() {
+                                let archive_tsa = (level == SignatureLevel::BaselineLta)
+                                    .then_some(tsa_url)
+                                    .flatten();
+                                if let Ok(upgraded) = mobile::verify::upgrade_document_ltv(
+                                    bytes.clone(),
+                                    None,
+                                    Vec::new(),
+                                    true,
+                                    archive_tsa,
+                                    DigestAlgorithm::Sha256,
+                                    proxy,
+                                )
+                                .await
+                                {
+                                    bytes = upgraded;
+                                }
+                            }
+                            let mime = match fmt {
+                                Format::Pades(_) => "application/pdf",
+                                _ => "application/octet-stream",
+                            };
+                            match activity
+                                .request(Action::Export {
+                                    filename: &filename,
+                                    mime,
+                                    bytes: &bytes,
+                                })
+                                .await
+                            {
+                                Ok(Reply::Exported(output)) => {
+                                    let name = output.clone().unwrap_or(filename);
+                                    status.set(Status::Saved {
+                                        output,
+                                        saved_to_disk: true,
+                                        document: SelectedDocument::new(name, bytes),
+                                    });
+                                }
+                                _ => {
+                                    status.set(Status::Saved {
+                                        output: None,
+                                        saved_to_disk: false,
+                                        document: SelectedDocument::new(filename, bytes),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // Keep user on Review for immediate PIN/tap retry without losing placement!
+                            if let Some(doc) = doc_snapshot {
+                                let mut retry_sel = sel_for_retry;
+                                if let mobile::nfc_dnie::NfcDnieError::PinIncorrect {
+                                    retries_left,
+                                } = err
+                                {
+                                    if retries_left.is_some() {
+                                        retry_sel.cert.pin_retries_left = retries_left;
+                                    }
+                                }
+                                let (name, bytes) = doc.into_signing_input();
+                                let id = retry_sel.cert.identity();
+                                if let Ok(rebuilt) = SigningReview::prepare(
+                                    name,
+                                    bytes,
+                                    &id,
+                                    &retry_sel.cert.capabilities,
+                                    retry_sel.cert.default_algorithm,
+                                    fmt_for_retry,
+                                ) {
+                                    review
+                                        .set(Some((rebuilt, SelectedIdentity::NfcDnie(retry_sel))));
+                                }
+                            }
+                            status.set(Status::NfcMessage(nfc_error_message(err, es)));
+                        }
+                    }
+                    operation.set(None);
+                });
+                operation.set(Some((task, cancelled)));
+                status.set(Status::NfcWaitingTap);
+            }
+        }
     };
 
     let cancel = move |_| {
@@ -248,6 +560,8 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             key.set(Some(restored_key));
         }
         acknowledged.set(false);
+        nfc_pin.set(String::new());
+        *nfc_pin_gen.write() += 1;
         if document.peek().is_none() {
             draft.set(None);
         }
@@ -260,11 +574,15 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let summary = snapshot
         .as_ref()
         .map(|value| (value.name().to_owned(), value.bytes().len()));
-    let saved = matches!(&*status.read(), Status::Saved(..));
-    let signed_copy = match &*status.read() {
-        Status::Saved(output, file) => Some((output.clone(), file.clone())),
+    let saved_state = match &*status.read() {
+        Status::Saved {
+            output,
+            saved_to_disk,
+            document,
+        } => Some((output.clone(), *saved_to_disk, document.clone())),
         _ => None,
     };
+    let saved = saved_state.is_some();
     let show_export = move |share| {
         let success =
             Activity::current().is_some_and(|activity| activity.show_export(share, es).is_ok());
@@ -273,13 +591,15 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let mut open_export = show_export;
     let mut share_export = show_export;
     use_effect(move || {
-        let saved = matches!(&*status.read(), Status::Saved(..));
-        if saved {
+        let is_saved = matches!(&*status.read(), Status::Saved { .. });
+        if is_saved {
             draft.set(None);
         }
         flow_active.set(step() != SigningStep::Document);
     });
-    let current_step = if review.is_some() || (busy && matches!(status(), Status::Signing)) || saved
+    let current_step = if review.is_some()
+        || (busy && matches!(&*status.read(), Status::Signing | Status::NfcWaitingTap))
+        || saved
     {
         SigningStep::Review
     } else {
@@ -295,6 +615,11 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             .and_then(|f| f.subject_cn.clone())
             .unwrap_or_else(|| k.holder())
     });
+    let selected_nfc = match key.read().as_ref() {
+        Some(SelectedIdentity::NfcDnie(sel)) => Some(sel.clone()),
+        _ => None,
+    };
+
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
             if current_step == SigningStep::Document {
@@ -357,13 +682,22 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                     }
                                     ui::AppIcon { icon: ui::Icon::Next }
                                 }
+                                NfcDnieSelector {
+                                    es,
+                                    busy,
+                                    selected: selected_nfc,
+                                    on_select: move |sel| {
+                                        key.set(Some(SelectedIdentity::NfcDnie(sel)));
+                                        status.set(Status::Idle);
+                                    },
+                                }
                             }
                             if let Some(selected_key) = key.read().as_ref() {
                                 p { class: "selected-provider", role: "status",
                                     ui::Item {
                                         icon: ui::Icon::Done,
                                         label: cert_fields.as_ref().and_then(|f| f.subject_cn.clone()).unwrap_or_else(|| selected_key.holder()),
-                                        description: source_name(selected_key, es).to_owned(),
+                                        description: selected_key.source_name(es).to_owned(),
                                     }
                                 }
                             }
@@ -377,39 +711,6 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                         {tr(es, "Eliminar importado…", "Delete imported…")}
                                     }
                                 }
-                            }
-                            NfcDniePanel {
-                                es,
-                                busy,
-                                document: snapshot.clone(),
-                                format: format(),
-                                on_signed: move |(filename, bytes): (String, Vec<u8>)| {
-                                    let Some(activity) = Activity::current() else {
-                                        status.set(Status::Failed);
-                                        return;
-                                    };
-                                    let mime = match format() {
-                                        Format::Pades(_) => "application/pdf",
-                                        _ => "application/octet-stream",
-                                    };
-                                    spawn(async move {
-                                        match activity
-                                            .request(Action::Export {
-                                                filename: &filename,
-                                                mime,
-                                                bytes: &bytes,
-                                            })
-                                            .await
-                                        {
-                                            Ok(Reply::Exported(output)) => {
-                                                let name = output.clone().unwrap_or(filename);
-                                                status.set(Status::Saved(output, SelectedDocument::new(name, bytes)));
-                                            }
-                                            Err(err) => status.set(err.into()),
-                                            _ => status.set(Status::Failed),
-                                        }
-                                    });
-                                },
                             }
                             ContinueSigning { es, disabled: busy || key.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
                         }
@@ -427,21 +728,68 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                         }
                     },
                     SigningStep::Review => rsx! {
-                        if let Some((pending, key)) = review.as_ref() {
+                        if let Some((pending, selected_id)) = review.as_ref() {
                             Card {
-                                ReviewSummary { review: ReviewDetails::from(pending), source: source_name(key, es), es, on_preview: move |ready| preview_ready.set(ready) }
+                                ReviewSummary { review: ReviewDetails::from(pending), source: selected_id.source_name(es), es, on_preview: move |ready| preview_ready.set(ready) }
+                                if selected_id.is_nfc() {
+                                    NfcDniePinInput {
+                                        es,
+                                        busy,
+                                        retries_left: selected_id.nfc_retries_left(),
+                                        pin: nfc_pin,
+                                        pin_generation: nfc_pin_gen(),
+                                    }
+                                }
                                 ui::CheckField { checked: acknowledged(), disabled: busy || !preview_ready(),
                                     on_change: move |checked| acknowledged.set(checked),
                                     {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
                                 }
-                                Button { variant: ButtonVariant::Primary, disabled: !preview_ready() || !acknowledged() || busy, onclick: sign,
-                                    {tr(es, "Firmar y exportar", "Sign and export")}
+                                Button {
+                                    variant: ButtonVariant::Primary,
+                                    disabled: !preview_ready() || !acknowledged() || busy || (selected_id.is_nfc() && nfc_pin().is_empty()),
+                                    onclick: sign,
+                                    if selected_id.is_nfc() {
+                                        {tr(es, "Acercar DNIe y firmar", "Tap DNIe and sign")}
+                                    } else {
+                                        {tr(es, "Firmar y guardar", "Sign and save")}
+                                    }
                                 }
                             }
-                        } else if let Some((output, file)) = signed_copy {
+                        } else if let Some((output, saved_to_disk, file)) = saved_state {
+                            if !saved_to_disk {
+                                Alert { variant: AlertVariant::Warning,
+                                    div { class: "stack",
+                                        p {
+                                            {tr(
+                                                es,
+                                                "Tu documento ya está firmado en memoria, pero cancelaste el guardado. Puedes guardarlo ahora o verificarlo sin volver a firmar.",
+                                                "Your document is signed in memory, though saving was cancelled. You can save it now or verify it without re-signing.",
+                                            )}
+                                        }
+                                        Button {
+                                            variant: ButtonVariant::Primary,
+                                            disabled: busy,
+                                            onclick: {
+                                                let doc_save = file.clone();
+                                                let is_pdf = matches!(format(), Format::Pades(_));
+                                                move |_| export_signed_bytes(doc_save.clone(), is_pdf)
+                                            },
+                                            {tr(es, "Guardar copia firmada…", "Save signed copy…")}
+                                        }
+                                    }
+                                }
+                            }
                             ui::SigningResult { es, output, action_error: result_error(),
-                                on_open: move |_| open_export(false),
-                                on_share: move |_| share_export(true),
+                                on_open: move |_| {
+                                    if saved_to_disk {
+                                        open_export(false);
+                                    }
+                                },
+                                on_share: move |_| {
+                                    if saved_to_disk {
+                                        share_export(true);
+                                    }
+                                },
                                 on_verify: move |_| {
                                     verify_input.set(Some(file.clone()));
                                     flow_active.set(false);
@@ -462,25 +810,82 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     Button { onclick: cancel, "data-native-back": "true", {tr(es, "Cancelar", "Cancel")} }
                 }
             }
-            if matches!(status(), Status::Signing) {
+            if matches!(&*status.read(), Status::Signing) {
                 p { role: "status",
                     onmounted: move |_| {
                         let Some(ready) = signing_view.borrow_mut().take() else { return; };
                         spawn(async move {
-                            // Let Wry acknowledge the rendered view before another Activity covers it.
                             let frame = dioxus::document::eval("await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));");
                             if frame.await.is_ok() {
                                 let _ = ready.send(());
                             }
                         });
                     },
-                    {status().text(es)}
+                    {status.read().text(es)}
                 }
-            } else if !saved && !status().text(es).is_empty() {
-                p { role: "status", {status().text(es)} }
+            } else if !saved && !status.read().text(es).is_empty() {
+                p { role: "status", {status.read().text(es)} }
             }
         }
     }
+}
+
+fn sign_approved_with_optional_tsa(
+    pending: SigningReview,
+    key: &mut dyn SigningKey,
+    tsa_url: Option<&str>,
+    proxy: Option<&firmica_net::ProxyConfig>,
+    handle: &tokio::runtime::Handle,
+) -> Result<Vec<u8>, ApprovalError> {
+    if let Some(url) = tsa_url {
+        if let Ok(validated) = firmica_net::validate_tsa_url(url) {
+            let nonce = mobile::verify::random_tsa_nonce();
+            return pending.approve().sign_with_timestamp_digest(
+                key,
+                DigestAlgorithm::Sha256,
+                nonce,
+                |req_der| {
+                    handle
+                        .block_on(firmica_net::request_timestamp_with_proxy(
+                            &validated, req_der, proxy,
+                        ))
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                },
+            );
+        }
+    }
+    pending.approve().sign(key)
+}
+
+fn review_error_text(error: &ApprovalError, es: bool) -> String {
+    match error {
+        ApprovalError::CertificateRestricted(_) => tr(
+            es,
+            "El certificado está caducado o no es apto para firmar documentos.",
+            "The selected certificate is expired or restricted from document signing.",
+        ),
+        ApprovalError::UnsupportedAlgorithm => tr(
+            es,
+            "El certificado no admite el algoritmo requerido.",
+            "The selected certificate does not support the required algorithm.",
+        ),
+        ApprovalError::Pades(_) => tr(
+            es,
+            "No se puede firmar este PDF (puede estar protegido, bloqueado o tener una posición inválida).",
+            "Cannot sign this PDF (it may be locked, encrypted, or have an invalid signature placement).",
+        ),
+        ApprovalError::Xades(_) => tr(
+            es,
+            "No se puede firmar este XML (comprueba que sea un XML válido sin DTD).",
+            "Cannot sign this XML (check that it is valid XML without a DTD).",
+        ),
+        _ => tr(
+            es,
+            "El documento o el certificado no cumplen las condiciones de firma.",
+            "The document or certificate does not meet the signing requirements.",
+        ),
+    }
+    .to_owned()
 }
 
 struct AbortWhenDropped(tokio::task::AbortHandle);
@@ -491,23 +896,21 @@ impl Drop for AbortWhenDropped {
     }
 }
 
-fn source_name(key: &AndroidKey, es: bool) -> &'static str {
-    if key.managed() {
-        tr(es, "PKCS#12 importado", "Imported PKCS#12")
-    } else {
-        "Android KeyChain"
-    }
-}
-
 #[derive(Clone)]
 enum Status {
     Idle,
     Waiting,
     Signing,
-    Saved(Option<String>, SelectedDocument),
+    NfcWaitingTap,
+    NfcMessage(String),
+    Saved {
+        output: Option<String>,
+        saved_to_disk: bool,
+        document: SelectedDocument,
+    },
     Cancelled,
     Failed,
-    ReviewFailed,
+    ReviewError(String),
     TooLarge,
     Imported,
     Deleted,
@@ -530,37 +933,26 @@ impl From<Failure> for Status {
 }
 
 impl Status {
-    fn text(&self, es: bool) -> &'static str {
+    fn text(&self, es: bool) -> String {
         match self {
-            Self::Imported => tr(es, "Identidad importada y seleccionada.", "Identity imported and selected."),
-            Self::Deleted => tr(es, "Identidad eliminada.", "Identity deleted."),
-            Self::ImportFailed => tr(es, "No se pudo importar el archivo. Comprueba la contraseña y que contenga una clave RSA o P-256 admitida.", "Import failed. Check the password and that the file contains a supported RSA or P-256 key."),
-            Self::NoManagedIdentities => tr(es, "No hay identidades importadas.", "There are no imported identities."),
-            Self::ScreenLockRequired => tr(es, "Activa el bloqueo de pantalla de Android para usar identidades importadas.", "Set an Android screen lock to use imported identities."),
-            Self::Idle => "",
-            Self::Waiting => tr(es, "Esperando…", "Waiting…"),
-            Self::Signing => tr(
+            Self::Imported => tr(es, "Identidad importada y seleccionada.", "Identity imported and selected.").to_owned(),
+            Self::Deleted => tr(es, "Identidad eliminada.", "Identity deleted.").to_owned(),
+            Self::ImportFailed => tr(
                 es,
-                "Firmando o esperando el destino…",
-                "Signing or waiting for an export destination…",
-            ),
-            Self::Saved(..) => tr(es, "Firma guardada.", "Signature saved."),
-            Self::Cancelled => tr(es, "Operación cancelada.", "Operation cancelled."),
-            Self::Failed => tr(
-                es,
-                "La operación no se pudo completar.",
-                "The operation could not be completed.",
-            ),
-            Self::ReviewFailed => tr(
-                es,
-                "El documento o el certificado no cumplen las condiciones de firma.",
-                "The document or certificate does not meet the signing requirements.",
-            ),
-            Self::TooLarge => tr(
-                es,
-                "El archivo supera el tamaño permitido.",
-                "The file exceeds the size limit.",
-            ),
+                "No se pudo importar el archivo. Comprueba la contraseña y que contenga una clave RSA, P-256, P-384 o P-521 admitida.",
+                "Import failed. Check the password and that the file contains a supported RSA, P-256, P-384, or P-521 key.",
+            ).to_owned(),
+            Self::NoManagedIdentities => tr(es, "No hay identidades importadas.", "There are no imported identities.").to_owned(),
+            Self::ScreenLockRequired => tr(es, "Activa el bloqueo de pantalla de Android para usar identidades importadas.", "Set an Android screen lock to use imported identities.").to_owned(),
+            Self::Idle => String::new(),
+            Self::Waiting => tr(es, "Esperando…", "Waiting…").to_owned(),
+            Self::Signing => tr(es, "Firmando y preparando el archivo…", "Signing and preparing file…").to_owned(),
+            Self::NfcWaitingTap => tr(es, "Acerca tu DNIe a la antena NFC y mantenlo inmóvil para firmar…", "Hold your DNIe flat against the NFC antenna to sign…").to_owned(),
+            Self::NfcMessage(msg) | Self::ReviewError(msg) => msg.clone(),
+            Self::Saved { .. } => tr(es, "Firma completada.", "Signing complete.").to_owned(),
+            Self::Cancelled => tr(es, "Operación cancelada.", "Operation cancelled.").to_owned(),
+            Self::Failed => tr(es, "La operación no se pudo completar.", "The operation could not be completed.").to_owned(),
+            Self::TooLarge => tr(es, "El archivo supera el tamaño permitido.", "The file exceeds the size limit.").to_owned(),
         }
     }
 }

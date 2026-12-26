@@ -1,30 +1,86 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use dioxus::{dioxus_core::Task, prelude::*};
-use firmica_core::signing::SigningReview;
+use firmica_core::preferences::SignatureLevel;
+use firmica_core::signing::{ApprovalError, SigningReview};
 use firmica_signing::{
     certificate_fingerprint,
     format::{ContentMode, Format},
     limits::MAX_CONTENT_BYTES,
-    SigningKey,
+    DigestAlgorithm, SigningKey,
 };
 use mobile::ios::{
     documents::{self, DeviceAuthorization, Document, PickerError},
     import_pkcs12, ImportedSigningIdentity, Keychain, StoredSigningIdentity, MAX_PKCS12_BYTES,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use security_framework::certificate::SecCertificate;
 use ui::{
-    hex_upper as hex, tr, Button, ButtonVariant, Card, ContinueSigning, Input, SelectedDocument,
-    SignatureStep, SigningLayout, SigningStep,
+    hex_upper as hex, tr, Alert, AlertVariant, Button, ButtonVariant, Card, ContinueSigning, Input,
+    SelectedDocument, SignatureStep, SigningLayout, SigningStep,
 };
 use zeroize::Zeroizing;
 
-use super::nfc_dnie::NfcDniePanel;
+use super::nfc_dnie::{
+    error_message as nfc_error_message, NfcDniePinInput, NfcDnieSelection, NfcDnieSelector,
+};
 use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::browser_signing::LocalDraft;
 
 type Identities = Vec<(String, StoredSigningIdentity)>;
+
+#[derive(Clone)]
+enum SelectedIosIdentity {
+    Keychain(StoredSigningIdentity),
+    NfcDnie(NfcDnieSelection),
+}
+
+impl SelectedIosIdentity {
+    fn identity(&self) -> firmica_signing::CertificateIdentity {
+        match self {
+            Self::Keychain(item) => item.identity().clone(),
+            Self::NfcDnie(sel) => sel.cert.identity(),
+        }
+    }
+
+    fn capabilities(&self) -> &[firmica_signing::SigningCapability] {
+        match self {
+            Self::Keychain(item) => item.capabilities(),
+            Self::NfcDnie(sel) => &sel.cert.capabilities,
+        }
+    }
+
+    fn algorithm(&self) -> firmica_signing::SignatureAlgorithm {
+        match self {
+            Self::Keychain(item) => item.algorithm(),
+            Self::NfcDnie(sel) => sel.cert.default_algorithm,
+        }
+    }
+
+    fn source_name(&self, es: bool) -> &'static str {
+        match self {
+            Self::Keychain(_) => tr(es, "Llavero de iOS", "iOS Keychain"),
+            Self::NfcDnie(_) => tr(es, "DNIe 3.0 / 4.0 (NFC)", "Spanish DNIe 3.0 / 4.0 (NFC)"),
+        }
+    }
+
+    fn is_nfc(&self) -> bool {
+        matches!(self, Self::NfcDnie(_))
+    }
+
+    fn nfc_retries_left(&self) -> Option<u8> {
+        match self {
+            Self::NfcDnie(sel) => sel.cert.pin_retries_left,
+            Self::Keychain(_) => None,
+        }
+    }
+}
+
+fn load_ios_prefs() -> firmica_core::preferences::AppPreferences {
+    mobile::config::ios_storage_dir()
+        .and_then(|dir| mobile::config::load_from_dir(&dir).ok())
+        .unwrap_or_default()
+}
 
 #[component]
 pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
@@ -33,6 +89,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let navigator = use_navigator();
     let mut result_error = use_signal(|| false);
     let mut signed_copy = use_signal(|| None::<SelectedDocument>);
+    let mut saved_to_files = use_signal(|| false);
     let mut document = use_signal(|| None::<SelectedDocument>);
     let mut step = use_signal(|| SigningStep::Document);
     let mut draft = use_signal(|| None::<LocalDraft>);
@@ -43,13 +100,15 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let accept_import = pending_import.clone();
     let cancel_import = pending_import.clone();
     let mut identities = use_signal(Identities::new);
-    let mut selected = use_signal(|| None::<StoredSigningIdentity>);
+    let mut selected = use_signal(|| None::<SelectedIosIdentity>);
     let mut delete_confirmation = use_signal(|| false);
     let mut format = use_signal(|| Format::cades(ContentMode::Attached));
-    let mut pending = use_signal(|| None::<(SigningReview, StoredSigningIdentity)>);
-    let mut review = use_signal(|| None::<ReviewDetails>);
+    let mut pending = use_signal(|| None::<(SigningReview, SelectedIosIdentity)>);
+    let mut review = use_signal(|| None::<(ReviewDetails, bool, Option<u8>, &'static str)>);
     let mut consent = use_signal(|| false);
     let mut preview_ready = use_signal(|| false);
+    let mut nfc_pin = use_signal(String::new);
+    let mut nfc_pin_gen = use_signal(|| 0_u64);
     let mut operation = use_signal(|| None::<Operation>);
     let mut status = use_signal(|| Status::Idle);
 
@@ -164,7 +223,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             {
                 Ok(Ok((label, item))) => {
                     let fingerprint = *item.fingerprint();
-                    selected.set(Some(item.clone()));
+                    selected.set(Some(SelectedIosIdentity::Keychain(item.clone())));
                     if !identities
                         .peek()
                         .iter()
@@ -185,7 +244,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         if operation.peek().is_some() || !delete_confirmation() {
             return;
         }
-        let Some(item) = selected.peek().clone() else {
+        let Some(SelectedIosIdentity::Keychain(item)) = selected.peek().clone() else {
             return;
         };
         delete_confirmation.set(false);
@@ -216,17 +275,18 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         let Some(input) = document.peek().clone() else {
             return;
         };
-        let format = format();
+        let fmt = format();
         let task = spawn(async move {
             match tokio::task::spawn_blocking(move || {
                 let (name, bytes) = input.into_signing_input();
+                let cert_id = identity.identity();
                 SigningReview::prepare(
                     name,
                     bytes,
-                    identity.identity(),
+                    &cert_id,
                     identity.capabilities(),
                     identity.algorithm(),
-                    format,
+                    fmt,
                 )
                 .map(|review| (review, identity))
             })
@@ -234,12 +294,34 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
             {
                 Ok(Ok((prepared, identity))) => {
                     preview_ready.set(prepared.pdf_preview().is_none());
-                    review.set(Some(ReviewDetails::from(&prepared)));
+                    let is_nfc = identity.is_nfc();
+                    let retries = identity.nfc_retries_left();
+                    let src = identity.source_name(es);
+                    review.set(Some((ReviewDetails::from(&prepared), is_nfc, retries, src)));
                     pending.set(Some((prepared, identity)));
                     consent.set(false);
+                    nfc_pin.set(String::new());
+                    *nfc_pin_gen.write() += 1;
                     status.set(Status::Idle);
                 }
-                _ => status.set(Status::ReviewFailed),
+                Ok(Err(error)) => {
+                    if matches!(
+                        error,
+                        ApprovalError::CertificateRestricted(_)
+                            | ApprovalError::UnsupportedAlgorithm
+                    ) {
+                        step.set(SigningStep::Certificate);
+                    }
+                    status.set(Status::ReviewError(review_error_text(&error, es)));
+                }
+                Err(_) => status.set(Status::ReviewError(
+                    tr(
+                        es,
+                        "El documento o el certificado no cumplen las condiciones de firma.",
+                        "The document or certificate does not meet the signing requirements.",
+                    )
+                    .to_owned(),
+                )),
             }
             operation.set(None);
         });
@@ -250,52 +332,216 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         if !consent() || operation.peek().is_some() {
             return;
         }
-        let Some((approved, identity)) = pending.write().take() else {
+        let is_nfc = pending.peek().as_ref().is_some_and(|(_, id)| id.is_nfc());
+        if is_nfc && nfc_pin.peek().is_empty() {
+            status.set(Status::NfcMessage(
+                tr(
+                    es,
+                    "Introduce el PIN de tu DNIe antes de firmar.",
+                    "Enter your DNIe PIN before signing.",
+                )
+                .to_owned(),
+            ));
+            return;
+        }
+        let Some((approved_review, identity)) = pending.write().take() else {
             return;
         };
         consent.set(false);
-        let Some(authorization) = DeviceAuthorization::new(es).map(Arc::new) else {
-            status.set(Status::Failed);
-            review.set(None);
-            return;
-        };
-        let context = authorization.clone();
-        *start_authorization.borrow_mut() = Some(authorization);
-        let finish_authorization = start_authorization.clone();
-        let filename = ui::signed_filename(approved.document_name(), approved.format().extension());
-        let approved = approved.approve();
-        status.set(Status::Authorizing);
-        let task = spawn(async move {
-            let output = tokio::task::spawn_blocking(move || {
-                if !context.authorize() {
-                    return Err(Status::AuthorizationDenied);
-                }
-                let result = approved.sign(&mut identity.with_authorization(&context));
-                context.cancel();
-                result.map_err(|_| Status::Failed)
-            })
-            .await;
-            let result = match output {
-                Ok(Ok(bytes)) => {
-                    status.set(Status::Exporting);
-                    // Hold the immutable review until signing and export both complete.
-                    match documents::export_named(&filename, bytes.clone()).await {
-                        Ok(()) => {
-                            signed_copy.set(Some(SelectedDocument::new(filename, bytes)));
-                            Status::Saved
+        let filename = ui::signed_filename(
+            approved_review.document_name(),
+            approved_review.format().extension(),
+        );
+        let fmt_for_retry = approved_review.format().clone();
+        let prefs = load_ios_prefs();
+        let level = prefs.signing.default_level;
+        let tsa_url = mobile::config::active_tsa_url(&prefs);
+        let proxy = mobile::config::active_proxy(&prefs);
+
+        match identity {
+            SelectedIosIdentity::Keychain(keychain_id) => {
+                let Some(authorization) = DeviceAuthorization::new(es).map(Arc::new) else {
+                    status.set(Status::Failed);
+                    review.set(None);
+                    return;
+                };
+                let context = authorization.clone();
+                *start_authorization.borrow_mut() = Some(authorization);
+                let finish_authorization = start_authorization.clone();
+                status.set(Status::Authorizing);
+                let task = spawn(async move {
+                    let tsa_for_sign = tsa_url.clone();
+                    let proxy_for_sign = proxy.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    let output = tokio::task::spawn_blocking(move || {
+                        if !context.authorize() {
+                            return Err(Status::AuthorizationDenied);
                         }
-                        Err(error) => error.into(),
+                        let mut key = keychain_id.with_authorization(&context);
+                        let result = sign_approved_with_optional_tsa(
+                            approved_review,
+                            &mut key,
+                            tsa_for_sign.as_deref(),
+                            proxy_for_sign.as_ref(),
+                            &handle,
+                        );
+                        context.cancel();
+                        result.map_err(|_| Status::Failed)
+                    })
+                    .await;
+                    let result = match output {
+                        Ok(Ok(mut bytes)) => {
+                            if level.requires_ltv() {
+                                let archive_tsa = (level == SignatureLevel::BaselineLta)
+                                    .then_some(tsa_url)
+                                    .flatten();
+                                if let Ok(upgraded) = mobile::verify::upgrade_document_ltv(
+                                    bytes.clone(),
+                                    None,
+                                    Vec::new(),
+                                    true,
+                                    archive_tsa,
+                                    DigestAlgorithm::Sha256,
+                                    proxy,
+                                )
+                                .await
+                                {
+                                    bytes = upgraded;
+                                }
+                            }
+                            // Preserve signed bytes BEFORE presenting Save dialog so cancelling
+                            // Save never destroys the signature!
+                            signed_copy
+                                .set(Some(SelectedDocument::new(filename.clone(), bytes.clone())));
+                            status.set(Status::Exporting);
+                            match documents::export_named(&filename, bytes).await {
+                                Ok(()) => {
+                                    saved_to_files.set(true);
+                                    Status::Saved
+                                }
+                                Err(_) => {
+                                    saved_to_files.set(false);
+                                    Status::Saved
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => error,
+                        Err(_) => Status::Failed,
+                    };
+                    finish_authorization.borrow_mut().take();
+                    review.set(None);
+                    status.set(result);
+                    operation.set(None);
+                });
+                operation.set(Some(Operation::cancellable(task)));
+            }
+            SelectedIosIdentity::NfcDnie(sel) => {
+                let raw_pin = std::mem::take(&mut *nfc_pin.write());
+                *nfc_pin_gen.write() += 1;
+                let pin_val = SecretString::from(raw_pin);
+                let can_val = SecretString::from(sel.can.expose_secret().to_owned());
+                let sel_for_retry = sel.clone();
+                let doc_snapshot = document.peek().clone();
+                status.set(Status::Authorizing);
+                let task = spawn(async move {
+                    let tsa_for_sign = tsa_url.clone();
+                    let proxy_for_sign = proxy.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    let signed = tokio::task::spawn_blocking(move || {
+                        mobile::ios::nfc::sign_with_dnie(
+                            &sel.cert,
+                            can_val,
+                            pin_val,
+                            es,
+                            move |nfc_key| {
+                                sign_approved_with_optional_tsa(
+                                    approved_review,
+                                    nfc_key,
+                                    tsa_for_sign.as_deref(),
+                                    proxy_for_sign.as_ref(),
+                                    &handle,
+                                )
+                                .map_err(|_| firmica_signing::SigningError::BackendFailure)
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap_or(Err(mobile::nfc_dnie::NfcDnieError::SigningFailed));
+                    match signed {
+                        Ok(mut bytes) => {
+                            if level.requires_ltv() {
+                                let archive_tsa = (level == SignatureLevel::BaselineLta)
+                                    .then_some(tsa_url)
+                                    .flatten();
+                                if let Ok(upgraded) = mobile::verify::upgrade_document_ltv(
+                                    bytes.clone(),
+                                    None,
+                                    Vec::new(),
+                                    true,
+                                    archive_tsa,
+                                    DigestAlgorithm::Sha256,
+                                    proxy,
+                                )
+                                .await
+                                {
+                                    bytes = upgraded;
+                                }
+                            }
+                            signed_copy
+                                .set(Some(SelectedDocument::new(filename.clone(), bytes.clone())));
+                            review.set(None);
+                            status.set(Status::Exporting);
+                            match documents::export_named(&filename, bytes).await {
+                                Ok(()) => saved_to_files.set(true),
+                                Err(_) => saved_to_files.set(false),
+                            }
+                            status.set(Status::Saved);
+                        }
+                        Err(err) => {
+                            // Keep user on Step 4 Review for PIN/tap retry without losing placement!
+                            if let Some(doc) = doc_snapshot {
+                                let mut retry_sel = sel_for_retry;
+                                if let mobile::nfc_dnie::NfcDnieError::PinIncorrect {
+                                    retries_left,
+                                } = err
+                                {
+                                    if retries_left.is_some() {
+                                        retry_sel.cert.pin_retries_left = retries_left;
+                                    }
+                                }
+                                let (name, bytes) = doc.into_signing_input();
+                                let id = retry_sel.cert.identity();
+                                if let Ok(rebuilt) = SigningReview::prepare(
+                                    name,
+                                    bytes,
+                                    &id,
+                                    &retry_sel.cert.capabilities,
+                                    retry_sel.cert.default_algorithm,
+                                    fmt_for_retry,
+                                ) {
+                                    let retries = retry_sel.cert.pin_retries_left;
+                                    let src = SelectedIosIdentity::NfcDnie(retry_sel.clone())
+                                        .source_name(es);
+                                    review.set(Some((
+                                        ReviewDetails::from(&rebuilt),
+                                        true,
+                                        retries,
+                                        src,
+                                    )));
+                                    pending.set(Some((
+                                        rebuilt,
+                                        SelectedIosIdentity::NfcDnie(retry_sel),
+                                    )));
+                                }
+                            }
+                            status.set(Status::NfcMessage(nfc_error_message(err, es)));
+                        }
                     }
-                }
-                Ok(Err(error)) => error,
-                Err(_) => Status::Failed,
-            };
-            finish_authorization.borrow_mut().take();
-            review.set(None);
-            status.set(result);
-            operation.set(None);
-        });
-        operation.set(Some(Operation::cancellable(task)));
+                    operation.set(None);
+                });
+                operation.set(Some(Operation::cancellable(task)));
+            }
+        }
     };
 
     let cancel = move |_| {
@@ -320,6 +566,8 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         pending.set(None);
         review.set(None);
         consent.set(false);
+        nfc_pin.set(String::new());
+        *nfc_pin_gen.write() += 1;
         if document.peek().is_none() {
             draft.set(None);
         }
@@ -340,10 +588,10 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
     let summary = snapshot
         .as_ref()
         .map(|value| (value.name().to_owned(), value.bytes().len()));
-    let saved = matches!(status(), Status::Saved);
+    let saved = matches!(&*status.read(), Status::Saved);
     use_effect(move || {
-        let saved = matches!(status(), Status::Saved);
-        if saved {
+        let is_saved = matches!(&*status.read(), Status::Saved);
+        if is_saved {
             draft.set(None);
         }
         flow_active.set(step() != SigningStep::Document);
@@ -358,6 +606,15 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
         .as_ref()
         .and_then(|item| template_fields_from_der(&item.identity().certificate_der));
     let cert_label = cert_fields.as_ref().and_then(|f| f.subject_cn.clone());
+    let selected_keychain_fp = match selected.read().as_ref() {
+        Some(SelectedIosIdentity::Keychain(k)) => Some(*k.fingerprint()),
+        _ => None,
+    };
+    let selected_nfc = match selected.read().as_ref() {
+        Some(SelectedIosIdentity::NfcDnie(sel)) => Some(sel.clone()),
+        _ => None,
+    };
+
     rsx! {
         main { class: "page", lang: if es { "es" } else { "en" },
             if current_step == SigningStep::Document {
@@ -429,49 +686,46 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                 }
                             }
                         } else {
-                            label { class: "field-label", {tr(es, "Certificado guardado", "Saved certificate")}
+                            label { class: "field-label", {tr(es, "Certificado guardado en el llavero", "Saved Keychain certificate")}
                                 select {
                                     class: "dx-input",
-                                    onchange: move |event| selected.set(identities.peek().iter()
-                                        .find(|(_, item)| hex(item.fingerprint()) == event.value()).map(|(_, item)| item.clone())),
-                                    option { value: "", selected: selected.read().is_none(), {tr(es, "Selecciona un certificado", "Select a certificate")} }
+                                    onchange: move |event| {
+                                        let chosen = identities
+                                            .peek()
+                                            .iter()
+                                            .find(|(_, item)| hex(item.fingerprint()) == event.value())
+                                            .map(|(_, item)| SelectedIosIdentity::Keychain(item.clone()));
+                                        selected.set(chosen);
+                                    },
+                                    option { value: "", selected: selected_keychain_fp.is_none(), {tr(es, "Selecciona un certificado", "Select a certificate")} }
                                     for (label, item) in identities.read().iter() {
                                         option { key: "{hex(item.fingerprint())}", value: hex(item.fingerprint()),
-                                            selected: selected.read().as_ref().is_some_and(|choice| choice.fingerprint() == item.fingerprint()),
+                                            selected: selected_keychain_fp.is_some_and(|fp| fp == *item.fingerprint()),
                                             "{label}"
                                         }
                                     }
                                 }
+                            }
+                            NfcDnieSelector {
+                                es,
+                                busy,
+                                selected: selected_nfc,
+                                on_select: move |sel| {
+                                    selected.set(Some(SelectedIosIdentity::NfcDnie(sel)));
+                                    status.set(Status::Idle);
+                                },
                             }
                             ui::Collapsible { title: tr(es, "Gestionar certificados", "Manage certificates").to_owned(),
                                 div { class: "actions",
                                     Button { onclick: move |_| choose_container(true),
                                         {tr(es, "Importar archivo .p12…", "Import .p12 file…")}
                                     }
-                                    if selected.read().is_some() {
+                                    if selected_keychain_fp.is_some() {
                                         Button { variant: ButtonVariant::Destructive, onclick: move |_| delete_confirmation.set(true),
                                             {tr(es, "Eliminar certificado…", "Delete certificate…")}
                                         }
                                     }
                                 }
-                            }
-                            NfcDniePanel {
-                                es,
-                                busy,
-                                document: snapshot.clone(),
-                                format: format(),
-                                on_signed: move |(filename, bytes): (String, Vec<u8>)| {
-                                    spawn(async move {
-                                        status.set(Status::Exporting);
-                                        match documents::export_named(&filename, bytes.clone()).await {
-                                            Ok(()) => {
-                                                signed_copy.set(Some(SelectedDocument::new(filename, bytes)));
-                                                status.set(Status::Saved);
-                                            }
-                                            Err(err) => status.set(err.into()),
-                                        }
-                                    });
-                                },
                             }
                             ContinueSigning { es, disabled: selected.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
                         }
@@ -491,20 +745,62 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                         }
                     },
                     SigningStep::Review => rsx! {
-                        if let Some(review) = review.as_ref() {
+                        if let Some((review_details, is_nfc, retries_left, source)) = review.as_ref() {
                             Card {
-                                ReviewSummary { review: review.clone(), source: tr(es, "Llavero de iOS", "iOS Keychain"), es, on_preview: move |ready| preview_ready.set(ready) }
+                                ReviewSummary { review: review_details.clone(), source: *source, es, on_preview: move |ready| preview_ready.set(ready) }
+                                if *is_nfc {
+                                    NfcDniePinInput {
+                                        es,
+                                        busy,
+                                        retries_left: *retries_left,
+                                        pin: nfc_pin,
+                                        pin_generation: nfc_pin_gen(),
+                                    }
+                                }
                                 if !busy {
                                     ui::CheckField { checked: consent(), disabled: !preview_ready(),
                                         on_change: move |checked| consent.set(checked),
                                         {tr(es, "Autorizo firmar este documento con el certificado mostrado.", "I authorize signing this document with the certificate shown.")}
                                     }
-                                    Button { variant: ButtonVariant::Primary, disabled: !preview_ready() || !consent(), onclick: sign,
-                                        {tr(es, "Firmar y exportar", "Sign and export")}
+                                    Button {
+                                        variant: ButtonVariant::Primary,
+                                        disabled: !preview_ready() || !consent() || (*is_nfc && nfc_pin().is_empty()),
+                                        onclick: sign,
+                                        if *is_nfc {
+                                            {tr(es, "Acercar DNIe y firmar", "Tap DNIe and sign")}
+                                        } else {
+                                            {tr(es, "Firmar y guardar", "Sign and save")}
+                                        }
                                     }
                                 }
                             }
                         } else if saved {
+                            if !saved_to_files() {
+                                Alert { variant: AlertVariant::Warning,
+                                    div { class: "stack",
+                                        p {
+                                            {tr(
+                                                es,
+                                                "Tu documento ya está firmado. Puedes compartirlo, guardarlo en Archivos o verificarlo sin volver a firmar.",
+                                                "Your document is signed. You can share it, save it to Files, or verify it without re-signing.",
+                                            )}
+                                        }
+                                        Button {
+                                            variant: ButtonVariant::Primary,
+                                            onclick: move |_| async move {
+                                                let file = signed_copy.peek().clone();
+                                                if let Some(file) = file {
+                                                    let (name, bytes) = file.into_signing_input();
+                                                    if documents::export_named(&name, bytes).await.is_ok() {
+                                                        saved_to_files.set(true);
+                                                    }
+                                                }
+                                            },
+                                            {tr(es, "Guardar en Archivos…", "Save to Files…")}
+                                        }
+                                    }
+                                }
+                            }
                             ui::SigningResult { es, action_error: result_error(),
                                 on_open: move |_| async move {
                                     let file = signed_copy.peek().clone();
@@ -527,6 +823,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                 },
                                 on_reset: move |_| {
                                     signed_copy.set(None);
+                                    saved_to_files.set(false);
                                     document.set(None);
                                     selected.set(None);
                                     draft.set(None);
@@ -541,11 +838,69 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     Button { onclick: cancel, {tr(es, "Cancelar", "Cancel")} }
                 }
             }
-            if !saved && !status().text(es, busy).is_empty() {
-                p { role: "status", {status().text(es, busy)} }
+            if !saved && !status.read().text(es, busy).is_empty() {
+                p { role: "status", {status.read().text(es, busy)} }
             }
         }
     }
+}
+
+fn sign_approved_with_optional_tsa(
+    pending: SigningReview,
+    key: &mut dyn SigningKey,
+    tsa_url: Option<&str>,
+    proxy: Option<&firmica_net::ProxyConfig>,
+    handle: &tokio::runtime::Handle,
+) -> Result<Vec<u8>, ApprovalError> {
+    if let Some(url) = tsa_url {
+        if let Ok(validated) = firmica_net::validate_tsa_url(url) {
+            let nonce = mobile::verify::random_tsa_nonce();
+            return pending.approve().sign_with_timestamp_digest(
+                key,
+                DigestAlgorithm::Sha256,
+                nonce,
+                |req_der| {
+                    handle
+                        .block_on(firmica_net::request_timestamp_with_proxy(
+                            &validated, req_der, proxy,
+                        ))
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                },
+            );
+        }
+    }
+    pending.approve().sign(key)
+}
+
+fn review_error_text(error: &ApprovalError, es: bool) -> String {
+    match error {
+        ApprovalError::CertificateRestricted(_) => tr(
+            es,
+            "El certificado está caducado o no es apto para firmar documentos.",
+            "The selected certificate is expired or restricted from document signing.",
+        ),
+        ApprovalError::UnsupportedAlgorithm => tr(
+            es,
+            "El certificado no admite el algoritmo requerido.",
+            "The selected certificate does not support the required algorithm.",
+        ),
+        ApprovalError::Pades(_) => tr(
+            es,
+            "No se puede firmar este PDF (puede estar protegido, bloqueado o tener una posición inválida).",
+            "Cannot sign this PDF (it may be locked, encrypted, or have an invalid signature placement).",
+        ),
+        ApprovalError::Xades(_) => tr(
+            es,
+            "No se puede firmar este XML (comprueba que sea un XML válido sin DTD).",
+            "Cannot sign this XML (check that it is valid XML without a DTD).",
+        ),
+        _ => tr(
+            es,
+            "El documento o el certificado no cumplen las condiciones de firma.",
+            "The document or certificate does not meet the signing requirements.",
+        ),
+    }
+    .to_owned()
 }
 
 struct Operation {
@@ -570,10 +925,35 @@ impl Operation {
 }
 
 fn identity_label(der: &[u8]) -> String {
+    if let Ok(assessment) =
+        firmica_validation::assess_document_signing(der, std::time::SystemTime::now())
+    {
+        let holder = assessment
+            .subject_name()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| assessment.subject());
+        let issuer = assessment.issuer_name().filter(|s| !s.is_empty());
+        let expiry = x509_cert::der::DateTime::from_system_time(assessment.not_after())
+            .map(|dt| format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day()))
+            .ok();
+        let fp = hex(&certificate_fingerprint(der));
+        let short_fp = &fp[..8.min(fp.len())];
+        let mut parts = vec![holder.to_owned()];
+        if let Some(iss) = issuer {
+            parts.push(iss.to_owned());
+        }
+        if let Some(exp) = expiry {
+            parts.push(exp);
+        }
+        parts.push(format!("#{short_fp}"));
+        return parts.join(" · ");
+    }
     let subject = SecCertificate::from_der(der)
         .map(|cert| cert.subject_summary())
         .unwrap_or_default();
-    format!("{subject} · {}", hex(&certificate_fingerprint(der)))
+    let fp = hex(&certificate_fingerprint(der));
+    let short_fp = &fp[..8.min(fp.len())];
+    format!("{subject} · #{short_fp}")
 }
 
 pub(super) fn load_identities() -> Result<Identities, mobile::ios::KeychainError> {
@@ -585,7 +965,7 @@ pub(super) fn load_identities() -> Result<Identities, mobile::ios::KeychainError
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Status {
     Idle,
     Authorizing,
@@ -595,7 +975,8 @@ enum Status {
     Unavailable,
     TooLarge,
     Failed,
-    ReviewFailed,
+    ReviewError(String),
+    NfcMessage(String),
     ImportFailed,
     StorageFailed,
     Imported,
@@ -614,23 +995,27 @@ impl From<PickerError> for Status {
 }
 
 impl Status {
-    fn text(self, es: bool, busy: bool) -> &'static str {
+    fn text(&self, es: bool, busy: bool) -> String {
         match self {
-            Self::Idle if busy => tr(es, "Esperando…", "Waiting…"),
-            Self::Idle => "",
-            Self::Authorizing => tr(es, "Esperando la autorización del dispositivo…", "Waiting for device authorization…"),
-            Self::Exporting => tr(es, "Selecciona dónde guardar la firma.", "Choose where to save the signature."),
-            Self::Saved => tr(es, "Firma guardada.", "Signature saved."),
-            Self::Cancelled => tr(es, "Operación cancelada.", "Operation cancelled."),
-            Self::Unavailable => tr(es, "No se pudo acceder al archivo o destino.", "The file or destination could not be accessed."),
-            Self::TooLarge => tr(es, "El archivo supera el tamaño permitido.", "The file exceeds the size limit."),
-            Self::Failed => tr(es, "No se pudo completar la operación.", "The operation could not be completed."),
-            Self::ReviewFailed => tr(es, "El documento o el certificado no cumplen las condiciones de firma.", "The document or certificate does not meet the signing requirements."),
-            Self::ImportFailed => tr(es, "Comprueba la contraseña y que el archivo contenga una clave RSA o P-256 admitida.", "Check the password and that the file contains a supported RSA or P-256 key."),
-            Self::StorageFailed => tr(es, "No se pudo guardar la identidad. Comprueba que el dispositivo tenga un código activo.", "The identity could not be saved. Check that the device has a passcode."),
-            Self::Imported => tr(es, "Identidad guardada en el llavero de Firmica.", "Identity saved in Firmica’s Keychain."),
-            Self::Deleted => tr(es, "Identidad eliminada.", "Identity deleted."),
-            Self::AuthorizationDenied => tr(es, "La autorización del dispositivo se canceló o no está disponible.", "Device authorization was cancelled or unavailable."),
+            Self::Idle if busy => tr(es, "Esperando…", "Waiting…").to_owned(),
+            Self::Idle => String::new(),
+            Self::Authorizing => tr(es, "Esperando la autorización del dispositivo…", "Waiting for device authorization…").to_owned(),
+            Self::Exporting => tr(es, "Selecciona dónde guardar la firma.", "Choose where to save the signature.").to_owned(),
+            Self::Saved => tr(es, "Firma completada.", "Signing complete.").to_owned(),
+            Self::Cancelled => tr(es, "Operación cancelada.", "Operation cancelled.").to_owned(),
+            Self::Unavailable => tr(es, "No se pudo acceder al archivo o destino.", "The file or destination could not be accessed.").to_owned(),
+            Self::TooLarge => tr(es, "El archivo supera el tamaño permitido.", "The file exceeds the size limit.").to_owned(),
+            Self::Failed => tr(es, "No se pudo completar la operación.", "The operation could not be completed.").to_owned(),
+            Self::ReviewError(msg) | Self::NfcMessage(msg) => msg.clone(),
+            Self::ImportFailed => tr(
+                es,
+                "Comprueba la contraseña y que el archivo contenga una clave RSA, P-256, P-384 o P-521 admitida.",
+                "Check the password and that the file contains a supported RSA, P-256, P-384, or P-521 key.",
+            ).to_owned(),
+            Self::StorageFailed => tr(es, "No se pudo guardar la identidad. Comprueba que el dispositivo tenga un código activo.", "The identity could not be saved. Check that the device has a passcode.").to_owned(),
+            Self::Imported => tr(es, "Identidad guardada en el llavero de Firmica.", "Identity saved in Firmica’s Keychain.").to_owned(),
+            Self::Deleted => tr(es, "Identidad eliminada.", "Identity deleted.").to_owned(),
+            Self::AuthorizationDenied => tr(es, "La autorización del dispositivo se canceló o no está disponible.", "Device authorization was cancelled or unavailable.").to_owned(),
         }
     }
 }
