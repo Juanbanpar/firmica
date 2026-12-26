@@ -27,6 +27,10 @@ const MODULE_CHANGED: u8 = 6;
 const NSS_AUTH_FAILURE: u8 = 7;
 const NSS_IDENTITY_FAILURE: u8 = 8;
 const NSS_RUNTIME_FAILURE: u8 = 9;
+const PIN_LOCKED: u8 = 10;
+const PIN_INCORRECT: u8 = 11;
+const CAN_INCORRECT: u8 = 12;
+const TOKEN_REMOVED: u8 = 13;
 
 pub(crate) fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
@@ -143,19 +147,33 @@ fn valid_pin(pin: &str) -> bool {
     pin.len() <= MAX_PASSWORD_BYTES && !pin.contains('\0')
 }
 
-pub(crate) fn error_reply(error: WorkerError) -> [u8; 2] {
-    let code = match error {
-        WorkerError::CleanupFailed => CLEANUP_FAILURE,
-        WorkerError::TokenAuthentication => AUTH_FAILURE,
-        WorkerError::TokenIdentity => IDENTITY_FAILURE,
-        WorkerError::TokenUnsupported => UNSUPPORTED,
-        WorkerError::TokenModuleChanged => MODULE_CHANGED,
-        WorkerError::NssAuthentication => NSS_AUTH_FAILURE,
-        WorkerError::NssIdentity => NSS_IDENTITY_FAILURE,
-        WorkerError::NssRuntime => NSS_RUNTIME_FAILURE,
-        _ => FAILURE,
-    };
-    [DISCOVERY_ERROR, code]
+pub(crate) fn error_reply(error: WorkerError) -> Vec<u8> {
+    match error {
+        WorkerError::TokenPinIncorrect { retries_left } => {
+            vec![
+                DISCOVERY_ERROR,
+                PIN_INCORRECT,
+                retries_left.filter(|&r| r <= 15).unwrap_or(0xFF),
+            ]
+        }
+        other => {
+            let code = match other {
+                WorkerError::CleanupFailed => CLEANUP_FAILURE,
+                WorkerError::TokenAuthentication => AUTH_FAILURE,
+                WorkerError::TokenIdentity => IDENTITY_FAILURE,
+                WorkerError::TokenUnsupported => UNSUPPORTED,
+                WorkerError::TokenModuleChanged => MODULE_CHANGED,
+                WorkerError::TokenPinLocked => PIN_LOCKED,
+                WorkerError::TokenCanIncorrect => CAN_INCORRECT,
+                WorkerError::TokenRemoved => TOKEN_REMOVED,
+                WorkerError::NssAuthentication => NSS_AUTH_FAILURE,
+                WorkerError::NssIdentity => NSS_IDENTITY_FAILURE,
+                WorkerError::NssRuntime => NSS_RUNTIME_FAILURE,
+                _ => FAILURE,
+            };
+            vec![DISCOVERY_ERROR, code]
+        }
+    }
 }
 
 pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
@@ -166,6 +184,17 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
         [DISCOVERY_ERROR, IDENTITY_FAILURE] => Some(WorkerError::TokenIdentity),
         [DISCOVERY_ERROR, UNSUPPORTED] => Some(WorkerError::TokenUnsupported),
         [DISCOVERY_ERROR, MODULE_CHANGED] => Some(WorkerError::TokenModuleChanged),
+        [DISCOVERY_ERROR, PIN_LOCKED] => Some(WorkerError::TokenPinLocked),
+        [DISCOVERY_ERROR, PIN_INCORRECT, 0xFF] => {
+            Some(WorkerError::TokenPinIncorrect { retries_left: None })
+        }
+        [DISCOVERY_ERROR, PIN_INCORRECT, retries] if *retries <= 15 => {
+            Some(WorkerError::TokenPinIncorrect {
+                retries_left: Some(*retries),
+            })
+        }
+        [DISCOVERY_ERROR, CAN_INCORRECT] => Some(WorkerError::TokenCanIncorrect),
+        [DISCOVERY_ERROR, TOKEN_REMOVED] => Some(WorkerError::TokenRemoved),
         [DISCOVERY_ERROR, NSS_AUTH_FAILURE] => Some(WorkerError::NssAuthentication),
         [DISCOVERY_ERROR, NSS_IDENTITY_FAILURE] => Some(WorkerError::NssIdentity),
         [DISCOVERY_ERROR, NSS_RUNTIME_FAILURE] => Some(WorkerError::NssRuntime),

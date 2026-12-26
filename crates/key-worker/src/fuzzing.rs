@@ -2,8 +2,9 @@
 
 use crate::{
     wire::{
-        accepts_signature, decode_identity, decode_sign_request, keystore, nss, pkcs11, pkcs8,
-        read_frame, CLOSE, CLOSED, HELLO, IDENTITY, IMPORT_ERROR, SIGN, SIGNATURE, SIGNING_ERROR,
+        accepts_signature, decode_identity, decode_sign_request, keystore, nss, pcsc_dnie, pkcs11,
+        pkcs8, read_frame, CLOSE, CLOSED, HELLO, IDENTITY, IMPORT_ERROR, SIGN, SIGNATURE,
+        SIGNING_ERROR,
     },
     WorkerError,
 };
@@ -62,6 +63,9 @@ pub fn accepts_frame(mut input: &[u8]) -> bool {
         Some(nss::DISCOVER) => nss::decode_discovery(payload).is_ok(),
         Some(nss::OPEN) => nss::decode_open(payload).is_ok(),
         Some(nss::DISCOVERED) => nss::decode_reply(payload).is_ok(),
+        Some(pcsc_dnie::DISCOVER) => pcsc_dnie::decode_discovery_request(payload).is_ok(),
+        Some(pcsc_dnie::OPEN) => pcsc_dnie::decode_open(payload).is_ok(),
+        Some(pcsc_dnie::DISCOVERED) => pcsc_dnie::decode_reply(payload).is_ok(),
         _ => payload == HELLO,
     }
 }

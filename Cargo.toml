@@ -78,10 +78,12 @@ der = { version = "0.7", features = ["std"] }
 dsa = { version = "0.7.0", default-features = false, features = ["pkcs8", "hazmat"] }
 ecdsa = { version = "0.17.1", default-features = false, features = ["algorithm", "der", "digest", "pkcs8", "std"] }
 ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing", "pkcs8"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 jni = "0.21"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
 openssl = "0.10.82"
 p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "sha512"] }
+pcsc = "2.9"
 pem-rfc7468 = { version = "0.7", features = ["alloc"] }
 percent-encoding = "2.3"
 pkcs11-client = "0.1.1"
@@ -108,3 +110,7 @@ windows-sys = "0.61"
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Prevent pcsc 2.9 debug assertions from panicking on Win32 card-pull codes (e.g. 0x458).
+[profile.dev.package.pcsc]
+debug-assertions = false

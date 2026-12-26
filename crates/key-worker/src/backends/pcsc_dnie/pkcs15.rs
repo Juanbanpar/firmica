@@ -1,0 +1,335 @@
+//! Bounded ISO/IEC 7816-15 (PKCS#15) directory parser and DNIe zlib certificate
+//! decompressor for both physical Spanish DNIe cards and standard `IsoApplet` cards.
+
+use super::transport::ApduResponse;
+use crate::{WorkerError, MAX_CERTIFICATE_BYTES};
+use flate2::read::ZlibDecoder;
+use std::io::Read;
+
+/// Parsed certificate + private key binding discovered from `EF.CDF` & `EF.PrKDF`.
+#[derive(Clone, Debug)]
+pub(crate) struct Pkcs15CertEntry {
+    pub(crate) label: String,
+    pub(crate) key_ref: u8,
+    pub(crate) requires_consent: bool,
+    pub(crate) der: Vec<u8>,
+}
+
+/// Parsed `EF.ODF` directory paths (`PrKDF` and `CDF`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OdfPaths {
+    pub(crate) prkdf: Option<Vec<u8>>,
+    pub(crate) cdf: Option<Vec<u8>>,
+}
+
+/// Abstract APDU executor passed to PKCS#15 readers (Plain, PACE SM, or CWA-14890 SM).
+pub(crate) trait ChannelOps {
+    fn apdu(
+        &mut self,
+        cla: u8,
+        ins: u8,
+        p1: u8,
+        p2: u8,
+        data: &[u8],
+        le: Option<usize>,
+    ) -> Result<ApduResponse, WorkerError>;
+}
+
+/// Select and read an entire Elementary File by absolute or relative path (bounded to `max_bytes`).
+pub(crate) fn read_ef(
+    ch: &mut dyn ChannelOps,
+    path: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, WorkerError> {
+    let rel = path.strip_prefix(&[0x3F, 0x00]).unwrap_or(path);
+    // Try SELECT by path from MF (P1=0x08) first, falling back to step-by-step FID selection.
+    let sel = ch.apdu(0x00, 0xA4, 0x08, 0x00, rel, Some(0))?;
+    if !sel.is_ok() {
+        let _ = ch.apdu(0x00, 0xA4, 0x00, 0x0C, &[0x3F, 0x00], None)?;
+        for chunk in rel.as_chunks::<2>().0 {
+            let r = ch.apdu(0x00, 0xA4, 0x00, 0x00, chunk, Some(0))?;
+            if !r.is_ok() {
+                let r2 = ch.apdu(0x00, 0xA4, 0x02, 0x00, chunk, Some(0))?;
+                if !r2.is_ok() {
+                    return Err(WorkerError::TokenIdentity);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < max_bytes {
+        let want = (max_bytes - offset).min(224);
+        let p1 = ((offset >> 8) & 0x7F) as u8;
+        let p2 = (offset & 0xFF) as u8;
+        let resp = ch.apdu(0x00, 0xB0, p1, p2, &[], Some(want))?;
+        if !resp.is_ok() {
+            if out.is_empty() {
+                return Err(WorkerError::TokenIdentity);
+            }
+            break;
+        }
+        if resp.data.is_empty() {
+            break;
+        }
+        let n = resp.data.len();
+        out.extend_from_slice(&resp.data);
+        offset += n;
+        if n < want {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Discover certificates and private-key references from the card's PKCS#15 (`3F00/5015`) tree.
+pub(crate) fn discover_pkcs15_certificates(
+    ch: &mut dyn ChannelOps,
+) -> Result<Vec<Pkcs15CertEntry>, WorkerError> {
+    let odf_bytes = read_ef(ch, &[0x3F, 0x00, 0x50, 0x15, 0x50, 0x31], 2048)?;
+    let odf = parse_odf(&odf_bytes);
+
+    let cdf_path = odf
+        .cdf
+        .unwrap_or_else(|| vec![0x3F, 0x00, 0x50, 0x15, 0x44, 0x04]);
+    let prkdf_path = odf
+        .prkdf
+        .unwrap_or_else(|| vec![0x3F, 0x00, 0x50, 0x15, 0x44, 0x02]);
+
+    let cdf_bytes = read_ef(ch, &cdf_path, 8192)?;
+    let prkdf_bytes = read_ef(ch, &prkdf_path, 8192).unwrap_or_default();
+
+    let priv_keys = parse_prkdf(&prkdf_bytes);
+    let certs = parse_cdf(&cdf_bytes);
+
+    let mut entries = Vec::new();
+    for cert in certs {
+        let Some((key_ref, requires_consent)) = priv_keys
+            .iter()
+            .find(|pk| pk.id == cert.id)
+            .map(|pk| (pk.key_ref, pk.requires_consent))
+        else {
+            // Skip CA/intermediate certificates with no matching private key slot
+            continue;
+        };
+        let raw_file = read_ef(ch, &cert.path, MAX_CERTIFICATE_BYTES)?;
+        let der = maybe_decompress_dnie_cert(&raw_file)?;
+        entries.push(Pkcs15CertEntry {
+            label: cert.label,
+            key_ref,
+            requires_consent,
+            der,
+        });
+    }
+    Ok(entries)
+}
+
+/// Decompress a Spanish DNIe 8-byte-header zlib certificate file if compressed, otherwise
+/// return the raw DER bytes untouched.
+pub(crate) fn maybe_decompress_dnie_cert(raw: &[u8]) -> Result<Vec<u8>, WorkerError> {
+    // Raw X.509 DER certificates always start with SEQUENCE (0x30 0x82/0x81)
+    if raw.first() == Some(&0x30) && raw.len() >= 64 {
+        return Ok(raw.to_vec());
+    }
+    // Spanish DNIe compressed EF format: [u32 LE uncompressed_len][u32 LE compressed_len][zlib stream]
+    if raw.len() > 10 {
+        let uncompressed_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let compressed_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        if uncompressed_len > compressed_len
+            && uncompressed_len <= MAX_CERTIFICATE_BYTES
+            && 8 + compressed_len <= raw.len()
+        {
+            let slice = &raw[8..8 + compressed_len];
+            let mut decoder = ZlibDecoder::new(slice);
+            let mut out = Vec::with_capacity(uncompressed_len.min(MAX_CERTIFICATE_BYTES));
+            let mut limited = decoder.by_ref().take((MAX_CERTIFICATE_BYTES + 1) as u64);
+            if limited.read_to_end(&mut out).is_ok()
+                && out.len() <= MAX_CERTIFICATE_BYTES
+                && out.first() == Some(&0x30)
+            {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(raw.to_vec())
+}
+
+pub(crate) fn parse_odf(bytes: &[u8]) -> OdfPaths {
+    let mut paths = OdfPaths::default();
+    for (tag, val) in iter_der_tlvs(bytes) {
+        if let Some(p) = extract_first_octet_string_in_seq(val) {
+            match tag {
+                0xA0 => paths.prkdf = Some(p),
+                0xA4 => paths.cdf = Some(p),
+                _ => {}
+            }
+        }
+    }
+    paths
+}
+
+struct ParsedPrk {
+    id: Vec<u8>,
+    key_ref: u8,
+    requires_consent: bool,
+}
+
+fn parse_prkdf(bytes: &[u8]) -> Vec<ParsedPrk> {
+    let mut out = Vec::new();
+    for (tag, val) in iter_der_tlvs(bytes) {
+        if tag != 0x30 && tag != 0xA0 {
+            continue;
+        }
+        let items: Vec<(u8, &[u8])> = iter_der_tlvs(val).collect();
+        if items.len() < 2 {
+            continue;
+        }
+        // CommonObjectAttributes (items[0]): look for trailing INTEGER userConsent > 0
+        let coa_items: Vec<(u8, &[u8])> = iter_der_tlvs(items[0].1).collect();
+        let requires_consent = coa_items
+            .iter()
+            .any(|(t, v)| *t == 0x02 && v.iter().any(|&b| b != 0));
+
+        // CommonKeyAttributes (items[1]): first OCTET STRING is iD, last INTEGER is keyReference
+        let cka_items: Vec<(u8, &[u8])> = iter_der_tlvs(items[1].1).collect();
+        let Some(id) = cka_items
+            .iter()
+            .find(|(t, _)| *t == 0x04)
+            .map(|(_, v)| v.to_vec())
+        else {
+            continue;
+        };
+        let key_ref = cka_items
+            .iter()
+            .rev()
+            .find(|(t, _)| *t == 0x02)
+            .and_then(|(_, v)| v.last().copied())
+            .unwrap_or_else(|| id.last().copied().unwrap_or(1));
+
+        out.push(ParsedPrk {
+            id,
+            key_ref,
+            requires_consent,
+        });
+    }
+    out
+}
+
+struct ParsedCertRef {
+    label: String,
+    id: Vec<u8>,
+    path: Vec<u8>,
+}
+
+fn parse_cdf(bytes: &[u8]) -> Vec<ParsedCertRef> {
+    let mut out = Vec::new();
+    for (tag, val) in iter_der_tlvs(bytes) {
+        if tag != 0x30 {
+            continue;
+        }
+        let items: Vec<(u8, &[u8])> = iter_der_tlvs(val).collect();
+        if items.len() < 3 {
+            continue;
+        }
+        // CommonObjectAttributes: UTF8String label
+        let label = iter_der_tlvs(items[0].1)
+            .find(|(t, _)| *t == 0x0C)
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+            .unwrap_or("DNIe")
+            .to_owned();
+        // CommonCertificateAttributes: OCTET STRING iD
+        let Some(id) = iter_der_tlvs(items[1].1)
+            .find(|(t, _)| *t == 0x04)
+            .map(|(_, v)| v.to_vec())
+        else {
+            continue;
+        };
+        // [1] X509CertificateAttributes -> SEQUENCE { Path { OCTET STRING } }
+        let Some(path) = items
+            .iter()
+            .find(|(t, _)| *t == 0xA1)
+            .and_then(|(_, v)| extract_deep_path(v))
+        else {
+            continue;
+        };
+        out.push(ParsedCertRef { label, id, path });
+    }
+    out
+}
+
+fn extract_first_octet_string_in_seq(val: &[u8]) -> Option<Vec<u8>> {
+    for (t, v) in iter_der_tlvs(val) {
+        if t == 0x04 {
+            return Some(v.to_vec());
+        }
+        if t == 0x30 {
+            if let Some(p) = extract_first_octet_string_in_seq(v) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn extract_deep_path(val: &[u8]) -> Option<Vec<u8>> {
+    extract_first_octet_string_in_seq(val)
+}
+
+fn iter_der_tlvs(mut input: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    std::iter::from_fn(move || {
+        while let Some(&first) = input.first() {
+            if first == 0x00 || first == 0xFF {
+                input = &input[1..];
+                continue;
+            }
+            let tag = first;
+            let rest = &input[1..];
+            let &lb = rest.first()?;
+            let (len, hdr) = if lb < 0x80 {
+                (lb as usize, 1)
+            } else if lb == 0x81 {
+                (*rest.get(1)? as usize, 2)
+            } else if lb == 0x82 {
+                (
+                    u16::from_be_bytes([*rest.get(1)?, *rest.get(2)?]) as usize,
+                    3,
+                )
+            } else {
+                return None;
+            };
+            let val_start = 1 + hdr;
+            if val_start + len > input.len() {
+                return None;
+            }
+            let val = &input[val_start..val_start + len];
+            input = &input[val_start + len..];
+            return Some((tag, val));
+        }
+        None
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn decompresses_dnie_8_byte_header_zlib_certificate() {
+        let mut fake_der = vec![0x30, 0x82, 0x01, 0x00];
+        fake_der.extend_from_slice(&[0xAA; 256]);
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fake_der).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut dnie_file = Vec::new();
+        dnie_file.extend_from_slice(&(fake_der.len() as u32).to_le_bytes());
+        dnie_file.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        dnie_file.extend_from_slice(&compressed);
+
+        let recovered = maybe_decompress_dnie_cert(&dnie_file).unwrap();
+        assert_eq!(recovered, fake_der);
+    }
+}

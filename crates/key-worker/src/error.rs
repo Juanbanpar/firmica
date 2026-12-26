@@ -74,6 +74,21 @@ pub enum WorkerError {
     /// The module differs from the locally authorized binary.
     #[error("the configured PKCS#11 module has changed")]
     TokenModuleChanged,
+    /// The smart card or DNIe PIN is blocked (`SW=6983` or `0` retries left).
+    #[error("smart card PIN is blocked")]
+    TokenPinLocked,
+    /// The smart card or DNIe PIN was rejected, with optional remaining retry count.
+    #[error("smart card PIN is incorrect")]
+    TokenPinIncorrect {
+        /// Remaining attempts reported by the card (`63 C<N>`), when available.
+        retries_left: Option<u8>,
+    },
+    /// The contactless DNIe 6-digit CAN failed PACE mutual authentication.
+    #[error("contactless DNIe CAN is incorrect")]
+    TokenCanIncorrect,
+    /// The smart card or reader was disconnected during the operation.
+    #[error("the smart card was removed from the reader")]
+    TokenRemoved,
     /// The primary password did not unlock the selected NSS software database.
     #[error("NSS primary password authentication failed")]
     NssAuthentication,

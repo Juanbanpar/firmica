@@ -8,6 +8,7 @@ use secrecy::{ExposeSecret, SecretBox, SecretString};
 use std::{path::Path, time::Duration};
 
 pub(crate) mod nss;
+pub(crate) mod pcsc_dnie;
 pub(crate) mod pkcs11;
 
 /// A signing-key proxy with no private-key export operation, `Clone` or `Debug`.
