@@ -60,6 +60,10 @@ pub use backends::{
 };
 pub use client::nss::{discover_nss, NssCertificate};
 pub use client::{
+    pcsc_dnie::{
+        discover_pcsc_dnie, PcscCardProtocol, PcscDiscoveredCard, PcscDiscoveredCertificate,
+        PcscDiscoveryResult, PcscDnieCredentials, PcscPacePrompt,
+    },
     pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token},
     WorkerKey,
 };

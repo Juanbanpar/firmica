@@ -1,8 +1,9 @@
 use super::{signing_requests, SigningEnd};
 use crate::{
-    backends::{nss::native, pkcs11 as token},
-    wire::{encode_identity, nss, pkcs11, write_frame},
-    WorkerError,
+    backends::{nss::native, pcsc_dnie as pcsc_backend, pkcs11 as token},
+    wire::{encode_identity, nss, pcsc_dnie as pcsc_wire, pkcs11, write_frame},
+    PcscCardProtocol, PcscDiscoveredCard, PcscDiscoveredCertificate, PcscDiscoveryResult,
+    PcscPacePrompt, WorkerError,
 };
 use firmica_signing::SigningKey;
 use secrecy::ExposeSecret;
@@ -60,6 +61,74 @@ pub(super) fn open_nss(
 ) -> Result<(), WorkerError> {
     let outcome = native::with_db(&request.path, |db| {
         let mut key = db.open(&request.locator, request.password)?;
+        write_frame(
+            output,
+            encode_identity(key.identity(), key.capabilities())?.expose_secret(),
+        )?;
+        signing_requests(&mut key, input, output)
+    });
+    end_session(outcome, output)
+}
+
+pub(super) fn discover_pcsc_dnie(bytes: &[u8], output: &mut impl Write) -> Result<(), WorkerError> {
+    let can = pcsc_wire::decode_discovery_request(bytes)?;
+    let outcome = pcsc_backend::discover(can.as_ref()).and_then(|res| {
+        let converted = PcscDiscoveryResult {
+            cards: res
+                .cards
+                .into_iter()
+                .map(|card| PcscDiscoveredCard {
+                    reader_name: card.reader_name,
+                    protocol: match card.protocol {
+                        pcsc_backend::CardProtocol::DnieCwa14890 => PcscCardProtocol::DnieCwa14890,
+                        pcsc_backend::CardProtocol::DnieNfcPace => PcscCardProtocol::DnieNfcPace,
+                        pcsc_backend::CardProtocol::Iso7816Pkcs15 => {
+                            PcscCardProtocol::Iso7816Pkcs15
+                        }
+                    },
+                    pin_retries_left: card.pin_retries_left,
+                    certificates: card
+                        .certificates
+                        .into_iter()
+                        .map(|cert| PcscDiscoveredCertificate {
+                            label: cert.label,
+                            key_ref: cert.key_ref,
+                            requires_consent: cert.requires_consent,
+                            der: cert.der,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            pace_prompts: res
+                .pace_prompts
+                .into_iter()
+                .map(|p| PcscPacePrompt {
+                    reader_name: p.reader_name,
+                    parameter_id: p.parameter_id,
+                })
+                .collect(),
+        };
+        pcsc_wire::encode_reply(&converted)
+    });
+    match outcome {
+        Ok(reply) => write_frame(output, reply.expose_secret()),
+        Err(error) => write_frame(output, &pkcs11::error_reply(error)),
+    }
+}
+
+pub(super) fn open_pcsc_dnie(
+    request: pcsc_wire::OpenRequest,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), WorkerError> {
+    let outcome = pcsc_backend::open_signing_key(
+        &request.reader_name,
+        &request.cert_sha256,
+        request.key_ref,
+        request.pin,
+        request.can,
+    )
+    .and_then(|mut key| {
         write_frame(
             output,
             encode_identity(key.identity(), key.capabilities())?.expose_secret(),

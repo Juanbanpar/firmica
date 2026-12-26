@@ -608,7 +608,12 @@ impl Prepared {
         }
         let native_deadline = self
             .native_source
-            .filter(|source| *source != native::NativeSource::Pkcs11)
+            .filter(|source| {
+                !matches!(
+                    source,
+                    native::NativeSource::Pkcs11 | native::NativeSource::DniePcsc
+                )
+            })
             .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(120));
         let expired = || native_deadline.is_some_and(|end| std::time::Instant::now() >= end);
         let inactive = || cancelled() || expired();
@@ -683,7 +688,12 @@ impl Prepared {
     ) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
         let native_deadline = self
             .native_source
-            .filter(|source| *source != native::NativeSource::Pkcs11)
+            .filter(|source| {
+                !matches!(
+                    source,
+                    native::NativeSource::Pkcs11 | native::NativeSource::DniePcsc
+                )
+            })
             .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(120));
         let expired = || native_deadline.is_some_and(|end| std::time::Instant::now() >= end);
         let inactive = || cancelled() || expired();

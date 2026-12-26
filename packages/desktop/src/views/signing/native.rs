@@ -6,20 +6,24 @@ use super::{
     tr,
 };
 use crate::signing::{
-    native::{browser_allows_file, discover_if_active, NativeSource, ProviderLocation},
+    native::{browser_allows_file, discover_if_active_with_can, NativeSource, ProviderLocation},
     Error,
 };
 use dioxus::prelude::*;
 use firmica_core::{signing::matches_certificate_filters, ReviewOutcome};
 use firmica_protocol::signing::{CertificateFilters, CertificateStore};
 use firmica_providers::{
-    pkcs11::Pkcs11Provider, Authentication, Availability, CertificateCandidate,
-    Error as ProviderError,
+    pcsc_dnie::{PcscDnieProvider, PcscPacePrompt},
+    pkcs11::Pkcs11Provider,
+    Authentication, Availability, CertificateCandidate, Error as ProviderError, WorkerError,
 };
 use firmica_signing::{format::TemplateFields, SignatureAlgorithm};
 use firmica_validation::{assess_document_signing, CertificateAssessment};
+use secrecy::SecretString;
 use std::{collections::HashMap, time::SystemTime};
-use ui::{hex_lower as hex, Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
+use ui::{
+    hex_lower as hex, Alert, AlertVariant, AppIcon, Button, ButtonSize, ButtonVariant, Icon, Input,
+};
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -30,6 +34,8 @@ pub(super) struct Picker {
     selected: Option<usize>,
     load_error: Option<Error>,
     unavailable: Vec<NativeSource>,
+    pace_prompts: Vec<PcscPacePrompt>,
+    pace_can: Option<SecretString>,
     loaded: bool,
 }
 
@@ -56,8 +62,10 @@ impl Entry {
                 .assessment
                 .as_ref()
                 .is_some_and(CertificateAssessment::permits_local_signing)
-            && (self.candidate.authentication() == Authentication::Pin
-                || !self.candidate.capabilities().is_empty())
+            && (matches!(
+                self.candidate.authentication(),
+                Authentication::Pin | Authentication::PinAndCan
+            ) || !self.candidate.capabilities().is_empty())
     }
 
     #[cfg(test)]
@@ -123,7 +131,8 @@ impl Picker {
             return None;
         }
         let source = source_label(entry.source(fallback), spanish);
-        let token = Pkcs11Provider::selection_label(&entry.candidate);
+        let token = PcscDnieProvider::selection_label(&entry.candidate)
+            .or_else(|| Pkcs11Provider::selection_label(&entry.candidate));
         let location = [entry.location_label(), token.as_deref()]
             .into_iter()
             .flatten()
@@ -175,6 +184,32 @@ impl Picker {
         )
     }
 
+    pub(super) fn selected_pin_retries(&self) -> Option<u8> {
+        self.entries
+            .get(self.selected?)
+            .filter(|entry| entry.selectable(self.selection_only))?
+            .candidate
+            .pin_retries_left()
+    }
+
+    pub(super) fn selected_is_pcsc_dnie(&self) -> bool {
+        self.selected
+            .and_then(|index| self.entries.get(index))
+            .filter(|entry| entry.selectable(self.selection_only))
+            .is_some_and(|entry| {
+                entry.candidate.reference().provider().as_str()
+                    == firmica_providers::pcsc_dnie::PROVIDER_ID
+            })
+    }
+
+    pub(super) fn pace_can(&self) -> Option<SecretString> {
+        self.pace_can.clone()
+    }
+
+    pub(super) fn set_pace_can(&mut self, can: Option<SecretString>) {
+        self.pace_can = can;
+    }
+
     #[cfg(test)]
     pub(super) fn algorithm(&self) -> Option<SignatureAlgorithm> {
         self.entries
@@ -209,6 +244,7 @@ pub(super) fn source_label(source: NativeSource, spanish: bool) -> &'static str 
         NativeSource::SharedNss => tr(spanish, "Sistema (NSS)", "System (NSS)"),
         NativeSource::Firefox => tr(spanish, "Perfil de Firefox", "Firefox profile"),
         NativeSource::MozillaWithOs => tr(spanish, "Almacenes Mozilla", "Mozilla stores"),
+        NativeSource::DniePcsc => tr(spanish, "DNIe directo (PC/SC)", "Direct DNIe (PC/SC)"),
         NativeSource::Pkcs11 => tr(spanish, "Tarjeta / PKCS#11", "Smart card / PKCS#11"),
     }
 }
@@ -228,6 +264,7 @@ pub(super) fn source_value(source: NativeSource) -> &'static str {
         NativeSource::SharedNss => "shared-nss",
         NativeSource::Firefox => "firefox",
         NativeSource::MozillaWithOs => "mozilla-with-os",
+        NativeSource::DniePcsc => "dnie-pcsc",
         NativeSource::Pkcs11 => "pkcs11",
     }
 }
@@ -258,6 +295,7 @@ pub(super) fn CertificatePicker(
     let mut show_unavailable = use_signal(move || initial_show_expired);
     let mut detected_drivers = use_signal(Vec::<crate::module_config::DetectedModule>::new);
     let mut authorizing_driver = use_signal(|| false);
+    let mut can_input = use_signal(String::new);
     use_effect(move || {
         let state = picker.read();
         let needs_pkcs11_driver =
@@ -291,7 +329,14 @@ pub(super) fn CertificatePicker(
         .filter(|e| e.selectable(selection_only))
         .count();
     let unavailable_count = state.entries.len().saturating_sub(selectable_count);
-    let no_certificates = state.loaded && selectable_count == 0;
+    let has_pace_prompts = !state.pace_prompts.is_empty();
+    let can_incorrect = matches!(
+        &state.load_error,
+        Some(Error::Provider(ProviderError::Worker(
+            WorkerError::TokenCanIncorrect
+        )))
+    );
+    let no_certificates = state.loaded && selectable_count == 0 && !has_pace_prompts;
 
     // Detect duplicate display names among selectable certs so we add a short fingerprint suffix only when needed.
     let mut name_counts: HashMap<String, usize> = HashMap::new();
@@ -354,7 +399,9 @@ pub(super) fn CertificatePicker(
                 Alert { variant: AlertVariant::Destructive,
                     if matches!(error, Error::Provider(ProviderError::AuthenticationRequired)) {
                         {tr(spanish, "Desbloquea el almacén de certificados y pulsa Actualizar.", "Unlock the certificate store and press Refresh.")}
-                    } else if matches!(error, Error::Provider(ProviderError::Worker(firmica_providers::WorkerError::NssRuntime))) {
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(WorkerError::TokenCanIncorrect))) {
+                        {tr(spanish, "Código CAN incorrecto. Comprueba los 6 dígitos impresos en la esquina inferior derecha del DNIe e inténtalo de nuevo.", "Incorrect CAN. Check the 6 digits printed on the bottom-right corner of the DNIe and try again.")}
+                    } else if matches!(error, Error::Provider(ProviderError::Worker(WorkerError::NssRuntime))) {
                         {super::messages::nss_runtime_unavailable(spanish)}
                     } else {
                         {tr(spanish, "No se pudo leer este almacén de certificados.", "Could not read this certificate store.")}
@@ -371,6 +418,76 @@ pub(super) fn CertificatePicker(
                         if crate::cert_import::is_supported() {
                             Link { class: "inline-setup-link", to: crate::Route::PublicCertificates {},
                                 {tr(spanish, "Importar .p12 / .pfx al almacén del sistema", "Import .p12 / .pfx into system store")}
+                            }
+                        }
+                    }
+                }
+            }
+            if has_pace_prompts || can_incorrect {
+                {
+                    let reader_names = state
+                        .pace_prompts
+                        .iter()
+                        .map(|p| p.reader_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let can_valid = can_input().trim().len() == 6
+                        && can_input().trim().bytes().all(|b| b.is_ascii_digit());
+                    rsx! {
+                        Alert { variant: AlertVariant::Info,
+                            div { class: "stack",
+                                p {
+                                    if reader_names.is_empty() {
+                                        {tr(
+                                            spanish,
+                                            "DNIe sin contacto (NFC) detectado. Introduce el código CAN de 6 dígitos (esquina inferior derecha del DNIe) para abrir el canal PACE y leer los certificados.",
+                                            "Contactless DNIe (NFC) detected. Enter the 6-digit CAN (bottom-right corner of the DNIe) to establish PACE and read certificates.",
+                                        )}
+                                    } else {
+                                        {if spanish {
+                                            format!("DNIe sin contacto (NFC) detectado en {reader_names}. Introduce el código CAN de 6 dígitos (esquina inferior derecha del DNIe) para leer los certificados.")
+                                        } else {
+                                            format!("Contactless DNIe (NFC) detected on {reader_names}. Enter the 6-digit CAN (bottom-right corner of the DNIe) to read certificates.")
+                                        }}
+                                    }
+                                }
+                                div { class: "actions",
+                                    Input {
+                                        id: "sign-dnie-can".to_owned(),
+                                        r#type: "text".to_owned(),
+                                        autocomplete: "off".to_owned(),
+                                        maxlength: "6".to_owned(),
+                                        placeholder: "123456".to_owned(),
+                                        value: can_input(),
+                                        disabled: busy(),
+                                        oninput: move |event: FormEvent| {
+                                            let digits: String = event
+                                                .value()
+                                                .chars()
+                                                .filter(char::is_ascii_digit)
+                                                .take(6)
+                                                .collect();
+                                            can_input.set(digits);
+                                        },
+                                    }
+                                    Button {
+                                        id: "sign-dnie-unlock-pace",
+                                        variant: ButtonVariant::Primary,
+                                        size: ButtonSize::Small,
+                                        disabled: busy() || !can_valid,
+                                        onclick: move |event| {
+                                            if busy() || !can_valid {
+                                                return;
+                                            }
+                                            let can_str = can_input().trim().to_owned();
+                                            picker
+                                                .write()
+                                                .set_pace_can(Some(SecretString::from(can_str)));
+                                            on_refresh.call(event);
+                                        },
+                                        {tr(spanish, "Desbloquear NFC", "Unlock NFC")}
+                                    }
+                                }
                             }
                         }
                     }
@@ -454,9 +571,24 @@ pub(super) fn CertificatePicker(
                                 if let Some(module) = entry.location_label() {
                                     extra_parts.push(module.to_owned());
                                 }
-                                if entry.candidate.authentication() == Authentication::Pin {
-                                    if let Some(token) = Pkcs11Provider::selection_label(&entry.candidate) {
+                                if matches!(
+                                    entry.candidate.authentication(),
+                                    Authentication::Pin | Authentication::PinAndCan
+                                ) {
+                                    if let Some(token) =
+                                        PcscDnieProvider::selection_label(&entry.candidate)
+                                            .or_else(|| Pkcs11Provider::selection_label(&entry.candidate))
+                                    {
                                         extra_parts.push(token);
+                                    }
+                                }
+                                if let Some(retries) = entry.candidate.pin_retries_left() {
+                                    if retries >= 3 {
+                                        extra_parts.push(if spanish {
+                                            format!("{retries} intentos de PIN")
+                                        } else {
+                                            format!("{retries} PIN attempts")
+                                        });
                                     }
                                 }
                                 if name_counts.get(&holder).copied().unwrap_or(0) > 1 {
@@ -556,7 +688,8 @@ pub(super) fn CertificatePicker(
 
             if let Some(entry) = state.selected.and_then(|index| state.entries.get(index)) {
                 {
-                    let token = Pkcs11Provider::selection_label(&entry.candidate);
+                    let token = PcscDnieProvider::selection_label(&entry.candidate)
+                        .or_else(|| Pkcs11Provider::selection_label(&entry.candidate));
                     let location = [entry.location_label(), token.as_deref()]
                         .into_iter()
                         .flatten()
@@ -615,10 +748,16 @@ pub(super) fn load(
 
     let selection_only = picker.peek().selection_only;
     let generation = picker.peek().generation.wrapping_add(1);
+    let pace_can = if picker.peek().source == source {
+        picker.peek().pace_can.clone()
+    } else {
+        None
+    };
     picker.set(Picker {
         source,
         selection_only,
         generation,
+        pace_can: pace_can.clone(),
         ..Default::default()
     });
     let Some(source) = source else {
@@ -642,6 +781,7 @@ pub(super) fn load(
             .as_ref()
             .and_then(|browser| browser.requested.sticky_fingerprint);
         let is_browser = browser.is_some();
+        let can_for_worker = pace_can.clone();
         let entries = tokio::task::spawn_blocking(move || {
             let cfg = crate::signing_config::load().unwrap_or_default();
             let agility = cfg.crypto_agility_policy();
@@ -650,7 +790,7 @@ pub(super) fn load(
             } else {
                 agility.min_rsa_bits
             };
-            discover_if_active(source, &|| {
+            discover_if_active_with_can(source, can_for_worker.as_ref(), &|| {
                 worker_cancellation.load(Ordering::Acquire)
                     || reply.as_ref().is_some_and(|reply| reply.is_closed())
             })
@@ -688,6 +828,7 @@ pub(super) fn load(
                     })
                     .collect::<Vec<_>>(),
                     result.unavailable,
+                    result.pace_prompts,
                 )
             })
         })
@@ -713,17 +854,17 @@ pub(super) fn load(
                     status.set(Status::Cancelled);
                     outcome = Some(ReviewOutcome::Rejected);
                 }
-                Ok((entries, unavailable)) => {
+                Ok((entries, unavailable, pace_prompts)) => {
                     let selection_only = state.selection_only;
                     let has_selectable =
                         entries.iter().any(|entry| entry.selectable(selection_only));
-                    if !has_selectable {
+                    if !has_selectable && pace_prompts.is_empty() {
                         outcome = Some(if !unavailable.is_empty() {
                             ReviewOutcome::StoreUnavailable
                         } else {
                             ReviewOutcome::NoCertificates
                         });
-                    } else {
+                    } else if has_selectable {
                         state.selected = choose_preselected_index(
                             &entries,
                             selection_only,
@@ -733,11 +874,21 @@ pub(super) fn load(
                     }
                     state.entries = entries;
                     state.unavailable = unavailable;
+                    state.pace_prompts = pace_prompts;
                     status.set(Status::Idle);
                 }
                 Err(error) => {
+                    let can_failed = matches!(
+                        error,
+                        Error::Provider(ProviderError::Worker(WorkerError::TokenCanIncorrect))
+                    );
+                    if can_failed {
+                        state.pace_can = None;
+                    }
                     state.load_error = Some(error);
-                    outcome = Some(ReviewOutcome::StoreUnavailable);
+                    if !can_failed {
+                        outcome = Some(ReviewOutcome::StoreUnavailable);
+                    }
                     status.set(Status::Idle);
                 }
             }

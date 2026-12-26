@@ -2,6 +2,7 @@ mod fields;
 mod frame;
 pub(crate) mod keystore;
 pub(crate) mod nss;
+pub(crate) mod pcsc_dnie;
 pub(crate) mod pkcs11;
 pub(crate) mod pkcs8;
 mod signing;

@@ -52,6 +52,8 @@ pub enum Authentication {
     Password,
     /// Token PIN.
     Pin,
+    /// Token PIN plus contactless 6-digit CAN (BSI TR-03110 PACE).
+    PinAndCan,
     /// The native provider performs its own authorization.
     ProviderManaged,
 }
@@ -78,6 +80,7 @@ pub struct CertificateCandidate {
     capabilities: Vec<SigningCapability>,
     authentication: Authentication,
     availability: Availability,
+    pin_retries_left: Option<u8>,
 }
 
 impl CertificateCandidate {
@@ -99,7 +102,19 @@ impl CertificateCandidate {
             capabilities,
             authentication,
             availability,
+            pin_retries_left: None,
         }
+    }
+
+    /// Attach the remaining PIN attempts reported by a hardware token or smart card.
+    pub fn with_pin_retries_left(mut self, retries: Option<u8>) -> Self {
+        self.pin_retries_left = retries;
+        self
+    }
+
+    /// Remaining PIN verification attempts reported during discovery, when available.
+    pub fn pin_retries_left(&self) -> Option<u8> {
+        self.pin_retries_left
     }
 
     /// Stable provider-scoped reference used for selection.

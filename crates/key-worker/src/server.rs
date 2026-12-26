@@ -4,8 +4,8 @@ mod tokens;
 use crate::{
     wire::{
         decode_sign_request, encode_identity, encode_import_error, encode_signature,
-        keystore as keystore_wire, nss, pkcs11, pkcs8, read_frame, write_frame, CLOSE, CLOSED,
-        HELLO, MAX_REQUEST_BYTES, SIGN, SIGNING_ERROR,
+        keystore as keystore_wire, nss, pcsc_dnie as pcsc_wire, pkcs11, pkcs8, read_frame,
+        write_frame, CLOSE, CLOSED, HELLO, MAX_REQUEST_BYTES, SIGN, SIGNING_ERROR,
     },
     WorkerError,
 };
@@ -35,6 +35,12 @@ pub(crate) fn serve() -> Result<(), WorkerError> {
             let request = pkcs11::decode_open(bytes)?;
             drop(opening);
             return tokens::open_pkcs11(request, &mut input, &mut output);
+        }
+        Some(pcsc_wire::DISCOVER) => return tokens::discover_pcsc_dnie(bytes, &mut output),
+        Some(pcsc_wire::OPEN) => {
+            let request = pcsc_wire::decode_open(bytes)?;
+            drop(opening);
+            return tokens::open_pcsc_dnie(request, &mut input, &mut output);
         }
         Some(pkcs8::IMPORT) => {
             let request = pkcs8::decode(bytes)?;

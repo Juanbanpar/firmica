@@ -49,6 +49,7 @@ impl CertificateSource {
                 }
             }
             DefaultKeystoreSource::Nss => Self::Native(NativeSource::Firefox),
+            DefaultKeystoreSource::DniePcsc => Self::Native(NativeSource::DniePcsc),
             DefaultKeystoreSource::Pkcs11 => Self::Native(NativeSource::Pkcs11),
             DefaultKeystoreSource::Pkcs12 => Self::Pkcs12,
         }
@@ -159,7 +160,8 @@ impl CertificateSource {
             Self::RemoteCsc => tr(spanish, "QES remoto (CSC)", "Remote QES (CSC)"),
             Self::ChooseNative => tr(spanish, "Origen local", "Local source"),
             Self::Native(NativeSource::AllLocal) => tr(spanish, "Todos", "All stores"),
-            Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / DNIe", "Smart card"),
+            Self::Native(NativeSource::DniePcsc) => tr(spanish, "DNIe directo", "Direct DNIe"),
+            Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / PKCS#11", "Smart card"),
             Self::Native(NativeSource::Firefox) => "Firefox",
             Self::Native(source) => source_label(source, spanish),
         }
@@ -213,12 +215,43 @@ pub(super) fn candidate_badge(
         return (tr(spanish, "Duplicado", "Duplicate"), BadgeVariant::Warning);
     }
     if eligible {
+        if let Some(retries) = candidate.pin_retries_left() {
+            match retries {
+                0 => {
+                    return (
+                        tr(spanish, "PIN bloqueado", "PIN blocked"),
+                        BadgeVariant::Destructive,
+                    )
+                }
+                1 => {
+                    return (
+                        tr(spanish, "1 intento de PIN", "1 PIN attempt left"),
+                        BadgeVariant::Destructive,
+                    )
+                }
+                2 => {
+                    return (
+                        tr(spanish, "2 intentos de PIN", "2 PIN attempts left"),
+                        BadgeVariant::Warning,
+                    )
+                }
+                _ => {}
+            }
+        }
         let expiring = assessment
             .and_then(|a| days_until_expiry(a, std::time::SystemTime::now()))
             .is_some();
         return match candidate.authentication() {
             Authentication::Pin => (
                 tr(spanish, "Requiere PIN", "PIN required"),
+                if expiring {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Secondary
+                },
+            ),
+            Authentication::PinAndCan => (
+                tr(spanish, "PIN + NFC CAN", "PIN + NFC CAN"),
                 if expiring {
                     BadgeVariant::Warning
                 } else {
@@ -408,6 +441,7 @@ pub(super) fn certificate_details(
         Authentication::None => tr(spanish, "Ninguna", "None"),
         Authentication::Password => tr(spanish, "Contraseña", "Password"),
         Authentication::Pin => tr(spanish, "PIN o lector", "PIN or reader"),
+        Authentication::PinAndCan => tr(spanish, "PIN + CAN (NFC PACE)", "PIN + CAN (NFC PACE)"),
         Authentication::ProviderManaged => tr(spanish, "Autorización del sistema", "System prompt"),
     };
     let availability = match candidate.availability() {
@@ -471,6 +505,10 @@ pub(super) fn certificate_details(
                 }
                 dt { {tr(spanish, "Acceso", "Access")} }
                 dd { "{authentication} · {availability}" }
+                if let Some(retries) = candidate.pin_retries_left() {
+                    dt { {tr(spanish, "Intentos de PIN restantes", "Remaining PIN attempts")} }
+                    dd { "{retries}" }
+                }
                 dt { {tr(spanish, "Restricciones", "Restrictions")} }
                 dd { "{restrictions}" }
             }
