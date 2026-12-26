@@ -106,6 +106,38 @@ impl TestCwaKeySet {
     fn ifd_rsa(&self) -> Rsa<openssl::pkey::Private> {
         Rsa::private_key_from_der(&self.ifd_priv_der).expect("ifd rsa")
     }
+
+    /// Serialize this synthetic test keyset as JSON for test clients verifying contact CWA-14890 SM.
+    pub fn export_json(&self) -> String {
+        let ifd = self.ifd_rsa();
+        let ifd_pin_n = ifd.n().to_vec_padded(128).expect("ifd n");
+        let ifd_pin_d = ifd.d().to_vec_padded(128).expect("ifd d");
+        let arr = |bytes: &[u8]| -> String {
+            let mut s = String::from("[");
+            for (idx, b) in bytes.iter().enumerate() {
+                if idx > 0 {
+                    s.push(',');
+                }
+                s.push_str(&b.to_string());
+            }
+            s.push(']');
+            s
+        };
+        format!(
+            "{{\"root_ca_n\":{},\"root_ca_e\":{},\"ifd_pin_n\":{},\"ifd_pin_d\":{},\"c_cv_ca\":{},\"c_cv_ifd_pin\":{},\"root_ca_keyref\":{},\"icc_priv_keyref\":{},\"cvc_intca_keyref\":{},\"cvc_ifd_pin_keyref\":{},\"sn_ifd_pin\":{}}}",
+            arr(&self.root_ca_n),
+            arr(&self.root_ca_e),
+            arr(&ifd_pin_n),
+            arr(&ifd_pin_d),
+            arr(&self.c_cv_ca),
+            arr(&self.c_cv_ifd_pin),
+            arr(ROOT_CVCA_KEYREF),
+            arr(ICC_PRIV_KEYREF),
+            arr(TEST_SUB_CA_CHR),
+            arr(TEST_IFD_CHR),
+            arr(&TEST_SN_IFD),
+        )
+    }
 }
 
 /// Compress a raw DER X.509 certificate into Spanish DNIe 8-byte-header zlib format:
@@ -758,8 +790,8 @@ fn build_iso9796_2_cvc(
     subject: &Rsa<openssl::pkey::Private>,
 ) -> Vec<u8> {
     let sub_n = subject.n().to_vec_padded(128).expect("sub n");
-    let sub_e = subject.e().to_vec();
-    // Body = cpi(1) || car(8) || chr(len) || cha(7) || oid(10) || sub_n(128) || sub_e(3)
+    let sub_e = subject.e().to_vec_padded(4).expect("sub e");
+    // Body = cpi(1) || car(8) || chr(len) || cha(7) || oid(10) || sub_n(128) || sub_e(4)
     let mut body = Vec::new();
     body.push(0x01);
     body.extend_from_slice(car);
@@ -833,11 +865,14 @@ pub fn verify_iso9796_2_cvc(
     if !openssl::memcmp::eq(rec_hash, &sha1(&full)) {
         return Err("CVC SHA-1 verification failed".to_owned());
     }
-    if full.len() < 128 + 3 {
+    if full.len() < 128 + 4 {
         return Err("CVC body too short for RSA-1024 pubkey".to_owned());
     }
-    let e = full[full.len() - 3..].to_vec();
-    let n = full[full.len() - 3 - 128..full.len() - 3].to_vec();
+    let mut e = full[full.len() - 4..].to_vec();
+    while e.len() > 1 && e[0] == 0x00 {
+        e.remove(0);
+    }
+    let n = full[full.len() - 4 - 128..full.len() - 4].to_vec();
     Ok((n, e))
 }
 
