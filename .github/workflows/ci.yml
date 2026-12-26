@@ -62,7 +62,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev poppler-utils xmlsec1 libnss3-tools
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev poppler-utils xmlsec1 libnss3-tools pcscd opensc vsmartcard-vpcd
       - name: Test signing, certificate policy, and Linux worker isolation
         run: cargo +stable test --locked -p firmica-signing --all-features && cargo +stable test --locked -p firmica-certificates -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-engine -p firmica-key-worker -p firmica-validation
       - name: Verify NSS software databases in controlled workers
@@ -77,6 +77,14 @@ jobs:
           cargo +stable test --locked -p firmica-xades --test encoding xmlsec_ -- --ignored
       - name: Compare CAdES with AutoFirma and verify with SpongyCastle
         run: cargo +stable test --locked -p firmica-cades --test encoding autofirma_reference -- --ignored --test-threads=1
+      - name: Verify DNIe simulator live interop (Mozilla NSS, Java SunPKCS11, and pcscd + vsmartcard-vpcd + stock OpenSC)
+        run: |
+          cargo +stable build --locked -p dnie-sim-pkcs11
+          cargo +stable test --locked -p dnie-sim-pkcs11 --test ecosystem_interop -- --include-ignored --nocapture
+          sudo systemctl stop pcscd.socket pcscd.service || true
+          sudo /usr/sbin/pcscd --disable-polkit
+          sleep 0.5
+          cargo +stable test --locked -p dnie-sim-vpcd --test opensc_pcsc_interop -- --ignored --nocapture
       - name: Cross-validate all AdES formats and B-LTA profiles with official EU DSS 6.5.2
         run: cargo +stable test --locked -p firmica-engine --all-features --test dss_interop -- --ignored --nocapture
 

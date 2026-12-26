@@ -10,10 +10,18 @@
 #![deny(missing_docs)]
 
 pub mod apdu;
+pub mod emrtd;
 pub mod iso7816;
+pub mod nfc_bridge;
+pub mod pace;
 pub mod pkcs15;
 pub mod vpcd_wire;
 
 pub use apdu::{CommandApdu, ResponseApdu};
 pub use iso7816::{ApduProfile, Iso7816Card};
+pub use nfc_bridge::{
+    run_nfc_bridge, serve_nfc_stream, transceive_length_prefixed, NfcFraming,
+    DEFAULT_NFC_BRIDGE_PORT,
+};
+pub use pace::{PaceCardState, PaceClient, SecureMessagingSession};
 pub use vpcd_wire::{connect_and_serve, serve_stream, VpcdCommand, DEFAULT_VPCD_PORT};

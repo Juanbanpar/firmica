@@ -2,7 +2,7 @@
 //! `CertAutenticacion` + `CertFirma`) with official DGP-FNMT DPC policy OIDs, KeyUsage,
 //! and eIDAS QCStatements.
 
-use crate::profile::{CardConfig, KeyAlgorithm};
+use crate::profile::{CardConfig, KeyAlgorithm, Preset};
 use openssl::{
     asn1::{Asn1Integer, Asn1Object, Asn1OctetString, Asn1Time},
     bn::BigNum,
@@ -22,6 +22,8 @@ use std::{fs, path::Path};
 pub const DNIE_SIGN_POLICY_OID: &str = "2.16.724.1.2.2.2.3";
 /// Official Spanish DNIe DPC Authentication policy OID (`CertAutenticacion`).
 pub const DNIE_AUTH_POLICY_OID: &str = "2.16.724.1.2.2.2.4";
+/// Spanish FNMT-RCM CERES citizen qualified signature policy OID.
+pub const FNMT_CERES_POLICY_OID: &str = "1.3.6.1.4.1.5734.3.3.1.1";
 /// RFC 3739 / ETSI EN 319 412-5 `id-pe-qcStatements` extension OID.
 pub const QC_STATEMENTS_OID: &str = "1.3.6.1.5.5.7.1.3";
 /// ETSI EN 319 412-5 `esi4-qcStatement-1` (`QCCompliance`).
@@ -102,28 +104,53 @@ impl CertificateBundle {
         Self::generate(config)
     }
 
-    /// Generate a fresh synthetic Spanish DNIe PKI hierarchy matching `config`.
+    /// Generate a fresh synthetic Spanish DNIe (or FNMT CERES) PKI hierarchy matching `config`.
     pub fn generate(config: &CardConfig) -> Result<Self, PkiError> {
+        let is_fnmt = config.preset == Preset::FnmtCeres;
+        let issuer_org = if is_fnmt {
+            "FNMT-RCM (TEST)"
+        } else {
+            "DIRECCION GENERAL DE LA POLICIA (TEST)"
+        };
+        let root_cn = if is_fnmt {
+            "AC RAIZ FNMT-RCM TEST"
+        } else {
+            "AC RAIZ DNIE TEST"
+        };
+        let sub_cn = if is_fnmt {
+            "AC FNMT USUARIOS TEST"
+        } else {
+            "AC DNIE 001 TEST"
+        };
+        let sub_ou = if is_fnmt { "CERES" } else { "DNIE" };
+        let seed_base = config.seed.map(|s| ((s & 0x7FFF_FFFF) as u32).max(1));
+        let root_serial = seed_base.unwrap_or(1);
+        let sub_serial = seed_base.map(|s| s.wrapping_add(1)).unwrap_or(2);
+        let auth_serial = seed_base.map(|s| s.wrapping_add(0x1001)).unwrap_or(0x1001);
+        let sign_serial = seed_base.map(|s| s.wrapping_add(0x1002)).unwrap_or(0x1002);
+
         // 1. Root CA (RSA-2048 for universal interoperability across verifiers)
         let root_key = PKey::from_rsa(Rsa::generate(2048)?)?;
         let root_cert = build_ca_cert(
-            "AC RAIZ DNIE TEST",
+            root_cn,
             None,
+            issuer_org,
             &config.citizen.country,
-            1,
+            root_serial,
             &root_key,
             None,
             None,
             true,
         )?;
 
-        // 2. Subordinate CA (`AC DNIE 001 TEST`)
+        // 2. Subordinate CA
         let sub_key = PKey::from_rsa(Rsa::generate(2048)?)?;
         let sub_cert = build_ca_cert(
-            "AC DNIE 001 TEST",
-            Some("DNIE"),
+            sub_cn,
+            Some(sub_ou),
+            issuer_org,
             &config.citizen.country,
-            2,
+            sub_serial,
             &sub_key,
             Some(&root_cert),
             Some(&root_key),
@@ -137,7 +164,14 @@ impl CertificateBundle {
             config.citizen.surname, config.citizen.given_name
         );
         let auth_cert = build_leaf_cert(
-            &auth_cn, config, 0x1001, &auth_key, &sub_cert, &sub_key, false, false,
+            &auth_cn,
+            config,
+            auth_serial,
+            &auth_key,
+            &sub_cert,
+            &sub_key,
+            false,
+            false,
         )?;
 
         // 4. Leaf 2: `CertFirma`
@@ -149,7 +183,7 @@ impl CertificateBundle {
         let sign_cert = build_leaf_cert(
             &sign_cn,
             config,
-            0x1002,
+            sign_serial,
             &sign_key,
             &sub_cert,
             &sub_key,
@@ -243,6 +277,7 @@ fn generate_leaf_key(alg: KeyAlgorithm) -> Result<PKey<Private>, PkiError> {
 fn build_ca_cert(
     cn: &str,
     ou: Option<&str>,
+    org: &str,
     country: &str,
     serial: u32,
     key: &PKey<Private>,
@@ -252,10 +287,7 @@ fn build_ca_cert(
 ) -> Result<X509, PkiError> {
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_nid(Nid::COUNTRYNAME, country)?;
-    name.append_entry_by_nid(
-        Nid::ORGANIZATIONNAME,
-        "DIRECCION GENERAL DE LA POLICIA (TEST)",
-    )?;
+    name.append_entry_by_nid(Nid::ORGANIZATIONNAME, org)?;
     if let Some(unit) = ou {
         name.append_entry_by_nid(Nid::ORGANIZATIONALUNITNAME, unit)?;
     }
@@ -356,8 +388,10 @@ fn build_leaf_cert(
         .build(&builder.x509v3_context(Some(issuer_cert), None))?;
     builder.append_extension(aki)?;
 
-    // Official Spanish DNIe DPC CertificatePolicies OID (2.16.724.1.2.2.2.3 or .4)
-    let policy_oid = if is_signature {
+    // CertificatePolicies OID (DNIe DPC 2.16.724.1.2.2.2.3/.4 or FNMT CERES)
+    let policy_oid = if config.preset == Preset::FnmtCeres {
+        FNMT_CERES_POLICY_OID
+    } else if is_signature {
         DNIE_SIGN_POLICY_OID
     } else {
         DNIE_AUTH_POLICY_OID
@@ -368,6 +402,18 @@ fn build_leaf_cert(
     // eIDAS QCStatements (QCCompliance; + QCQSCD + QcType(esign) on CertFirma)
     let qc_der = encode_qc_statements_der(is_signature);
     builder.append_extension(raw_extension(QC_STATEMENTS_OID, false, &qc_der)?)?;
+
+    // Optional CRL Distribution Points (2.5.29.31) and OCSP AIA (1.3.6.1.5.5.7.1.1)
+    if is_signature {
+        if let Some(ref cdp_uri) = config.crl_distribution_point {
+            let cdp_der = encode_cdp_der(cdp_uri);
+            builder.append_extension(raw_extension("2.5.29.31", false, &cdp_der)?)?;
+        }
+        if let Some(ref ocsp_uri) = config.ocsp_url {
+            let aia_der = encode_aia_ocsp_der(ocsp_uri);
+            builder.append_extension(raw_extension("1.3.6.1.5.5.7.1.1", false, &aia_der)?)?;
+        }
+    }
 
     builder.sign(issuer_key, MessageDigest::sha256())?;
     Ok(builder.build())
@@ -394,6 +440,34 @@ fn wrap_seq(body: &[u8]) -> Vec<u8> {
     encode_der_len(body.len(), &mut out);
     out.extend_from_slice(body);
     out
+}
+
+fn wrap_tag(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.push(tag);
+    encode_der_len(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+fn encode_cdp_der(uri: &str) -> Vec<u8> {
+    // CRLDistributionPoints ::= SEQUENCE OF DistributionPoint {
+    //   distributionPoint [0] EXPLICIT fullName [0] IMPLICIT GeneralNames { uniformResourceIdentifier [6] IA5String }
+    // }
+    let uri_gn = wrap_tag(0x86, uri.as_bytes());
+    let full_name = wrap_tag(0xA0, &uri_gn);
+    let dp_name = wrap_tag(0xA0, &full_name);
+    let dp = wrap_seq(&dp_name);
+    wrap_seq(&dp)
+}
+
+fn encode_aia_ocsp_der(uri: &str) -> Vec<u8> {
+    // AuthorityInfoAccessSyntax ::= SEQUENCE OF AccessDescription {
+    //   accessMethod id-ad-ocsp (1.3.6.1.5.5.7.48.1), accessLocation [6] IA5String
+    // }
+    let mut desc = encode_oid_tlv("1.3.6.1.5.5.7.48.1");
+    desc.extend_from_slice(&wrap_tag(0x86, uri.as_bytes()));
+    wrap_seq(&wrap_seq(&desc))
 }
 
 fn encode_der_len(len: usize, out: &mut Vec<u8>) {
@@ -484,5 +558,37 @@ mod tests {
         let loaded_bundle = CertificateBundle::from_config(&loaded_cfg).unwrap();
         assert!(!loaded_bundle.sign_cert_der.is_empty());
         assert!(!loaded_bundle.auth_cert_der.is_empty());
+    }
+
+    #[test]
+    fn fnmt_ceres_revoked_cdp_ocsp_and_deterministic_seed_work() {
+        let fnmt_cfg = CardConfig::from_preset(Preset::FnmtCeres);
+        assert!(!fnmt_cfg.always_authenticate_sign_key);
+        let fnmt_bundle = CertificateBundle::generate(&fnmt_cfg).unwrap();
+        let fnmt_oid = encode_oid_tlv(FNMT_CERES_POLICY_OID);
+        assert!(fnmt_bundle
+            .sign_cert_der
+            .windows(fnmt_oid.len())
+            .any(|w| w == fnmt_oid));
+
+        let mut rev_cfg = CardConfig::from_preset(Preset::Dnie30Revoked);
+        rev_cfg.seed = Some(0x123456);
+        let rev_bundle = CertificateBundle::generate(&rev_cfg).unwrap();
+        let sign_x509 = x509_cert::Certificate::from_der(&rev_bundle.sign_cert_der).unwrap();
+        assert!(rev_bundle
+            .sign_cert_der
+            .windows(b"dnie-test.crl".len())
+            .any(|w| w == b"dnie-test.crl"));
+        assert!(rev_bundle
+            .sign_cert_der
+            .windows(b"127.0.0.1:18080/ocsp".len())
+            .any(|w| w == b"127.0.0.1:18080/ocsp"));
+        // Deterministic seed yields identical serial numbers across generations
+        let rev_bundle2 = CertificateBundle::generate(&rev_cfg).unwrap();
+        let sign_x509_2 = x509_cert::Certificate::from_der(&rev_bundle2.sign_cert_der).unwrap();
+        assert_eq!(
+            sign_x509.tbs_certificate.serial_number,
+            sign_x509_2.tbs_certificate.serial_number
+        );
     }
 }

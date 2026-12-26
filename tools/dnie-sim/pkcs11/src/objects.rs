@@ -44,6 +44,14 @@ pub(crate) fn private_handle_to_slot(handle: CK_OBJECT_HANDLE) -> Option<KeySlot
     }
 }
 
+pub(crate) fn verify_handle_to_slot(handle: CK_OBJECT_HANDLE) -> Option<KeySlot> {
+    match handle {
+        HANDLE_PUB_AUTH | HANDLE_PRIV_AUTH => Some(KeySlot::Authentication),
+        HANDLE_PUB_SIGN | HANDLE_PRIV_SIGN => Some(KeySlot::Signature),
+        _ => None,
+    }
+}
+
 /// Read the raw PKCS#11 byte value of one attribute on `handle`, or `None` if absent.
 pub(crate) fn get_attribute_bytes(
     card: &VirtualCard,
@@ -152,7 +160,10 @@ pub(crate) fn get_attribute_bytes(
                 CKA_NEVER_EXTRACTABLE => Some(bool_bytes(true)),
                 CKA_LOCAL => Some(bool_bytes(true)),
                 CKA_SIGN => Some(bool_bytes(true)),
-                CKA_DECRYPT | CKA_SIGN_RECOVER | CKA_UNWRAP | CKA_DERIVE => Some(bool_bytes(false)),
+                CKA_DECRYPT => Some(bool_bytes(
+                    slot == KeySlot::Authentication && card.config().auth_key_decrypt,
+                )),
+                CKA_SIGN_RECOVER | CKA_UNWRAP | CKA_DERIVE => Some(bool_bytes(false)),
                 CKA_ALWAYS_AUTHENTICATE => Some(bool_bytes(always_auth)),
                 CKA_ID => Some(id.to_vec()),
                 CKA_LABEL => Some(label.to_vec()),
