@@ -1009,6 +1009,7 @@ dependencies = [
  "dsa",
  "ecdsa",
  "ed448-goldilocks-plus",
+ "getrandom 0.4.4",
  "ml-dsa",
  "p256",
  "p384",

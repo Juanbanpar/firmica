@@ -59,6 +59,7 @@ pub enum SoftwareKeyError {
     KeyMismatch,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum KeyMaterial {
     Rsa { key: RsaPrivateKey, pss_only: bool },
     P256(P256Key),

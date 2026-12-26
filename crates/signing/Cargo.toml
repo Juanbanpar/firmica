@@ -53,8 +53,19 @@ software-key = [
     "p521/pkcs8",
     "p521/std",
 ]
+pkcs12 = [
+    "software-key",
+    "dep:aes",
+    "dep:cbc",
+    "dep:hmac",
+    "dep:subtle",
+]
 
 [dependencies]
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", default-features = false, features = ["alloc", "block-padding"], optional = true }
+hmac = { version = "0.13", optional = true }
+subtle = { version = "2", default-features = false, optional = true }
 ripemd.workspace = true
 sha1_11.workspace = true
 sha2_11 = { package = "sha2", version = "0.11.1" }
@@ -83,6 +94,9 @@ slh-dsa = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 openssl.workspace = true

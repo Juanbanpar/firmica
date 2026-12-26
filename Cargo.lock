@@ -2500,7 +2500,10 @@ dependencies = [
  "firmica-protocol",
  "firmica-signing",
  "firmica-validation",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "toml",
 ]
 
 [[package]]
@@ -2725,8 +2728,10 @@ dependencies = [
 name = "firmica-signing"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bp256",
  "bp384",
+ "cbc",
  "crypto-bigint",
  "der 0.7.10",
  "dsa",
@@ -2734,6 +2739,7 @@ dependencies = [
  "ed25519-dalek",
  "ed448-goldilocks-plus",
  "getrandom 0.4.3",
+ "hmac",
  "ml-dsa",
  "openssl",
  "p256",
@@ -2751,6 +2757,7 @@ dependencies = [
  "shake",
  "signature",
  "slh-dsa",
+ "subtle",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",
  "zeroize",
@@ -7573,6 +7580,7 @@ dependencies = [
  "firmica-core",
  "firmica-pades",
  "firmica-signing",
+ "js-sys",
  "serde",
 ]
 
@@ -7866,9 +7874,18 @@ dependencies = [
 name = "web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dioxus",
  "firmica-core",
+ "firmica-dnie",
+ "firmica-protocol",
+ "firmica-signing",
+ "firmica-validation",
+ "js-sys",
+ "serde",
+ "serde_json",
  "ui",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,6 +4,8 @@
 //! Enable the `signing` feature for document review, approval, encoding, and
 //! offline verification (`signing` and `verification` modules).
 
+/// Unified cross-platform user preferences schema (Desktop TOML, Mobile JSON, Web storage).
+pub mod preferences;
 #[cfg(feature = "signing")]
 pub mod signing;
 #[cfg(feature = "signing")]
