@@ -322,85 +322,77 @@ pub fn VerificationPage(
             paired_original: Option<(String, Vec<u8>)>,
         }
 
-        let (send, receive) = async_channel::bounded(1);
-        let started = std::thread::Builder::new()
-            .name("signature-verification".into())
-            .spawn(move || {
-                let offline_policy = EtsiValidationPolicy::default();
-                let mut results: Vec<BatchOutcome> = work
-                    .into_iter()
-                    .map(|(id, doc)| {
-                        let verification = verification::verify(doc.bytes(), None);
-                        let etsi_report = validate_document(doc.bytes(), None, &offline_policy);
-                        BatchOutcome {
-                            id,
-                            verification,
-                            etsi_report,
-                            paired_original: None,
-                        }
-                    })
-                    .collect();
+        let Ok(receive) = crate::platform::spawn_compute("signature-verification", move || {
+            let offline_policy = EtsiValidationPolicy::default();
+            let mut results: Vec<BatchOutcome> = work
+                .into_iter()
+                .map(|(id, doc)| {
+                    let verification = verification::verify(doc.bytes(), None);
+                    let etsi_report = validate_document(doc.bytes(), None, &offline_policy);
+                    BatchOutcome {
+                        id,
+                        verification,
+                        etsi_report,
+                        paired_original: None,
+                    }
+                })
+                .collect();
 
-                // Collect every entry that needs an original (newly verified or previously waiting)
-                // and try pairing ONLY against other documents already loaded in this batch.
-                let mut waiting_ids: Vec<u64> = results
-                    .iter()
-                    .filter(|item| item.verification == Verification::NeedsOriginal)
-                    .map(|item| item.id)
-                    .collect();
-                for (id, _, existing_res) in &pool {
-                    if *existing_res == Some(Verification::NeedsOriginal)
-                        && !waiting_ids.contains(id)
-                    {
-                        waiting_ids.push(*id);
-                    }
+            // Collect every entry that needs an original (newly verified or previously waiting)
+            // and try pairing ONLY against other documents already loaded in this batch.
+            let mut waiting_ids: Vec<u64> = results
+                .iter()
+                .filter(|item| item.verification == Verification::NeedsOriginal)
+                .map(|item| item.id)
+                .collect();
+            for (id, _, existing_res) in &pool {
+                if *existing_res == Some(Verification::NeedsOriginal) && !waiting_ids.contains(id) {
+                    waiting_ids.push(*id);
                 }
-                for sig_id in waiting_ids {
-                    let Some((_, sig_doc, _)) = pool.iter().find(|(id, _, _)| *id == sig_id) else {
-                        continue;
-                    };
-                    let candidates: Vec<(u64, &str)> = pool
-                        .iter()
-                        .filter(|(id, doc, _)| {
-                            *id != sig_id && doc.bytes().len() <= verification::MAX_ORIGINAL_BYTES
-                        })
-                        .map(|(id, doc, _)| (*id, doc.name()))
-                        .collect();
-                    if let Some(orig_id) = find_matching_original_id(sig_doc.name(), &candidates) {
-                        if let Some((_, orig_doc, _)) =
-                            pool.iter().find(|(id, _, _)| *id == orig_id)
-                        {
-                            let rechecked =
-                                verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
-                            let rechecked_etsi = validate_document(
-                                sig_doc.bytes(),
-                                Some(orig_doc.bytes()),
-                                &offline_policy,
-                            );
-                            let orig_pair =
-                                Some((orig_doc.name().to_owned(), orig_doc.bytes().to_vec()));
-                            if let Some(slot) = results.iter_mut().find(|item| item.id == sig_id) {
-                                slot.verification = rechecked;
-                                slot.etsi_report = rechecked_etsi;
-                                slot.paired_original = orig_pair;
-                            } else {
-                                results.push(BatchOutcome {
-                                    id: sig_id,
-                                    verification: rechecked,
-                                    etsi_report: rechecked_etsi,
-                                    paired_original: orig_pair,
-                                });
-                            }
+            }
+            for sig_id in waiting_ids {
+                let Some((_, sig_doc, _)) = pool.iter().find(|(id, _, _)| *id == sig_id) else {
+                    continue;
+                };
+                let candidates: Vec<(u64, &str)> = pool
+                    .iter()
+                    .filter(|(id, doc, _)| {
+                        *id != sig_id && doc.bytes().len() <= verification::MAX_ORIGINAL_BYTES
+                    })
+                    .map(|(id, doc, _)| (*id, doc.name()))
+                    .collect();
+                if let Some(orig_id) = find_matching_original_id(sig_doc.name(), &candidates) {
+                    if let Some((_, orig_doc, _)) = pool.iter().find(|(id, _, _)| *id == orig_id) {
+                        let rechecked =
+                            verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
+                        let rechecked_etsi = validate_document(
+                            sig_doc.bytes(),
+                            Some(orig_doc.bytes()),
+                            &offline_policy,
+                        );
+                        let orig_pair =
+                            Some((orig_doc.name().to_owned(), orig_doc.bytes().to_vec()));
+                        if let Some(slot) = results.iter_mut().find(|item| item.id == sig_id) {
+                            slot.verification = rechecked;
+                            slot.etsi_report = rechecked_etsi;
+                            slot.paired_original = orig_pair;
+                        } else {
+                            results.push(BatchOutcome {
+                                id: sig_id,
+                                verification: rechecked,
+                                etsi_report: rechecked_etsi,
+                                paired_original: orig_pair,
+                            });
                         }
                     }
                 }
-                let _ = send.try_send(results);
-            });
-        if started.is_err() {
+            }
+            results
+        }) else {
             busy.set(false);
             error.set(true);
             return;
-        }
+        };
         spawn(async move {
             match receive.recv().await {
                 Ok(outcomes) => {
@@ -438,23 +430,19 @@ pub fn VerificationPage(
         save_notice.set(None);
         let original_name = original.name().to_owned();
         let original_bytes = original.bytes().to_vec();
-        let (send, receive) = async_channel::bounded(1);
-        let started = std::thread::Builder::new()
-            .name("signature-verification".into())
-            .spawn(move || {
-                let checked = verification::verify(doc.bytes(), Some(original.bytes()));
-                let etsi = validate_document(
-                    doc.bytes(),
-                    Some(original.bytes()),
-                    &EtsiValidationPolicy::default(),
-                );
-                let _ = send.try_send((checked, etsi));
-            });
-        if started.is_err() {
+        let Ok(receive) = crate::platform::spawn_compute("signature-verification", move || {
+            let checked = verification::verify(doc.bytes(), Some(original.bytes()));
+            let etsi = validate_document(
+                doc.bytes(),
+                Some(original.bytes()),
+                &EtsiValidationPolicy::default(),
+            );
+            (checked, etsi)
+        }) else {
             busy.set(false);
             error.set(true);
             return;
-        }
+        };
         spawn(async move {
             match receive.recv().await {
                 Ok((checked, etsi)) => {
@@ -735,6 +723,55 @@ pub fn VerificationPage(
         });
     };
 
+    let mut revalidate_all_etsi = move |policy_override: Option<EtsiValidationPolicy>| {
+        let model = *validation_model.peek();
+        let pol = match policy_override {
+            Some(mut p) => {
+                p.validation_model = model;
+                p
+            }
+            None => {
+                let mut p = policy_xml_state
+                    .peek()
+                    .as_ref()
+                    .and_then(|(_, raw)| parse_validation_policy_xml(raw).ok())
+                    .map(|parsed| parsed.policy)
+                    .unwrap_or_default();
+                p.validation_model = model;
+                p
+            }
+        };
+        let snapshot: Vec<(u64, SelectedDocument, Option<Vec<u8>>)> = entries
+            .peek()
+            .iter()
+            .map(|e| (e.id, e.document.clone(), e.original_bytes.clone()))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        busy.set(true);
+        let Ok(receive) = crate::platform::spawn_compute("etsi-revalidation", move || {
+            snapshot
+                .into_iter()
+                .map(|(id, doc, orig)| (id, validate_document(doc.bytes(), orig.as_deref(), &pol)))
+                .collect::<Vec<_>>()
+        }) else {
+            busy.set(false);
+            return;
+        };
+        spawn(async move {
+            if let Ok(updated) = receive.recv().await {
+                let mut list = entries.write();
+                for (id, report) in updated {
+                    if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+                        entry.etsi_report = Some(report);
+                    }
+                }
+            }
+            busy.set(false);
+        });
+    };
+
     let mut pick_policy_xml = move || {
         if *busy.peek() {
             return;
@@ -744,26 +781,16 @@ pub fn VerificationPage(
         let fut = on_pick.call(2 * 1024 * 1024);
         spawn(async move {
             match fut.await {
-                Ok(Some(doc)) => {
-                    match parse_validation_policy_xml(doc.bytes()) {
-                        Ok(parsed) => {
-                            let label = parsed.name.unwrap_or_else(|| doc.name().to_owned());
-                            let mut pol = parsed.policy;
-                            pol.validation_model = *validation_model.peek();
-                            policy_xml_state.set(Some((label, doc.bytes().to_vec())));
-                            // Re-run offline ETSI validation on all loaded entries with the new policy.
-                            let mut list = entries.write();
-                            for entry in list.iter_mut() {
-                                entry.etsi_report = Some(validate_document(
-                                    entry.document.bytes(),
-                                    entry.original_bytes.as_deref(),
-                                    &pol,
-                                ));
-                            }
-                        }
-                        Err(_) => policy_error.set(true),
+                Ok(Some(doc)) => match parse_validation_policy_xml(doc.bytes()) {
+                    Ok(parsed) => {
+                        let label = parsed.name.unwrap_or_else(|| doc.name().to_owned());
+                        policy_xml_state.set(Some((label, doc.bytes().to_vec())));
+                        busy.set(false);
+                        revalidate_all_etsi(Some(parsed.policy));
+                        return;
                     }
-                }
+                    Err(_) => policy_error.set(true),
+                },
                 Ok(None) => {}
                 Err(()) => policy_error.set(true),
             }
@@ -811,7 +838,12 @@ pub fn VerificationPage(
         main { class: "page verification-page",
             PageHeading {
                 title: tr(es, "Verificar firma", "Verify signature").to_owned(),
-                subtitle: tr(es, "Comprueba la integridad de firmas PDF, CAdES y XAdES sin salir del dispositivo.", "Check PDF, CAdES and XAdES signature integrity offline.").to_owned(),
+                subtitle: tr(
+                    es,
+                    "Comprueba si un documento firmado (PDF, CAdES, XAdES, ASiC, JAdES, CB-AdES) está intacto y quién lo firmó, sin subir archivos.",
+                    "Check whether a signed file (PDF, CAdES, XAdES, ASiC, JAdES, CB-AdES) is intact and who signed it — without uploading files.",
+                )
+                .to_owned(),
             }
             Card {
                 id: "verify-drop-zone",
@@ -963,67 +995,93 @@ pub fn VerificationPage(
             }
 
             if verified_count > 0 && on_save_report.is_some() {
-                div { class: "actions",
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-export-md",
-                        disabled: busy(),
-                        onclick: move |_| export_report(false),
-                        {tr(es, "Guardar informe (.md)…", "Save report (.md)…")}
-                    }
-                    Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Small,
-                        id: "verify-export-json",
-                        disabled: busy(),
-                        onclick: move |_| export_report(true),
-                        {tr(es, "Guardar JSON…", "Save JSON…")}
-                    }
-                    if active
-                        .as_ref()
-                        .and_then(|e| e.etsi_report.as_ref())
-                        .is_some_and(|r| !r.signatures.is_empty())
-                    {
+                Collapsible { title: tr(es, "Exportar informe de verificación", "Export verification report").to_owned(),
+                    div { class: "actions",
                         Button {
                             variant: ButtonVariant::Outline,
                             size: ButtonSize::Small,
-                            id: "verify-export-etsi-xml",
+                            id: "verify-export-md",
                             disabled: busy(),
-                            onclick: move |_| export_etsi_report(false),
-                            {tr(es, "Exportar ETSI XML…", "Export ETSI XML…")}
+                            onclick: move |_| export_report(false),
+                            {tr(es, "Resumen legible (.md)…", "Readable summary (.md)…")}
                         }
                         Button {
                             variant: ButtonVariant::Outline,
                             size: ButtonSize::Small,
-                            id: "verify-export-etsi-json",
+                            id: "verify-export-json",
                             disabled: busy(),
-                            onclick: move |_| export_etsi_report(true),
-                            {tr(es, "Exportar ETSI JSON…", "Export ETSI JSON…")}
+                            onclick: move |_| export_report(true),
+                            {tr(es, "Informe técnico (.json)…", "Technical JSON (.json)…")}
                         }
-                        Button {
-                            variant: ButtonVariant::Outline,
-                            size: ButtonSize::Small,
-                            id: "verify-export-dss-simple",
-                            disabled: busy(),
-                            onclick: move |_| export_dss_report("simple", false),
-                            {tr(es, "DSS Simple XML…", "DSS Simple XML…")}
-                        }
-                        Button {
-                            variant: ButtonVariant::Outline,
-                            size: ButtonSize::Small,
-                            id: "verify-export-dss-detailed",
-                            disabled: busy(),
-                            onclick: move |_| export_dss_report("detailed", false),
-                            {tr(es, "DSS Detallado XML…", "DSS Detailed XML…")}
-                        }
-                        Button {
-                            variant: ButtonVariant::Outline,
-                            size: ButtonSize::Small,
-                            id: "verify-export-dss-diagnostic",
-                            disabled: busy(),
-                            onclick: move |_| export_dss_report("diagnostic", false),
-                            {tr(es, "DSS Diagnóstico XML…", "DSS Diagnostic XML…")}
+                        if active
+                            .as_ref()
+                            .and_then(|e| e.etsi_report.as_ref())
+                            .is_some_and(|r| !r.signatures.is_empty())
+                        {
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-etsi-xml",
+                                disabled: busy(),
+                                onclick: move |_| export_etsi_report(false),
+                                {tr(es, "ETSI XML…", "ETSI XML…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-etsi-json",
+                                disabled: busy(),
+                                onclick: move |_| export_etsi_report(true),
+                                {tr(es, "ETSI JSON…", "ETSI JSON…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-simple",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("simple", false),
+                                {tr(es, "DSS Simple XML…", "DSS Simple XML…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-simple-json",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("simple", true),
+                                {tr(es, "DSS Simple JSON…", "DSS Simple JSON…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-detailed",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("detailed", false),
+                                {tr(es, "DSS Detallado XML…", "DSS Detailed XML…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-detailed-json",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("detailed", true),
+                                {tr(es, "DSS Detallado JSON…", "DSS Detailed JSON…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-diagnostic",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("diagnostic", false),
+                                {tr(es, "DSS Diagnóstico XML…", "DSS Diagnostic XML…")}
+                            }
+                            Button {
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Small,
+                                id: "verify-export-dss-diagnostic-json",
+                                disabled: busy(),
+                                onclick: move |_| export_dss_report("diagnostic", true),
+                                {tr(es, "DSS Diagnóstico JSON…", "DSS Diagnostic JSON…")}
+                            }
                         }
                     }
                 }
@@ -1115,8 +1173,74 @@ pub fn VerificationPage(
                     },
                     Some(Verification::Signatures(checks)) => {
                         let report = format_verification_summary(entry.document.name(), checks, es);
+                        let all_intact = is_entry_intact(entry.result.as_ref());
+                        let any_trust_checked = checks.iter().any(|s| {
+                            format_chain_status(&s.trust.chain, es).is_some()
+                                || format_revocation_status(&s.trust.revocation, es).is_some()
+                                || format_qualified_trust(&s.trust.qualified_trust, es).is_some()
+                        });
+                        let first_holder = checks
+                            .first()
+                            .and_then(|s| {
+                                s.certificate
+                                    .as_ref()
+                                    .and_then(|c| c.holder_name.as_deref())
+                                    .or(s.check.subject.as_deref())
+                            })
+                            .unwrap_or_else(|| tr(es, "firmante", "signer"));
+                        let (hero_class, hero_title, hero_sub) = if !all_intact {
+                            (
+                                "verdict-hero verdict-hero--bad",
+                                tr(
+                                    es,
+                                    "Atención: la firma no es válida o el documento fue modificado",
+                                    "Warning: signature is invalid or the document was modified",
+                                )
+                                .to_owned(),
+                                tr(
+                                    es,
+                                    "Revisa los detalles abajo antes de confiar en este documento.",
+                                    "Inspect the details below before trusting this document.",
+                                )
+                                .to_owned(),
+                            )
+                        } else if any_trust_checked {
+                            (
+                                "verdict-hero verdict-hero--ok",
+                                if es {
+                                    format!("Firma intacta · {first_holder}")
+                                } else {
+                                    format!("Intact signature · {first_holder}")
+                                },
+                                tr(
+                                    es,
+                                    "El contenido no ha cambiado desde la firma y se ha evaluado la confianza del certificado.",
+                                    "The document has not changed since signing and certificate trust has been evaluated.",
+                                )
+                                .to_owned(),
+                            )
+                        } else {
+                            (
+                                "verdict-hero verdict-hero--ok",
+                                if es {
+                                    format!("Firma intacta · {first_holder}")
+                                } else {
+                                    format!("Intact signature · {first_holder}")
+                                },
+                                tr(
+                                    es,
+                                    "El archivo no se ha modificado desde que se firmó. Abre «Confianza (CA / TSL)» si necesitas verificar la autoridad emisora.",
+                                    "The file has not been altered since signing. Open “Trust (CA / TSL)” if you need to verify the issuing authority.",
+                                )
+                                .to_owned(),
+                            )
+                        };
                         rsx! {
                             section { class: "verification-results", aria_live: "polite",
+                                div { class: "{hero_class}",
+                                    p { class: "verdict-hero-title", "{hero_title}" }
+                                    p { class: "verdict-hero-sub", "{hero_sub}" }
+                                }
                                 div { class: "actions",
                                     Button {
                                         variant: ButtonVariant::Outline,
@@ -1399,7 +1523,10 @@ pub fn VerificationPage(
                                                             variant: ButtonVariant::Ghost,
                                                             size: ButtonSize::Small,
                                                             disabled: busy(),
-                                                            onclick: move |_| policy_xml_state.set(None),
+                                                            onclick: move |_| {
+                                                                policy_xml_state.set(None);
+                                                                revalidate_all_etsi(Some(EtsiValidationPolicy::default()));
+                                                            },
                                                             {tr(es, "Quitar política", "Clear policy")}
                                                         }
                                                     }
@@ -1421,7 +1548,10 @@ pub fn VerificationPage(
                                                             variant: if validation_model() == m { ButtonVariant::Primary } else { ButtonVariant::Outline },
                                                             size: ButtonSize::Small,
                                                             disabled: busy(),
-                                                            onclick: move |_| validation_model.set(m),
+                                                            onclick: move |_| {
+                                                                validation_model.set(m);
+                                                                revalidate_all_etsi(None);
+                                                            },
                                                             "{label}"
                                                         }
                                                     }
@@ -1453,8 +1583,10 @@ pub fn VerificationPage(
                                         }
                                     }
                                 }
-                                Alert { variant: AlertVariant::Info,
-                                    {tr(es, "Comprobación local de integridad: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.", "Local integrity check only: certificate/TSA trust chain, revocation and legal qualification are not checked.")}
+                                if !any_trust_checked {
+                                    Alert { variant: AlertVariant::Info,
+                                        {tr(es, "Comprobación local de integridad: no verifica cadena de confianza (ni de la TSA), revocación ni cualificación legal.", "Local integrity check only: certificate/TSA trust chain, revocation and legal qualification are not checked.")}
+                                    }
                                 }
                             }
                         }
@@ -1697,20 +1829,7 @@ fn SignatureResult(
                             dt { {tr(es, "Emisor (DN)", "Issuer (DN)")} }
                             dd { class: "wrap-value", "{issuer}" }
                         }
-                        if let Some(chain_text) = format_chain_status(&signature.trust.chain, es) {
-                    dt { {tr(es, "Cadena de certificados", "Certificate chain")} }
-                    dd { class: "wrap-value", "{chain_text}" }
-                }
-                if let Some(rev_text) = format_revocation_status(&signature.trust.revocation, es) {
-                    dt { {tr(es, "Estado de revocación", "Revocation status")} }
-                    dd { class: "wrap-value", "{rev_text}" }
-                }
-                if let Some(tsl_text) = format_qualified_trust(&signature.trust.qualified_trust, es)
-                {
-                    dt { {tr(es, "Lista de confianza (TSL)", "Trusted list (TSL)")} }
-                    dd { class: "wrap-value", "{tsl_text}" }
-                }
-                if let Some(cert) = &signature.certificate {
+                        if let Some(cert) = &signature.certificate {
                             dt { {tr(es, "Número de serie", "Serial number")} }
                             dd { class: "technical-value", "{cert.serial_hex}" }
                             dt { {tr(es, "Huella SHA-256", "SHA-256 fingerprint")} }

@@ -1,6 +1,6 @@
 [package]
 name = "web"
-description = "Firmica web review and diagnostics shell"
+description = "Firmica privacy-first client-side web verifier, WASM signer, and European PKCS#11 smart card bridge"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -9,9 +9,20 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 dioxus = { workspace = true, features = ["router"] }
-ui.workspace = true
-firmica-core.workspace = true
+firmica-core = { workspace = true, features = ["signing"] }
+firmica-dnie.workspace = true
+firmica-protocol.workspace = true
+firmica-signing = { workspace = true, features = ["verification", "software-key", "pkcs12"] }
+firmica-validation.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ui = { workspace = true, features = ["local-signing"] }
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
 
 [features]
 default = ["web"]

@@ -166,8 +166,13 @@ pub fn PreferencesRoot(children: Element) -> Element {
         loaded.set(true);
     });
     let preferences = current();
+    let effective_lang = preferences.locale().value();
+    use_effect(move || {
+        let lang = current().locale().value();
+        let _ = document::eval(&format!("document.documentElement.lang = '{lang}';"));
+    });
     rsx! {
-        div { class: "app-root", lang: preferences.locale().value(), "data-theme": preferences.appearance.value(),
+        div { class: "app-root", lang: effective_lang, "data-theme": preferences.appearance.value(),
             {children}
         }
     }

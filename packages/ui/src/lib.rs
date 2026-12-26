@@ -7,6 +7,7 @@ mod components;
 mod diagnostics;
 #[cfg(feature = "local-signing")]
 mod pdf_placement;
+mod platform;
 mod preferences;
 mod presentation;
 mod sidebar;
@@ -17,7 +18,7 @@ mod signature_templates;
 #[cfg(feature = "local-signing")]
 mod signing_flow;
 mod storage;
-#[cfg(feature = "local-signing")]
+#[cfg(feature = "verification")]
 mod verification;
 
 pub use chrome::{AppIcon, Icon, Item, PageHeading};
@@ -25,7 +26,7 @@ pub use components::{
     Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CheckField,
     Collapsible, Input, Stylesheet, Switch, TabContent, TabList, TabTrigger, Tabs,
 };
-pub use diagnostics::{Capabilities, Diagnostics};
+pub use diagnostics::{Capabilities, DiagnosticCheck, DiagnosticStatus, Diagnostics};
 #[cfg(feature = "local-signing")]
 pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
 pub use preferences::{use_spanish, PreferencesPanel, PreferencesRoot};
@@ -44,7 +45,7 @@ pub use signing_flow::{
     appearance_summary, ContinueSigning, SelectedDocument, SignatureStep, SigningLayout,
     SigningResult, SigningStep,
 };
-#[cfg(feature = "local-signing")]
+#[cfg(feature = "verification")]
 pub use verification::{
     use_verification_input, DocumentPicker, LotlSyncRequest, LtvUpgradeOutcome, LtvUpgradeRequest,
     LtvUpgradeResult, MultiDocumentPicker, QwacProbeOutcome, QwacProbeRequest, QwacProbeResult,

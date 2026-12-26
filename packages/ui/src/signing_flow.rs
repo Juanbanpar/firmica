@@ -298,6 +298,7 @@ pub fn SignatureStep(
             || matches!(&current, Format::Pades(options) if options.appearance.is_some())
     });
     let mut blueprint = use_signal(|| None::<PdfPlacementBlueprint>);
+    let _ = desktop;
     let is_pades = matches!(current, Format::Pades(_));
     let (appearance, pdf_reason, pdf_location, pdf_contact) = match &current {
         Format::Pades(options) => (
@@ -437,7 +438,7 @@ pub fn SignatureStep(
                 }),
                 _ => Format::Xades(XadesOptions::facturae()),
             },
-            "enveloping" if desktop => match prev {
+            "enveloping" => match prev {
                 Format::Xades(mut opts) => {
                     opts.mode = XmlMode::Enveloping;
                     opts.operation = SignOperation::Sign;
@@ -449,7 +450,7 @@ pub fn SignatureStep(
                     ..XadesOptions::new(XmlMode::Enveloping)
                 }),
             },
-            "internal" if desktop => match prev {
+            "internal" => match prev {
                 Format::Xades(mut opts) => {
                     opts.mode = XmlMode::Detached;
                     opts.operation = SignOperation::Sign;
@@ -461,35 +462,39 @@ pub fn SignatureStep(
                     ..XadesOptions::new(XmlMode::Detached)
                 }),
             },
-            "asics-cades" if desktop => Format::Asic(AsicFormatOptions {
+            "asics-cades" => Format::Asic(AsicFormatOptions {
                 policy: prev.policy().cloned(),
                 ..AsicFormatOptions::new(AsicContainerKind::Simple, AsicSignatureFormat::Cades)
             }),
-            "asics-xades" if desktop => Format::Asic(AsicFormatOptions {
+            "asics-xades" => Format::Asic(AsicFormatOptions {
                 policy: prev.policy().cloned(),
                 ..AsicFormatOptions::new(AsicContainerKind::Simple, AsicSignatureFormat::Xades)
             }),
-            "asice-cades" if desktop => Format::Asic(AsicFormatOptions {
+            "asice-cades" => Format::Asic(AsicFormatOptions {
                 policy: prev.policy().cloned(),
                 ..AsicFormatOptions::new(AsicContainerKind::Extended, AsicSignatureFormat::Cades)
             }),
-            "asice-xades" if desktop => Format::Asic(AsicFormatOptions {
+            "asice-xades" => Format::Asic(AsicFormatOptions {
                 policy: prev.policy().cloned(),
                 ..AsicFormatOptions::new(AsicContainerKind::Extended, AsicSignatureFormat::Xades)
             }),
-            "jades-json" if desktop => Format::Jades(JadesFormatOptions {
+            "jades-json" => Format::Jades(JadesFormatOptions {
                 policy: prev.policy().cloned(),
                 ..JadesFormatOptions::new(JadesSerialization::FlattenedJson)
             }),
-            "jades-compact" if desktop => Format::Jades(JadesFormatOptions {
+            "jades-general-json" => Format::Jades(JadesFormatOptions {
+                policy: prev.policy().cloned(),
+                ..JadesFormatOptions::new(JadesSerialization::GeneralJson)
+            }),
+            "jades-compact" => Format::Jades(JadesFormatOptions {
                 policy: prev.policy().cloned(),
                 ..JadesFormatOptions::new(JadesSerialization::Compact)
             }),
-            "cbades-attached" if desktop => Format::Cbades(CbadesFormatOptions {
+            "cbades-attached" => Format::Cbades(CbadesFormatOptions {
                 policy: prev.policy().cloned(),
                 ..CbadesFormatOptions::new(false)
             }),
-            "cbades-detached" if desktop => Format::Cbades(CbadesFormatOptions {
+            "cbades-detached" => Format::Cbades(CbadesFormatOptions {
                 policy: prev.policy().cloned(),
                 ..CbadesFormatOptions::new(true)
             }),
@@ -571,7 +576,7 @@ pub fn SignatureStep(
         next_label.unwrap_or_else(|| tr(es, "Revisar y firmar", "Review and sign").to_owned());
     rsx! {
         Card {
-            h2 { {tr(es, "Colocar la firma", "Configure signature")} }
+            h2 { {tr(es, "Configurar la firma", "Configure signature")} }
             if is_pades {
                 Switch {
                     id: "sign-visible".to_owned(),
@@ -684,29 +689,76 @@ pub fn SignatureStep(
                     {tr(es, "Formato seleccionado:", "Selected format:")} " {current.label()}"
                 }
             }
-            Collapsible { title: tr(es, "Opciones de formato", "Format options").to_owned(),
+            Collapsible { title: tr(es, "Opciones avanzadas de formato y política", "Advanced format & policy options").to_owned(),
                 label { class: "field-label", {tr(es, "Formato", "Format")}
                     select { id: "sign-format", class: "dx-input", disabled: busy, onchange: choose,
-                        option { value: "pades", selected: format_value == "pades", "PAdES (PDF)" }
-                        option { value: "attached", selected: format_value == "attached", {tr(es, "CAdES adjunto (.csig)", "Attached CAdES (.csig)")} }
-                        option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado (.csig)", "Detached CAdES (.csig)")} }
-                        option { value: "cosign-cades", selected: format_value == "cosign-cades", {tr(es, "Cofirma CAdES (.csig)", "CAdES co-sign (.csig)")} }
-                        option { value: "countersign-cades", selected: format_value == "countersign-cades", {tr(es, "Contrafirma CAdES (.csig)", "CAdES countersign (.csig)")} }
-                        option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
-                        option { value: "cosign-xades", selected: format_value == "cosign-xades", {tr(es, "Cofirma XAdES en XML (.xsig)", "XAdES co-sign (.xsig)")} }
-                        option { value: "countersign-xades", selected: format_value == "countersign-xades", {tr(es, "Contrafirma XAdES (.xsig)", "XAdES countersign (.xsig)")} }
-                        option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE (XAdES, .xsig)", "FacturaE (XAdES, .xsig)")} }
-                        if desktop {
+                        optgroup { label: "PDF",
+                            option { value: "pades", selected: format_value == "pades", {tr(es, "PAdES — Firma estándar en PDF", "PAdES — Standard PDF signature")} }
+                        }
+                        optgroup { label: tr(es, "Cualquier archivo (CAdES)", "Any file (CAdES)"),
+                            option { value: "attached", selected: format_value == "attached", {tr(es, "CAdES adjunto (.csig)", "Attached CAdES (.csig)")} }
+                            option { value: "detached", selected: format_value == "detached", {tr(es, "CAdES separado (.csig)", "Detached CAdES (.csig)")} }
+                            option { value: "cosign-cades", selected: format_value == "cosign-cades", {tr(es, "Cofirma CAdES (.csig)", "CAdES co-sign (.csig)")} }
+                            option { value: "countersign-cades", selected: format_value == "countersign-cades", {tr(es, "Contrafirma CAdES (.csig)", "CAdES countersign (.csig)")} }
+                        }
+                        optgroup { label: tr(es, "XML y FacturaE (XAdES)", "XML & FacturaE (XAdES)"),
+                            option { value: "xml", selected: format_value == "xml", {tr(es, "XAdES en el XML (.xsig)", "Enveloped XAdES (.xsig)")} }
+                            option { value: "facturae", selected: format_value == "facturae", {tr(es, "FacturaE (XAdES, .xsig)", "FacturaE (XAdES, .xsig)")} }
+                            option { value: "cosign-xades", selected: format_value == "cosign-xades", {tr(es, "Cofirma XAdES en XML (.xsig)", "XAdES co-sign (.xsig)")} }
+                            option { value: "countersign-xades", selected: format_value == "countersign-xades", {tr(es, "Contrafirma XAdES (.xsig)", "XAdES countersign (.xsig)")} }
                             option { value: "enveloping", selected: format_value == "enveloping", {tr(es, "XAdES envolvente (.xsig)", "Enveloping XAdES (.xsig)")} }
                             option { value: "internal", selected: format_value == "internal", {tr(es, "XAdES separado interno (.xsig)", "Internally detached XAdES (.xsig)")} }
-                            option { value: "asics-cades", selected: format_value == "asics-cades", {tr(es, "Contenedor ASiC-S (CAdES, .asics)", "ASiC-S container (CAdES, .asics)")} }
-                            option { value: "asics-xades", selected: format_value == "asics-xades", {tr(es, "Contenedor ASiC-S (XAdES, .asics)", "ASiC-S container (XAdES, .asics)")} }
-                            option { value: "asice-cades", selected: format_value == "asice-cades", {tr(es, "Contenedor ASiC-E (CAdES, .asice)", "ASiC-E container (CAdES, .asice)")} }
-                            option { value: "asice-xades", selected: format_value == "asice-xades", {tr(es, "Contenedor ASiC-E (XAdES, .asice)", "ASiC-E container (XAdES, .asice)")} }
-                            option { value: "jades-json", selected: format_value == "jades-json", {tr(es, "JAdES JSON (.json)", "JAdES JSON (.json)")} }
+                        }
+                        optgroup { label: tr(es, "Contenedores europeos (ASiC)", "European containers (ASiC)"),
+                            option { value: "asics-cades", selected: format_value == "asics-cades", {tr(es, "ASiC-S (CAdES, .asics)", "ASiC-S (CAdES, .asics)")} }
+                            option { value: "asics-xades", selected: format_value == "asics-xades", {tr(es, "ASiC-S (XAdES, .asics)", "ASiC-S (XAdES, .asics)")} }
+                            option { value: "asice-cades", selected: format_value == "asice-cades", {tr(es, "ASiC-E (CAdES, .asice)", "ASiC-E (CAdES, .asice)")} }
+                            option { value: "asice-xades", selected: format_value == "asice-xades", {tr(es, "ASiC-E (XAdES, .asice)", "ASiC-E (XAdES, .asice)")} }
+                        }
+                        optgroup { label: tr(es, "JSON y CBOR (JAdES / CB-AdES)", "JSON & CBOR (JAdES / CB-AdES)"),
+                            option { value: "jades-json", selected: format_value == "jades-json", {tr(es, "JAdES JSON plano (.json)", "JAdES Flattened JSON (.json)")} }
+                            option { value: "jades-general-json", selected: format_value == "jades-general-json", {tr(es, "JAdES JSON general (.json)", "JAdES General JSON (.json)")} }
                             option { value: "jades-compact", selected: format_value == "jades-compact", {tr(es, "JAdES compacto (.jws)", "JAdES Compact (.jws)")} }
                             option { value: "cbades-attached", selected: format_value == "cbades-attached", {tr(es, "CB-AdES adjunto (.cose)", "Attached CB-AdES (.cose)")} }
                             option { value: "cbades-detached", selected: format_value == "cbades-detached", {tr(es, "CB-AdES separado (.cose)", "Detached CB-AdES (.cose)")} }
+                        }
+                    }
+                }
+                if is_pades {
+                    {
+                        let cert_level = match &current {
+                            Format::Pades(opts) => match opts.certification_level {
+                                None => "none",
+                                Some(firmica_signing::format::DocMdpPermission::NoChanges) => "p1",
+                                Some(firmica_signing::format::DocMdpPermission::FormFillAndSign) => "p2",
+                                Some(firmica_signing::format::DocMdpPermission::FormFillSignAndAnnotate) => "p3",
+                            },
+                            _ => "none",
+                        };
+                        rsx! {
+                            label { class: "field-label", {tr(es, "Nivel de certificación PDF (DocMDP)", "PDF certification level (DocMDP)")}
+                                select {
+                                    id: "sign-pdf-docmdp",
+                                    class: "dx-input",
+                                    disabled: busy,
+                                    onchange: move |event: FormEvent| {
+                                        let lvl = match event.value().as_str() {
+                                            "p1" => Some(firmica_signing::format::DocMdpPermission::NoChanges),
+                                            "p2" => Some(firmica_signing::format::DocMdpPermission::FormFillAndSign),
+                                            "p3" => Some(firmica_signing::format::DocMdpPermission::FormFillSignAndAnnotate),
+                                            _ => None,
+                                        };
+                                        if let Format::Pades(mut opts) = format.peek().clone() {
+                                            opts.certification_level = lvl;
+                                            emit_format(format, on_format_change, Format::Pades(opts), visible());
+                                        }
+                                    },
+                                    option { value: "none", selected: cert_level == "none", {tr(es, "Firma de aprobación estándar", "Standard approval signature")} }
+                                    option { value: "p1", selected: cert_level == "p1", {tr(es, "Certificar: sin cambios permitidos (/P 1)", "Certify: no changes allowed (/P 1)")} }
+                                    option { value: "p2", selected: cert_level == "p2", {tr(es, "Certificar: formularios y firmas (/P 2)", "Certify: form filling & signing (/P 2)")} }
+                                    option { value: "p3", selected: cert_level == "p3", {tr(es, "Certificar: formularios, firmas y notas (/P 3)", "Certify: forms, signing & annotations (/P 3)")} }
+                                }
+                            }
                         }
                     }
                 }

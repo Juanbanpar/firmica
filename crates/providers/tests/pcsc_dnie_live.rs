@@ -103,6 +103,24 @@ fn spawn_vpcd_sim_with_args(profile: &str, apdu_profile: &str, extra_args: &[&st
     ChildGuard(child)
 }
 
+/// Retry initial discovery briefly while `pcscd` finishes polling a freshly connected `vpcd` slot.
+fn discover_until_ready(
+    provider: &PcscDnieProvider,
+    can: Option<&SecretString>,
+) -> (
+    Vec<firmica_providers::CertificateCandidate>,
+    Vec<firmica_providers::pcsc_dnie::PcscPacePrompt>,
+) {
+    for attempt in 0..12 {
+        let (candidates, prompts) = provider.discover_with_can(can, &|| false).unwrap();
+        if !candidates.is_empty() || !prompts.is_empty() || attempt == 11 {
+            return (candidates, prompts);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    unreachable!()
+}
+
 #[test]
 #[ignore = "requires live pcscd, vsmartcard-vpcd, built firmica-key-worker and dnie-sim"]
 fn direct_pcsc_discovers_tracks_pin_retries_and_signs_cades_without_opensc() {
@@ -110,7 +128,7 @@ fn direct_pcsc_discovers_tracks_pin_retries_and_signs_cades_without_opensc() {
     let worker = workspace_debug_bin("firmica-key-worker");
     let provider = PcscDnieProvider::new(worker.clone()).unwrap();
 
-    let (candidates, pace_prompts) = provider.discover_with_can(None, &|| false).unwrap();
+    let (candidates, pace_prompts) = discover_until_ready(&provider, None);
     assert!(
         pace_prompts.is_empty(),
         "contact ISO 7816-4 card should not request PACE CAN"
@@ -204,7 +222,7 @@ fn direct_pcsc_nfc_pace_prompts_for_can_rejects_wrong_can_and_signs_over_sm() {
     let provider = PcscDnieProvider::new(worker.clone()).unwrap();
 
     // 1. Passive discovery (no CAN) detects EF.CardAccess and prompts for 6-digit CAN
-    let (cards_before, prompts) = provider.discover_with_can(None, &|| false).unwrap();
+    let (cards_before, prompts) = discover_until_ready(&provider, None);
     assert!(
         cards_before.is_empty(),
         "contactless PACE card must not expose certificates pre-PACE"
@@ -311,7 +329,7 @@ fn direct_pcsc_contact_dnie_cwa14890_mutual_auth_zlib_cert_and_sm_signs_without_
     let provider = PcscDnieProvider::new(worker.clone()).unwrap();
 
     // 1. Discovery runs full CEN CWA-14890 mutual auth, 3DES-CBC/Retail-MAC SM, and DNIe zlib decompression
-    let (candidates, pace_prompts) = provider.discover_with_can(None, &|| false).unwrap();
+    let (candidates, pace_prompts) = discover_until_ready(&provider, None);
     assert!(pace_prompts.is_empty());
     assert_eq!(
         candidates.len(),

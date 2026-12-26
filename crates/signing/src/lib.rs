@@ -15,6 +15,9 @@ pub mod agility;
 mod brainpool512;
 pub mod format;
 pub mod limits;
+/// Pure-Rust RFC 7292 PKCS#12 (`.p12` / `.pfx`) container reader (WASM-compatible, no OpenSSL).
+#[cfg(feature = "pkcs12")]
+pub mod pkcs12;
 /// NIST FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) OIDs and post-quantum primitives.
 #[cfg(any(feature = "verification", feature = "software-key"))]
 pub mod pqc;
