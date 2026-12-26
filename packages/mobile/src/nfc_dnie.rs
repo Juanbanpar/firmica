@@ -20,6 +20,7 @@ const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1
 const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 
 /// One publicly visible certificate discovered on a contactless Spanish DNIe over NFC.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +49,56 @@ impl NfcDnieCertificate {
         CertificateIdentity {
             certificate_der: self.der.clone(),
             additional_certificates: Vec::new(),
+        }
+    }
+
+    /// Human-readable holder display name (`CN` or subject DN, falling back to PKCS#15 label).
+    pub fn holder_display(&self) -> String {
+        firmica_validation::assess_document_signing(&self.der, std::time::SystemTime::now())
+            .ok()
+            .and_then(|a| {
+                a.subject_name()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!a.subject().is_empty()).then_some(a.subject()))
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| self.label.clone())
+    }
+
+    /// Human-readable issuer and validity summary for certificate pickers.
+    pub fn summary_line(&self, es: bool) -> String {
+        let Ok(assessment) =
+            firmica_validation::assess_document_signing(&self.der, std::time::SystemTime::now())
+        else {
+            return self.label.clone();
+        };
+        let issuer = assessment
+            .issuer_name()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DNIe");
+        let valid_until = x509_cert::der::DateTime::from_system_time(assessment.not_after())
+            .map(|dt| {
+                if es {
+                    format!(
+                        "válido hasta {:02}/{:02}/{:04}",
+                        dt.day(),
+                        dt.month(),
+                        dt.year()
+                    )
+                } else {
+                    format!(
+                        "valid until {:04}-{:02}-{:02}",
+                        dt.year(),
+                        dt.month(),
+                        dt.day()
+                    )
+                }
+            })
+            .unwrap_or_default();
+        if valid_until.is_empty() {
+            format!("{} · {issuer}", self.label)
+        } else {
+            format!("{} · {issuer} · {valid_until}", self.label)
         }
     }
 }
@@ -183,6 +234,9 @@ fn cert_capabilities(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<Signing
             SignatureAlgorithm::RsaPkcs1v15Sha256,
             SignatureAlgorithm::RsaPkcs1v15Sha384,
             SignatureAlgorithm::RsaPkcs1v15Sha512,
+            SignatureAlgorithm::RsaPssSha256,
+            SignatureAlgorithm::RsaPssSha384,
+            SignatureAlgorithm::RsaPssSha512,
         ];
         return Some((
             SignatureAlgorithm::RsaPkcs1v15Sha256,
@@ -202,6 +256,8 @@ fn cert_capabilities(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<Signing
             SignatureAlgorithm::EcdsaP256Sha256
         } else if curve == P384_OID {
             SignatureAlgorithm::EcdsaP384Sha384
+        } else if curve == P521_OID {
+            SignatureAlgorithm::EcdsaP521Sha512
         } else {
             return None;
         };
