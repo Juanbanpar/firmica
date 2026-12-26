@@ -5,7 +5,7 @@ use firmica_signing::{format::Format, SignatureAlgorithm};
 
 mod discovery;
 use discovery::registry;
-pub use discovery::{discover_if_active, ProviderLocation};
+pub use discovery::{discover_if_active, discover_if_active_with_can, ProviderLocation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeSource {
@@ -22,6 +22,7 @@ pub enum NativeSource {
     SharedNss,
     Firefox,
     MozillaWithOs,
+    DniePcsc,
     Pkcs11,
 }
 
@@ -37,6 +38,7 @@ impl NativeSource {
         #[cfg(target_os = "linux")]
         Self::SharedNss,
         Self::Firefox,
+        Self::DniePcsc,
         Self::Pkcs11,
     ];
 
@@ -52,6 +54,7 @@ impl NativeSource {
                 #[cfg(target_os = "linux")]
                 Self::SharedNss,
                 Self::Firefox,
+                Self::DniePcsc,
                 Self::Pkcs11,
             ],
             #[cfg(windows)]
@@ -62,6 +65,7 @@ impl NativeSource {
                 Self::CurrentUser,
                 #[cfg(target_os = "macos")]
                 Self::Keychain,
+                Self::DniePcsc,
                 Self::Pkcs11,
             ],
             _ => std::slice::from_ref(self),
@@ -103,7 +107,8 @@ impl NativeSource {
             ],
             // The pinned AutoFirma browser entry point promotes MOZ_UNI to MOZ_UNI_WITH_OS.
             CertificateStore::Mozilla | CertificateStore::MozillaWithOs => &[Self::MozillaWithOs],
-            CertificateStore::Pkcs11 | CertificateStore::Dnie => &[Self::Pkcs11],
+            CertificateStore::Pkcs11 => &[Self::Pkcs11],
+            CertificateStore::Dnie => &[Self::DniePcsc, Self::Pkcs11],
         }
     }
 }

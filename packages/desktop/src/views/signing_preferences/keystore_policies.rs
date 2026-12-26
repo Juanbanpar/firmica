@@ -42,6 +42,7 @@ pub(super) fn KeystoreAndPoliciesTab(
                             "system" => DefaultKeystoreSource::System,
                             "nss" => DefaultKeystoreSource::Nss,
                             "pkcs11" => DefaultKeystoreSource::Pkcs11,
+                            "dnie_pcsc" => DefaultKeystoreSource::DniePcsc,
                             "pkcs12" => DefaultKeystoreSource::Pkcs12,
                             _ => DefaultKeystoreSource::Auto,
                         };
@@ -51,6 +52,7 @@ pub(super) fn KeystoreAndPoliciesTab(
                     option { value: "auto", {tr(es, "Automático (todos los almacenes locales)", "Auto (all local stores)")} }
                     option { value: "system", {tr(es, "Almacén del sistema", "OS system store")} }
                     option { value: "nss", "Firefox / Mozilla NSS" }
+                    option { value: "dnie_pcsc", {tr(es, "DNIe directo (PC/SC, sin OpenSC)", "Direct DNIe (PC/SC, no OpenSC)")} }
                     option { value: "pkcs11", {tr(es, "Tarjeta inteligente / PKCS#11", "Smart card / PKCS#11")} }
                     option { value: "pkcs12", {tr(es, "Archivo PKCS#12 (.p12 / .pfx)", "PKCS#12 file (.p12 / .pfx)")} }
                 }
@@ -66,6 +68,19 @@ pub(super) fn KeystoreAndPoliciesTab(
                     es,
                     "Usar también en las llamadas a Firmica desde el navegador (cuando sea compatible)",
                     "Also use for incoming browser calls (when compatible with the requested store)",
+                )}
+            }
+            CheckField {
+                id: "prefs-keystore-direct-dnie".to_owned(),
+                checked: cfg.keystore.enable_direct_dnie_pcsc,
+                on_change: move |checked: bool| {
+                    draft.write().keystore.enable_direct_dnie_pcsc = checked;
+                    on_edit.call(());
+                },
+                {tr(
+                    es,
+                    "Habilitar acceso directo al DNIe por PC/SC (contacto y NFC sin OpenSC)",
+                    "Enable direct DNIe PC/SC access (contact & NFC, no OpenSC required)",
                 )}
             }
             h3 { {tr(es, "Filtros de certificados", "Certificate filters")} }

@@ -297,7 +297,15 @@ impl Operations {
                     })
                 })
                 .map(|(source, candidate)| {
-                    let credentials = if candidate.authentication() == Authentication::Pin {
+                    let is_pcsc_dnie = candidate.reference().provider().as_str()
+                        == firmica_providers::pcsc_dnie::PROVIDER_ID
+                        || candidate.authentication() == Authentication::PinAndCan;
+                    let credentials = if is_pcsc_dnie {
+                        let pin = std::mem::take(&mut *password.write());
+                        let can = native_certificates.peek().pace_can();
+                        *password_generation.write() += 1;
+                        Credentials::PcscDnie { pin, can }
+                    } else if candidate.authentication() == Authentication::Pin {
                         let user = std::mem::take(&mut *password.write());
                         let context = context_pin.write().take();
                         *password_generation.write() += 1;

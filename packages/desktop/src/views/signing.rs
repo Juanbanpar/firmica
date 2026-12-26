@@ -538,6 +538,10 @@ pub fn LocalSigning(
                             | ProviderError::Worker(
                                 WorkerError::Import(_)
                                     | WorkerError::TokenAuthentication
+                                    | WorkerError::TokenPinLocked
+                                    | WorkerError::TokenPinIncorrect { .. }
+                                    | WorkerError::TokenCanIncorrect
+                                    | WorkerError::TokenRemoved
                                     | WorkerError::NssAuthentication
                             )
                     ) | Error::Approval(

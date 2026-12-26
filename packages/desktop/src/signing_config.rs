@@ -178,6 +178,9 @@ pub enum DefaultKeystoreSource {
     Nss,
     /// Authorized PKCS#11 smart card / token module.
     Pkcs11,
+    /// Direct PC/SC Spanish DNIe (contact & contactless NFC, no OpenSC required).
+    #[serde(alias = "dnie-pcsc")]
+    DniePcsc,
     /// Local PKCS#12 / PFX file.
     Pkcs12,
 }
@@ -190,6 +193,7 @@ impl DefaultKeystoreSource {
             Self::System => "system",
             Self::Nss => "nss",
             Self::Pkcs11 => "pkcs11",
+            Self::DniePcsc => "dnie_pcsc",
             Self::Pkcs12 => "pkcs12",
         }
     }
@@ -391,6 +395,8 @@ pub struct KeystoreConfig {
     pub only_qualified: bool,
     /// Display expired certificates in pickers for visibility (signing still blocks expired certs).
     pub show_expired: bool,
+    /// Enable direct PC/SC Spanish DNIe support (contact CWA-14890 & contactless NFC PACE, no OpenSC required).
+    pub enable_direct_dnie_pcsc: bool,
 }
 
 impl Default for KeystoreConfig {
@@ -403,6 +409,7 @@ impl Default for KeystoreConfig {
             hide_dnie_auth: true,
             only_qualified: false,
             show_expired: false,
+            enable_direct_dnie_pcsc: true,
         }
     }
 }
@@ -1345,13 +1352,18 @@ impl SigningConfig {
         let _ = writeln!(out, "[keystore]");
         let _ = writeln!(
             out,
-            "default_source = {}     # \"auto\" | \"system\" | \"nss\" | \"pkcs11\" | \"pkcs12\"",
+            "default_source = {}     # \"auto\" | \"system\" | \"nss\" | \"dnie_pcsc\" | \"pkcs11\" | \"pkcs12\"",
             toml_str(self.keystore.default_source.as_str())
         );
         let _ = writeln!(
             out,
             "use_default_for_browser = {}",
             self.keystore.use_default_for_browser
+        );
+        let _ = writeln!(
+            out,
+            "enable_direct_dnie_pcsc = {}",
+            self.keystore.enable_direct_dnie_pcsc
         );
         let _ = writeln!(
             out,

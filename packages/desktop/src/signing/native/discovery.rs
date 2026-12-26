@@ -4,13 +4,15 @@ use crate::signing::packaged_worker;
 #[cfg(target_os = "macos")]
 use firmica_providers::macos::KeychainProvider;
 use firmica_providers::nss::NssProvider;
+use firmica_providers::pcsc_dnie::{PcscDnieProvider, PcscPacePrompt};
 #[cfg(windows)]
 use firmica_providers::windows::{SystemStore, WindowsProvider};
 use firmica_providers::{
     pkcs11::Pkcs11Provider, CertificateCandidate, Error as ProviderError, Provider, ProviderId,
     Registry,
 };
-use std::collections::HashMap;
+use secrecy::SecretString;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct ProviderLocation {
@@ -82,6 +84,20 @@ impl Sources {
                     .map_err(|_| ProviderError::Unavailable)?
                     .ok_or(ProviderError::Unavailable)?;
                 self.register_nss(store, path)
+            }
+            NativeSource::DniePcsc => {
+                let enabled = crate::signing_config::load()
+                    .map(|cfg| cfg.keystore.enable_direct_dnie_pcsc)
+                    .unwrap_or(true);
+                if !enabled {
+                    return if require_pkcs11 {
+                        Err(ProviderError::Unavailable.into())
+                    } else {
+                        Ok(())
+                    };
+                }
+                let worker = packaged_worker()?;
+                self.register(PcscDnieProvider::new(worker)?, store, None)
             }
             NativeSource::Pkcs11 => {
                 let modules = module_config::list().map_err(Error::Module)?;
@@ -161,7 +177,11 @@ pub(super) fn registry(
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        match sources.register_store(store, source == NativeSource::Pkcs11, cancelled) {
+        match sources.register_store(
+            store,
+            matches!(source, NativeSource::Pkcs11 | NativeSource::DniePcsc),
+            cancelled,
+        ) {
             Ok(()) => {}
             Err(error) if source.aggregates() && can_continue(&error, cancelled) => {
                 sources.mark_unavailable(store)
@@ -176,19 +196,29 @@ pub struct Discovery {
     pub certificates: Vec<CertificateCandidate>,
     pub locations: HashMap<ProviderId, ProviderLocation>,
     pub unavailable: Vec<NativeSource>,
+    pub pace_prompts: Vec<PcscPacePrompt>,
 }
 
 pub fn discover_if_active(
     source: NativeSource,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Discovery, Error> {
+    discover_if_active_with_can(source, None, cancelled)
+}
+
+pub fn discover_if_active_with_can(
+    source: NativeSource,
+    can: Option<&SecretString>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Discovery, Error> {
     let sources = registry(source, cancelled)?;
-    discover_sources(sources, source.aggregates(), cancelled)
+    discover_sources(sources, source.aggregates(), can, cancelled)
 }
 
 fn discover_sources(
     sources: Sources,
     aggregate: bool,
+    can: Option<&SecretString>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Discovery, Error> {
     let Sources {
@@ -197,18 +227,70 @@ fn discover_sources(
         mut unavailable,
     } = sources;
     let mut certificates = Vec::new();
+    let mut pace_prompts = Vec::new();
+    let mut dnie_pcsc_fingerprints: HashSet<[u8; 32]> = HashSet::new();
     for id in registry.provider_ids() {
         if cancelled() {
             return Err(Error::Cancelled);
         }
+        let source = locations[id].source;
+        if source == NativeSource::DniePcsc
+            && id.as_str() == firmica_providers::pcsc_dnie::PROVIDER_ID
+        {
+            match packaged_worker().and_then(|worker| {
+                PcscDnieProvider::new(worker)?
+                    .discover_with_can(can, cancelled)
+                    .map_err(Error::from)
+            }) {
+                Ok((entries, prompts)) => {
+                    for entry in &entries {
+                        dnie_pcsc_fingerprints.insert(*entry.fingerprint());
+                    }
+                    certificates.extend(entries);
+                    pace_prompts.extend(prompts);
+                }
+                Err(error) => {
+                    if !aggregate
+                        || matches!(
+                            error,
+                            Error::Provider(ProviderError::Worker(
+                                firmica_providers::WorkerError::TokenCanIncorrect
+                            ))
+                        )
+                        || !can_continue(&error, cancelled)
+                    {
+                        return Err(error);
+                    }
+                    if !unavailable.contains(&source) {
+                        unavailable.push(source);
+                    }
+                }
+            }
+            continue;
+        }
         match registry.discover_if_active(id, cancelled) {
-            Ok(entries) => certificates.extend(entries),
+            Ok(entries) => {
+                if source == NativeSource::DniePcsc {
+                    for entry in &entries {
+                        dnie_pcsc_fingerprints.insert(*entry.fingerprint());
+                    }
+                    certificates.extend(entries);
+                } else if aggregate && source == NativeSource::Pkcs11 {
+                    // Deduplicate cards already exposed via Direct DNIe PC/SC against OpenSC PKCS#11.
+                    certificates.extend(
+                        entries
+                            .into_iter()
+                            .filter(|entry| !dnie_pcsc_fingerprints.contains(entry.fingerprint())),
+                    );
+                } else {
+                    certificates.extend(entries);
+                }
+            }
             Err(error) => {
                 let error = error.into();
                 if !aggregate || !can_continue(&error, cancelled) {
                     return Err(error);
                 }
-                let source = locations[id].source;
                 if !unavailable.contains(&source) {
                     unavailable.push(source);
                 }
@@ -222,6 +304,7 @@ fn discover_sources(
         certificates,
         locations,
         unavailable,
+        pace_prompts,
     })
 }
 
@@ -318,7 +401,7 @@ mod tests {
             sources
         };
 
-        let discovery = discover_sources(sources(), true, &|| false).unwrap();
+        let discovery = discover_sources(sources(), true, None, &|| false).unwrap();
         assert_eq!(discovery.unavailable, [NativeSource::Firefox]);
         let [first_candidate, second_candidate] = discovery.certificates.as_slice() else {
             panic!("both module identities must remain available");
@@ -357,13 +440,46 @@ mod tests {
             sources
         };
         assert!(matches!(
-            discover_sources(make_sources(), true, &|| false),
+            discover_sources(make_sources(), true, None, &|| false),
             Err(Error::Provider(ProviderError::Cleanup))
         ));
         assert!(matches!(
-            discover_sources(make_sources(), true, &|| true),
+            discover_sources(make_sources(), true, None, &|| true),
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn aggregate_discovery_deduplicates_pkcs11_entries_already_seen_via_dnie_pcsc() {
+        let mut sources = Sources::default();
+        sources
+            .register(
+                TestProvider {
+                    id: ProviderId::new("test-dnie-pcsc"),
+                    failure: None,
+                    opened: Default::default(),
+                },
+                NativeSource::DniePcsc,
+                None,
+            )
+            .unwrap();
+        sources
+            .register(
+                TestProvider {
+                    id: ProviderId::new("test-opensc-pkcs11"),
+                    failure: None,
+                    opened: Default::default(),
+                },
+                NativeSource::Pkcs11,
+                None,
+            )
+            .unwrap();
+        let discovery = discover_sources(sources, true, None, &|| false).unwrap();
+        assert_eq!(discovery.certificates.len(), 1);
+        assert_eq!(
+            discovery.certificates[0].reference().provider().as_str(),
+            "test-dnie-pcsc"
+        );
     }
 
     #[test]
@@ -386,6 +502,7 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 NativeSource::SharedNss,
                 NativeSource::Firefox,
+                NativeSource::DniePcsc,
                 NativeSource::Pkcs11,
             ]
         );
@@ -393,10 +510,22 @@ mod tests {
             assert!(browser_allows_file(store));
             assert!(NativeSource::for_browser(store).is_empty());
         }
-        for store in [Pkcs11, Windows, Apple, SharedNss, Mozilla, MozillaWithOs] {
+        for store in [
+            Pkcs11,
+            Dnie,
+            Windows,
+            Apple,
+            SharedNss,
+            Mozilla,
+            MozillaWithOs,
+        ] {
             assert!(!browser_allows_file(store));
         }
         assert_eq!(NativeSource::for_browser(Pkcs11), [NativeSource::Pkcs11]);
+        assert_eq!(
+            NativeSource::for_browser(Dnie),
+            [NativeSource::DniePcsc, NativeSource::Pkcs11]
+        );
         for store in [Mozilla, MozillaWithOs] {
             assert_eq!(
                 NativeSource::for_browser(store),
@@ -411,6 +540,7 @@ mod tests {
                 NativeSource::CurrentUser,
                 #[cfg(target_os = "macos")]
                 NativeSource::Keychain,
+                NativeSource::DniePcsc,
                 NativeSource::Pkcs11,
             ]
         );

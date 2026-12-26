@@ -86,6 +86,18 @@ fn error_text(error: &Error, es: bool) -> String {
         Error::Provider(ProviderError::Worker(WorkerError::TokenModuleChanged)) => tr(es, "El módulo ha cambiado. Autoriza la biblioteca de nuevo en la configuración.", "The module changed. Reauthorize the library in settings."),
         Error::Provider(ProviderError::Worker(WorkerError::TimedOut)) => tr(es, "La operación del proveedor ha superado el tiempo permitido.", "The certificate provider operation timed out."),
         Error::Provider(ProviderError::Worker(WorkerError::TokenAuthentication)) => tr(es, "No se pudo autenticar el token. Comprueba el PIN, el PIN de firma o el lector.", "Token authentication failed. Check the token PIN, signing PIN, or reader."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenPinLocked)) => tr(es, "El PIN de la tarjeta o DNIe está bloqueado (0 intentos restantes). Debes desbloquearlo con el PUK o en un Punto de Actualización del DNIe.", "The smart card or DNIe PIN is blocked (0 attempts remaining). Unlock it using your PUK or at a DNIe update kiosk."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenPinIncorrect { retries_left: Some(1) })) => tr(es, "PIN incorrecto. Queda 1 intento antes de bloquear el DNIe o la tarjeta.", "Incorrect PIN. 1 attempt remaining before the card locks."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenPinIncorrect { retries_left: Some(n) })) => {
+            return if es {
+                format!("PIN incorrecto. Quedan {n} intentos antes de bloquear el DNIe o la tarjeta.")
+            } else {
+                format!("Incorrect PIN. {n} attempts remaining before the card locks.")
+            };
+        }
+        Error::Provider(ProviderError::Worker(WorkerError::TokenPinIncorrect { retries_left: None })) => tr(es, "PIN incorrecto. Comprueba el PIN del DNIe o tarjeta inteligente.", "Incorrect PIN. Check your DNIe or smart card PIN."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenCanIncorrect)) => tr(es, "Código CAN incorrecto. Comprueba los 6 dígitos de la esquina inferior derecha del DNIe.", "Incorrect CAN. Check the 6-digit code printed on the bottom-right corner of the DNIe."),
+        Error::Provider(ProviderError::Worker(WorkerError::TokenRemoved)) => tr(es, "Se ha retirado el DNIe o la tarjeta del lector. Vuelve a insertarla y pulsa Actualizar.", "The DNIe or smart card was removed from the reader. Reinsert it and press Refresh."),
         Error::Provider(ProviderError::Worker(WorkerError::NssRuntime)) => nss_runtime_unavailable(es),
         Error::Provider(ProviderError::Worker(WorkerError::NssAuthentication)) => tr(es, "La contraseña principal de NSS no desbloqueó la base de datos.", "The NSS primary password did not unlock the database."),
         Error::Provider(ProviderError::NotSigningIdentity) => tr(es, "El certificado no tiene una clave accesible con un mecanismo de firma compatible.", "The certificate has no accessible key with a supported signing mechanism."),

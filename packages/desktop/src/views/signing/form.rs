@@ -64,6 +64,8 @@ pub(super) fn SigningForm(
         .unwrap_or_default();
     let native_source = source.native();
     let authentication = native_certificates.read().authentication();
+    let selected_pin_retries = native_certificates.read().selected_pin_retries();
+    let selected_is_pcsc_dnie = native_certificates.read().selected_is_pcsc_dnie();
     let java_mode = source == CertificateSource::Java;
     let pkcs8_mode = source == CertificateSource::Pkcs8;
     let csc_mode = source == CertificateSource::RemoteCsc;
@@ -309,22 +311,70 @@ pub(super) fn SigningForm(
                     }
                 }
             }
-            if native_source.is_some() && authentication == Some(Authentication::Pin) {
-                label { class: "field-label", {tr(spanish, "PIN de la tarjeta (déjalo vacío si usas lector con teclado)", "Card PIN (leave blank for PIN-pad reader)")}
+            if native_source.is_some()
+                && matches!(
+                    authentication,
+                    Some(Authentication::Pin | Authentication::PinAndCan)
+                )
+            {
+                if let Some(retries) = selected_pin_retries {
+                    if retries == 0 {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(
+                                spanish,
+                                "El PIN del DNIe o tarjeta está bloqueado (0 intentos restantes). Desbloquéalo antes de firmar.",
+                                "The DNIe or smart card PIN is blocked (0 attempts remaining). Unlock it before signing.",
+                            )}
+                        }
+                    } else if retries == 1 {
+                        Alert { variant: AlertVariant::Destructive,
+                            {tr(
+                                spanish,
+                                "¡Atención! Solo queda 1 intento de PIN antes de bloquear la tarjeta.",
+                                "Warning: Only 1 PIN attempt remaining before the card locks.",
+                            )}
+                        }
+                    } else if retries == 2 {
+                        Alert { variant: AlertVariant::Warning,
+                            {tr(
+                                spanish,
+                                "Quedan 2 intentos de PIN en la tarjeta.",
+                                "2 PIN attempts remaining on the card.",
+                            )}
+                        }
+                    }
+                }
+                label { class: "field-label",
+                    if selected_is_pcsc_dnie {
+                        {tr(spanish, "PIN del DNIe / tarjeta", "DNIe / smart card PIN")}
+                    } else {
+                        {tr(spanish, "PIN de la tarjeta (déjalo vacío si usas lector con teclado)", "Card PIN (leave blank for PIN-pad reader)")}
+                    }
                     for generation in [password_generation()] {
                         Input { key: "token-pin-{generation}", id: "sign-token-pin", r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
                             oninput: move |event: FormEvent| password.set(SecretString::from(event.value())),
                         }
                     }
                 }
-                Collapsible { title: tr(spanish, "PIN de firma adicional (opcional)", "Separate signing PIN (optional)").to_owned(),
-                    label { class: "field-label", {tr(spanish, "PIN de firma", "Signing PIN")}
-                        for generation in [password_generation()] {
-                            Input { key: "context-pin-{generation}", id: "sign-context-pin", r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
-                                oninput: move |event: FormEvent| {
-                                    let value = event.value();
-                                    context_pin.set((!value.is_empty()).then(|| SecretString::from(value)));
-                                },
+                if authentication == Some(Authentication::PinAndCan) {
+                    p { class: "supporting-text",
+                        {tr(
+                            spanish,
+                            "Canal seguro NFC PACE activo con el código CAN de 6 dígitos introducido.",
+                            "NFC PACE secure channel active with the entered 6-digit CAN.",
+                        )}
+                    }
+                }
+                if authentication == Some(Authentication::Pin) && !selected_is_pcsc_dnie {
+                    Collapsible { title: tr(spanish, "PIN de firma adicional (opcional)", "Separate signing PIN (optional)").to_owned(),
+                        label { class: "field-label", {tr(spanish, "PIN de firma", "Signing PIN")}
+                            for generation in [password_generation()] {
+                                Input { key: "context-pin-{generation}", id: "sign-context-pin", r#type: "password", autocomplete: "off", maxlength: "4096", disabled: busy(),
+                                    oninput: move |event: FormEvent| {
+                                        let value = event.value();
+                                        context_pin.set((!value.is_empty()).then(|| SecretString::from(value)));
+                                    },
+                                }
                             }
                         }
                     }
