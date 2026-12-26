@@ -1,10 +1,15 @@
 use crate::{
     signing_config::{FileFormatChoice, SigningConfig},
+    views::file_dialog,
     Route,
 };
 use dioxus::prelude::*;
+use firmica_core::preferences::{OverwriteBehavior, SignatureLevel};
 use firmica_signing::SignatureAlgorithm;
-use ui::{algorithm_name, tr, AppIcon, Card, CheckField, Icon, Input, Item};
+use ui::{
+    algorithm_name, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, CheckField, Icon, Input,
+    Item,
+};
 
 fn parse_file_format(raw: &str, fallback: FileFormatChoice) -> FileFormatChoice {
     match raw {
@@ -14,6 +19,15 @@ fn parse_file_format(raw: &str, fallback: FileFormatChoice) -> FileFormatChoice 
         "xades_enveloping" => FileFormatChoice::XadesEnveloping,
         "xades_detached" => FileFormatChoice::XadesDetached,
         "facturae" => FileFormatChoice::Facturae,
+        "asic_s_cades" => FileFormatChoice::AsicSCades,
+        "asic_s_xades" => FileFormatChoice::AsicSXades,
+        "asic_e_cades" => FileFormatChoice::AsicECades,
+        "asic_e_xades" => FileFormatChoice::AsicEXades,
+        "jades_flattened" => FileFormatChoice::JadesFlattened,
+        "jades_general" => FileFormatChoice::JadesGeneral,
+        "jades_compact" => FileFormatChoice::JadesCompact,
+        "cbades_attached" => FileFormatChoice::CbadesAttached,
+        "cbades_detached" => FileFormatChoice::CbadesDetached,
         _ => fallback,
     }
 }
@@ -28,6 +42,15 @@ fn format_option_label(choice: FileFormatChoice, es: bool) -> &'static str {
         FileFormatChoice::XadesEnveloping => "XAdES Enveloping",
         FileFormatChoice::XadesDetached => "XAdES Internally Detached",
         FileFormatChoice::Facturae => "FacturaE",
+        FileFormatChoice::AsicSCades => "ASiC-S (CAdES)",
+        FileFormatChoice::AsicSXades => "ASiC-S (XAdES)",
+        FileFormatChoice::AsicECades => "ASiC-E (CAdES)",
+        FileFormatChoice::AsicEXades => "ASiC-E (XAdES)",
+        FileFormatChoice::JadesFlattened => "JAdES Flattened JSON",
+        FileFormatChoice::JadesGeneral => "JAdES General JSON",
+        FileFormatChoice::JadesCompact => "JAdES Compact",
+        FileFormatChoice::CbadesAttached => "CB-AdES (COSE Attached)",
+        FileFormatChoice::CbadesDetached => "CB-AdES (COSE Detached)",
     }
 }
 
@@ -61,6 +84,126 @@ pub(super) fn GeneralTab(
     };
 
     rsx! {
+        Card {
+            h2 { {tr(es, "Flujo diario y archivos de salida", "Everyday workflow & output files")} }
+            p { class: "supporting-text",
+                {tr(
+                    es,
+                    "Personaliza el nivel de firma por defecto, cómo se nombran los archivos firmados y si Firmica recuerda tu certificado entre firmas.",
+                    "Customize default signature level, output filename pattern, and whether Firmica remembers your selected certificate between signatures.",
+                )}
+            }
+            div { class: "field-grid",
+                label { class: "field-label",
+                    {tr(es, "Nivel de firma por defecto (AdES)", "Default signature level (AdES)")}
+                    select {
+                        id: "prefs-general-level",
+                        class: "dx-input",
+                        value: cfg.general.default_level.as_str(),
+                        onchange: move |e: FormEvent| {
+                            let next = match e.value().as_str() {
+                                "b_t" => SignatureLevel::BaselineT,
+                                "b_lt" => SignatureLevel::BaselineLt,
+                                "b_lta" => SignatureLevel::BaselineLta,
+                                _ => SignatureLevel::BaselineB,
+                            };
+                            draft.write().general.default_level = next;
+                            on_edit.call(());
+                        },
+                        option { value: "b_b", {tr(es, "Estándar (B-B)", "Standard (B-B)")} }
+                        option { value: "b_t", {tr(es, "Con sello de tiempo (B-T)", "Timestamped (B-T)")} }
+                        option { value: "b_lt", {tr(es, "Largo plazo (B-LT)", "Long-term (B-LT)")} }
+                        option { value: "b_lta", {tr(es, "Archivado (B-LTA)", "Archival (B-LTA)")} }
+                    }
+                }
+                label { class: "field-label",
+                    {tr(es, "Plantilla de nombre de salida", "Output filename template")}
+                    Input {
+                        id: "prefs-output-template".to_owned(),
+                        value: cfg.general.output_filename_template.clone(),
+                        placeholder: "{stem}-signed.{ext}".to_owned(),
+                        oninput: move |e: FormEvent| {
+                            draft.write().general.output_filename_template = e.value();
+                            on_edit.call(());
+                        },
+                    }
+                }
+                label { class: "field-label",
+                    {tr(es, "Si el archivo de destino ya existe", "When destination file already exists")}
+                    select {
+                        id: "prefs-overwrite-behavior",
+                        class: "dx-input",
+                        value: match cfg.general.overwrite_behavior {
+                            OverwriteBehavior::AutoIncrement => "auto_increment",
+                            OverwriteBehavior::Fail => "fail",
+                        },
+                        onchange: move |e: FormEvent| {
+                            draft.write().general.overwrite_behavior = if e.value() == "fail" {
+                                OverwriteBehavior::Fail
+                            } else {
+                                OverwriteBehavior::AutoIncrement
+                            };
+                            on_edit.call(());
+                        },
+                        option { value: "auto_increment",
+                            {tr(es, "Numerar automáticamente (-2, -3…)", "Auto-number (-2, -3…)")}
+                        }
+                        option { value: "fail",
+                            {tr(es, "Bloquear y avisar (no sobrescribir)", "Block and warn (never overwrite)")}
+                        }
+                    }
+                }
+                label { class: "field-label",
+                    {tr(es, "Carpeta de salida por defecto (opcional)", "Default output folder (optional)")}
+                    div { class: "actions",
+                        Input {
+                            id: "prefs-output-dir".to_owned(),
+                            value: cfg.general.default_output_dir.clone(),
+                            placeholder: tr(es, "Preguntar en cada firma", "Ask every time").to_owned(),
+                            oninput: move |e: FormEvent| {
+                                draft.write().general.default_output_dir = e.value();
+                                on_edit.call(());
+                            },
+                        }
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Small,
+                            onclick: move |_| {
+                                spawn(async move {
+                                    if let Some(folder) = file_dialog().pick_folder().await {
+                                        draft.write().general.default_output_dir =
+                                            folder.path().display().to_string();
+                                        on_edit.call(());
+                                    }
+                                });
+                            },
+                            {tr(es, "Elegir…", "Browse…")}
+                        }
+                    }
+                }
+            }
+            p { class: "supporting-text",
+                {tr(
+                    es,
+                    "Variables disponibles en la plantilla: {stem} (nombre original), {ext} (extensión), {format} (pades/cades/xades/asice…), {date} (AAAA-MM-DD).",
+                    "Template variables: {stem} (original name), {ext} (extension), {format} (pades/cades/xades/asice…), {date} (YYYY-MM-DD).",
+                )}
+            }
+            CheckField {
+                id: "prefs-remember-cert".to_owned(),
+                checked: cfg.general.remember_last_certificate,
+                on_change: move |checked: bool| {
+                    draft.write().general.remember_last_certificate = checked;
+                    on_edit.call(());
+                },
+                {tr(
+                    es,
+                    "Recordar el certificado seleccionado entre firmas locales consecutivas (nunca guarda contraseñas ni PIN)",
+                    "Remember the selected certificate across sequential local signatures (passwords and PINs are never saved)",
+                )}
+            }
+        }
+
         Card {
             h2 { {tr(es, "Cripto-agilidad y algoritmos", "Crypto-agility & algorithms")} }
             p { class: "supporting-text",
@@ -309,6 +452,49 @@ pub(super) fn GeneralTab(
                     }
                 }
                 label { class: "field-label",
+                    {tr(es, "Ficheros JSON", "JSON files")}
+                    select {
+                        id: "prefs-format-json",
+                        class: "dx-input",
+                        value: cfg.formats.json.as_str(),
+                        onchange: move |e: FormEvent| {
+                            draft.write().formats.json = parse_file_format(&e.value(), FileFormatChoice::Cades);
+                            on_edit.call(());
+                        },
+                        for choice in [
+                            FileFormatChoice::Cades,
+                            FileFormatChoice::JadesFlattened,
+                            FileFormatChoice::JadesGeneral,
+                            FileFormatChoice::JadesCompact,
+                            FileFormatChoice::AsicSCades,
+                            FileFormatChoice::AsicECades,
+                        ] {
+                            option { value: choice.as_str(), {format_option_label(choice, es)} }
+                        }
+                    }
+                }
+                label { class: "field-label",
+                    {tr(es, "Ficheros CBOR", "CBOR files")}
+                    select {
+                        id: "prefs-format-cbor",
+                        class: "dx-input",
+                        value: cfg.formats.cbor.as_str(),
+                        onchange: move |e: FormEvent| {
+                            draft.write().formats.cbor = parse_file_format(&e.value(), FileFormatChoice::Cades);
+                            on_edit.call(());
+                        },
+                        for choice in [
+                            FileFormatChoice::Cades,
+                            FileFormatChoice::CbadesAttached,
+                            FileFormatChoice::CbadesDetached,
+                            FileFormatChoice::AsicSCades,
+                            FileFormatChoice::AsicECades,
+                        ] {
+                            option { value: choice.as_str(), {format_option_label(choice, es)} }
+                        }
+                    }
+                }
+                label { class: "field-label",
                     {tr(es, "Resto de ficheros", "All other files")}
                     select {
                         id: "prefs-format-other",
@@ -322,6 +508,12 @@ pub(super) fn GeneralTab(
                             FileFormatChoice::Cades,
                             FileFormatChoice::XadesEnveloping,
                             FileFormatChoice::XadesDetached,
+                            FileFormatChoice::AsicSCades,
+                            FileFormatChoice::AsicSXades,
+                            FileFormatChoice::AsicECades,
+                            FileFormatChoice::AsicEXades,
+                            FileFormatChoice::JadesFlattened,
+                            FileFormatChoice::CbadesAttached,
                         ] {
                             option { value: choice.as_str(), {format_option_label(choice, es)} }
                         }

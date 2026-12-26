@@ -657,8 +657,8 @@ pub fn Home() -> Element {
                                         if needs_trust && needs_handler {
                                             {ui::tr(
                                                 es,
-                                                "Activa la firma desde el navegador en un clic para confiar el certificado local y registrar los enlaces afirma://.",
-                                                "Enable browser signing in one click to trust the local certificate and register afirma:// links.",
+                                                "Configuración rápida para portales web: 1) Instalar certificado local · 2) Registrar enlaces afirma:// · 3) Probar en tu navegador.",
+                                                "Quick browser portal setup: 1) Trust local certificate · 2) Register afirma:// links · 3) Test in your browser.",
                                             )}
                                         } else if needs_trust {
                                             {ui::tr(
@@ -678,6 +678,15 @@ pub fn Home() -> Element {
                                                 es,
                                                 "Los enlaces afirma:// todavía no están registrados para Firmica.",
                                                 "afirma:// links are not yet registered to Firmica.",
+                                            )}
+                                        }
+                                    }
+                                    if cfg!(target_os = "linux") && needs_trust && !can_install_trust {
+                                        p { class: "supporting-text",
+                                            {ui::tr(
+                                                es,
+                                                "Para instalar la confianza automáticamente en Firefox y Chromium en Linux, instala la herramienta certutil (Debian/Ubuntu: sudo apt install libnss3-tools · Fedora: sudo dnf install nss-tools · Arch: sudo pacman -S nss) y reinicia Firmica.",
+                                                "To install Firefox and Chromium trust automatically on Linux, install certutil (Debian/Ubuntu: sudo apt install libnss3-tools · Fedora: sudo dnf install nss-tools · Arch: sudo pacman -S nss) and restart Firmica.",
                                             )}
                                         }
                                     }

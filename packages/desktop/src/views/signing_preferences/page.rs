@@ -2,6 +2,7 @@ use super::{
     formats::{CadesTab, FacturaeTab, PadesTab, XadesTab},
     general::GeneralTab,
     keystore_policies::KeystoreAndPoliciesTab,
+    trust_eidas2::TrustEidas2Tab,
 };
 use crate::{
     signing_config::{self, SigningConfig, SigningConfigError},
@@ -338,6 +339,9 @@ pub fn SigningPreferences() -> Element {
                     TabTrigger { value: "keystore".to_owned(),
                         {tr(es, "Almacenes y políticas", "Keystores & policies")}
                     }
+                    TabTrigger { value: "trust".to_owned(),
+                        {tr(es, "Confianza y eIDAS 2.0", "Trust & eIDAS 2.0")}
+                    }
                 }
                 TabContent { value: "general".to_owned(),
                     GeneralTab { es, draft, on_edit: clear_banner }
@@ -356,6 +360,9 @@ pub fn SigningPreferences() -> Element {
                 }
                 TabContent { value: "keystore".to_owned(),
                     KeystoreAndPoliciesTab { es, draft, on_edit: clear_banner }
+                }
+                TabContent { value: "trust".to_owned(),
+                    TrustEidas2Tab { es, draft, on_edit: clear_banner }
                 }
             }
         }

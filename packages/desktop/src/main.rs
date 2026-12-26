@@ -340,47 +340,145 @@ fn verification_save_report(report: ui::VerificationReportFile) -> ui::ReportSav
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn load_persisted_trust_material(
+    paths: &[String],
+) -> (
+    Vec<firmica_core::verification::TrustAnchor>,
+    Vec<firmica_core::verification::TrustedListSummary>,
+) {
+    use secrecy::ExposeSecretMut;
+    let mut anchors = Vec::new();
+    let mut tsls = Vec::new();
+    for raw_path in paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        if let Ok(mut secret) = signing::read_bounded(path, 16 * 1024 * 1024) {
+            let bytes = std::mem::take(secret.expose_secret_mut());
+            if let Ok((a, t)) = ltv::load_trust_anchors_and_tsls(&bytes) {
+                anchors.extend(a);
+                tsls.extend(t);
+            }
+        }
+    }
+    (anchors, tsls)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn apply_eidas2_policy_overrides(
+    policy: &mut firmica_core::verification::EtsiValidationPolicy,
+    cfg: &signing_config::SigningConfig,
+) {
+    use secrecy::ExposeSecretMut;
+    let suite_path = cfg.eidas2.crypto_suite_path.trim();
+    if !suite_path.is_empty() {
+        if let Ok(mut secret) =
+            signing::read_bounded(std::path::Path::new(suite_path), 4 * 1024 * 1024)
+        {
+            let bytes = std::mem::take(secret.expose_secret_mut());
+            let parsed = firmica_core::verification::parse_crypto_suite_xml(&bytes)
+                .or_else(|_| firmica_core::verification::parse_crypto_suite_json(&bytes));
+            if let Ok(catalog) = parsed {
+                policy.crypto_policy = catalog.to_crypto_policy();
+            }
+        }
+    }
+    policy.crypto_policy.allow_ml_dsa = cfg.eidas2.allow_pqc_algorithms;
+    policy.crypto_policy.allow_slh_dsa = cfg.eidas2.allow_pqc_algorithms;
+}
+
 fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult {
     Box::pin(async move {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             use secrecy::ExposeSecretMut;
-            let Some(file) = views::file_dialog()
-                .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
-                .pick_file()
+            let cfg = signing_config::load().unwrap_or_default();
+            let (anchors, trusted_lists) = if !cfg.verification.trusted_anchor_paths.is_empty() {
+                let paths = cfg.verification.trusted_anchor_paths.clone();
+                let loaded =
+                    tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths))
+                        .await
+                        .unwrap_or_default();
+                if !loaded.0.is_empty() {
+                    loaded
+                } else {
+                    let Some(file) = views::file_dialog()
+                        .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
+                        .pick_file()
+                        .await
+                    else {
+                        return ui::TrustCheckOutcome::Cancelled;
+                    };
+                    let path = file.path().to_owned();
+                    let raw = match tokio::task::spawn_blocking(move || {
+                        let mut secret =
+                            signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                        Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+                    })
+                    .await
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        _ => return ui::TrustCheckOutcome::Failed,
+                    };
+                    let Ok(parsed) = ltv::load_trust_anchors_and_tsls(&raw) else {
+                        return ui::TrustCheckOutcome::Failed;
+                    };
+                    parsed
+                }
+            } else {
+                let Some(file) = views::file_dialog()
+                    .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
+                    .pick_file()
+                    .await
+                else {
+                    return ui::TrustCheckOutcome::Cancelled;
+                };
+                let path = file.path().to_owned();
+                let raw = match tokio::task::spawn_blocking(move || {
+                    let mut secret =
+                        signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                    Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+                })
                 .await
-            else {
-                return ui::TrustCheckOutcome::Cancelled;
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => return ui::TrustCheckOutcome::Failed,
+                };
+                let Ok(parsed) = ltv::load_trust_anchors_and_tsls(&raw) else {
+                    return ui::TrustCheckOutcome::Failed;
+                };
+                parsed
             };
-            let path = file.path().to_owned();
-            let raw = match tokio::task::spawn_blocking(move || {
-                let mut secret = signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
-                Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
-            })
-            .await
-            {
-                Ok(Ok(bytes)) => bytes,
-                _ => return ui::TrustCheckOutcome::Failed,
-            };
-            let Ok((anchors, trusted_lists)) = ltv::load_trust_anchors_and_tsls(&raw) else {
-                return ui::TrustCheckOutcome::Failed;
-            };
-            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+
+            let proxy = cfg.active_proxy();
+            let auto_aia = cfg.verification.auto_aia_fetch;
+            let cfg_for_policy = cfg.clone();
             let mut policy = req
                 .policy_xml
                 .as_deref()
                 .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
                 .map(|p| p.policy)
                 .unwrap_or_default();
+            policy = tokio::task::spawn_blocking(move || {
+                apply_eidas2_policy_overrides(&mut policy, &cfg_for_policy);
+                policy
+            })
+            .await
+            .unwrap_or_default();
             policy.trust_anchors = anchors.clone();
             policy.trusted_lists = trusted_lists;
             policy.validation_model = req.validation_model;
-            let (verification, etsi_report) = ltv::check_document_trust_with_policy(
+            let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
+                &[],
                 anchors,
                 policy,
                 req.fetch_online_revocation,
+                auto_aia,
                 proxy,
             )
             .await;
@@ -406,23 +504,34 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
                 EU_LOTL_URL,
             };
             use secrecy::ExposeSecretMut;
-            let Some(files) = views::file_dialog()
-                .add_filter(
-                    "EU OJ LOTL Signer Cert & Optional Pivot XMLs",
-                    &["pem", "crt", "cer", "der", "xml"],
-                )
-                .pick_files()
-                .await
-            else {
-                return ui::TrustCheckOutcome::Cancelled;
-            };
-            if files.is_empty() {
-                return ui::TrustCheckOutcome::Cancelled;
-            }
+            let cfg = signing_config::load().unwrap_or_default();
+            let chosen_paths: Vec<std::path::PathBuf> =
+                if !cfg.verification.lotl_signer_paths.is_empty() {
+                    cfg.verification
+                        .lotl_signer_paths
+                        .iter()
+                        .map(std::path::PathBuf::from)
+                        .collect()
+                } else {
+                    let Some(files) = views::file_dialog()
+                        .add_filter(
+                            "EU OJ LOTL Signer Cert & Optional Pivot XMLs",
+                            &["pem", "crt", "cer", "der", "xml"],
+                        )
+                        .pick_files()
+                        .await
+                    else {
+                        return ui::TrustCheckOutcome::Cancelled;
+                    };
+                    if files.is_empty() {
+                        return ui::TrustCheckOutcome::Cancelled;
+                    }
+                    files.into_iter().map(|f| f.path().to_owned()).collect()
+                };
+
             let mut oj_signers = Vec::new();
             let mut pivot_blobs = Vec::new();
-            for file in files {
-                let path = file.path().to_owned();
+            for path in chosen_paths {
                 let is_xml = path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -461,7 +570,8 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             let Ok(lotl_url) = validate_tsl_url(EU_LOTL_URL, false) else {
                 return ui::TrustCheckOutcome::Failed;
             };
-            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let proxy = cfg.active_proxy();
+            let auto_aia = cfg.verification.auto_aia_fetch;
             let fetch_opts = TslFetchOptions {
                 allow_http: true,
                 proxy: proxy.clone(),
@@ -490,15 +600,24 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
                 .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
                 .map(|p| p.policy)
                 .unwrap_or_default();
+            let cfg_for_policy = cfg.clone();
+            policy = tokio::task::spawn_blocking(move || {
+                apply_eidas2_policy_overrides(&mut policy, &cfg_for_policy);
+                policy
+            })
+            .await
+            .unwrap_or_default();
             policy.trust_anchors = anchors.clone();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
-            let (verification, etsi_report) = ltv::check_document_trust_with_policy(
+            let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
+                &[],
                 anchors,
                 policy,
                 req.fetch_online_revocation,
+                auto_aia,
                 proxy,
             )
             .await;
@@ -519,7 +638,8 @@ fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
     Box::pin(async move {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
+            let cfg = signing_config::load().unwrap_or_default();
+            let proxy = cfg.active_proxy();
             let probe =
                 match firmica_net::probe_website_qwac(&req.website_url, proxy.as_ref()).await {
                     Ok(p) => p,
@@ -532,14 +652,29 @@ fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
                     Err(_) => return ui::QwacProbeOutcome::Failed,
                 };
             let mut policy = firmica_core::verification::EtsiValidationPolicy {
-                require_revocation_check: false,
+                require_revocation_check: cfg.eidas2.qwac_require_revocation,
                 ..firmica_core::verification::EtsiValidationPolicy::default()
             };
+            let cfg_for_policy = cfg.clone();
+            policy = tokio::task::spawn_blocking(move || {
+                apply_eidas2_policy_overrides(&mut policy, &cfg_for_policy);
+                policy
+            })
+            .await
+            .unwrap_or_default();
             if let Some(ref raw_trust) = req.trust_material {
                 if let Ok((anchors, tsls)) = ltv::load_trust_anchors_and_tsls(raw_trust) {
                     policy.trust_anchors = anchors;
                     policy.trusted_lists = tsls;
                 }
+            } else if !cfg.verification.trusted_anchor_paths.is_empty() {
+                let paths = cfg.verification.trusted_anchor_paths.clone();
+                let (anchors, tsls) =
+                    tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths))
+                        .await
+                        .unwrap_or_default();
+                policy.trust_anchors = anchors;
+                policy.trusted_lists = tsls;
             }
             let input = firmica_core::verification::QwacValidationInput {
                 website_url: Some(probe.website_url),
@@ -567,45 +702,57 @@ fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult 
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             use secrecy::ExposeSecretMut;
-            // Optional CA / TSL anchor file (needed for online OCSP/CRL issuer resolution).
+            let cfg = signing_config::load().unwrap_or_default();
+            // Optional CA / TSL anchor file (persisted first, falling back to file dialog).
             let anchors = if req.fetch_online_revocation {
-                let Some(file) = views::file_dialog()
-                    .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
-                    .pick_file()
+                let persisted = if !cfg.verification.trusted_anchor_paths.is_empty() {
+                    let paths = cfg.verification.trusted_anchor_paths.clone();
+                    tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths).0)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !persisted.is_empty() {
+                    persisted
+                } else {
+                    let Some(file) = views::file_dialog()
+                        .add_filter("CA / Trusted List", &["pem", "crt", "cer", "der", "xml"])
+                        .pick_file()
+                        .await
+                    else {
+                        return ui::LtvUpgradeOutcome::Cancelled;
+                    };
+                    let path = file.path().to_owned();
+                    let raw = match tokio::task::spawn_blocking(move || {
+                        let mut secret =
+                            signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
+                        Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
+                    })
                     .await
-                else {
-                    return ui::LtvUpgradeOutcome::Cancelled;
-                };
-                let path = file.path().to_owned();
-                let raw = match tokio::task::spawn_blocking(move || {
-                    let mut secret =
-                        signing::read_bounded(&path, 16 * 1024 * 1024).map_err(|_| ())?;
-                    Ok::<Vec<u8>, ()>(std::mem::take(secret.expose_secret_mut()))
-                })
-                .await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    _ => return ui::LtvUpgradeOutcome::Failed,
-                };
-                match ltv::load_trust_anchors(&raw) {
-                    Ok(a) => a,
-                    Err(_) => return ui::LtvUpgradeOutcome::Failed,
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        _ => return ui::LtvUpgradeOutcome::Failed,
+                    };
+                    match ltv::load_trust_anchors(&raw) {
+                        Ok(a) => a,
+                        Err(_) => return ui::LtvUpgradeOutcome::Failed,
+                    }
                 }
             } else {
                 Vec::new()
             };
 
-            let cfg = signing_config::load().ok();
-            let proxy = cfg.as_ref().and_then(|c| c.active_proxy());
-            let tsa_digest = cfg
-                .as_ref()
-                .map(|c| c.crypto_agility_policy().tsa_digest)
-                .unwrap_or(firmica_signing::DigestAlgorithm::Sha256);
+            let proxy = cfg.active_proxy();
+            let tsa_digest = cfg.crypto_agility_policy().tsa_digest;
             let tsa_url = if req.include_timestamp {
-                let Some(url) = tsa_config::load()
-                    .ok()
-                    .and_then(|t| t.active_url().map(str::to_owned))
-                else {
+                let from_cfg = cfg.active_tsa_url().map(str::to_owned);
+                let url = from_cfg.or_else(|| {
+                    tsa_config::load()
+                        .ok()
+                        .and_then(|t| t.active_url().map(str::to_owned))
+                });
+                let Some(url) = url else {
                     return ui::LtvUpgradeOutcome::Failed;
                 };
                 Some(url)
@@ -673,58 +820,124 @@ fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult 
 fn Settings() -> Element {
     let es = ui::use_spanish();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let providers = rsx! {
-        Link { class: "settings-row", to: Route::SigningPreferences {},
-            Item {
-                label: tr(es, "Preferencias de firma y cripto-agilidad", "Signing & crypto-agility preferences").to_owned(),
-                description: tr(
-                    es,
-                    "Algoritmos, políticas, formatos, FacturaE, almacenes y proxy (config.toml)",
-                    "Algorithms, policies, formats, FacturaE, keystores, and proxy (config.toml)",
-                ).to_owned(),
+    let desktop_sections = rsx! {
+        ui::Card { class: "settings-group",
+            h3 { {tr(es, "1. Firma, formatos y salidas", "1. Signing, formats & output")} }
+            Link { class: "settings-row", to: Route::SigningPreferences {},
+                Item {
+                    label: tr(es, "Preferencias de firma, confianza y config.toml", "Signing, trust & config.toml preferences").to_owned(),
+                    description: tr(
+                        es,
+                        "Nivel AdES (B-B/B-T/B-LT/B-LTA), nombres de salida, formatos, políticas, almacén CA/TSL, proxy y eIDAS 2.0",
+                        "AdES level (B-B/B-T/B-LT/B-LTA), output naming, formats, policies, CA/TSL trust store, proxy, and eIDAS 2.0",
+                    ).to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
             }
-            AppIcon { icon: Icon::Next }
         }
-        Link { class: "settings-row", to: Route::BrowserSetup {},
-            Item { label: tr(es, "Firma desde el navegador", "Browser signing").to_owned() }
-            AppIcon { icon: Icon::Next }
+        ui::Card { class: "settings-group",
+            h3 { {tr(es, "2. Certificados, tarjetas y firma en la nube", "2. Certificates, smart cards & cloud QES")} }
+            Link { class: "settings-row", to: Route::PublicCertificates {},
+                Item {
+                    label: tr(es, "Mis certificados e importación (.p12 / .pfx)", "My certificates & .p12 / .pfx import").to_owned(),
+                    description: tr(
+                        es,
+                        "Inspecciona certificados instalados e importa archivos PKCS#12 al almacén del sistema",
+                        "Inspect installed certificates and import PKCS#12 files into your system store",
+                    ).to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
+            }
+            Link { class: "settings-row", to: Route::Pkcs11Setup {},
+                Item {
+                    label: tr(es, "Tarjetas inteligentes y módulos PKCS#11", "Smart cards & PKCS#11 modules").to_owned(),
+                    description: tr(
+                        es,
+                        "Autoriza controladores PKCS#11 adicionales (el DNIe directo por PC/SC funciona sin OpenSC)",
+                        "Authorize additional PKCS#11 drivers (Direct PC/SC DNIe works without OpenSC)",
+                    ).to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
+            }
+            Link { class: "settings-row", to: Route::NssSetup {},
+                Item {
+                    label: tr(es, "Perfil de Firefox / Mozilla NSS", "Firefox / Mozilla NSS profile").to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
+            }
+            Link { class: "settings-row", to: Route::CscSetup {},
+                Item {
+                    label: tr(es, "Firma cualificada remota (CSC API v2)", "Remote QES signing (CSC API v2)").to_owned(),
+                    description: tr(
+                        es,
+                        "Proveedores QTSP/RSSP remotos con OAuth 2.0 PKCE, PAR y SCAL2",
+                        "Remote QTSP/RSSP providers with OAuth 2.0 PKCE, PAR, and SCAL2",
+                    ).to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
+            }
         }
-        Link { class: "settings-row", to: Route::Pkcs11Setup {},
-            Item { label: tr(es, "Módulos PKCS#11", "PKCS#11 modules").to_owned() }
-            AppIcon { icon: Icon::Next }
+        ui::Card { class: "settings-group",
+            h3 { {tr(es, "3. Portales web y navegadores", "3. Browser portals")} }
+            Link { class: "settings-row", to: Route::BrowserSetup {},
+                Item {
+                    label: tr(es, "Firma desde el navegador (AutoFirma / afirma://)", "Browser signing (AutoFirma / afirma://)").to_owned(),
+                    description: tr(
+                        es,
+                        "Certificado TLS local, confianza en navegadores, enlaces afirma:// y sitios autorizados",
+                        "Local TLS certificate, browser trust, afirma:// handler, and allowed websites",
+                    ).to_owned(),
+                }
+                AppIcon { icon: Icon::Next }
+            }
         }
-        Link { class: "settings-row", to: Route::NssSetup {},
-            Item { label: tr(es, "Perfil de Firefox", "Firefox profile").to_owned() }
-            AppIcon { icon: Icon::Next }
-        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let desktop_sections = VNode::empty();
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let tsa_row = rsx! {
         Link { class: "settings-row", to: Route::TsaSetup {},
-            Item { label: tr(es, "Sellado de tiempo (TSA)", "Timestamping (TSA)").to_owned() }
-            AppIcon { icon: Icon::Next }
-        }
-        Link { class: "settings-row", to: Route::CscSetup {},
             Item {
-                label: tr(es, "Firma cualificada remota (CSC API v2)", "Remote QES signing (CSC API v2)").to_owned(),
+                label: tr(es, "Sellado de tiempo (TSA) y sellado de PDF", "Timestamping (TSA) & PDF timestamp").to_owned(),
                 description: tr(
                     es,
-                    "Proveedores QTSP/RSSP remotos con OAuth 2.0 PKCE, PAR y SCAL2",
-                    "Remote QTSP/RSSP providers with OAuth 2.0 PKCE, PAR, and SCAL2",
+                    "Configura el servidor RFC 3161 HTTPS o sella un PDF sin certificado personal",
+                    "Configure your HTTPS RFC 3161 server or apply a standalone PDF document timestamp",
                 ).to_owned(),
             }
             AppIcon { icon: Icon::Next }
         }
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let providers = VNode::empty();
+    let tsa_row = VNode::empty();
+
     rsx! {
         main { class: "page settings-page",
-            PageHeading { title: tr(es, "Ajustes", "Settings").to_owned() }
+            PageHeading {
+                title: tr(es, "Ajustes", "Settings").to_owned(),
+                subtitle: tr(
+                    es,
+                    "Personaliza el idioma, el aspecto, los valores por defecto al firmar y la conexión con navegadores y tarjetas.",
+                    "Customize language, appearance, signing defaults, and browser or smart card connections.",
+                ).to_owned(),
+            }
             PreferencesPanel {}
             ui::SavedDrawingSettings {}
             ui::SavedTemplatesSettings {}
+            {desktop_sections}
             ui::Card { class: "settings-group",
-                {providers}
+                h3 { {tr(es, "4. Sellado de tiempo y diagnóstico", "4. Timestamping & diagnostics")} }
+                {tsa_row}
                 Link { class: "settings-row", to: Route::Diagnostics {},
-                    Item { label: tr(es, "Diagnóstico", "Diagnostics").to_owned() }
+                    Item {
+                        label: tr(es, "Diagnóstico en tiempo real", "Live diagnostics").to_owned(),
+                        description: tr(
+                            es,
+                            "Comprueba el componente de claves, lectores PC/SC, confianza del navegador y config.toml",
+                            "Check the key worker, PC/SC readers, browser trust, TSL cache, and config.toml",
+                        ).to_owned(),
+                    }
                     AppIcon { icon: Icon::Next }
                 }
             }
@@ -732,14 +945,307 @@ fn Settings() -> Element {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn collect_desktop_diagnostics(es: bool) -> Vec<ui::DiagnosticCheck> {
+    use ui::{DiagnosticCheck, DiagnosticStatus};
+    let mut checks = Vec::new();
+
+    // 1. Key worker binary
+    match signing::packaged_worker() {
+        Ok(path) => checks.push(DiagnosticCheck {
+            label: tr(es, "Proceso aislado de claves (firmica-key-worker)", "Isolated key worker (firmica-key-worker)").to_owned(),
+            status: DiagnosticStatus::Ok,
+            detail: path.display().to_string(),
+        }),
+        Err(_) => checks.push(DiagnosticCheck {
+            label: tr(es, "Proceso aislado de claves (firmica-key-worker)", "Isolated key worker (firmica-key-worker)").to_owned(),
+            status: DiagnosticStatus::Warn,
+            detail: tr(
+                es,
+                "No encontrado junto al ejecutable o con permisos inseguros. Ejecuta `cargo xtask build` o reinstala Firmica.",
+                "Not found beside the executable or unsafe permissions. Run `cargo xtask build` or reinstall Firmica.",
+            ).to_owned(),
+        }),
+    }
+
+    // 2. Configuration (config.toml)
+    let cfg_opt = match signing_config::load() {
+        Ok(cfg) => {
+            let level = cfg.effective_signature_level().as_str();
+            let proxy_note = cfg
+                .active_proxy()
+                .map(|p| format!(" · proxy {}", p.redacted_url()))
+                .unwrap_or_default();
+            let tsa_note = cfg
+                .active_tsa_url()
+                .map(|u| format!(" · TSA {u}"))
+                .unwrap_or_default();
+            checks.push(DiagnosticCheck {
+                label: tr(
+                    es,
+                    "Configuración (config.toml)",
+                    "Configuration (config.toml)",
+                )
+                .to_owned(),
+                status: DiagnosticStatus::Ok,
+                detail: format!(
+                    "v{} · {} {level}{tsa_note}{proxy_note}",
+                    cfg.schema_version,
+                    tr(es, "nivel por defecto", "default level"),
+                ),
+            });
+            Some(cfg)
+        }
+        Err(err) => {
+            checks.push(DiagnosticCheck {
+                label: tr(
+                    es,
+                    "Configuración (config.toml)",
+                    "Configuration (config.toml)",
+                )
+                .to_owned(),
+                status: DiagnosticStatus::Warn,
+                detail: err.to_string(),
+            });
+            None
+        }
+    };
+
+    // 3. Direct PC/SC DNIe & PKCS#11 modules
+    let dnie_enabled = cfg_opt
+        .as_ref()
+        .map(|c| c.keystore.enable_direct_dnie_pcsc)
+        .unwrap_or(true);
+    let mods = module_config::list().unwrap_or_default();
+    let enabled_mods = mods.iter().filter(|m| m.enabled).count();
+    let detected_mods = module_config::detect_system_modules().len();
+    checks.push(DiagnosticCheck {
+        label: tr(es, "DNIe directo (PC/SC) y módulos PKCS#11", "Direct DNIe (PC/SC) & PKCS#11 modules").to_owned(),
+        status: if dnie_enabled || enabled_mods > 0 {
+            DiagnosticStatus::Ok
+        } else {
+            DiagnosticStatus::Info
+        },
+        detail: if es {
+            format!(
+                "DNIe PC/SC directo: {} · {} módulo(s) PKCS#11 autorizado(s) ({} sin autorizar detectado(s))",
+                if dnie_enabled { "activo" } else { "desactivado" },
+                enabled_mods,
+                detected_mods
+            )
+        } else {
+            format!(
+                "Direct PC/SC DNIe: {} · {} authorized PKCS#11 module(s) ({} unapproved system driver(s) detected)",
+                if dnie_enabled { "enabled" } else { "disabled" },
+                enabled_mods,
+                detected_mods
+            )
+        },
+    });
+
+    // 4. Firefox / Mozilla NSS profile
+    let nss_detail = match nss_config::active_profile() {
+        Ok(Some(path)) => (DiagnosticStatus::Ok, path.display().to_string()),
+        Ok(None) => (
+            DiagnosticStatus::Info,
+            tr(
+                es,
+                "Sin perfil NSS seleccionado (opcional si usas almacén del sistema o DNIe directo)",
+                "No NSS profile selected (optional if using OS store or direct DNIe)",
+            )
+            .to_owned(),
+        ),
+        Err(_) => (
+            DiagnosticStatus::Warn,
+            tr(
+                es,
+                "Error al inspeccionar el perfil NSS.",
+                "Could not inspect NSS profile.",
+            )
+            .to_owned(),
+        ),
+    };
+    checks.push(DiagnosticCheck {
+        label: tr(
+            es,
+            "Perfil Firefox / Mozilla NSS",
+            "Firefox / Mozilla NSS profile",
+        )
+        .to_owned(),
+        status: nss_detail.0,
+        detail: nss_detail.1,
+    });
+
+    // 5. Local TLS profile & browser trust
+    match local_tls::Profiles::system()
+        .and_then(|p| p.ensure_initialized())
+        .and_then(local_tls::Profile::status)
+    {
+        Ok(status) => {
+            let trust = browser_trust::inspect(&status.trust_certificate, &status.fingerprint).ok();
+            let all_trusted = trust.as_ref().is_some_and(|r| r.all_trusted());
+            let total_targets = trust.as_ref().map(|r| r.targets.len()).unwrap_or(0);
+            let diag_status = if status.expires_soon || (total_targets > 0 && !all_trusted) {
+                DiagnosticStatus::Warn
+            } else {
+                DiagnosticStatus::Ok
+            };
+            let detail = if es {
+                format!(
+                    "CA local válida hasta {} · {} navegador(es) detectado(s) ({})",
+                    status.expires,
+                    total_targets,
+                    if all_trusted {
+                        "confianza instalada"
+                    } else {
+                        "pendiente de instalar confianza"
+                    }
+                )
+            } else {
+                format!(
+                    "Local CA valid until {} · {} browser(s) detected ({})",
+                    status.expires,
+                    total_targets,
+                    if all_trusted {
+                        "trust installed"
+                    } else {
+                        "trust not installed yet"
+                    }
+                )
+            };
+            checks.push(DiagnosticCheck {
+                label: tr(
+                    es,
+                    "TLS local y confianza del navegador",
+                    "Local TLS & browser trust",
+                )
+                .to_owned(),
+                status: diag_status,
+                detail,
+            });
+        }
+        Err(_) => checks.push(DiagnosticCheck {
+            label: tr(
+                es,
+                "TLS local y confianza del navegador",
+                "Local TLS & browser trust",
+            )
+            .to_owned(),
+            status: DiagnosticStatus::Warn,
+            detail: tr(
+                es,
+                "Perfil TLS local no inicializado.",
+                "Local TLS profile not initialized.",
+            )
+            .to_owned(),
+        }),
+    }
+
+    // 6. afirma:// URI handler
+    let (h_status, h_detail) = match handler_status::inspect() {
+        handler_status::HandlerState::FirmicaActive => (
+            DiagnosticStatus::Ok,
+            tr(es, "Registrado para Firmica", "Registered to Firmica").to_owned(),
+        ),
+        handler_status::HandlerState::OtherHandler(other) => (
+            DiagnosticStatus::Warn,
+            if es {
+                format!("Asignado actualmente a otra aplicación: {other}")
+            } else {
+                format!("Currently handled by another application: {other}")
+            },
+        ),
+        handler_status::HandlerState::NotRegistered => (
+            DiagnosticStatus::Warn,
+            tr(
+                es,
+                "No registrado todavía (actívalo en Ajustes → Firma desde el navegador)",
+                "Not registered yet (enable in Settings → Browser signing)",
+            )
+            .to_owned(),
+        ),
+        handler_status::HandlerState::Unavailable => (
+            DiagnosticStatus::Info,
+            tr(
+                es,
+                "Comprobación del manejador no disponible en este entorno",
+                "Handler check unavailable in this environment",
+            )
+            .to_owned(),
+        ),
+    };
+    checks.push(DiagnosticCheck {
+        label: tr(
+            es,
+            "Manejador de enlaces afirma://",
+            "afirma:// URI handler",
+        )
+        .to_owned(),
+        status: h_status,
+        detail: h_detail,
+    });
+
+    // 7. EU TSL cache & persisted trust store
+    let cached_tsls = local_tls::default_tsl_cache_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    let saved_anchors = cfg_opt
+        .as_ref()
+        .map(|c| c.verification.trusted_anchor_paths.len())
+        .unwrap_or(0);
+    let saved_lotl = cfg_opt
+        .as_ref()
+        .map(|c| c.verification.lotl_signer_paths.len())
+        .unwrap_or(0);
+    checks.push(DiagnosticCheck {
+        label: tr(es, "Almacén de confianza y caché EU TSL", "Trust store & EU TSL cache").to_owned(),
+        status: if saved_anchors > 0 || cached_tsls > 0 {
+            DiagnosticStatus::Ok
+        } else {
+            DiagnosticStatus::Info
+        },
+        detail: if es {
+            format!(
+                "{saved_anchors} fichero(s) CA/TSL guardado(s) · {saved_lotl} firmante(s) OJ LOTL · {cached_tsls} archivo(s) en caché TSL"
+            )
+        } else {
+            format!(
+                "{saved_anchors} saved CA/TSL file(s) · {saved_lotl} OJ LOTL signer(s) · {cached_tsls} cached TSL file(s)"
+            )
+        },
+    });
+
+    checks
+}
+
 #[component]
 fn Diagnostics() -> Element {
+    let es = ui::use_spanish();
     let capabilities = if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         ui::Capabilities::Desktop
     } else {
         ui::Capabilities::ReviewOnly
     };
-    rsx! { ui::Diagnostics { capabilities } }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let checks = {
+        let mut state = use_signal(Vec::<ui::DiagnosticCheck>::new);
+        use_effect(move || {
+            let lang_es = es;
+            spawn(async move {
+                let live =
+                    tokio::task::spawn_blocking(move || collect_desktop_diagnostics(lang_es))
+                        .await
+                        .unwrap_or_default();
+                state.set(live);
+            });
+        });
+        state()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let checks = Vec::new();
+    rsx! { ui::Diagnostics { capabilities, checks } }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

@@ -44,6 +44,7 @@ pub(super) fn KeystoreAndPoliciesTab(
                             "pkcs11" => DefaultKeystoreSource::Pkcs11,
                             "dnie_pcsc" => DefaultKeystoreSource::DniePcsc,
                             "pkcs12" => DefaultKeystoreSource::Pkcs12,
+                            "remote_csc" => DefaultKeystoreSource::RemoteCsc,
                             _ => DefaultKeystoreSource::Auto,
                         };
                         draft.write().keystore.default_source = source;
@@ -55,6 +56,7 @@ pub(super) fn KeystoreAndPoliciesTab(
                     option { value: "dnie_pcsc", {tr(es, "DNIe directo (PC/SC, sin OpenSC)", "Direct DNIe (PC/SC, no OpenSC)")} }
                     option { value: "pkcs11", {tr(es, "Tarjeta inteligente / PKCS#11", "Smart card / PKCS#11")} }
                     option { value: "pkcs12", {tr(es, "Archivo PKCS#12 (.p12 / .pfx)", "PKCS#12 file (.p12 / .pfx)")} }
+                    option { value: "remote_csc", {tr(es, "Firma remota en la nube (CSC v2)", "Cloud remote QES (CSC v2)")} }
                 }
             }
             CheckField {
@@ -81,6 +83,19 @@ pub(super) fn KeystoreAndPoliciesTab(
                     es,
                     "Habilitar acceso directo al DNIe por PC/SC (contacto y NFC sin OpenSC)",
                     "Enable direct DNIe PC/SC access (contact & NFC, no OpenSC required)",
+                )}
+            }
+            CheckField {
+                id: "prefs-keystore-csc-browser".to_owned(),
+                checked: cfg.keystore.allow_csc_for_browser,
+                on_change: move |checked: bool| {
+                    draft.write().keystore.allow_csc_for_browser = checked;
+                    on_edit.call(());
+                },
+                {tr(
+                    es,
+                    "Permitir elegir credenciales remotas CSC API v2 en solicitudes del navegador",
+                    "Allow selecting remote CSC API v2 cloud credentials for browser signing requests",
                 )}
             }
             h3 { {tr(es, "Filtros de certificados", "Certificate filters")} }
