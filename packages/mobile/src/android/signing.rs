@@ -257,6 +257,103 @@ impl Activity {
         }
         Ok(())
     }
+
+    pub(crate) fn is_nfc_available(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return false;
+        };
+        let res = env
+            .call_method(self.object.as_obj(), "isNfcAvailable", "()Z", &[])
+            .and_then(|v| v.z());
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn begin_nfc_reader(&self, request: jlong) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return false;
+        };
+        let res = env
+            .call_method(
+                self.object.as_obj(),
+                "beginNfcReader",
+                "(J)Z",
+                &[JValue::Long(request)],
+            )
+            .and_then(|v| v.z());
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn cancel_nfc_reader(&self, request: jlong) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            if env
+                .call_method(
+                    self.object.as_obj(),
+                    "cancelNfcReader",
+                    "(J)V",
+                    &[JValue::Long(request)],
+                )
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+
+    pub(crate) fn transceive_nfc_apdu(&self, session_id: jlong, apdu: &[u8]) -> Option<Vec<u8>> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let res = env.with_local_frame(8, |env| {
+            let input = env.byte_array_from_slice(apdu)?;
+            let reply = env
+                .call_method(
+                    self.object.as_obj(),
+                    "transceiveNfcApdu",
+                    "(J[B)[B",
+                    &[JValue::Long(session_id), JValue::Object(&input)],
+                )?
+                .l()?;
+            if reply.is_null() {
+                return Ok(None);
+            }
+            let array = JByteArray::from(reply);
+            let bytes = env.convert_byte_array(array)?;
+            Ok::<_, jni::errors::Error>(Some(bytes))
+        });
+        match res {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn close_nfc_tag(&self, session_id: jlong) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            if env
+                .call_method(
+                    self.object.as_obj(),
+                    "closeNfcTag",
+                    "(J)V",
+                    &[JValue::Long(session_id)],
+                )
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
+        }
+    }
 }
 
 struct PendingRequest<'a> {

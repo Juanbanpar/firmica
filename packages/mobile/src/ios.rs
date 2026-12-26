@@ -4,6 +4,8 @@ mod keychain;
 pub use keychain::{Keychain, KeychainError, StoredSigningIdentity};
 #[cfg(feature = "mobile")]
 pub mod documents;
+#[cfg(feature = "mobile")]
+pub mod nfc;
 
 use core_foundation::{
     base::{CFType, TCFType},

@@ -20,6 +20,7 @@ use ui::{
 };
 use zeroize::Zeroizing;
 
+use super::nfc_dnie::NfcDniePanel;
 use super::signing_review::{template_fields_from_der, ReviewDetails, ReviewSummary};
 use crate::browser_signing::LocalDraft;
 
@@ -453,6 +454,24 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                         }
                                     }
                                 }
+                            }
+                            NfcDniePanel {
+                                es,
+                                busy,
+                                document: snapshot.clone(),
+                                format: format(),
+                                on_signed: move |(filename, bytes): (String, Vec<u8>)| {
+                                    spawn(async move {
+                                        status.set(Status::Exporting);
+                                        match documents::export_named(&filename, bytes.clone()).await {
+                                            Ok(()) => {
+                                                signed_copy.set(Some(SelectedDocument::new(filename, bytes)));
+                                                status.set(Status::Saved);
+                                            }
+                                            Err(err) => status.set(err.into()),
+                                        }
+                                    });
+                                },
                             }
                             ContinueSigning { es, disabled: selected.read().is_none(), onclick: move |_| step.set(SigningStep::Signature) }
                         }

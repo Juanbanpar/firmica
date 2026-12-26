@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=ios/Signing.m");
+    println!("cargo:rerun-if-changed=ios/NfcDnie.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios")
         || std::env::var_os("CARGO_FEATURE_MOBILE").is_none()
     {
@@ -8,6 +9,7 @@ fn main() {
 
     cc::Build::new()
         .file("ios/Signing.m")
+        .file("ios/NfcDnie.m")
         .flag("-fobjc-arc")
         .compile("firmica_ios_signing");
     for framework in [
@@ -22,6 +24,8 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim") {
         link_simulator_entitlements();
+    } else {
+        println!("cargo:rustc-link-lib=framework=CoreNFC");
     }
 }
 

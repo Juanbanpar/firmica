@@ -6,6 +6,9 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.IsoDep
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.security.KeyChain
@@ -59,6 +62,9 @@ class MainActivity : WryActivity() {
     private var resumedForSigning = false
     private var activeDialog: Pair<Long, AlertDialog>? = null
     private val handler = Handler(Looper.getMainLooper())
+    private val nfcLock = Any()
+    private var activeNfcRequest = 0L
+    private var activeIsoDep: Pair<Long, IsoDep>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,6 +124,7 @@ class MainActivity : WryActivity() {
 
     override fun onPause() {
         resumedForSigning = false
+        disableNfcReaderInternal()
         super.onPause()
     }
 
@@ -127,6 +134,7 @@ class MainActivity : WryActivity() {
     }
 
     override fun onDestroy() {
+        disableNfcReaderInternal()
         detachSigningActivity(signingSession)
         picker = null
         credentialRequest = null
@@ -598,10 +606,125 @@ class MainActivity : WryActivity() {
         message: ByteArray,
     ): ByteArray? = signingKeys.sign(request, managed, alias, algorithm, expectedLeaf, message)
 
+    @Suppress("unused")
+    private fun isNfcAvailable(): Boolean {
+        val adapter = NfcAdapter.getDefaultAdapter(this) ?: return false
+        return adapter.isEnabled
+    }
+
+    @Suppress("unused")
+    private fun beginNfcReader(request: Long): Boolean {
+        val adapter = NfcAdapter.getDefaultAdapter(this) ?: return false
+        if (!adapter.isEnabled) return false
+        synchronized(nfcLock) {
+            closeActiveIsoDepLocked()
+            activeNfcRequest = request
+        }
+        val flags = NfcAdapter.FLAG_READER_NFC_A or
+            NfcAdapter.FLAG_READER_NFC_B or
+            NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
+        val extras = Bundle().apply {
+            putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 5000)
+        }
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                adapter.enableReaderMode(this, { tag: Tag -> onNfcTagDetected(request, tag) }, flags, extras)
+            } catch (_: RuntimeException) {
+                reportNfcTagStatus(request, 0L)
+            }
+        }
+        return true
+    }
+
+    @Suppress("unused")
+    private fun cancelNfcReader(request: Long) {
+        synchronized(nfcLock) {
+            if (activeNfcRequest == request) {
+                activeNfcRequest = 0L
+                closeActiveIsoDepLocked()
+            }
+        }
+        runOnUiThread {
+            try {
+                NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this)
+            } catch (_: RuntimeException) {
+            }
+        }
+    }
+
+    private fun onNfcTagDetected(request: Long, tag: Tag) {
+        val isoDep = IsoDep.get(tag) ?: return
+        try {
+            isoDep.connect()
+            // RSA-2048 signing over PACE SM on physical DNIe 3.0/4.0 can take 2-4 seconds.
+            isoDep.timeout = 8000
+            val sessionId = nextNfcSession.getAndIncrement()
+            synchronized(nfcLock) {
+                if (activeNfcRequest != request) {
+                    runCatching { isoDep.close() }
+                    return
+                }
+                closeActiveIsoDepLocked()
+                activeIsoDep = sessionId to isoDep
+            }
+            reportNfcTagStatus(request, sessionId)
+        } catch (_: Exception) {
+            runCatching { isoDep.close() }
+        }
+    }
+
+    @Suppress("unused")
+    private fun transceiveNfcApdu(sessionId: Long, apdu: ByteArray): ByteArray? {
+        val isoDep = synchronized(nfcLock) {
+            activeIsoDep?.takeIf { it.first == sessionId }?.second
+        } ?: return null
+        return try {
+            isoDep.transceive(apdu)
+        } catch (_: Exception) {
+            synchronized(nfcLock) {
+                if (activeIsoDep?.first == sessionId) closeActiveIsoDepLocked()
+            }
+            null
+        }
+    }
+
+    @Suppress("unused")
+    private fun closeNfcTag(sessionId: Long) {
+        synchronized(nfcLock) {
+            if (activeIsoDep?.first == sessionId) {
+                closeActiveIsoDepLocked()
+            }
+        }
+        runOnUiThread {
+            try {
+                NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this)
+            } catch (_: RuntimeException) {
+            }
+        }
+    }
+
+    private fun disableNfcReaderInternal() {
+        val cancelled = synchronized(nfcLock) {
+            val prev = activeNfcRequest
+            activeNfcRequest = 0L
+            closeActiveIsoDepLocked()
+            prev
+        }
+        if (cancelled != 0L) reportNfcTagStatus(cancelled, 0L)
+        runCatching { NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this) }
+    }
+
+    private fun closeActiveIsoDepLocked() {
+        activeIsoDep?.second?.let { runCatching { it.close() } }
+        activeIsoDep = null
+    }
+
     private data class DocumentRequest(val request: Long, val code: Int, val output: ByteArray?, val importSpanish: Boolean?, val limit: Int)
 
     private companion object {
         val nextPickerCode = AtomicInteger(33937)
+        val nextNfcSession = java.util.concurrent.atomic.AtomicLong(1L)
         const val EXPORT_REQUEST = "firmica.export_request"
         const val MAX_MANAGED_IDENTITIES = 64
         const val MAX_IMPORT_BYTES = 8 * 1024 * 1024
@@ -653,6 +776,7 @@ class MainActivity : WryActivity() {
     }
 
     private external fun receiveInvocation(uri: String): Boolean
+    private external fun reportNfcTagStatus(request: Long, sessionId: Long)
 }
 
 // Dioxus 0.7.10 stages one MainActivity override, so its support classes live here.
