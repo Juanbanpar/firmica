@@ -189,6 +189,13 @@ const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
         "OpenSC (DNIe / tarjetas)",
         r"C:\Windows\System32\opensc-pkcs11.dll",
     ),
+    ("Bit4id / FNMT", r"C:\Windows\System32\bit4xpki.dll"),
+    (
+        "Bit4id / FNMT",
+        r"C:\Program Files\Bit4id\Universal Middleware\bit4xpki.dll",
+    ),
+    ("FNMT CERES", r"C:\Windows\System32\FNMT_P11.dll"),
+    ("FNMT CERES", r"C:\Program Files\FNMT\CERES\FNMT_P11.dll"),
     (
         "YubiKey (YKCS11)",
         r"C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll",
@@ -198,6 +205,7 @@ const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
 #[cfg(target_os = "macos")]
 const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
     ("DNIe oficial", "/Library/DNIe/lib/libpkcs11-dnie.so"),
+    ("DNIe oficial", "/Library/DNIe/lib/libpkcs11-dnie.dylib"),
     (
         "OpenSC (DNIe / tarjetas)",
         "/Library/OpenSC/lib/opensc-pkcs11.so",
@@ -206,6 +214,8 @@ const SYSTEM_PKCS11_CANDIDATES: &[(&str, &str)] = &[
         "OpenSC (DNIe / tarjetas)",
         "/Library/OpenSC/lib/onepin-opensc-pkcs11.so",
     ),
+    ("Bit4id / FNMT", "/Library/bit4id/pkcs11/libbit4xpki.dylib"),
+    ("FNMT CERES", "/Library/FNMT/CERES/libpkcs11-ceres.dylib"),
     ("YubiKey (YKCS11)", "/usr/local/lib/libykcs11.dylib"),
     ("YubiKey (YKCS11)", "/opt/homebrew/lib/libykcs11.dylib"),
 ];

@@ -401,7 +401,16 @@ pub async fn upgrade_document_ltv(
         return Err(LtvError::UnsupportedFormat);
     }
 
-    let embedded_certs = extract_embedded_certificates(&document_bytes, original_bytes.as_deref());
+    let mut embedded_certs =
+        extract_embedded_certificates(&document_bytes, original_bytes.as_deref());
+    if fetch_online_revocation {
+        let aia_certs = fetch_aia_intermediates(&embedded_certs, proxy.clone()).await;
+        for cert in aia_certs {
+            if !embedded_certs.contains(&cert) {
+                embedded_certs.push(cert);
+            }
+        }
+    }
     let mut certificates: Vec<Vec<u8>> = embedded_certs.clone();
     let mut ocsps: Vec<Vec<u8>> = Vec::new();
     let mut crls: Vec<Vec<u8>> = Vec::new();

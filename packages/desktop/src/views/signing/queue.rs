@@ -1,11 +1,15 @@
 use crate::signing::DocumentInput;
 use dioxus::prelude::*;
-use firmica_signing::format::{Format, PdfOptions, SignOperation, TemplateFields};
+use firmica_core::preferences::SignatureLevel;
+use firmica_signing::format::{
+    AsicContainerKind, AsicSignatureFormat, Format, PdfOptions, SignOperation, TemplateFields,
+};
+use secrecy::SecretString;
 use std::path::PathBuf;
 use ui::{
     format_bytes, tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize,
-    ButtonVariant, Card, CheckField, Icon, Input, PdfPlacementBlueprint, SelectedDocument,
-    SignatureStep,
+    ButtonVariant, Card, CheckField, Collapsible, Icon, Input, PdfPlacementBlueprint,
+    SelectedDocument, SignatureStep,
 };
 
 /// One queued local document and its independent signature settings.
@@ -16,6 +20,7 @@ pub(super) struct QueuedDocument {
     pub document: SelectedDocument,
     pub format: Format,
     pub visible_incomplete: bool,
+    pub pdf_password: String,
     pub revision: u64,
 }
 
@@ -35,6 +40,7 @@ impl QueuedDocument {
             document,
             format,
             visible_incomplete,
+            pdf_password: String::new(),
             revision: 0,
         }
     }
@@ -45,10 +51,13 @@ impl QueuedDocument {
 
     pub(super) fn into_signing_input(self) -> DocumentInput {
         let (name, bytes) = self.document.into_signing_input();
+        let pdf_password =
+            (!self.pdf_password.is_empty()).then(|| SecretString::from(self.pdf_password));
         DocumentInput {
             name,
             bytes,
             format: self.format,
+            pdf_password,
         }
     }
 }
@@ -169,19 +178,18 @@ pub(super) fn QueueSignatureWorkspace(
     mut documents: Signal<Vec<QueuedDocument>>,
     mut active_index: Signal<usize>,
     certificate: Option<TemplateFields>,
-    mut tsa_enabled: Signal<bool>,
+    mut signature_level: Signal<SignatureLevel>,
     mut tsa_url: Signal<String>,
+    mut bundle_asice: Signal<bool>,
     es: bool,
     busy: bool,
     on_remove: EventHandler<usize>,
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
-    let tsa_digest_label = use_hook(|| {
-        let digest = crate::signing_config::load()
-            .unwrap_or_default()
-            .crypto_agility_policy()
-            .tsa_digest;
-        match digest {
+    let (tsa_digest_label, default_template) = use_hook(|| {
+        let cfg = crate::signing_config::load().unwrap_or_default();
+        let digest = cfg.crypto_agility_policy().tsa_digest;
+        let label = match digest {
             firmica_signing::DigestAlgorithm::Sha1 => "SHA-1",
             firmica_signing::DigestAlgorithm::Sha224 => "SHA-224",
             firmica_signing::DigestAlgorithm::Sha256 => "SHA-256",
@@ -193,7 +201,10 @@ pub(super) fn QueueSignatureWorkspace(
             firmica_signing::DigestAlgorithm::Sha3_512 => "SHA3-512",
             firmica_signing::DigestAlgorithm::Shake256 => "SHAKE256",
             firmica_signing::DigestAlgorithm::Ripemd160 => "RIPEMD-160",
-        }
+        };
+        let tpl =
+            (!cfg.pades.default_template.trim().is_empty()).then_some(cfg.pades.default_template);
+        (label, tpl)
     });
     let mut apply_notice = use_signal(|| None::<String>);
     let list = documents.read();
@@ -204,7 +215,8 @@ pub(super) fn QueueSignatureWorkspace(
     let current_index = active_index().min(count - 1);
     let active = list[current_index].clone();
     let pdf_count = list.iter().filter(|item| item.is_pdf_target()).count();
-    let any_incomplete = list.iter().any(|item| item.visible_incomplete);
+    let bundling_asice = count > 1 && bundle_asice();
+    let any_incomplete = !bundling_asice && list.iter().any(|item| item.visible_incomplete);
     let has_countersign = list.iter().any(|item| {
         matches!(
             &item.format,
@@ -214,8 +226,12 @@ pub(super) fn QueueSignatureWorkspace(
             Format::Xades(opts) if opts.operation == SignOperation::Countersign
         )
     });
+    let level = signature_level();
+    let needs_tsa = level.requires_tsa();
     let tsa_url_valid = firmica_transport::tsa::validate_tsa_url(tsa_url.read().trim()).is_ok();
-    let tsa_blocking = tsa_enabled() && (has_countersign || !tsa_url_valid);
+    let tsa_blocking = needs_tsa && (has_countersign || !tsa_url_valid);
+    let active_is_pdf = active.is_pdf_target();
+    let active_pdf_password = active.pdf_password.clone();
     let rows: Vec<(u64, String, usize, String, BadgeVariant)> = list
         .iter()
         .map(|item| {
@@ -327,6 +343,7 @@ pub(super) fn QueueSignatureWorkspace(
                 es,
                 busy,
                 pdf_count,
+                default_template: default_template.clone(),
                 apply_notice: apply_notice(),
                 next_label: next_label.clone(),
                 next_disabled: any_incomplete || tsa_blocking,
@@ -345,19 +362,105 @@ pub(super) fn QueueSignatureWorkspace(
                 on_next,
             }
         }
-        Card {
-            CheckField {
-                id: "sign-tsa-toggle".to_owned(),
-                checked: tsa_enabled(),
-                disabled: busy,
-                on_change: move |checked: bool| tsa_enabled.set(checked),
-                {tr(
-                    es,
-                    "Añadir sello de tiempo RFC 3161 (-T)",
-                    "Add RFC 3161 timestamp (-T)",
-                )}
+        if count > 1 {
+            Card {
+                CheckField {
+                    id: "sign-bundle-asice".to_owned(),
+                    checked: bundle_asice(),
+                    disabled: busy,
+                    on_change: move |checked: bool| {
+                        bundle_asice.set(checked);
+                        if checked {
+                            let mut list = documents.write();
+                            if let Some(first) = list.first_mut() {
+                                if !matches!(
+                                    first.format,
+                                    Format::Asic(ref o) if o.kind == AsicContainerKind::Extended
+                                ) {
+                                    first.format = Format::asic(
+                                        AsicContainerKind::Extended,
+                                        AsicSignatureFormat::Cades,
+                                    );
+                                    first.visible_incomplete = false;
+                                    first.revision += 1;
+                                }
+                            }
+                            active_index.set(0);
+                        }
+                    },
+                    if es {
+                        "Combinar los {count} archivos en un único contenedor ETSI ASiC-E (.asice)"
+                    } else {
+                        "Combine all {count} files into one ETSI ASiC-E container (.asice)"
+                    }
+                }
+                if bundling_asice {
+                    p { class: "supporting-text",
+                        {tr(
+                            es,
+                            "Todos los archivos de la cola se empaquetarán juntos en un único contenedor ASiC-E firmado con una sola firma.",
+                            "All queued files will be packaged together into a single ASiC-E container covered by one signature.",
+                        )}
+                    }
+                }
             }
-            if tsa_enabled() {
+        }
+        if active_is_pdf && !bundling_asice {
+            Card {
+                Collapsible {
+                    title: tr(es, "¿PDF protegido con contraseña de apertura?", "Password-protected PDF?").to_owned(),
+                    label { class: "field-label",
+                        {tr(es, "Contraseña de apertura del PDF (opcional)", "PDF open password (optional)")}
+                        Input {
+                            id: "sign-pdf-password".to_owned(),
+                            r#type: "password".to_owned(),
+                            autocomplete: "off".to_owned(),
+                            value: active_pdf_password,
+                            placeholder: tr(es, "Déjalo vacío si el PDF no está cifrado", "Leave blank if the PDF is not encrypted").to_owned(),
+                            disabled: busy,
+                            oninput: move |event: FormEvent| {
+                                let mut list = documents.write();
+                                if let Some(entry) = list.get_mut(current_index) {
+                                    entry.pdf_password = event.value();
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        Card {
+            label { class: "field-label",
+                {tr(es, "Nivel de firma y longevidad (AdES)", "Signature level & longevity (AdES)")}
+                select {
+                    id: "sign-ades-level",
+                    class: "dx-input",
+                    value: level.as_str(),
+                    disabled: busy,
+                    onchange: move |event: FormEvent| {
+                        let next = match event.value().as_str() {
+                            "b_t" => SignatureLevel::BaselineT,
+                            "b_lt" => SignatureLevel::BaselineLt,
+                            "b_lta" => SignatureLevel::BaselineLta,
+                            _ => SignatureLevel::BaselineB,
+                        };
+                        signature_level.set(next);
+                    },
+                    option { value: "b_b",
+                        {tr(es, "Estándar (B-B) — Firma sin conexión", "Standard (B-B) — Offline signature")}
+                    }
+                    option { value: "b_t",
+                        {tr(es, "Con sello de tiempo (B-T) — Prueba la fecha con TSA", "Timestamped (B-T) — Proves signing time via TSA")}
+                    }
+                    option { value: "b_lt",
+                        {tr(es, "Largo plazo (B-LT) — Incrusta cadena y OCSP/CRL", "Long-term (B-LT) — Embeds chain & OCSP/CRL")}
+                    }
+                    option { value: "b_lta",
+                        {tr(es, "Archivado indefinido (B-LTA) — Largo plazo + sello de archivo", "Archival (B-LTA) — Long-term + archive timestamp")}
+                    }
+                }
+            }
+            if needs_tsa {
                 label { class: "field-label",
                     {tr(es, "Servidor TSA (HTTPS)", "TSA server URL (HTTPS)")}
                     Input {
@@ -370,7 +473,13 @@ pub(super) fn QueueSignatureWorkspace(
                     }
                 }
                 p { class: "supporting-text",
-                    if es {
+                    if level.requires_ltv() {
+                        if es {
+                            "En un solo paso: firma el documento, solicita el sello {tsa_digest_label} (solo se envía el resumen), descarga certificados intermedios (AIA) y estados OCSP/CRL, e incrusta los datos de validación a largo plazo."
+                        } else {
+                            "In one step: signs the document, requests a {tsa_digest_label} timestamp (hash only), fetches intermediate CA certificates (AIA) and OCSP/CRL status, and embeds long-term validation data."
+                        }
+                    } else if es {
                         "Solo se envía el resumen {tsa_digest_label} de la firma (nunca el documento) y confirmarás la URL en el paso de revisión."
                     } else {
                         "Only the {tsa_digest_label} hash of the signature value (never the document) is sent, and you will confirm the URL on the review step."
@@ -407,6 +516,7 @@ fn ActiveDocumentEditor(
     es: bool,
     busy: bool,
     pdf_count: usize,
+    default_template: Option<String>,
     apply_notice: Option<String>,
     next_label: Option<String>,
     next_disabled: bool,
@@ -425,6 +535,7 @@ fn ActiveDocumentEditor(
             busy,
             initial_visible,
             pdf_count,
+            default_template,
             on_format_change,
             on_apply_all_pdfs,
             apply_notice,

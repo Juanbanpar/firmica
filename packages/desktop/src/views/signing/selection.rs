@@ -52,6 +52,7 @@ impl CertificateSource {
             DefaultKeystoreSource::DniePcsc => Self::Native(NativeSource::DniePcsc),
             DefaultKeystoreSource::Pkcs11 => Self::Native(NativeSource::Pkcs11),
             DefaultKeystoreSource::Pkcs12 => Self::Pkcs12,
+            DefaultKeystoreSource::RemoteCsc => Self::RemoteCsc,
         }
     }
 
@@ -64,7 +65,7 @@ impl CertificateSource {
     ) -> Self {
         if config.use_default_for_browser {
             let preferred = Self::default_for_local(config);
-            if preferred.allowed(Some(store)) {
+            if preferred.allowed_with_config(Some(store), config.allow_csc_for_browser) {
                 return preferred;
             }
         }
@@ -95,21 +96,38 @@ impl CertificateSource {
         }
     }
 
-    fn options(store: Option<CertificateStore>) -> impl Iterator<Item = Self> {
+    fn options_with_config(
+        store: Option<CertificateStore>,
+        allow_csc_for_browser: bool,
+    ) -> impl Iterator<Item = Self> {
         let native = store.map_or(NativeSource::ALL, NativeSource::for_browser);
-        [Self::Pkcs12, Self::Java, Self::Pkcs8]
+        [Self::Pkcs12, Self::Java, Self::Pkcs8, Self::RemoteCsc]
             .into_iter()
-            .filter(move |source| source.allowed(store))
+            .filter(move |source| source.allowed_with_config(store, allow_csc_for_browser))
             .chain(native.iter().copied().map(Self::Native))
     }
 
+    #[cfg(test)]
+    fn options(store: Option<CertificateStore>) -> impl Iterator<Item = Self> {
+        Self::options_with_config(store, false)
+    }
+
     pub(super) fn allowed(self, store: Option<CertificateStore>) -> bool {
+        self.allowed_with_config(store, false)
+    }
+
+    pub(super) fn allowed_with_config(
+        self,
+        store: Option<CertificateStore>,
+        allow_csc_for_browser: bool,
+    ) -> bool {
         let Some(store) = store else {
             return self != Self::ChooseNative;
         };
         match self {
             Self::Pkcs12 => matches!(store, CertificateStore::Default | CertificateStore::Pkcs12),
             Self::Java => store == CertificateStore::Default || requested_format(store).is_some(),
+            Self::RemoteCsc => allow_csc_for_browser && store == CertificateStore::Default,
             Self::Native(source) => NativeSource::for_browser(store).contains(&source),
             _ => false,
         }
@@ -159,7 +177,11 @@ impl CertificateSource {
             Self::Pkcs8 => "PKCS#8",
             Self::RemoteCsc => tr(spanish, "QES remoto (CSC)", "Remote QES (CSC)"),
             Self::ChooseNative => tr(spanish, "Origen local", "Local source"),
-            Self::Native(NativeSource::AllLocal) => tr(spanish, "Todos", "All stores"),
+            Self::Native(NativeSource::AllLocal) => tr(
+                spanish,
+                "Mi equipo y tarjetas (recomendado)",
+                "My computer & smart cards (recommended)",
+            ),
             Self::Native(NativeSource::DniePcsc) => tr(spanish, "DNIe directo", "Direct DNIe"),
             Self::Native(NativeSource::Pkcs11) => tr(spanish, "Tarjeta / PKCS#11", "Smart card"),
             Self::Native(NativeSource::Firefox) => "Firefox",
@@ -348,8 +370,21 @@ pub(super) fn SourcePicker(
     spanish: bool,
     on_select: EventHandler<CertificateSource>,
 ) -> Element {
-    let mut show_advanced =
-        use_signal(|| matches!(source, CertificateSource::Java | CertificateSource::Pkcs8));
+    let allow_csc_for_browser = use_hook(|| {
+        crate::signing_config::load()
+            .map(|c| c.keystore.allow_csc_for_browser)
+            .unwrap_or(false)
+    });
+    let specific_stores: Vec<CertificateSource> = NativeSource::ALL
+        .iter()
+        .copied()
+        .filter(|s| *s != NativeSource::AllLocal)
+        .map(CertificateSource::Native)
+        .collect();
+    let other_formats = [CertificateSource::Java, CertificateSource::Pkcs8];
+    let is_specific_or_other = specific_stores.contains(&source) || other_formats.contains(&source);
+    let mut show_more_sources = use_signal(|| is_specific_or_other);
+
     if store.is_some() {
         return rsx! {
             label { class: "field-label", {tr(spanish, "Origen del certificado", "Certificate source")}
@@ -359,14 +394,16 @@ pub(super) fn SourcePicker(
                             return;
                         }
                         let value = event.value();
-                        if let Some(choice) = CertificateSource::options(store).find(|source| source.value() == value) {
+                        if let Some(choice) = CertificateSource::options_with_config(store, allow_csc_for_browser)
+                            .find(|source| source.value() == value)
+                        {
                             on_select.call(choice);
                         }
                     },
                     if source == CertificateSource::ChooseNative {
                         option { value: source.value(), selected: true, disabled: true, {source.label(spanish)} }
                     }
-                    for option in CertificateSource::options(store) {
+                    for option in CertificateSource::options_with_config(store, allow_csc_for_browser) {
                         option { value: option.value(), selected: source == option, {option.label(spanish)} }
                     }
                 }
@@ -374,14 +411,11 @@ pub(super) fn SourcePicker(
         };
     }
 
-    let mut primary: Vec<CertificateSource> = NativeSource::ALL
-        .iter()
-        .copied()
-        .map(CertificateSource::Native)
-        .collect();
-    primary.push(CertificateSource::Pkcs12);
-    primary.push(CertificateSource::RemoteCsc);
-    let advanced = [CertificateSource::Java, CertificateSource::Pkcs8];
+    let primary = [
+        CertificateSource::Native(NativeSource::AllLocal),
+        CertificateSource::Pkcs12,
+        CertificateSource::RemoteCsc,
+    ];
 
     rsx! {
         div { class: "source-selector",
@@ -401,16 +435,30 @@ pub(super) fn SourcePicker(
                     }
                 }
                 Button {
-                    variant: if show_advanced() || advanced.contains(&source) { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                    variant: if show_more_sources() || is_specific_or_other { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
                     size: ButtonSize::Small,
                     disabled: busy || source_locked,
-                    onclick: move |_| show_advanced.toggle(),
-                    {tr(spanish, "Otros formatos", "Other formats")}
+                    onclick: move |_| show_more_sources.toggle(),
+                    {tr(spanish, "Filtrar por almacén u otros", "Filter by store / other")}
                 }
             }
-            if show_advanced() || advanced.contains(&source) {
+            if show_more_sources() || is_specific_or_other {
                 div { class: "chip-row",
-                    for option in advanced {
+                    for option in specific_stores {
+                        Button {
+                            key: "{option.value()}",
+                            variant: if source == option { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                            size: ButtonSize::Small,
+                            disabled: busy || source_locked,
+                            onclick: move |_| {
+                                if !busy && !source_locked {
+                                    on_select.call(option);
+                                }
+                            },
+                            {option.short_label(spanish)}
+                        }
+                    }
+                    for option in other_formats {
                         Button {
                             key: "{option.value()}",
                             variant: if source == option { ButtonVariant::Primary } else { ButtonVariant::Outline },

@@ -46,7 +46,7 @@ use review::{Details, Review};
 use selection::{holder_display, template_fields_from_assessment, CertificateSource};
 use ui::{
     algorithm_name, format_bytes, tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button,
-    ButtonSize, ButtonVariant, Card, ContinueSigning, Icon, PageHeading, SelectedDocument,
+    ButtonSize, ButtonVariant, Card, ContinueSigning, Icon, Input, PageHeading, SelectedDocument,
     SigningLayout, SigningStep,
 };
 
@@ -140,8 +140,9 @@ pub fn LocalSigning(
     let mut busy = use_signal(|| false);
     let acknowledged = use_signal(|| false);
     let mut status = use_signal(|| Status::Idle);
-    let tsa_enabled = use_signal(|| initial_config.tsa.enabled);
+    let signature_level = use_signal(|| initial_config.effective_signature_level());
     let tsa_url = use_signal(|| initial_config.tsa.url.clone());
+    let bundle_asice = use_signal(|| false);
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let on_unmount = cancelled.clone();
     let unmount_external = browser.is_some();
@@ -311,10 +312,11 @@ pub fn LocalSigning(
     let expected_java = browser_store
         .as_ref()
         .and_then(|request| requested_format(request.store));
+    let allow_csc_for_browser = initial_config.keystore.allow_csc_for_browser;
     let source = if expected_java.is_some() {
         CertificateSource::Java
     } else if let Some(requested) = browser_store.as_ref() {
-        if input_source().allowed(Some(requested.store)) {
+        if input_source().allowed_with_config(Some(requested.store), allow_csc_for_browser) {
             input_source()
         } else {
             CertificateSource::default_for_browser_with_config(
@@ -358,9 +360,13 @@ pub fn LocalSigning(
         let remote_csc = pending
             .remote_csc_info()
             .map(|(n, u)| (n.to_owned(), u.to_owned()));
+        let bundled_count = (!external && bundle_asice() && documents.read().len() > 1)
+            .then(|| documents.read().len());
         Details::from_reviews(
             pending.reviews(),
             source,
+            pending.signature_level(),
+            bundled_count,
             pending.tsa_url(),
             pending.tsa_digest(),
             pending.proxy_display(),
@@ -376,7 +382,7 @@ pub fn LocalSigning(
     let saved = saved_outputs.is_some();
     let can_stop = matches!(
         &*status.read(),
-        Status::Discovering | Status::Opening | Status::Signing
+        Status::Discovering | Status::Opening | Status::Signing | Status::UpgradingLtv
     );
     let inputs = Inputs {
         documents,
@@ -409,7 +415,10 @@ pub fn LocalSigning(
         if busy()
             || prepared.peek().is_some()
             || keystore.peek().is_some()
-            || !next.allowed(select_browser_store.as_ref().map(|request| request.store))
+            || !next.allowed_with_config(
+                select_browser_store.as_ref().map(|request| request.store),
+                allow_csc_for_browser,
+            )
         {
             return;
         }
@@ -480,7 +489,10 @@ pub fn LocalSigning(
             total_queue_bytes,
         )),
     };
-    let current_step = if details.is_some() || saved || matches!(&*status.read(), Status::Signing) {
+    let current_step = if details.is_some()
+        || saved
+        || matches!(&*status.read(), Status::Signing | Status::UpgradingLtv)
+    {
         SigningStep::Review
     } else {
         step()
@@ -538,8 +550,24 @@ pub fn LocalSigning(
         native_certificates.read().selected_holder(spanish)
     };
 
-    // If review preparation fails because of authentication or a stale/unloaded certificate,
-    // return to the Certificate step so the user can fix credentials immediately.
+    // Inline smartcard/DNIe PIN retry keeps the user on Step 3 (preserving all PDF placements
+    // and format edits) instead of bouncing back to Step 2.
+    let inline_pin_retry = if !external && current_step == SigningStep::Signature {
+        match &*status.read() {
+            Status::Failed(Error::Provider(ProviderError::Worker(
+                WorkerError::TokenPinIncorrect { retries_left },
+            ))) => Some(*retries_left),
+            Status::Failed(Error::Provider(ProviderError::Worker(
+                WorkerError::TokenAuthentication,
+            ))) => Some(None),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // If review preparation fails because of a non-PIN certificate/keystore problem
+    // (stale identity, locked PIN, wrong file password, restricted cert), return to Step 2.
     use_effect(move || {
         if !external && *step.peek() == SigningStep::Signature {
             let needs_cert_step = matches!(
@@ -551,9 +579,7 @@ pub fn LocalSigning(
                             | ProviderError::NotSigningIdentity
                             | ProviderError::Worker(
                                 WorkerError::Import(_)
-                                    | WorkerError::TokenAuthentication
                                     | WorkerError::TokenPinLocked
-                                    | WorkerError::TokenPinIncorrect { .. }
                                     | WorkerError::TokenCanIncorrect
                                     | WorkerError::TokenRemoved
                                     | WorkerError::NssAuthentication
@@ -775,7 +801,7 @@ pub fn LocalSigning(
             if external {
                 if let Some(details) = details {
                     Review { details, spanish, external, save_browser_copy: browser_save_copy, busy: busy(), acknowledged,
-                        on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
+                        on_sign: move |_| actions.sign(inputs, spanish, false, &signing_cancellation),
                         on_cancel: on_cancel_review,
                     }
                 } else {
@@ -786,7 +812,7 @@ pub fn LocalSigning(
                             SigningForm { inputs, spanish, external, busy, browser_store: browser_store.clone(), source,
                                 on_change_keystore: move |_| actions.change_keystore(inputs, source, file_type, change_store.clone(), &keystore_cancellation),
                                 on_report_store_error: report_store_error,
-                                on_continue: move |_| actions.prepare(inputs, source, prepare_store.clone(), None, &open_cancellation),
+                                on_continue: move |_| actions.prepare(inputs, source, prepare_store.clone(), None, firmica_core::preferences::SignatureLevel::BaselineB, false, &open_cancellation),
                                 on_select_source: select_source,
                             }
                         }
@@ -853,6 +879,14 @@ pub fn LocalSigning(
                                         has_documents: !queued_docs.is_empty(),
                                         spanish,
                                         on_select: add_documents,
+                                    }
+                                }
+                                if queued_docs.is_empty() {
+                                    p { class: "supporting-text",
+                                        {tr(spanish, "¿Solo necesitas sellar la fecha de un PDF sin certificado personal? ", "Need only a PDF timestamp without a personal certificate? ")}
+                                        Link { class: "inline-setup-link", to: crate::Route::TsaSetup {},
+                                            {tr(spanish, "Sellar PDF (ETSI.RFC3161)", "Timestamp PDF (ETSI.RFC3161)")}
+                                        }
                                     }
                                 }
                             }
@@ -926,21 +960,93 @@ pub fn LocalSigning(
                         },
                         SigningStep::Signature => {
                             let prepare_store = browser_store.clone();
+                            let retry_store = browser_store.clone();
+                            let retry_cancel = open_cancellation.clone();
                             rsx! {
+                                if let Some(retries_left) = inline_pin_retry {
+                                    Card {
+                                        h3 { {tr(spanish, "Reintentar PIN sin perder tu configuración", "Retry PIN without losing your placement")} }
+                                        p { class: "supporting-text",
+                                            match retries_left {
+                                                Some(1) => tr(
+                                                    spanish,
+                                                    "Queda 1 intento antes de bloquear la tarjeta o DNIe. Tu posición y formato siguen guardados.",
+                                                    "1 attempt remaining before the card locks. Your placement and format are preserved.",
+                                                ).to_owned(),
+                                                Some(n) if spanish => format!("Quedan {n} intentos de PIN. Tu posición y formato siguen guardados."),
+                                                Some(n) => format!("{n} PIN attempts remaining. Your placement and format are preserved."),
+                                                None => tr(
+                                                    spanish,
+                                                    "Introduce de nuevo el PIN de tu DNIe o tarjeta inteligente. Tu posición y formato siguen guardados.",
+                                                    "Re-enter your DNIe or smart card PIN. Your placement and format are preserved.",
+                                                ).to_owned(),
+                                            }
+                                        }
+                                        label { class: "field-label",
+                                            {tr(spanish, "PIN del DNIe / tarjeta", "DNIe / smart card PIN")}
+                                            for generation in [password_generation()] {
+                                                Input {
+                                                    key: "inline-retry-pin-{generation}",
+                                                    id: "sign-inline-retry-pin",
+                                                    r#type: "password".to_owned(),
+                                                    autocomplete: "off".to_owned(),
+                                                    maxlength: "4096".to_owned(),
+                                                    disabled: busy(),
+                                                    oninput: move |event: FormEvent| password.set(SecretString::from(event.value())),
+                                                }
+                                            }
+                                        }
+                                        div { class: "actions",
+                                            Button {
+                                                id: "sign-inline-retry-submit",
+                                                variant: ButtonVariant::Primary,
+                                                disabled: busy(),
+                                                onclick: move |_| {
+                                                    let level = signature_level();
+                                                    let requested_tsa = level
+                                                        .requires_tsa()
+                                                        .then(|| tsa_url.peek().trim().to_owned())
+                                                        .filter(|url| !url.is_empty());
+                                                    actions.prepare(
+                                                        inputs,
+                                                        source,
+                                                        retry_store.clone(),
+                                                        requested_tsa,
+                                                        level,
+                                                        bundle_asice(),
+                                                        &retry_cancel,
+                                                    );
+                                                },
+                                                {tr(spanish, "Reintentar con este PIN", "Retry with this PIN")}
+                                            }
+                                        }
+                                    }
+                                }
                                 QueueSignatureWorkspace {
                                     documents,
                                     active_index: active_doc_index,
                                     certificate: selected_certificate_fields,
-                                    tsa_enabled,
+                                    signature_level,
                                     tsa_url,
+                                    bundle_asice,
                                     es: spanish,
                                     busy: busy(),
                                     on_remove: remove_document,
                                     on_next: move |_| {
-                                        let requested_tsa = tsa_enabled()
+                                        let level = signature_level();
+                                        let requested_tsa = level
+                                            .requires_tsa()
                                             .then(|| tsa_url.peek().trim().to_owned())
                                             .filter(|url| !url.is_empty());
-                                        actions.prepare(inputs, source, prepare_store.clone(), requested_tsa, &open_cancellation);
+                                        actions.prepare(
+                                            inputs,
+                                            source,
+                                            prepare_store.clone(),
+                                            requested_tsa,
+                                            level,
+                                            bundle_asice(),
+                                            &open_cancellation,
+                                        );
                                     },
                                 }
                             }
@@ -948,7 +1054,7 @@ pub fn LocalSigning(
                         SigningStep::Review => rsx! {
                             if let Some(details) = details {
                                 Review { details, spanish, external, save_browser_copy: false, busy: busy(), acknowledged,
-                                    on_sign: move |_| actions.sign(inputs, spanish, &signing_cancellation),
+                                    on_sign: move |_| actions.sign(inputs, spanish, bundle_asice(), &signing_cancellation),
                                     on_cancel: on_cancel_review,
                                 }
                             } else if let Some(outputs) = saved_outputs {

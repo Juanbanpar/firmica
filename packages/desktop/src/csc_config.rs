@@ -183,14 +183,12 @@ pub fn slugify_profile_id(name: &str) -> String {
     }
 }
 
-/// Load saved CSC API v2 profiles from private storage. Returns an empty list if none exist.
-pub fn load() -> Result<CscConfig, local_tls::Error> {
-    let Some(bytes) = app_config::read(FILE)? else {
+/// Load saved CSC API v2 profiles strictly from `csc-config.json` without consulting `config.toml`.
+pub(crate) fn load_json_only() -> Result<CscConfig, local_tls::Error> {
+    let bytes = app_config::read(FILE)?;
+    let Some(bytes) = bytes.filter(|b| !b.expose_secret().is_empty()) else {
         return Ok(CscConfig::default());
     };
-    if bytes.expose_secret().is_empty() {
-        return Ok(CscConfig::default());
-    }
     let parsed: CscConfig =
         serde_json::from_slice(bytes.expose_secret()).map_err(|_| local_tls::Error::Invalid)?;
     if parsed.profiles.len() > MAX_CSC_PROFILES {
@@ -205,7 +203,47 @@ pub fn load() -> Result<CscConfig, local_tls::Error> {
     })
 }
 
-/// Insert or update a validated [`CscProfile`] in private storage.
+/// Load saved CSC API v2 profiles from private storage.
+/// Falls back to migrating the `[csc]` section of `config.toml` if `csc-config.json` is empty.
+pub fn load() -> Result<CscConfig, local_tls::Error> {
+    let from_json = load_json_only()?;
+    if !from_json.profiles.is_empty() {
+        return Ok(from_json);
+    }
+    if let Ok(Some(cfg)) = crate::signing_config::load_toml_only() {
+        let endpoint = cfg.csc.endpoint_url.trim();
+        let client_id = cfg.csc.client_id.trim();
+        if cfg.csc.enabled && !endpoint.is_empty() && !client_id.is_empty() {
+            let opt = |raw: &str| {
+                let t = raw.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            };
+            let candidate = CscProfile {
+                id: "config-toml-csc".to_owned(),
+                name: "Remote QES (config.toml)".to_owned(),
+                base_url: endpoint.to_owned(),
+                client_id: client_id.to_owned(),
+                oauth_authorize_url: opt(&cfg.csc.oauth_authorize_url),
+                oauth_token_url: opt(&cfg.csc.oauth_token_url),
+                oauth_par_url: opt(&cfg.csc.oauth_par_url),
+                scope: if cfg.csc.scope.trim().is_empty() {
+                    "service".to_owned()
+                } else {
+                    cfg.csc.scope.trim().to_owned()
+                },
+                redirect_port: None,
+            };
+            if let Ok(valid) = validate_profile(&candidate) {
+                return Ok(CscConfig {
+                    profiles: vec![valid],
+                });
+            }
+        }
+    }
+    Ok(CscConfig::default())
+}
+
+/// Insert or update a validated [`CscProfile`] in private storage and synchronize `[csc]` in `config.toml`.
 pub fn upsert_profile(profile: CscProfile) -> Result<CscConfig, CscConfigError> {
     let clean = validate_profile(&profile)?;
     let mut cfg = load().unwrap_or_default();
@@ -218,15 +256,35 @@ pub fn upsert_profile(profile: CscProfile) -> Result<CscConfig, CscConfigError> 
         cfg.profiles.push(clean);
     }
     save_all(&cfg)?;
+    sync_signing_config_csc(&cfg);
     Ok(cfg)
 }
 
-/// Remove a saved profile by `id` from private storage.
+/// Remove a saved profile by `id` from private storage and synchronize `[csc]` in `config.toml`.
 pub fn remove_profile(id: &str) -> Result<CscConfig, CscConfigError> {
     let mut cfg = load().unwrap_or_default();
     cfg.profiles.retain(|p| p.id != id);
     save_all(&cfg)?;
+    sync_signing_config_csc(&cfg);
     Ok(cfg)
+}
+
+fn sync_signing_config_csc(csc: &CscConfig) {
+    if let Ok(mut signing_cfg) = crate::signing_config::load() {
+        if let Some(first) = csc.profiles.first() {
+            signing_cfg.csc.enabled = true;
+            signing_cfg.csc.endpoint_url = first.base_url.clone();
+            signing_cfg.csc.client_id = first.client_id.clone();
+            signing_cfg.csc.oauth_authorize_url =
+                first.oauth_authorize_url.clone().unwrap_or_default();
+            signing_cfg.csc.oauth_token_url = first.oauth_token_url.clone().unwrap_or_default();
+            signing_cfg.csc.oauth_par_url = first.oauth_par_url.clone().unwrap_or_default();
+            signing_cfg.csc.scope = first.scope.clone();
+        } else {
+            signing_cfg.csc = crate::signing_config::CscConfig::default();
+        }
+        let _ = crate::signing_config::save(&signing_cfg);
+    }
 }
 
 fn save_all(cfg: &CscConfig) -> Result<(), CscConfigError> {

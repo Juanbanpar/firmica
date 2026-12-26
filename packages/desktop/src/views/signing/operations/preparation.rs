@@ -140,12 +140,15 @@ impl Operations {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::views::signing) fn prepare(
         &self,
         inputs: Inputs,
         source: CertificateSource,
         browser_store: Option<BrowserStore>,
         tsa_url: Option<String>,
+        signature_level: firmica_core::preferences::SignatureLevel,
+        bundle_asice: bool,
         open_cancellation: &Arc<AtomicBool>,
     ) {
         let Self {
@@ -190,6 +193,7 @@ impl Operations {
                             name: "Browser document / Documento del navegador".into(),
                             bytes: request.document().to_vec(),
                             format: request.format().clone(),
+                            pdf_password: None,
                         }],
                         request.algorithm(),
                     )),
@@ -201,6 +205,7 @@ impl Operations {
                                 .to_owned(),
                             bytes: request.sign().document().to_vec(),
                             format: request.sign().format().clone(),
+                            pdf_password: None,
                         }],
                         request.sign().algorithm(),
                     )),
@@ -224,6 +229,7 @@ impl Operations {
                                 format: firmica_signing::format::Format::cades(
                                     firmica_signing::format::ContentMode::Detached,
                                 ),
+                                pdf_password: None,
                             }]
                         } else {
                             request
@@ -233,6 +239,7 @@ impl Operations {
                                     name: item.id().to_owned(),
                                     bytes: item.document().to_vec(),
                                     format: item.format().clone(),
+                                    pdf_password: None,
                                 })
                                 .collect()
                         };
@@ -249,7 +256,11 @@ impl Operations {
         if external && inline.is_none() {
             return;
         }
-        if !external && (queued.is_empty() || queued.iter().any(|item| item.visible_incomplete)) {
+        if !external
+            && (queued.is_empty()
+                || (!(bundle_asice && queued.len() > 1)
+                    && queued.iter().any(|item| item.visible_incomplete)))
+        {
             return;
         }
         let input = if csc_mode {
@@ -365,6 +376,24 @@ impl Operations {
                     if queued.is_empty() {
                         return Err(Error::ReadInput);
                     }
+                    if bundle_asice && queued.len() > 1 {
+                        let mut first = queued
+                            .into_iter()
+                            .next()
+                            .expect("non-empty")
+                            .into_signing_input();
+                        if !matches!(
+                            first.format,
+                            firmica_signing::format::Format::Asic(ref o)
+                                if o.kind == firmica_signing::format::AsicContainerKind::Extended
+                        ) {
+                            first.format = firmica_signing::format::Format::asic(
+                                firmica_signing::format::AsicContainerKind::Extended,
+                                firmica_signing::format::AsicSignatureFormat::Cades,
+                            );
+                        }
+                        return Ok(vec![first]);
+                    }
                     Ok(queued
                         .into_iter()
                         .map(QueuedDocument::into_signing_input)
@@ -407,7 +436,12 @@ impl Operations {
                         let proxy = crate::signing_config::load()
                             .ok()
                             .and_then(|c| c.active_proxy());
-                        Prepared::open_csc_batch(local_batch()?, *cred, auth, proxy)
+                        let (documents, _alg) = if let Some((documents, algorithm)) = inline {
+                            (documents, Some(algorithm))
+                        } else {
+                            (local_batch()?, None)
+                        };
+                        Prepared::open_csc_batch(documents, *cred, auth, proxy)
                     }
                 }?;
                 if let Some(filters) = filters.as_ref().filter(|f| !f.is_empty()) {
@@ -417,9 +451,14 @@ impl Operations {
                     }
                 }
                 let prepared = if external {
-                    prepared
+                    let proxy = crate::signing_config::load()
+                        .ok()
+                        .and_then(|c| c.active_proxy());
+                    prepared.with_proxy(proxy)
                 } else {
-                    prepared.with_tsa_url(tsa_url)?
+                    prepared
+                        .with_tsa_url(tsa_url)?
+                        .with_signature_level(signature_level)
                 };
                 Ok(prepared)
             })

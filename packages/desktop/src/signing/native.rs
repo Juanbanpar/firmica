@@ -141,6 +141,7 @@ impl Prepared {
                 name,
                 bytes,
                 format,
+                pdf_password: None,
             }],
             source,
             candidate,

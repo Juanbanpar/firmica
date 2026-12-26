@@ -1,5 +1,6 @@
 use super::tr;
 use dioxus::prelude::*;
+use firmica_core::preferences::SignatureLevel;
 use firmica_core::signing::SigningReview;
 use firmica_signing::{
     format::{
@@ -34,6 +35,8 @@ pub(super) struct Details {
     start: String,
     end: String,
     chosen_algorithm: SignatureAlgorithm,
+    signature_level: SignatureLevel,
+    bundled_asice_count: Option<usize>,
     tsa_url: Option<String>,
     tsa_digest: DigestAlgorithm,
     proxy_url: Option<String>,
@@ -42,9 +45,12 @@ pub(super) struct Details {
 }
 
 impl Details {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_reviews(
         reviews: &[SigningReview],
         source: &'static str,
+        signature_level: SignatureLevel,
+        bundled_asice_count: Option<usize>,
         tsa_url: Option<&str>,
         tsa_digest: DigestAlgorithm,
         proxy_url: Option<String>,
@@ -79,6 +85,8 @@ impl Details {
             start: date(certificate.not_before()),
             end: date(certificate.not_after()),
             chosen_algorithm: first.algorithm(),
+            signature_level,
+            bundled_asice_count,
             tsa_url: tsa_url.map(ToOwned::to_owned),
             tsa_digest,
             proxy_url,
@@ -110,6 +118,8 @@ pub(super) fn Review(
         start,
         end,
         chosen_algorithm,
+        signature_level,
+        bundled_asice_count,
         tsa_url,
         tsa_digest,
         proxy_url,
@@ -187,6 +197,27 @@ pub(super) fn Review(
                 dd { id: "sign-review-source", "{source}" }
                 dt { {tr(spanish, "Algoritmo de firma", "Signature algorithm")} }
                 dd { id: "sign-review-algorithm", {algorithm_name(chosen_algorithm)} }
+                if !external {
+                    dt { {tr(spanish, "Nivel de firma", "Signature level")} }
+                    dd { id: "sign-review-level",
+                        {match signature_level {
+                            SignatureLevel::BaselineB => tr(spanish, "Estándar (B-B)", "Standard (B-B)"),
+                            SignatureLevel::BaselineT => tr(spanish, "Con sello de tiempo (B-T)", "Timestamped (B-T)"),
+                            SignatureLevel::BaselineLt => tr(spanish, "Largo plazo (B-LT)", "Long-term (B-LT)"),
+                            SignatureLevel::BaselineLta => tr(spanish, "Archivado indefinido (B-LTA)", "Archival (B-LTA)"),
+                        }}
+                    }
+                }
+                if let Some(bundled) = bundled_asice_count {
+                    dt { {tr(spanish, "Contenedor multiarchivo", "Multi-file container")} }
+                    dd { id: "sign-review-asice-bundle",
+                        if spanish {
+                            "Contenedor ETSI ASiC-E con {bundled} archivos"
+                        } else {
+                            "ETSI ASiC-E container with {bundled} files"
+                        }
+                    }
+                }
                 if let Some((ref csc_name, ref csc_url)) = remote_csc {
                     dt { {tr(spanish, "Proveedor remoto (CSC v2)", "Remote provider (CSC v2)")} }
                     dd { id: "sign-review-csc", class: "technical-value wrap-value",

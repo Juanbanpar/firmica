@@ -13,6 +13,7 @@ pub(super) enum Status {
     Ready,
     ChoosingDestination { batch: bool },
     Signing,
+    UpgradingLtv,
     Cancelling,
     Cancelled,
     Saved(Vec<PathBuf>),
@@ -65,6 +66,12 @@ impl Status {
             )
             .to_owned(),
             Self::Signing => tr(spanish, "Firmando y guardando…", "Signing and saving…").to_owned(),
+            Self::UpgradingLtv => tr(
+                spanish,
+                "Incrustando datos de validación a largo plazo (B-LT / B-LTA)…",
+                "Embedding long-term validation data (B-LT / B-LTA)…",
+            )
+            .to_owned(),
             Self::Cancelling => tr(spanish, "Cancelando…", "Cancelling…").to_owned(),
             Self::Cancelled => {
                 tr(spanish, "Operación cancelada.", "Operation cancelled.").to_owned()
@@ -108,7 +115,7 @@ fn error_text(error: &Error, es: bool) -> String {
             return format!("{} {}", tr(es, "Firma bloqueada:", "Signing blocked:"), restrictions.iter().map(|restriction| restriction_text(*restriction, es)).collect::<Vec<_>>().join("; "));
         }
         Error::Approval(ApprovalError::UnsupportedAlgorithm) => tr(es, "El certificado no admite el algoritmo elegido.", "The certificate does not support the chosen algorithm."),
-        Error::Approval(ApprovalError::Pades(_)) => tr(es, "No se puede firmar este PDF o su apariencia. No se admiten PDF protegidos con contraseña de apertura, bloqueados contra cambios ni XFA. Comprueba la página, el campo y las coordenadas.", "Cannot sign this PDF or appearance. Password-locked, no-changes certified, locked, and XFA PDFs are unsupported. Check the page, field, and coordinates."),
+        Error::Approval(ApprovalError::Pades(_)) => tr(es, "No se puede firmar este PDF o su apariencia. Si el PDF tiene contraseña de apertura, introdúcela en las opciones de firma; los PDF bloqueados contra cambios (/P 1) y XFA no se admiten. Comprueba la página, el campo y las coordenadas.", "Cannot sign this PDF or appearance. If the PDF is password-protected, enter its open password in the signature options; no-changes certified (/P 1) and XFA PDFs are unsupported. Check the page, field, and coordinates."),
         Error::Approval(ApprovalError::Xades(_)) => tr(es, "No se puede firmar este XML. Revisa el formato; no se admiten DTD, identificadores duplicados ni firmas XML previas.", "Cannot sign this XML. Check the format; DTDs, duplicate IDs and existing XML signatures are unsupported."),
         Error::Approval(ApprovalError::TimestampFailed) | Error::Timestamp => tr(es, "No se pudo obtener o verificar el sello de tiempo RFC 3161 del servidor TSA. Revisa la URL HTTPS y la conexión; no se ha guardado ninguna firma.", "Could not obtain or verify the RFC 3161 timestamp from the TSA server. Check the HTTPS URL and connection; no signature was saved."),
         Error::Approval(_) => tr(es, "No se pudo completar la firma. No se ha guardado ningún resultado.", "Signing failed. No result was saved."),

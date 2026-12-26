@@ -8,5 +8,6 @@ mod formats;
 mod general;
 mod keystore_policies;
 mod page;
+mod trust_eidas2;
 
 pub use page::SigningPreferences;

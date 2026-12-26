@@ -93,6 +93,7 @@ impl Operations {
         &self,
         inputs: Inputs,
         spanish: bool,
+        bundle_asice: bool,
         signing_cancellation: &Arc<AtomicBool>,
     ) {
         let Self {
@@ -350,15 +351,32 @@ impl Operations {
                 busy.set(false);
                 return;
             }
+            let cfg = crate::signing_config::load().unwrap_or_default();
+            let bundled_files: Option<Vec<(String, Vec<u8>)>> =
+                if bundle_asice && documents.peek().len() > 1 {
+                    Some(
+                        documents
+                            .peek()
+                            .iter()
+                            .map(|item| {
+                                (
+                                    item.document.name().to_owned(),
+                                    item.document.bytes().to_vec(),
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
             let destination_mode = prepared.peek().as_ref().map(|pending| {
                 let reviews = pending.reviews();
                 if reviews.len() == 1 {
                     let review = &reviews[0];
                     let extension = review.format().extension();
-                    Some((
-                        ui::signed_filename(review.document_name(), extension),
-                        extension,
-                    ))
+                    let suggested =
+                        cfg.suggested_output_filename(review.document_name(), review.format());
+                    Some((suggested, extension))
                 } else {
                     None
                 }
@@ -373,21 +391,28 @@ impl Operations {
             }
             let target = if let Some((filename, extension)) = single_defaults {
                 status.set(Status::ChoosingDestination { batch: false });
-                file_dialog()
+                let mut dialog = file_dialog()
                     .set_title(tr(spanish, "Guardar firma", "Save signature"))
                     .set_file_name(filename)
-                    .add_filter(tr(spanish, "Firma", "Signature"), &[extension])
+                    .add_filter(tr(spanish, "Firma", "Signature"), &[extension]);
+                if let Some(dir) = cfg.default_output_directory() {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
                     .save_file()
                     .await
-                    .map(|file| SaveTarget::File(file.path().to_owned()))
+                    .map(|file| SaveTarget::File(cfg.resolve_non_colliding_path(file.path())))
             } else {
                 status.set(Status::ChoosingDestination { batch: true });
-                file_dialog()
-                    .set_title(tr(
-                        spanish,
-                        "Elegir carpeta de destino",
-                        "Choose output folder",
-                    ))
+                let mut dialog = file_dialog().set_title(tr(
+                    spanish,
+                    "Elegir carpeta de destino",
+                    "Choose output folder",
+                ));
+                if let Some(dir) = cfg.default_output_directory() {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
                     .pick_folder()
                     .await
                     .map(|folder| SaveTarget::Directory(folder.path().to_owned()))
@@ -404,22 +429,137 @@ impl Operations {
                 }
                 let pending = prepared.write().take();
                 if let Some(pending) = pending {
-                    status.set(Status::Signing);
-                    let result = tokio::task::spawn_blocking(move || match target {
-                        SaveTarget::File(path) => pending
-                            .sign_and_save(&path, &cancellation)
-                            .map(|()| vec![path]),
+                    let level = pending.signature_level();
+                    let tsa_url = pending.tsa_url().map(ToOwned::to_owned);
+                    let tsa_digest = pending.tsa_digest();
+                    let proxy = pending.proxy();
+                    let remember_cert = cfg.general.remember_last_certificate;
+                    let anchor_paths = cfg.verification.trusted_anchor_paths.clone();
+                    let batch_destinations = match &target {
+                        SaveTarget::File(path) => Ok(vec![path.clone()]),
                         SaveTarget::Directory(directory) => {
-                            pending.sign_batch_and_save(&directory, &cancellation)
+                            crate::signing::resolve_batch_output_paths(
+                                directory,
+                                pending.reviews(),
+                                &cfg,
+                            )
                         }
-                    })
-                    .await
-                    .unwrap_or(Err(Error::Task));
+                    };
+                    let destinations = match batch_destinations {
+                        Ok(paths) => paths,
+                        Err(error) => {
+                            let _ = tokio::task::spawn_blocking(move || pending.cancel()).await;
+                            status.set(Status::Failed(error));
+                            busy.set(false);
+                            return;
+                        }
+                    };
+
+                    status.set(Status::Signing);
+                    let cancel_sign = cancellation.clone();
+                    let signed_buffers: Result<Vec<Vec<u8>>, Error> =
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(files) = bundled_files {
+                                pending
+                                    .sign_asic_e_multi_file_to_bytes(files, &cancel_sign)
+                                    .map(|bytes| vec![bytes])
+                            } else {
+                                pending.sign_to_bytes(&cancel_sign)
+                            }
+                        })
+                        .await
+                        .unwrap_or(Err(Error::Task));
+
+                    let final_buffers = match signed_buffers {
+                        Ok(mut buffers) => {
+                            if level.requires_ltv() {
+                                status.set(Status::UpgradingLtv);
+                                let anchors = tokio::task::spawn_blocking(move || {
+                                    load_persisted_anchors(&anchor_paths)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let archive_tsa = (level
+                                    == firmica_core::preferences::SignatureLevel::BaselineLta)
+                                    .then_some(tsa_url)
+                                    .flatten();
+                                let mut upgraded = Vec::with_capacity(buffers.len());
+                                let mut ltv_err = None;
+                                for buf in buffers.drain(..) {
+                                    if cancellation.load(Ordering::Acquire) {
+                                        ltv_err = Some(Error::Cancelled);
+                                        break;
+                                    }
+                                    match crate::ltv::upgrade_document_ltv(
+                                        buf,
+                                        None,
+                                        anchors.clone(),
+                                        true,
+                                        archive_tsa.clone(),
+                                        tsa_digest,
+                                        proxy.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(next) => upgraded.push(next),
+                                        Err(crate::ltv::LtvError::NetworkFailed) => {
+                                            ltv_err = Some(Error::Timestamp);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            ltv_err = Some(Error::Save);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match ltv_err {
+                                    Some(err) => Err(err),
+                                    None => Ok(upgraded),
+                                }
+                            } else {
+                                Ok(buffers)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                    let result: Result<Vec<std::path::PathBuf>, Error> = match final_buffers {
+                        Ok(buffers) => {
+                            let cancel_save = cancellation.clone();
+                            let dests_clone = destinations.clone();
+                            tokio::task::spawn_blocking(move || match target {
+                                SaveTarget::File(path) => {
+                                    let single = buffers.into_iter().next().ok_or(Error::Save)?;
+                                    crate::signing::save_private_file(
+                                        &path,
+                                        &single,
+                                        &cancel_save,
+                                    )?;
+                                    Ok(vec![path])
+                                }
+                                SaveTarget::Directory(directory) => {
+                                    crate::signing::save_batch_private_files(
+                                        &directory,
+                                        &dests_clone,
+                                        &buffers,
+                                        &cancel_save,
+                                    )?;
+                                    Ok(dests_clone)
+                                }
+                            })
+                            .await
+                            .unwrap_or(Err(Error::Task))
+                        }
+                        Err(err) => Err(err),
+                    };
+
                     status.set(match result {
                         Ok(outputs) => {
                             documents.write().clear();
-                            certificate.set(None);
-                            native_certificates.write().clear_selection();
+                            if !remember_cert {
+                                certificate.set(None);
+                                native_certificates.write().clear_selection();
+                            }
                             Status::Saved(outputs)
                         }
                         Err(Error::Cancelled) => Status::Cancelled,
@@ -468,4 +608,23 @@ impl Operations {
             });
         }
     }
+}
+
+fn load_persisted_anchors(paths: &[String]) -> Vec<firmica_core::verification::TrustAnchor> {
+    use secrecy::ExposeSecretMut;
+    let mut anchors = Vec::new();
+    for raw_path in paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        if let Ok(mut secret) = crate::signing::read_bounded(path, 16 * 1024 * 1024) {
+            let bytes = std::mem::take(secret.expose_secret_mut());
+            if let Ok(loaded) = crate::ltv::load_trust_anchors(&bytes) {
+                anchors.extend(loaded);
+            }
+        }
+    }
+    anchors
 }
