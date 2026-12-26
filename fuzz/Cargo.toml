@@ -15,6 +15,8 @@ libfuzzer = ["dep:libfuzzer-sys"]
 
 [dependencies]
 base64 = "0.22"
+firmica-dnie = { path = "../crates/dnie", features = ["cwa14890", "fuzzing"] }
+firmica-net = { path = "../crates/net", features = ["fuzzing"] }
 firmica-protocol = { path = "../crates/protocol", features = ["mobile"] }
 firmica-transport = { path = "../crates/transport", features = ["fuzzing"] }
 firmica-key-worker = { path = "../crates/key-worker", features = ["fuzzing"] }
@@ -158,6 +160,46 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "status_list"
 path = "fuzz_targets/status_list.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "dnie_pkcs15"
+path = "fuzz_targets/dnie_pkcs15.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "dnie_pace"
+path = "fuzz_targets/dnie_pace.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "dnie_cwa14890"
+path = "fuzz_targets/dnie_cwa14890.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "pdfa_audit"
+path = "fuzz_targets/pdfa_audit.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "triphase_batch"
+path = "fuzz_targets/triphase_batch.rs"
 test = false
 doc = false
 bench = false

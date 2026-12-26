@@ -121,3 +121,35 @@ pub fn mdoc_document(input: &[u8]) -> bool {
 pub fn status_list(input: &[u8]) -> bool {
     input.len() <= MAX_INPUT && firmica_eaa::verify_status_list(input, None).is_ok()
 }
+
+/// Parses Spanish DNIe PKCS#15 directory files (`EF.ODF`, `EF.CDF`, `EF.PrKDF`) and 8-byte-header zlib certs.
+pub fn dnie_pkcs15(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_dnie::fuzzing::pkcs15_files(input)
+}
+
+/// Parses PACE `EF.CardAccess` `SecurityInfos`, `0x7C` Dynamic Auth Data, and AES-CMAC SM responses.
+pub fn dnie_pace(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_dnie::fuzzing::pace_parsers(input)
+}
+
+/// Parses CEN CWA-14890 `7F21` CVCs, ISO 9796-2 blocks, ISO 7816-4 padding, and Retail-MAC SM responses.
+pub fn dnie_cwa14890(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_dnie::fuzzing::cwa14890_parsers(input)
+}
+
+/// Audits arbitrary PDF bytes for PDF/A-1/2/3/4 conformance without panics or unbounded memory growth.
+pub fn pdfa_audit(input: &[u8]) -> bool {
+    input.len() <= MAX_INPUT && firmica_pades::audit_pdfa(input).is_ok()
+}
+
+/// Parses remote JSON/XML triphase batch URIs (`afirma://batch`) and server `PresignBatch` / `TriphaseData` payloads.
+pub fn triphase_batch(input: &[u8]) -> bool {
+    if input.len() > MAX_INPUT {
+        return false;
+    }
+    let resp_ok = firmica_net::triphase::fuzzing::parse_triphase_responses(input);
+    let uri_ok = text(input)
+        .and_then(|s| ProtocolRequest::parse_websocket(s).ok())
+        .is_some_and(|req| firmica_protocol::signing::BatchRequest::decode(&req).is_ok());
+    resp_ok || uri_ok
+}

@@ -166,3 +166,34 @@ fn eidas2_parser_corpus() {
         "../corpus/status_list/malformed"
     )));
 }
+
+#[test]
+fn dnie_pdfa_and_triphase_corpus() {
+    assert!(dnie_pkcs15(include_bytes!("../corpus/dnie_pkcs15/odf")));
+    assert!(!dnie_pkcs15(include_bytes!(
+        "../corpus/dnie_pkcs15/malformed"
+    )));
+    assert!(dnie_pace(include_bytes!("../corpus/dnie_pace/card-access")));
+    assert!(!dnie_pace(include_bytes!("../corpus/dnie_pace/malformed")));
+    assert!(!dnie_cwa14890(include_bytes!(
+        "../corpus/dnie_cwa14890/malformed"
+    )));
+    assert!(!dnie_cwa14890(include_bytes!(
+        "../corpus/dnie_cwa14890/cvc-truncated"
+    )));
+    assert!(pdfa_audit(include_bytes!(
+        "../corpus/pdfa_audit/unsigned.pdf"
+    )));
+    assert!(!pdfa_audit(include_bytes!(
+        "../corpus/pdfa_audit/incomplete"
+    )));
+    assert!(triphase_batch(include_bytes!(
+        "../corpus/triphase_batch/presign-json"
+    )));
+    assert!(triphase_batch(include_bytes!(
+        "../corpus/triphase_batch/triphase-xml"
+    )));
+    assert!(!triphase_batch(include_bytes!(
+        "../corpus/triphase_batch/malformed"
+    )));
+}
