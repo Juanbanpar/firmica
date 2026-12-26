@@ -1569,6 +1569,61 @@ fn decodes_local_json_batch_and_encodes_wire_response() {
         Some(RequestError::Unsupported)
     );
 
+    // Remote JSON triphase batch (`localBatchProcess` omitted/false + HTTPS pre/post URLs)
+    let remote_json_dat = URL_SAFE.encode(
+        serde_json::to_vec(&serde_json::json!({
+            "algorithm": "SHA256withRSA",
+            "format": "CAdES",
+            "stoponerror": true,
+            "singlesigns": [
+                { "id": "remote-1", "datareference": "doc-ref-1" },
+                { "id": "remote-2", "datareference": "doc-ref-2", "format": "PAdES", "suboperation": "cosign" }
+            ]
+        }))
+        .unwrap(),
+    );
+    let remote_json_uri = format!(
+        "afirma://batch?ver=4&op=batch&idsession=abc&jsonbatch=true&batchpresignerurl=https%3A%2F%2Ffirma.example.gob.es%2Fpre&batchpostsignerurl=https%3A%2F%2Ffirma.example.gob.es%2Fpost&needcert=true&dat={remote_json_dat}"
+    );
+    let remote_json_req = ProtocolRequest::parse_websocket(&remote_json_uri).unwrap();
+    let remote_json_batch = BatchRequest::decode(&remote_json_req).unwrap();
+    assert_eq!(
+        remote_json_batch.mode(),
+        firmica_protocol::signing::BatchMode::RemoteTriphaseJson
+    );
+    let rj = remote_json_batch.remote().unwrap();
+    assert_eq!(rj.presigner_url(), "https://firma.example.gob.es/pre");
+    assert_eq!(rj.postsigner_url(), "https://firma.example.gob.es/post");
+    assert_eq!(rj.items().len(), 2);
+    assert_eq!(rj.items()[0].id, "remote-1");
+    assert_eq!(rj.items()[1].format_name, "PAdES");
+
+    // Remote XML triphase batch (`<signbatch>`)
+    let remote_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<signbatch stoponerror="true" algorithm="SHA256">
+  <singlesign id="xml-1"><datasource>ref-1</datasource><format>XAdES</format><suboperation>sign</suboperation></singlesign>
+</signbatch>"#;
+    let remote_xml_uri = format!(
+        "afirma://batch?ver=4&op=batch&idsession=abc&batchpresignerurl=https%3A%2F%2Ffirma.example.gob.es%2Fpre&batchpostsignerurl=https%3A%2F%2Ffirma.example.gob.es%2Fpost&dat={}",
+        URL_SAFE.encode(remote_xml)
+    );
+    let remote_xml_req = ProtocolRequest::parse_websocket(&remote_xml_uri).unwrap();
+    let remote_xml_batch = BatchRequest::decode(&remote_xml_req).unwrap();
+    assert_eq!(
+        remote_xml_batch.mode(),
+        firmica_protocol::signing::BatchMode::RemoteTriphaseXml
+    );
+    assert_eq!(remote_xml_batch.remote().unwrap().items().len(), 1);
+    assert_eq!(remote_xml_batch.remote().unwrap().items()[0].id, "xml-1");
+
+    // Non-HTTPS remote URLs must fail closed.
+    let http_bad_uri = remote_json_uri.replace("https%3A", "http%3A");
+    let http_bad_req = ProtocolRequest::parse_websocket(&http_bad_uri).unwrap();
+    assert_eq!(
+        BatchRequest::decode(&http_bad_req).err(),
+        Some(RequestError::Unsupported)
+    );
+
     // BatchResponse wire order is <b64url(json)>|<b64url(cert)> (result FIRST, cert SECOND).
     let response = BatchResponse::new(
         &[

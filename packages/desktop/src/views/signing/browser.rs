@@ -13,6 +13,14 @@ pub(super) struct RequestSummary {
     pub(super) format: &'static str,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct RemoteBatchEndpoints {
+    pub(super) presigner_url: String,
+    pub(super) postsigner_url: String,
+    pub(super) item_count: usize,
+    pub(super) cross_origin: bool,
+}
+
 fn store_label(store: CertificateStore, spanish: bool) -> &'static str {
     match store {
         CertificateStore::Default => tr(spanish, "Selección local", "Local selection"),
@@ -44,6 +52,7 @@ pub(super) fn BrowserConsent(
     store: CertificateStore,
     #[props(default)] filter_count: usize,
     summary: Option<RequestSummary>,
+    #[props(default)] remote_batch: Option<RemoteBatchEndpoints>,
     on_reject: EventHandler<MouseEvent>,
 ) -> Element {
     let notice = match operation {
@@ -107,6 +116,24 @@ pub(super) fn BrowserConsent(
                     dd { id: "request-document-size", "{summary.size} bytes" }
                     dt { {tr(spanish, "Formato", "Format")} } dd { "{summary.format}" }
                     dt { {tr(spanish, "Algoritmo", "Algorithm")} } dd { "{summary.algorithm}" }
+                }
+                if let Some(remote) = remote_batch {
+                    dt { {tr(spanish, "Elementos en el lote remoto", "Remote batch items")} }
+                    dd { "{remote.item_count}" }
+                    dt { {tr(spanish, "Servidor de prefirma", "Pre-signer endpoint")} }
+                    dd { class: "technical-value", "{remote.presigner_url}" }
+                    dt { {tr(spanish, "Servidor de postfirma", "Post-signer endpoint")} }
+                    dd { class: "technical-value", "{remote.postsigner_url}" }
+                    if remote.cross_origin {
+                        dt { {tr(spanish, "Aviso de origen cruzado", "Cross-origin warning")} }
+                        dd { role: "alert",
+                            {tr(
+                                spanish,
+                                "Los servidores trifásicos del lote pertenecen a un dominio distinto al del sitio web solicitante. Comprueba ambas URLs antes de autorizar.",
+                                "The triphase batch endpoints belong to a different host than the requesting website. Verify both URLs before authorizing.",
+                            )}
+                        }
+                    }
                 }
             }
             Button { variant: ButtonVariant::Destructive, id: "reject-request", disabled: busy, onclick: move |event| on_reject.call(event), {tr(spanish, "Rechazar", "Reject")} }

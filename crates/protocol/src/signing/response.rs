@@ -263,6 +263,35 @@ impl BatchResponse {
         Ok(Self(wire))
     }
 
+    /// Wraps a raw UTF-8 remote triphase post-sign response (JSON or XML) returned by
+    /// `batchpostsignerurl` into `<base64url(payload)>|<base64url(cert)>` (or
+    /// `<base64url(payload)>` when `certificate` is `None`).
+    pub fn from_raw_triphase(
+        payload: &[u8],
+        certificate: Option<&[u8]>,
+    ) -> Result<Self, RequestError> {
+        if payload.is_empty() || payload.len() > MAX_BATCH_JSON_BYTES {
+            return Err(RequestError::Invalid);
+        }
+        if std::str::from_utf8(payload).is_err() {
+            return Err(RequestError::Invalid);
+        }
+        if let Some(cert) = certificate {
+            if cert.is_empty() || cert.len() > MAX_CERTIFICATE_BYTES {
+                return Err(RequestError::Invalid);
+            }
+        }
+        let encoded = URL_SAFE.encode(payload);
+        let wire = match certificate {
+            Some(cert) => format!("{encoded}|{}", URL_SAFE.encode(cert)),
+            None => encoded,
+        };
+        if wire.len() > MAX_WEBSOCKET_RESPONSE_BYTES {
+            return Err(RequestError::Invalid);
+        }
+        Ok(Self(wire))
+    }
+
     /// Consumes the result for delivery over its authenticated local session.
     pub fn into_wire(self) -> String {
         self.0

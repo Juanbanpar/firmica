@@ -92,18 +92,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Operation::Batch => match BatchRequest::decode(&pending.request) {
                     Ok(req) => match std::env::var_os("FIRMICA_PROBE_CERT_DER") {
                         Some(path) => match fs::read(path).ok().and_then(|der| {
-                            let results: Vec<BatchItemResult> = req
-                                .items()
-                                .iter()
-                                .map(|item| BatchItemResult {
-                                    id: item.id().to_owned(),
-                                    status: BatchItemStatus::DoneAndSaved,
-                                    signature: Some(item.document().to_vec()),
-                                    description: None,
-                                })
-                                .collect();
-                            BatchResponse::new(&results, req.need_cert().then_some(der.as_slice()))
+                            if let Some(remote) = req.remote() {
+                                let payload = match remote.format() {
+                                    firmica_protocol::signing::RemoteBatchFormat::Json => {
+                                        let signs: Vec<String> = remote
+                                            .items()
+                                            .iter()
+                                            .map(|item| {
+                                                format!(
+                                                    "{{\"id\":\"{}\",\"result\":\"DONE_AND_SAVED\"}}",
+                                                    item.id
+                                                )
+                                            })
+                                            .collect();
+                                        format!("{{\"signs\":[{}]}}", signs.join(","))
+                                    }
+                                    firmica_protocol::signing::RemoteBatchFormat::Xml => {
+                                        let signs: String = remote
+                                            .items()
+                                            .iter()
+                                            .map(|item| {
+                                                format!(
+                                                    "<sign id=\"{}\"><result>OK</result></sign>",
+                                                    item.id
+                                                )
+                                            })
+                                            .collect();
+                                        format!("<signs>{signs}</signs>")
+                                    }
+                                };
+                                BatchResponse::from_raw_triphase(
+                                    payload.as_bytes(),
+                                    req.need_cert().then_some(der.as_slice()),
+                                )
                                 .ok()
+                            } else {
+                                let results: Vec<BatchItemResult> = req
+                                    .items()
+                                    .iter()
+                                    .map(|item| BatchItemResult {
+                                        id: item.id().to_owned(),
+                                        status: BatchItemStatus::DoneAndSaved,
+                                        signature: Some(item.document().to_vec()),
+                                        description: None,
+                                    })
+                                    .collect();
+                                BatchResponse::new(
+                                    &results,
+                                    req.need_cert().then_some(der.as_slice()),
+                                )
+                                .ok()
+                            }
                         }) {
                             Some(response) => Decision::Batched(response),
                             None => Decision::Failed,

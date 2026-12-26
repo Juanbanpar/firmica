@@ -46,6 +46,7 @@ mod public_ip;
 pub mod qwac;
 pub mod revocation;
 pub mod status_list;
+pub mod triphase;
 pub mod tsa;
 pub mod tsl;
 
@@ -90,6 +91,13 @@ pub use status_list::{
     fetch_status_list_bytes, fetch_verified_status_list, fetch_verified_status_list_blocking,
     validate_status_list_url, StatusListFetchError, MAX_STATUS_LIST_DOWNLOAD_BYTES,
     MAX_STATUS_LIST_URL_LEN,
+};
+pub use triphase::{
+    encode_cert_chain_b64url, parse_presign_batch_json, parse_triphase_xml,
+    serialize_triphase_json, serialize_triphase_xml, validate_triphase_url, BatchDataResult,
+    PresignBatch, TriSign, TriphaseBatchClient, TriphaseBatchFormat, TriphaseData, TriphaseError,
+    MAX_TRIPHASE_PRESIGN_BYTES, MAX_TRIPHASE_RESPONSE_BYTES, MAX_TRIPHASE_SIGNS,
+    MAX_TRIPHASE_URL_LEN,
 };
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,

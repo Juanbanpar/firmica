@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["rfc3161", "tsa", "ocsp", "crl", "eidas"]
 categories = ["network-programming", "cryptography"]
 
+[features]
+default = []
+fuzzing = []
+test-loopback = []
+
 [dependencies]
 base64.workspace = true
 der.workspace = true
@@ -17,6 +22,7 @@ firmica-eaa.workspace = true
 firmica-signing = { workspace = true, features = ["verification"] }
 firmica-validation.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+roxmltree.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

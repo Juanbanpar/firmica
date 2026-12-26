@@ -132,24 +132,52 @@ impl Operations {
         });
         spawn(async move {
             if external {
+                enum BatchExecutionInfo {
+                    Local {
+                        item_ids: Vec<String>,
+                        stop_on_error: bool,
+                        need_cert: bool,
+                    },
+                    Remote {
+                        format: firmica_protocol::signing::RemoteBatchFormat,
+                        raw_batch: Vec<u8>,
+                        presigner_url: String,
+                        postsigner_url: String,
+                        algorithm: firmica_signing::SignatureAlgorithm,
+                        need_cert: bool,
+                    },
+                }
                 let batch_info = browser.and_then(|browser| {
                     browser
                         .peek()
                         .as_ref()
                         .and_then(|operation| match &operation.request {
-                            BrowserRequest::Batch(request) => Some((
-                                request
-                                    .items()
-                                    .iter()
-                                    .map(|item| item.id().to_owned())
-                                    .collect::<Vec<_>>(),
-                                request.stop_on_error(),
-                                request.need_cert(),
-                            )),
+                            BrowserRequest::Batch(request) => {
+                                if let Some(remote) = request.remote() {
+                                    Some(BatchExecutionInfo::Remote {
+                                        format: remote.format(),
+                                        raw_batch: remote.raw_batch().to_vec(),
+                                        presigner_url: remote.presigner_url().to_owned(),
+                                        postsigner_url: remote.postsigner_url().to_owned(),
+                                        algorithm: request.algorithm(),
+                                        need_cert: request.need_cert(),
+                                    })
+                                } else {
+                                    Some(BatchExecutionInfo::Local {
+                                        item_ids: request
+                                            .items()
+                                            .iter()
+                                            .map(|item| item.id().to_owned())
+                                            .collect::<Vec<_>>(),
+                                        stop_on_error: request.stop_on_error(),
+                                        need_cert: request.need_cert(),
+                                    })
+                                }
+                            }
                             _ => None,
                         })
                 });
-                if let Some((item_ids, stop_on_error, need_cert)) = batch_info {
+                if let Some(batch_exec) = batch_info {
                     let pending = prepared.write().take();
                     if let Some(pending) = pending {
                         if reply.as_ref().is_none_or(|reply| reply.is_closed()) {
@@ -159,15 +187,38 @@ impl Operations {
                         let signing = cancellation.clone();
                         let original = reply.clone();
                         let result = tokio::task::spawn_blocking(move || {
-                            pending.sign_batch_for_browser_if_active(
-                                item_ids,
-                                stop_on_error,
-                                need_cert,
-                                &|| {
-                                    signing.load(Ordering::Acquire)
-                                        || original.as_ref().is_none_or(|reply| reply.is_closed())
-                                },
-                            )
+                            let is_cancelled = || {
+                                signing.load(Ordering::Acquire)
+                                    || original.as_ref().is_none_or(|reply| reply.is_closed())
+                            };
+                            match batch_exec {
+                                BatchExecutionInfo::Local {
+                                    item_ids,
+                                    stop_on_error,
+                                    need_cert,
+                                } => pending.sign_batch_for_browser_if_active(
+                                    item_ids,
+                                    stop_on_error,
+                                    need_cert,
+                                    &is_cancelled,
+                                ),
+                                BatchExecutionInfo::Remote {
+                                    format,
+                                    raw_batch,
+                                    presigner_url,
+                                    postsigner_url,
+                                    algorithm,
+                                    need_cert,
+                                } => pending.sign_remote_triphase_batch_for_browser_if_active(
+                                    format,
+                                    raw_batch,
+                                    presigner_url,
+                                    postsigner_url,
+                                    algorithm,
+                                    need_cert,
+                                    &is_cancelled,
+                                ),
+                            }
                         })
                         .await
                         .unwrap_or(Err(Error::Task));

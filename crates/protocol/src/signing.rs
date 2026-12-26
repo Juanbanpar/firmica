@@ -26,7 +26,10 @@ use properties::{
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-pub use batch::{BatchItem, BatchRequest};
+pub use batch::{
+    BatchItem, BatchMode, BatchRequest, RemoteBatchFormat, RemoteBatchItemSummary,
+    RemoteTriphaseBatch, MAX_BATCH_URL_LEN, MAX_REMOTE_BATCH_ITEMS,
+};
 pub use filters::{CertificateFilter, CertificateFilters, KeyUsageBit, Rfc2254Expr};
 pub use load::LoadRequest;
 pub use response::{

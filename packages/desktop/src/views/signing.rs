@@ -35,7 +35,9 @@ pub(super) use pick_document::BrowserPickDocument;
 pub(super) use save::BrowserSave;
 pub(super) use select_cert::BrowserSelectCert;
 
-use browser::{browser_reply, finish_browser, BrowserConsent, RequestSummary};
+use browser::{
+    browser_reply, finish_browser, BrowserConsent, RemoteBatchEndpoints, RequestSummary,
+};
 use form::{DocumentPickerButton, Inputs, SigningForm};
 use messages::Status;
 use operations::Operations;
@@ -250,12 +252,24 @@ pub fn LocalSigning(
                     ))
                 }
                 BrowserRequest::Batch(request) => {
-                    let total_size: usize =
-                        request.items().iter().map(|i| i.document().len()).sum();
-                    let format_label = if request.items().len() == 1 {
-                        request.items()[0].format().label()
+                    let (total_size, format_label) = if let Some(remote) = request.remote() {
+                        let label = match remote.format() {
+                            firmica_protocol::signing::RemoteBatchFormat::Json => {
+                                "Remote Triphase Batch (JSON)"
+                            }
+                            firmica_protocol::signing::RemoteBatchFormat::Xml => {
+                                "Remote Triphase Batch (XML)"
+                            }
+                        };
+                        (remote.raw_batch().len(), label)
                     } else {
-                        "Batch (JSON)"
+                        let size: usize = request.items().iter().map(|i| i.document().len()).sum();
+                        let label = if request.items().len() == 1 {
+                            request.items()[0].format().label()
+                        } else {
+                            "Batch (JSON)"
+                        };
+                        (size, label)
                     };
                     let sticky_fp = (request.sticky() && !request.reset_sticky())
                         .then(|| {
@@ -706,6 +720,25 @@ pub fn LocalSigning(
     }
     .to_owned();
 
+    let remote_batch_endpoints = browser.and_then(|b| {
+        b.read().as_ref().and_then(|op| match &op.request {
+            BrowserRequest::Batch(req) => req.remote().map(|r| {
+                let origin_host = firmica_validation::extract_hostname(&op.browser_origin);
+                let pre_host = firmica_validation::extract_hostname(r.presigner_url());
+                let post_host = firmica_validation::extract_hostname(r.postsigner_url());
+                let cross_origin =
+                    origin_host.is_none() || pre_host != origin_host || post_host != origin_host;
+                RemoteBatchEndpoints {
+                    presigner_url: r.presigner_url().to_owned(),
+                    postsigner_url: r.postsigner_url().to_owned(),
+                    item_count: r.items().len(),
+                    cross_origin,
+                }
+            }),
+            _ => None,
+        })
+    });
+
     rsx! {
         main { class: "page", lang: if spanish { "es" } else { "en" },
             PageHeading { title: page_title }
@@ -719,6 +752,7 @@ pub fn LocalSigning(
                     store: request.store,
                     filter_count: request.filters.clause_count(),
                     summary: details.is_none().then_some(summary),
+                    remote_batch: remote_batch_endpoints,
                     on_reject: move |_| actions.reject(inputs, &reject_cancellation),
                 }
             }
