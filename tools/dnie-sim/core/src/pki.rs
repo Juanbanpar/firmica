@@ -41,6 +41,8 @@ pub struct CertificateBundle {
     pub root_ca_der: Vec<u8>,
     /// Synthetic Sub-CA (`AC DNIE 001 TEST`) DER bytes (stored on card, ID `0x03`).
     pub sub_ca_der: Vec<u8>,
+    /// Synthetic Sub-CA private key (present for generated bundles or when `sub_ca_key` PEM is supplied).
+    pub sub_ca_key: Option<PKey<Private>>,
     /// `CertAutenticacion` leaf DER bytes (stored on card, ID `0x01`).
     pub auth_cert_der: Vec<u8>,
     /// `CertAutenticacion` private key.
@@ -49,6 +51,14 @@ pub struct CertificateBundle {
     pub sign_cert_der: Vec<u8>,
     /// `CertFirma` private key.
     pub sign_key: PKey<Private>,
+    /// Synthetic ICAO 9303 Country Signing CA (`CSCA ESPANA TEST`) DER bytes.
+    pub csca_cert_der: Vec<u8>,
+    /// Synthetic ICAO 9303 Document Signer (`DS DNIE TEST`) DER bytes (signs `EF.SOD`).
+    pub ds_cert_der: Vec<u8>,
+    /// Document Signer private key used to sign CMS `EF.SOD`.
+    pub ds_key: PKey<Private>,
+    /// Active Authentication RSA-2048 private key (public SPKI stored in `EF.DG15`).
+    pub aa_key: PKey<Private>,
 }
 
 /// Errors from synthetic PKI generation or PEM bundle loading.
@@ -88,17 +98,27 @@ impl CertificateBundle {
                 Some(p) => X509::from_pem(&fs::read(p)?)?.to_der()?,
                 None => sign_cert_der.clone(),
             };
+            let sub_ca_key = match &f.sub_ca_key {
+                Some(p) if p.is_file() => Some(PKey::private_key_from_pem(&fs::read(p)?)?),
+                _ => None,
+            };
             let root_ca_der = match &f.root_ca_cert {
                 Some(p) => X509::from_pem(&fs::read(p)?)?.to_der()?,
                 None => sub_ca_der.clone(),
             };
+            let emrtd = generate_emrtd_pki(config)?;
             return Ok(Self {
                 root_ca_der,
                 sub_ca_der,
+                sub_ca_key,
                 auth_cert_der,
                 auth_key,
                 sign_cert_der,
                 sign_key,
+                csca_cert_der: emrtd.csca_cert_der,
+                ds_cert_der: emrtd.ds_cert_der,
+                ds_key: emrtd.ds_key,
+                aa_key: emrtd.aa_key,
             });
         }
         Self::generate(config)
@@ -191,19 +211,32 @@ impl CertificateBundle {
             config.sign_cert_expired,
         )?;
 
+        let emrtd = generate_emrtd_pki(config)?;
+
         Ok(Self {
             root_ca_der: root_cert.to_der()?,
             sub_ca_der: sub_cert.to_der()?,
+            sub_ca_key: Some(sub_key),
             auth_cert_der: auth_cert.to_der()?,
             auth_key,
             sign_cert_der: sign_cert.to_der()?,
             sign_key,
+            csca_cert_der: emrtd.csca_cert_der,
+            ds_cert_der: emrtd.ds_cert_der,
+            ds_key: emrtd.ds_key,
+            aa_key: emrtd.aa_key,
         })
     }
 
     /// Encode the Root CA certificate as PEM.
     pub fn root_ca_pem(&self) -> Result<String, PkiError> {
         let cert = X509::from_der(&self.root_ca_der)?;
+        Ok(String::from_utf8_lossy(&cert.to_pem()?).into_owned())
+    }
+
+    /// Encode the synthetic ICAO 9303 CSCA certificate (`CSCA ESPANA TEST`) as PEM.
+    pub fn csca_pem(&self) -> Result<String, PkiError> {
+        let cert = X509::from_der(&self.csca_cert_der)?;
         Ok(String::from_utf8_lossy(&cert.to_pem()?).into_owned())
     }
 
@@ -225,6 +258,7 @@ pub fn init_card_bundle(dir: &Path, mut config: CardConfig) -> Result<CardConfig
 
     let root_path = dir.join("root-ca.pem");
     let sub_path = dir.join("sub-ca.pem");
+    let sub_key_path = dir.join("sub-ca-key.pem");
     let auth_cert_path = dir.join("auth-cert.pem");
     let auth_key_path = dir.join("auth-key.pem");
     let sign_cert_path = dir.join("sign-cert.pem");
@@ -232,6 +266,10 @@ pub fn init_card_bundle(dir: &Path, mut config: CardConfig) -> Result<CardConfig
 
     fs::write(&root_path, X509::from_der(&bundle.root_ca_der)?.to_pem()?)?;
     fs::write(&sub_path, X509::from_der(&bundle.sub_ca_der)?.to_pem()?)?;
+    if let Some(ref sub_key) = bundle.sub_ca_key {
+        fs::write(&sub_key_path, sub_key.private_key_to_pem_pkcs8()?)?;
+        config.files.sub_ca_key = Some("sub-ca-key.pem".into());
+    }
     fs::write(
         &auth_cert_path,
         X509::from_der(&bundle.auth_cert_der)?.to_pem()?,
@@ -256,6 +294,74 @@ pub fn init_card_bundle(dir: &Path, mut config: CardConfig) -> Result<CardConfig
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     Ok(config)
+}
+
+struct EmrtdPkiMaterial {
+    csca_cert_der: Vec<u8>,
+    ds_cert_der: Vec<u8>,
+    ds_key: PKey<Private>,
+    aa_key: PKey<Private>,
+}
+
+fn generate_emrtd_pki(config: &CardConfig) -> Result<EmrtdPkiMaterial, PkiError> {
+    let seed_base = config.seed.map(|s| ((s & 0x7FFF_FFFF) as u32).max(1));
+    let csca_serial = seed_base.map(|s| s.wrapping_add(0x2001)).unwrap_or(0x2001);
+    let ds_serial = seed_base.map(|s| s.wrapping_add(0x2002)).unwrap_or(0x2002);
+
+    // Synthetic ICAO 9303 Country Signing CA (CSCA)
+    let csca_key = PKey::from_rsa(Rsa::generate(2048)?)?;
+    let csca_cert = build_ca_cert(
+        "CSCA ESPANA TEST",
+        Some("DNIE-EMRTD"),
+        "DIRECCION GENERAL DE LA POLICIA (TEST)",
+        &config.citizen.country,
+        csca_serial,
+        &csca_key,
+        None,
+        None,
+        true,
+    )?;
+
+    // Synthetic ICAO 9303 Document Signer (DS) signing EF.SOD
+    let ds_key = PKey::from_rsa(Rsa::generate(2048)?)?;
+    let mut builder = X509Builder::new()?;
+    builder.set_version(2)?;
+    let ds_bn = BigNum::from_u32(ds_serial)?;
+    let serial = Asn1Integer::from_bn(&ds_bn)?;
+    builder.set_serial_number(&serial)?;
+    let mut name = X509NameBuilder::new()?;
+    name.append_entry_by_text("C", &config.citizen.country)?;
+    name.append_entry_by_text("O", "DIRECCION GENERAL DE LA POLICIA (TEST)")?;
+    name.append_entry_by_text("CN", "DS DNIE TEST")?;
+    let subject = name.build();
+    builder.set_subject_name(&subject)?;
+    builder.set_issuer_name(csca_cert.subject_name())?;
+    builder.set_pubkey(&ds_key)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(3650)?;
+    builder.set_not_before(&not_before)?;
+    builder.set_not_after(&not_after)?;
+    builder.append_extension(BasicConstraints::new().critical().build()?)?;
+    builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
+    {
+        let ctx = builder.x509v3_context(Some(&csca_cert), None);
+        let ski = SubjectKeyIdentifier::new().build(&ctx)?;
+        let aki = AuthorityKeyIdentifier::new().keyid(false).build(&ctx)?;
+        builder.append_extension(ski)?;
+        builder.append_extension(aki)?;
+    }
+    builder.sign(&csca_key, MessageDigest::sha256())?;
+    let ds_cert = builder.build();
+
+    // Synthetic ICAO 9303 Active Authentication keypair (EF.DG15 + INTERNAL AUTHENTICATE 00 88)
+    let aa_key = PKey::from_rsa(Rsa::generate(2048)?)?;
+
+    Ok(EmrtdPkiMaterial {
+        csca_cert_der: csca_cert.to_der()?,
+        ds_cert_der: ds_cert.to_der()?,
+        ds_key,
+        aa_key,
+    })
 }
 
 fn generate_leaf_key(alg: KeyAlgorithm) -> Result<PKey<Private>, PkiError> {
