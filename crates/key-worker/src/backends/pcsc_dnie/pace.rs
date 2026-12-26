@@ -40,9 +40,16 @@ impl PaceCurve {
 /// Probe `EF.CardAccess` (`FID 01 1C`) pre-PACE and detect if the card advertises
 /// `id-PACE-ECDH-GM-AES-CBC-CMAC-128` on `brainpoolP256r1` or `secp256r1`.
 pub(crate) fn probe_card_access(transport: &mut dyn ApduTransport) -> Option<PaceCurve> {
+    // Reset current DF to MF (3F 00) first so a prior worker session that left the
+    // card inside DF 5015 (Disposition::LeaveCard) still resolves 3F00/011C cleanly.
+    let _ = transmit_apdu(transport, &[0x00, 0xA4, 0x00, 0x0C, 0x02, 0x3F, 0x00]);
     let sel = transmit_apdu(transport, &[0x00, 0xA4, 0x02, 0x0C, 0x02, 0x01, 0x1C]).ok()?;
     if !sel.is_ok() {
-        return None;
+        let sel_path =
+            transmit_apdu(transport, &[0x00, 0xA4, 0x08, 0x0C, 0x02, 0x01, 0x1C]).ok()?;
+        if !sel_path.is_ok() {
+            return None;
+        }
     }
     let read = transmit_apdu(transport, &[0x00, 0xB0, 0x00, 0x00, 0x00]).ok()?;
     if !read.is_ok() || read.data.is_empty() {
