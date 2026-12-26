@@ -222,3 +222,145 @@ fn nfc_bridge_json_lines_framing_round_trips_apdu() {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn emrtd_mrz_pace_passive_auth_cms_sod_and_active_auth_work() {
+    use dnie_sim_vpcd::emrtd::{
+        td1_mrz_info, unwrap_ef_sod_cms, verify_active_auth, verify_passive_auth,
+    };
+
+    let cfg = CardConfig::from_preset(Preset::Dnie40PaceNfc);
+    let mrz_seed = td1_mrz_info(&cfg).pace_key_seed();
+    let card = VirtualCard::new(cfg).unwrap();
+    let csca_der = card.csca_cert_der();
+
+    let mut iso = Iso7816Card::new(card, ApduProfile::DnieNfcPace);
+    iso.power_on();
+
+    // 1. Establish PACE using MRZ password seed (pwd_ref = 0x01) instead of CAN
+    let mut sm = PaceClient::establish_with_mrz(&mrz_seed, PaceCurve::BrainpoolP256r1, |apdu| {
+        Ok(iso.process_apdu(apdu))
+    })
+    .expect("MRZ-based PACE must succeed");
+
+    let mut read_ef = |fid: [u8; 2]| -> Vec<u8> {
+        let sel = sm.wrap_command(&CommandApdu {
+            cla: 0x00,
+            ins: 0xA4,
+            p1: 0x02,
+            p2: 0x0C,
+            data: fid.to_vec(),
+            le: None,
+        });
+        let sel_resp = sm.unwrap_response(&iso.process_apdu(&sel)).unwrap();
+        assert_eq!(sel_resp.sw, [0x90, 0x00], "SELECT {fid:02X?} failed");
+
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let rd = sm.wrap_command(&CommandApdu {
+                cla: 0x00,
+                ins: 0xB0,
+                p1: ((offset >> 8) & 0x7F) as u8,
+                p2: (offset & 0xFF) as u8,
+                data: vec![],
+                le: Some(224),
+            });
+            let resp = sm.unwrap_response(&iso.process_apdu(&rd)).unwrap();
+            if resp.sw == [0x6B, 0x00] || resp.data.is_empty() {
+                break;
+            }
+            assert_eq!(resp.sw, [0x90, 0x00]);
+            out.extend_from_slice(&resp.data);
+            offset += resp.data.len();
+            if resp.data.len() < 224 {
+                break;
+            }
+        }
+        out
+    };
+
+    // 2. Read all eMRTD data groups + CMS-signed EF.SOD over PACE SM
+    let dg1 = read_ef([0x01, 0x01]);
+    let dg2 = read_ef([0x01, 0x02]);
+    let dg7 = read_ef([0x01, 0x07]);
+    let dg11 = read_ef([0x01, 0x0B]);
+    let dg13 = read_ef([0x01, 0x0D]);
+    let dg15 = read_ef([0x01, 0x0F]);
+    let sod = read_ef([0x01, 0x1D]);
+
+    assert!(dg2.windows(4).any(|w| w == b"FAC\0"));
+    assert!(dg2.windows(2).any(|w| w == [0xFF, 0xD8])); // JPEG SOI
+    assert!(dg7.windows(2).any(|w| w == [0xFF, 0xD8]));
+
+    // 3. Verify ICAO 9303 Passive Authentication in pure Rust
+    verify_passive_auth(
+        &sod,
+        &csca_der,
+        &[
+            (1, &dg1),
+            (2, &dg2),
+            (7, &dg7),
+            (11, &dg11),
+            (13, &dg13),
+            (15, &dg15),
+        ],
+    )
+    .expect("Passive Authentication over CMS EF.SOD must pass");
+
+    // 4. Independently verify CMS EF.SOD using OpenSSL CLI if available
+    if std::process::Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let dir = std::env::temp_dir().join(format!("dnie-sim-sod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cms_path = dir.join("sod.cms");
+        let csca_path = dir.join("csca.pem");
+        let out_path = dir.join("lds.der");
+        std::fs::write(&cms_path, unwrap_ef_sod_cms(&sod).unwrap()).unwrap();
+        let csca_pem = X509::from_der(&csca_der).unwrap().to_pem().unwrap();
+        std::fs::write(&csca_path, csca_pem).unwrap();
+
+        let status = std::process::Command::new("openssl")
+            .args([
+                "cms",
+                "-verify",
+                "-inform",
+                "DER",
+                "-in",
+                &cms_path.to_string_lossy(),
+                "-CAfile",
+                &csca_path.to_string_lossy(),
+                "-purpose",
+                "any",
+                "-out",
+                &out_path.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            status.status.success(),
+            "openssl cms -verify failed on EF.SOD:\n{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    // 5. Execute ICAO 9303 Active Authentication (INTERNAL AUTHENTICATE 00 88) over PACE SM
+    let challenge = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let aa_wire = sm.wrap_command(&CommandApdu {
+        cla: 0x00,
+        ins: 0x88,
+        p1: 0x00,
+        p2: 0x00,
+        data: challenge.to_vec(),
+        le: Some(256),
+    });
+    let aa_resp = sm.unwrap_response(&iso.process_apdu(&aa_wire)).unwrap();
+    assert_eq!(aa_resp.sw, [0x90, 0x00]);
+    assert_eq!(aa_resp.data.len(), 256);
+    verify_active_auth(&dg15, &challenge, &aa_resp.data)
+        .expect("Active Authentication signature must verify against EF.DG15");
+}

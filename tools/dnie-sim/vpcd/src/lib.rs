@@ -10,6 +10,7 @@
 #![deny(missing_docs)]
 
 pub mod apdu;
+pub mod cwa14890;
 pub mod emrtd;
 pub mod iso7816;
 pub mod nfc_bridge;
@@ -18,6 +19,9 @@ pub mod pkcs15;
 pub mod vpcd_wire;
 
 pub use apdu::{CommandApdu, ResponseApdu};
+pub use cwa14890::{
+    compress_dnie_cert, decompress_dnie_cert, CwaCardState, CwaClient, CwaSmSession, TestCwaKeySet,
+};
 pub use iso7816::{ApduProfile, Iso7816Card};
 pub use nfc_bridge::{
     run_nfc_bridge, serve_nfc_stream, transceive_length_prefixed, NfcFraming,
