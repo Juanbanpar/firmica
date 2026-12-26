@@ -410,12 +410,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                                         document: SelectedDocument::new(name, bytes),
                                     }
                                 }
-                                Err(Failure::Cancelled) => Status::Saved {
-                                    output: None,
-                                    saved_to_disk: false,
-                                    document: SelectedDocument::new(filename, bytes),
-                                },
-                                Err(_) | Ok(_) => Status::Saved {
+                                _ => Status::Saved {
                                     output: None,
                                     saved_to_disk: false,
                                     document: SelectedDocument::new(filename, bytes),

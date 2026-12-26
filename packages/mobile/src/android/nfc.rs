@@ -4,11 +4,7 @@
 use crate::android::signing::Activity;
 use firmica_dnie::{ApduTransport, DnieError};
 use firmica_signing::{SigningError, SigningKey};
-use jni::{
-    objects::{JObject, JValue},
-    sys::jlong,
-    JNIEnv,
-};
+use jni::{objects::JObject, sys::jlong, JNIEnv};
 use mobile::nfc_dnie::{
     discover_dnie_on_transport, with_nfc_signing_key, NfcDnieCertificate, NfcDnieError,
 };

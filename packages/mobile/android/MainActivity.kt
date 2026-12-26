@@ -1079,7 +1079,10 @@ internal object ManagedSigningKeys {
             )
             .setUserAuthenticationRequired(true)
         if (Build.VERSION.SDK_INT >= 30) {
-            protection.setUserAuthenticationParameters(AUTH_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL)
+            protection.setUserAuthenticationParameters(
+                AUTH_SECONDS,
+                KeyProperties.AUTH_DEVICE_CREDENTIAL or KeyProperties.AUTH_BIOMETRIC_STRONG,
+            )
         } else {
             @Suppress("DEPRECATION")
             protection.setUserAuthenticationValidityDurationSeconds(AUTH_SECONDS)
