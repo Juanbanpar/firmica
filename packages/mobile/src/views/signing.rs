@@ -197,7 +197,7 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     mode,
                 ) {
                     Ok(review) => Ok((review, selected)),
-                    Err(error) => Err((error, selected)),
+                    Err(error) => Err(Box::new((error, selected))),
                 }
             })
             .await;
@@ -210,7 +210,8 @@ pub(crate) fn SignDocument(mut flow_active: Signal<bool>) -> Element {
                     *nfc_pin_gen.write() += 1;
                     status.set(Status::Idle);
                 }
-                Ok(Err((error, selected))) => {
+                Ok(Err(boxed)) => {
+                    let (error, selected) = *boxed;
                     key.set(Some(selected));
                     if matches!(
                         error,

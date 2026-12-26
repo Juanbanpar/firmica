@@ -66,6 +66,7 @@ impl BrowserIdentity {
 enum Status {
     Idle,
     Working,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     SelectionFailed,
     ReviewFailed,
     NfcMessage(String),

@@ -30,6 +30,7 @@ impl PartialEq for NfcDnieSelection {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum NfcState {
     Unsupported,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Disabled,
     Enabled,
 }
