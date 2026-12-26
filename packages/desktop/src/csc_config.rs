@@ -183,27 +183,34 @@ pub fn slugify_profile_id(name: &str) -> String {
     }
 }
 
+/// Load saved CSC API v2 profiles strictly from `csc-config.json` without consulting `config.toml`.
+pub(crate) fn load_json_only() -> Result<CscConfig, local_tls::Error> {
+    let bytes = app_config::read(FILE)?;
+    let Some(bytes) = bytes.filter(|b| !b.expose_secret().is_empty()) else {
+        return Ok(CscConfig::default());
+    };
+    let parsed: CscConfig =
+        serde_json::from_slice(bytes.expose_secret()).map_err(|_| local_tls::Error::Invalid)?;
+    if parsed.profiles.len() > MAX_CSC_PROFILES {
+        return Err(local_tls::Error::Invalid);
+    }
+    let mut validated = Vec::with_capacity(parsed.profiles.len());
+    for profile in &parsed.profiles {
+        validated.push(validate_profile(profile).map_err(|_| local_tls::Error::Invalid)?);
+    }
+    Ok(CscConfig {
+        profiles: validated,
+    })
+}
+
 /// Load saved CSC API v2 profiles from private storage.
 /// Falls back to migrating the `[csc]` section of `config.toml` if `csc-config.json` is empty.
 pub fn load() -> Result<CscConfig, local_tls::Error> {
-    let bytes = app_config::read(FILE)?;
-    if let Some(bytes) = bytes.filter(|b| !b.expose_secret().is_empty()) {
-        let parsed: CscConfig =
-            serde_json::from_slice(bytes.expose_secret()).map_err(|_| local_tls::Error::Invalid)?;
-        if parsed.profiles.len() > MAX_CSC_PROFILES {
-            return Err(local_tls::Error::Invalid);
-        }
-        let mut validated = Vec::with_capacity(parsed.profiles.len());
-        for profile in &parsed.profiles {
-            validated.push(validate_profile(profile).map_err(|_| local_tls::Error::Invalid)?);
-        }
-        if !validated.is_empty() {
-            return Ok(CscConfig {
-                profiles: validated,
-            });
-        }
+    let from_json = load_json_only()?;
+    if !from_json.profiles.is_empty() {
+        return Ok(from_json);
     }
-    if let Ok(cfg) = crate::signing_config::load() {
+    if let Ok(Some(cfg)) = crate::signing_config::load_toml_only() {
         let endpoint = cfg.csc.endpoint_url.trim();
         let client_id = cfg.csc.client_id.trim();
         if cfg.csc.enabled && !endpoint.is_empty() && !client_id.is_empty() {

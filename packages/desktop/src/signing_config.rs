@@ -1837,41 +1837,49 @@ pub fn config_path() -> Result<PathBuf, local_tls::Error> {
     app_config::path(FILE)
 }
 
+/// Load `config.toml` directly without falling back to legacy JSON files.
+pub(crate) fn load_toml_only() -> Result<Option<SigningConfig>, SigningConfigError> {
+    let Some(bytes) = app_config::read(FILE)? else {
+        return Ok(None);
+    };
+    let raw = bytes.expose_secret();
+    if raw.is_empty() {
+        return Ok(Some(SigningConfig::default()));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| SigningConfigError::Parse("config.toml is not valid UTF-8".into()))?;
+    SigningConfig::from_toml_str(text).map(Some)
+}
+
 /// Load `config.toml` from private per-user storage.
 ///
 /// When `config.toml` does not exist yet, returns [`SigningConfig::default`] migrated
 /// with any legacy `tsa-config.json` and `csc-config.json` preferences.
 pub fn load() -> Result<SigningConfig, SigningConfigError> {
-    let Some(bytes) = app_config::read(FILE)? else {
-        let mut defaults = SigningConfig::default();
-        if let Ok(legacy_tsa) = crate::tsa_config::load() {
-            defaults.tsa.enabled = legacy_tsa.enabled;
-            defaults.tsa.url = legacy_tsa.url.unwrap_or_default();
-            if legacy_tsa.enabled {
-                defaults.general.default_level = SignatureLevel::BaselineT;
-            }
-        }
-        if let Ok(legacy_csc) = crate::csc_config::load() {
-            if let Some(first) = legacy_csc.profiles.first() {
-                defaults.csc.enabled = true;
-                defaults.csc.endpoint_url = first.base_url.clone();
-                defaults.csc.client_id = first.client_id.clone();
-                defaults.csc.oauth_authorize_url =
-                    first.oauth_authorize_url.clone().unwrap_or_default();
-                defaults.csc.oauth_token_url = first.oauth_token_url.clone().unwrap_or_default();
-                defaults.csc.oauth_par_url = first.oauth_par_url.clone().unwrap_or_default();
-                defaults.csc.scope = first.scope.clone();
-            }
-        }
-        return Ok(defaults);
-    };
-    let raw = bytes.expose_secret();
-    if raw.is_empty() {
-        return Ok(SigningConfig::default());
+    if let Some(cfg) = load_toml_only()? {
+        return Ok(cfg);
     }
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| SigningConfigError::Parse("config.toml is not valid UTF-8".into()))?;
-    SigningConfig::from_toml_str(text)
+    let mut defaults = SigningConfig::default();
+    if let Ok(legacy_tsa) = crate::tsa_config::load() {
+        defaults.tsa.enabled = legacy_tsa.enabled;
+        defaults.tsa.url = legacy_tsa.url.unwrap_or_default();
+        if legacy_tsa.enabled {
+            defaults.general.default_level = SignatureLevel::BaselineT;
+        }
+    }
+    if let Ok(legacy_csc) = crate::csc_config::load_json_only() {
+        if let Some(first) = legacy_csc.profiles.first() {
+            defaults.csc.enabled = true;
+            defaults.csc.endpoint_url = first.base_url.clone();
+            defaults.csc.client_id = first.client_id.clone();
+            defaults.csc.oauth_authorize_url =
+                first.oauth_authorize_url.clone().unwrap_or_default();
+            defaults.csc.oauth_token_url = first.oauth_token_url.clone().unwrap_or_default();
+            defaults.csc.oauth_par_url = first.oauth_par_url.clone().unwrap_or_default();
+            defaults.csc.scope = first.scope.clone();
+        }
+    }
+    Ok(defaults)
 }
 
 /// Validate and atomically save `config.toml` with private permissions (`0600` on Unix).
@@ -2606,5 +2614,11 @@ mod tests {
         let mut missing_csc = cfg;
         missing_csc.csc.endpoint_url.clear();
         assert!(missing_csc.validate().is_err());
+    }
+
+    #[test]
+    fn load_and_csc_load_do_not_recurse_mutually() {
+        let _ = load();
+        let _ = crate::csc_config::load();
     }
 }
