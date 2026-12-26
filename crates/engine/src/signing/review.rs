@@ -18,6 +18,7 @@ pub struct SigningReview {
     pub(super) identity: CertificateIdentity,
     pub(super) algorithm: SignatureAlgorithm,
     pub(super) format: Format,
+    pub(super) pdf_password: Option<secrecy::SecretString>,
     assessment: CertificateAssessment,
     pdf_preview: Option<Arc<[u8]>>,
 }
@@ -41,7 +42,29 @@ impl SigningReview {
         algorithm: SignatureAlgorithm,
         format: impl Into<Format>,
     ) -> Result<Self, ApprovalError> {
-        Self::prepare_at(
+        Self::prepare_with_pdf_password(
+            name,
+            document,
+            identity,
+            capabilities,
+            algorithm,
+            format,
+            None,
+        )
+    }
+
+    /// Password-aware variant of [`Self::prepare`] supporting user- or owner-password
+    /// encrypted PDFs.
+    pub fn prepare_with_pdf_password(
+        name: String,
+        document: Vec<u8>,
+        identity: &CertificateIdentity,
+        capabilities: &[SigningCapability],
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        pdf_password: Option<secrecy::SecretString>,
+    ) -> Result<Self, ApprovalError> {
+        Self::prepare_at_with_pdf_password(
             name,
             document,
             identity,
@@ -49,9 +72,11 @@ impl SigningReview {
             algorithm,
             format,
             SystemTime::now(),
+            pdf_password,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_at(
         name: String,
         document: Vec<u8>,
@@ -60,6 +85,29 @@ impl SigningReview {
         algorithm: SignatureAlgorithm,
         format: impl Into<Format>,
         now: SystemTime,
+    ) -> Result<Self, ApprovalError> {
+        Self::prepare_at_with_pdf_password(
+            name,
+            document,
+            identity,
+            capabilities,
+            algorithm,
+            format,
+            now,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_at_with_pdf_password(
+        name: String,
+        document: Vec<u8>,
+        identity: &CertificateIdentity,
+        capabilities: &[SigningCapability],
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        now: SystemTime,
+        pdf_password: Option<secrecy::SecretString>,
     ) -> Result<Self, ApprovalError> {
         if name.len() > 4096 || name.trim().is_empty() {
             return Err(ApprovalError::InvalidDocumentName);
@@ -88,8 +136,13 @@ impl SigningReview {
                         )?;
                     }
                 }
-                firmica_pades::resolve_pages(&document, options)?;
-                firmica_pades::preview(&document, options)?.map(Arc::from)
+                firmica_pades::resolve_pages_with_password(
+                    &document,
+                    options,
+                    pdf_password.as_ref(),
+                )?;
+                firmica_pades::preview_with_password(&document, options, pdf_password.as_ref())?
+                    .map(Arc::from)
             }
             #[cfg(feature = "xades")]
             Format::Xades(options) => {
@@ -147,6 +200,7 @@ impl SigningReview {
             identity: identity.clone(),
             algorithm,
             format,
+            pdf_password,
             assessment,
             pdf_preview,
         })

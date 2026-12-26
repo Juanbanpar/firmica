@@ -214,12 +214,13 @@ impl ApprovedSignature {
                 }
             }
             #[cfg(feature = "pades")]
-            Format::Pades(options) => firmica_pades::sign(
+            Format::Pades(options) => firmica_pades::sign_with_password(
                 key,
                 &review.document,
                 review.algorithm,
                 &options,
                 assessment.assessed_at(),
+                review.pdf_password.as_ref(),
             )?,
             #[cfg(feature = "xades")]
             Format::Xades(options) => match options.operation {
@@ -396,12 +397,13 @@ impl ApprovedSignature {
             #[cfg(feature = "pades")]
             Format::Pades(options) => {
                 let mut tsa_error: Option<ApprovalError> = None;
-                let result = firmica_pades::sign_with_timestamp(
+                let result = firmica_pades::sign_with_timestamp_and_password(
                     key,
                     &review.document,
                     review.algorithm,
                     &options,
                     assessment.assessed_at(),
+                    review.pdf_password.as_ref(),
                     |sig_bytes| match fetch_verified_token(
                         tsa_digest,
                         sig_bytes,

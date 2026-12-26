@@ -36,6 +36,7 @@ pub(crate) fn PdfPlacement(
     document: SelectedDocument,
     initial: Option<Appearance>,
     certificate: Option<TemplateFields>,
+    #[props(default)] default_template: Option<String>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
     on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
@@ -47,6 +48,7 @@ pub(crate) fn PdfPlacement(
             document,
             initial,
             certificate,
+            default_template,
             es,
             on_change,
             on_blueprint,
@@ -60,6 +62,7 @@ fn PlacementEditor(
     document: SelectedDocument,
     initial: Option<Appearance>,
     certificate: Option<TemplateFields>,
+    #[props(default)] default_template: Option<String>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
     on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
@@ -88,6 +91,13 @@ fn PlacementEditor(
                     .as_ref()
                     .map(|tpl| tpl.body.clone())
                     .or_else(|| (!entry.text.trim().is_empty()).then(|| entry.text.clone()))
+            })
+            .or_else(|| {
+                default_template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
             })
             .unwrap_or_else(|| SignatureTemplate::default_body(es).to_owned())
     });
