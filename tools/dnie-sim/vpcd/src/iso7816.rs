@@ -297,6 +297,7 @@ impl Iso7816Card {
         match cmd.ins {
             0xA4 => self.handle_select(cmd),
             0xB0 => self.handle_read_binary(cmd),
+            0xCA => self.handle_get_data(cmd),
             0x20 => self.handle_verify(cmd),
             0x24 => self.handle_change_reference_data(cmd),
             0x2C => self.handle_reset_retry_counter(cmd),
@@ -321,11 +322,8 @@ impl Iso7816Card {
                     self.current_df = vec![0x3F, 0x00];
                     self.selected_ef = None;
                     if want_fcp {
-                        // IsoApplet FCI: version 1.0 + basic ISO 7816 capability tags
-                        return ResponseApdu::ok(vec![
-                            0x6F, 0x0C, 0x84, 0x02, 0x3F, 0x00, 0xA5, 0x06, 0x81, 0x02, 0x01, 0x00,
-                            0x82, 0x00,
-                        ]);
+                        // IsoApplet API v1.0 info bytes [major, minor, features]
+                        return ResponseApdu::ok(vec![0x01, 0x00, 0x2F]);
                     }
                     return ResponseApdu::status(SW_OK);
                 }
@@ -428,6 +426,16 @@ impl Iso7816Card {
             };
         }
         ResponseApdu::status(SW_FILE_NOT_FOUND)
+    }
+
+    fn handle_get_data(&self, cmd: &CommandApdu) -> ResponseApdu {
+        // OpenSC card-isoApplet.c `isoApplet_get_info`: GET DATA 00 CA 01 01 03
+        // Returns 3 bytes: [major=0x01, minor=0x00, features=0x2F]
+        // (ISOAPPLET_VERSION_V1 = 0x0100; EXT_APDU | SECURE_RANDOM | ECC | RSA_PSS | RSA_4096).
+        if self.profile == ApduProfile::IsoAppletPkcs15 && cmd.p1 == 0x01 && cmd.p2 == 0x01 {
+            return ResponseApdu::ok(vec![0x01, 0x00, 0x2F]);
+        }
+        ResponseApdu::status(SW_REF_DATA_NOT_FOUND)
     }
 
     fn handle_read_binary(&mut self, cmd: &CommandApdu) -> ResponseApdu {
@@ -601,13 +609,17 @@ impl Iso7816Card {
         };
         let (mechanism, ecdsa_encoding) = match pk {
             PublicKeyDetails::Rsa { .. } => match env.alg_ref {
-                0x12 => (
-                    SignMechanism::RsaPssRawHash {
-                        digest: DigestKind::Sha256,
-                        salt_len: 32,
-                    },
-                    EcdsaEncoding::Asn1Der,
-                ),
+                0x12 => {
+                    let (digest, salt_len) = match cmd.data.len() {
+                        48 => (DigestKind::Sha384, 48),
+                        64 => (DigestKind::Sha512, 64),
+                        _ => (DigestKind::Sha256, 32),
+                    };
+                    (
+                        SignMechanism::RsaPssRawHash { digest, salt_len },
+                        EcdsaEncoding::Asn1Der,
+                    )
+                }
                 0x13 => (
                     SignMechanism::RsaPssRawHash {
                         digest: DigestKind::Sha384,

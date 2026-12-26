@@ -89,7 +89,7 @@ fn vpcd_isoapplet_pkcs15_full_apdu_and_user_consent_round_trip() {
     select_aid.push(0x00);
     let (fci, sw) = exchange_apdu(&mut vpcd, &select_aid);
     assert_eq!(sw, [0x90, 0x00]);
-    assert_eq!(fci[0], 0x6F);
+    assert_eq!(fci, vec![0x01, 0x00, 0x2F]);
 
     // 3. SELECT EF.DIR (3F00/2F00) and read
     let (_, sw) = exchange_apdu(&mut vpcd, &[0x00, 0xA4, 0x08, 0x00, 0x02, 0x2F, 0x00, 0x00]);
@@ -184,7 +184,12 @@ fn iso7816_command_chaining_pin_change_puk_reset_and_ecdsa_sign() {
         (resp[..n - 2].to_vec(), [resp[n - 2], resp[n - 1]])
     };
 
-    // 1. CHANGE REFERENCE DATA (00 24 00 81) with 16-byte padded old PIN + 16-byte padded new PIN
+    // 1. Verify GET DATA 00 CA 01 01 03 returns OpenSC IsoApplet v1.0 capabilities
+    let (info, sw_info) = send(&mut iso, &[0x00, 0xCA, 0x01, 0x01, 0x03]);
+    assert_eq!(sw_info, [0x90, 0x00]);
+    assert_eq!(info, vec![0x01, 0x00, 0x2F]);
+
+    // 2. CHANGE REFERENCE DATA (00 24 00 81) with 16-byte padded old PIN + 16-byte padded new PIN
     let mut chg = vec![0x00, 0x24, 0x00, 0x81, 32];
     let mut old_padded = [0x00u8; 16];
     old_padded[..8].copy_from_slice(b"12345678");

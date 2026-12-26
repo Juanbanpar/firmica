@@ -136,6 +136,7 @@ pub const fn apdu_ins_name(ins: u8) -> &'static str {
     match ins {
         0xA4 => "SELECT",
         0xB0 => "READ_BINARY",
+        0xCA => "GET_DATA",
         0x20 => "VERIFY",
         0x24 => "CHANGE_REFERENCE_DATA",
         0x2C => "RESET_RETRY_COUNTER",
