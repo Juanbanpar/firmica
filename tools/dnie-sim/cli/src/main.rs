@@ -2,8 +2,9 @@
 
 use clap::{Parser, Subcommand};
 use dnie_sim_core::{
-    init_card_bundle, send_control_command, spawn_control_server, CardConfig, ControlRequest,
-    FaultMode, Preset, TraceConfig, TraceSink, VirtualCard,
+    init_card_bundle, send_control_command, spawn_ca_http_server, spawn_control_server, CardConfig,
+    ControlRequest, FaultMode, KeySlot, Preset, RevocationReason, TraceConfig, TraceSink,
+    VirtualCard,
 };
 use dnie_sim_vpcd::{
     connect_and_serve, run_nfc_bridge, ApduProfile, Iso7816Card, NfcFraming,
@@ -52,11 +53,14 @@ enum Command {
         #[arg(long)]
         seed: Option<u64>,
     },
-    /// Export the synthetic Root CA + Sub-CA chain PEM from a card config (or preset).
+    /// Export the synthetic Root CA + Sub-CA chain PEM (or ICAO 9303 CSCA with `--csca`).
     ExportCa {
         /// Optional path to a saved card.toml / card.json config.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Export the synthetic ICAO 9303 Country Signing CA (`CSCA ESPANA TEST`) instead of the DGP CA.
+        #[arg(long)]
+        csca: bool,
         /// Output PEM file path.
         #[arg(long)]
         out: PathBuf,
@@ -75,12 +79,15 @@ enum Command {
         /// Built-in preset when --config is omitted.
         #[arg(long, default_value = "dnie30-rsa2048")]
         profile: String,
-        /// APDU presentation profile (`isoapplet-pkcs15` for stock OpenSC, or `dnie-raw`).
+        /// APDU presentation profile (`isoapplet-pkcs15`, `dnie-cwa14890`, `dnie-nfc-pace`, or `dnie-raw`).
         #[arg(long, default_value = "isoapplet-pkcs15")]
         apdu_profile: String,
         /// Optional loopback TCP port for live fault-injection control (`dnie-sim ctl`).
         #[arg(long)]
         control_port: Option<u16>,
+        /// Optional loopback HTTP port for live CRL (`/crls/dnie-test.crl`) & OCSP (`/ocsp`).
+        #[arg(long)]
+        ca_server_port: Option<u16>,
         /// Enable PIN-pad protected authentication path.
         #[arg(long)]
         pin_pad: bool,
@@ -111,6 +118,9 @@ enum Command {
         /// Optional loopback TCP port for live fault-injection control (`dnie-sim ctl`).
         #[arg(long)]
         control_port: Option<u16>,
+        /// Optional loopback HTTP port for live CRL & OCSP serving.
+        #[arg(long)]
+        ca_server_port: Option<u16>,
         /// Print redacted APDU protocol traces to stderr.
         #[arg(long)]
         trace: bool,
@@ -120,6 +130,21 @@ enum Command {
         /// Include raw PIN/PUK bytes in trace output (test environments only).
         #[arg(long)]
         trace_secrets: bool,
+    },
+    /// Run a standalone loopback HTTP RFC 5280 CRL + RFC 6960 OCSP responder (`127.0.0.1`).
+    CaServer {
+        /// Loopback TCP port (default `18080`, matching `dnie30-revoked` CDP/AIA URLs).
+        #[arg(long, default_value_t = 18080)]
+        port: u16,
+        /// Optional path to a card.toml / card.json config file (must include `sub-ca-key.pem`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Built-in preset when --config is omitted.
+        #[arg(long, default_value = "dnie30-revoked")]
+        profile: String,
+        /// Optional loopback TCP port for live `dnie-sim ctl revoke/unrevoke`.
+        #[arg(long)]
+        control_port: Option<u16>,
     },
     /// Send a live control or fault-injection command to a running PKCS#11 or vpcd simulator.
     Ctl {
@@ -162,6 +187,21 @@ enum CtlAction {
     SwitchProfile {
         /// Preset name (`dnie30-rsa2048`, `dnie40-rsa3072`, `dnie40-ecdsa-p256`, `dnie40-ecdsa-p384`, `expired-sign-cert`, `pin-pad-reader`).
         preset: String,
+    },
+    /// Revoke a certificate slot (`sign` or `auth`) in the live CRL/OCSP responder.
+    Revoke {
+        /// Certificate slot (`sign` or `auth`).
+        #[arg(default_value = "sign")]
+        slot: String,
+        /// RFC 5280 CRLReason (`key-compromise`, `superseded`, `cessation-of-operation`, `certificate-hold`, `unspecified`).
+        #[arg(long, default_value = "cessation-of-operation")]
+        reason: String,
+    },
+    /// Clear revocation on a certificate slot (`sign` or `auth`) in the live CRL/OCSP responder.
+    Unrevoke {
+        /// Certificate slot (`sign` or `auth`).
+        #[arg(default_value = "sign")]
+        slot: String,
     },
 }
 
@@ -214,15 +254,24 @@ fn run() -> Result<(), String> {
             println!("  Root CA: {}", dir.join("root-ca.pem").display());
             Ok(())
         }
-        Command::ExportCa { config, out } => {
+        Command::ExportCa { config, csca, out } => {
             let cfg = match config {
                 Some(path) => CardConfig::load_file(&path).map_err(|e| e.to_string())?,
                 None => CardConfig::default(),
             };
             let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
-            let pem = card.root_ca_pem().map_err(|e| e.to_string())?;
+            let pem = if csca {
+                card.with_bundle(|b| b.csca_pem())
+                    .map_err(|e| e.to_string())?
+            } else {
+                card.root_ca_pem().map_err(|e| e.to_string())?
+            };
             fs::write(&out, pem).map_err(|e| e.to_string())?;
-            println!("Exported synthetic Root CA PEM to {}", out.display());
+            println!(
+                "Exported synthetic {} PEM to {}",
+                if csca { "ICAO 9303 CSCA" } else { "Root CA" },
+                out.display()
+            );
             Ok(())
         }
         Command::Vpcd {
@@ -232,6 +281,7 @@ fn run() -> Result<(), String> {
             profile,
             apdu_profile,
             control_port,
+            ca_server_port,
             pin_pad,
             trace,
             trace_json,
@@ -255,6 +305,11 @@ fn run() -> Result<(), String> {
                 let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;
                 eprintln!("dnie-sim-vpcd: control server listening on {bound}");
             }
+            if let Some(ca_port) = ca_server_port {
+                let bound =
+                    spawn_ca_http_server(ca_port, card.clone()).map_err(|e| e.to_string())?;
+                eprintln!("dnie-sim-vpcd: CRL/OCSP HTTP server listening on http://{bound}");
+            }
             let trace_sink = build_trace_sink(trace, trace_json, trace_secrets);
             let mut iso_card = Iso7816Card::new(card, apdu_prof).with_trace(trace_sink);
             connect_and_serve(&host, port, &mut iso_card).map_err(|e| e.to_string())
@@ -265,6 +320,7 @@ fn run() -> Result<(), String> {
             profile,
             framing,
             control_port,
+            ca_server_port,
             trace,
             trace_json,
             trace_secrets,
@@ -289,12 +345,47 @@ fn run() -> Result<(), String> {
                 let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;
                 eprintln!("dnie-sim nfc-bridge: control server listening on {bound}");
             }
+            if let Some(ca_port) = ca_server_port {
+                let bound =
+                    spawn_ca_http_server(ca_port, card.clone()).map_err(|e| e.to_string())?;
+                eprintln!("dnie-sim nfc-bridge: CRL/OCSP HTTP server listening on http://{bound}");
+            }
             let trace_sink = build_trace_sink(trace, trace_json, trace_secrets);
             eprintln!(
                 "dnie-sim nfc-bridge: listening on {listen} ({framing_mode:?}, {apdu_prof:?})"
             );
             let mut iso_card = Iso7816Card::new(card, apdu_prof).with_trace(trace_sink);
             run_nfc_bridge(&listen, &mut iso_card, framing_mode).map_err(|e| e.to_string())
+        }
+        Command::CaServer {
+            port,
+            config,
+            profile,
+            control_port,
+        } => {
+            let cfg = match config {
+                Some(path) => CardConfig::load_file(&path).map_err(|e| e.to_string())?,
+                None => {
+                    let preset: Preset = profile
+                        .parse()
+                        .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?;
+                    CardConfig::from_preset(preset)
+                }
+            };
+            let card = VirtualCard::new(cfg).map_err(|e| e.to_string())?;
+            if let Some(cport) = control_port {
+                let bound = spawn_control_server(cport, card.clone()).map_err(|e| e.to_string())?;
+                eprintln!("dnie-sim ca-server: control server listening on {bound}");
+            }
+            let bound = spawn_ca_http_server(port, card).map_err(|e| e.to_string())?;
+            eprintln!("dnie-sim ca-server: listening on http://{bound}");
+            eprintln!("  CRL:      http://{bound}/crls/dnie-test.crl");
+            eprintln!("  OCSP:     http://{bound}/ocsp");
+            eprintln!("  CA chain: http://{bound}/ca-chain.pem");
+            eprintln!("  CSCA:     http://{bound}/csca.pem");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
         Command::Ctl { addr, action } => {
             let req = match action {
@@ -316,6 +407,13 @@ fn run() -> Result<(), String> {
                     preset: preset
                         .parse()
                         .map_err(|e: dnie_sim_core::ProfileError| e.to_string())?,
+                },
+                CtlAction::Revoke { slot, reason } => ControlRequest::Revoke {
+                    slot: parse_slot(&slot)?,
+                    reason: reason.parse::<RevocationReason>()?,
+                },
+                CtlAction::Unrevoke { slot } => ControlRequest::Unrevoke {
+                    slot: parse_slot(&slot)?,
                 },
             };
             let resp = send_control_command(&addr, &req).map_err(|e| e.to_string())?;
@@ -344,6 +442,16 @@ fn build_trace_sink(trace: bool, trace_json: Option<PathBuf>, trace_secrets: boo
         TraceSink::new(TraceConfig::Stderr { redact_secrets })
     } else {
         TraceSink::from_env()
+    }
+}
+
+fn parse_slot(raw: &str) -> Result<KeySlot, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sign" | "signature" | "certfirma" | "02" | "2" => Ok(KeySlot::Signature),
+        "auth" | "authentication" | "certautenticacion" | "01" | "1" => Ok(KeySlot::Authentication),
+        other => Err(format!(
+            "unknown slot '{other}' (expected 'sign' or 'auth')"
+        )),
     }
 }
 
