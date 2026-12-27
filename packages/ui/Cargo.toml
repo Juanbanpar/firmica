@@ -16,11 +16,12 @@ firmica-pdf-preview = { workspace = true, optional = true }
 firmica-signing.workspace = true
 async-channel.workspace = true
 base64 = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
 
 [features]
-verification = ["dep:base64", "firmica-core/signing", "dep:firmica-pades"]
-local-signing = ["verification", "dep:firmica-pdf-preview"]
+verification = ["dep:base64", "firmica-core/signing", "dep:firmica-pades", "dep:firmica-pdf-preview", "dep:secrecy"]
+local-signing = ["verification"]

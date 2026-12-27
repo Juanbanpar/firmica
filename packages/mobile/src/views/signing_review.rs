@@ -56,11 +56,19 @@ pub(super) struct ReviewDetails {
     format: Format,
     algorithm: SignatureAlgorithm,
     pdf_preview: Option<std::sync::Arc<[u8]>>,
+    pdf_document: Option<std::sync::Arc<[u8]>>,
+    pdf_password: Option<String>,
 }
 
 impl From<&SigningReview> for ReviewDetails {
     fn from(review: &SigningReview) -> Self {
         let cert = review.certificate();
+        let pdf_preview = review.pdf_preview();
+        let pdf_document = (pdf_preview.is_none() && matches!(review.format(), Format::Pades(_)))
+            .then(|| std::sync::Arc::from(review.document_bytes()));
+        let pdf_password = review
+            .pdf_password()
+            .map(|pw| secrecy::ExposeSecret::expose_secret(pw).to_owned());
         Self {
             document: review.document_name().to_owned(),
             size: review.document_size(),
@@ -72,7 +80,9 @@ impl From<&SigningReview> for ReviewDetails {
             fingerprint: hex(cert.fingerprint()),
             format: review.format().clone(),
             algorithm: review.algorithm(),
-            pdf_preview: review.pdf_preview(),
+            pdf_preview,
+            pdf_document,
+            pdf_password,
         }
     }
 }
@@ -149,10 +159,22 @@ pub(super) fn ReviewSummary(
                     bytes,
                     pages: appearance.page_numbers(),
                     es,
+                    password: review.pdf_password.clone(),
+                    document_name: Some(review.document.clone()),
                     on_ready: move |ready| {
                         if let Some(handler) = on_preview {
                             handler.call(ready);
                         }
+                    }
+                }
+            } else if let Some(doc_bytes) = review.pdf_document {
+                Collapsible {
+                    title: tr(es, "Vista previa del documento PDF", "Preview PDF document").to_owned(),
+                    ui::PdfDocumentViewer {
+                        bytes: doc_bytes,
+                        document_name: review.document.clone(),
+                        es,
+                        password: review.pdf_password.clone(),
                     }
                 }
             }

@@ -31,8 +31,8 @@ use std::{
 use ui::{
     appearance_summary, format_bytes, hex_upper, tr, use_spanish, use_verification_input, Alert,
     AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card,
-    CheckField, Collapsible, ContinueSigning, Icon, Input, ReviewAppearance, SelectedDocument,
-    SignatureStep, SigningLayout, SigningResult, SigningStep,
+    CheckField, Collapsible, ContinueSigning, Icon, Input, PdfDocumentViewer, ReviewAppearance,
+    SelectedDocument, SignatureStep, SigningLayout, SigningResult, SigningStep,
 };
 use zeroize::Zeroizing;
 
@@ -1040,21 +1040,33 @@ pub fn Sign() -> Element {
                                 }
                             }
                             if let (Some(doc), Format::Pades(opts)) = (&current_doc, &fmt) {
-                                if let Some(app) = &opts.appearance {
-                                    {
+                                {
+                                    let preview_bytes: std::sync::Arc<[u8]> =
+                                        std::sync::Arc::from(doc.bytes());
+                                    if let Some(app) = &opts.appearance {
                                         let preview_pages: Vec<u32> = app
                                             .placements
                                             .iter()
                                             .map(|p| p.page)
                                             .collect();
-                                        let preview_bytes: std::sync::Arc<[u8]> =
-                                            std::sync::Arc::from(doc.bytes());
                                         rsx! {
                                             ReviewAppearance {
                                                 bytes: preview_bytes,
                                                 pages: preview_pages,
                                                 es,
+                                                document_name: Some(doc.name().to_owned()),
                                                 on_ready: move |ready| preview_ready.set(ready),
+                                            }
+                                        }
+                                    } else {
+                                        rsx! {
+                                            Collapsible {
+                                                title: tr(es, "Vista previa del documento PDF", "Preview PDF document").to_owned(),
+                                                PdfDocumentViewer {
+                                                    bytes: preview_bytes,
+                                                    document_name: doc.name().to_owned(),
+                                                    es,
+                                                }
                                             }
                                         }
                                     }

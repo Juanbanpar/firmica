@@ -6,7 +6,7 @@ mod chrome;
 mod components;
 mod diagnostics;
 mod i18n;
-#[cfg(feature = "local-signing")]
+#[cfg(feature = "verification")]
 mod pdf_placement;
 mod platform;
 mod preferences;
@@ -29,6 +29,8 @@ pub use components::{
 };
 pub use diagnostics::{Capabilities, DiagnosticCheck, DiagnosticStatus, Diagnostics};
 pub use i18n::{t, Locale, TextKey};
+#[cfg(feature = "verification")]
+pub use pdf_placement::{PdfDocumentViewer, PdfOverlayBox, PdfOverlayTone};
 #[cfg(feature = "local-signing")]
 pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
 pub use preferences::{

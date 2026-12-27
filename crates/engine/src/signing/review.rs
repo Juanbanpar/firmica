@@ -216,9 +216,23 @@ impl SigningReview {
         self.document.len()
     }
 
+    /// Read-only access to the exact immutable document bytes retained by this review.
+    ///
+    /// Suitable for offline visual preview or read-only external inspection before consent;
+    /// approval always signs these immutable bytes.
+    pub fn document_bytes(&self) -> &[u8] {
+        &self.document
+    }
+
     /// SHA-256 of the exact document bytes retained by this review.
     pub fn document_hash(&self) -> &[u8; 32] {
         &self.document_hash
+    }
+
+    /// Optional PDF open password supplied for decrypting a password-protected PDF during
+    /// preview and signing. Callers must never log or persist this secret.
+    pub fn pdf_password(&self) -> Option<&secrecy::SecretString> {
+        self.pdf_password.as_ref()
     }
 
     /// Unsigned visualization of the frozen visible PDF signature on its signed pages.

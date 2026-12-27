@@ -1,3 +1,4 @@
+use super::external_viewer::{open_pdf_externally, supports_external_viewer};
 use super::geometry::{
     detect_all_pages, parse_page_selection, transform_to_position, BoxPosition, Page, PageScope,
     PdfPlacementBlueprint, PlacementBuild,
@@ -12,11 +13,13 @@ use crate::{
     Collapsible, Icon, Input, SelectedDocument, Switch, TabContent, TabList, TabTrigger, Tabs,
 };
 use dioxus::prelude::*;
+use firmica_pades::PdfSignatureFieldInfo;
 use firmica_signing::format::{
     Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition,
     EmbeddedFontData, PdfOptions, SignatureTemplate, TemplateFields, TextHorizontalAlign,
     MAX_EMBEDDED_FONT_BYTES,
 };
+use secrecy::SecretString;
 use std::collections::BTreeMap;
 
 const MAX_BOXES_PER_PAGE: usize = 12;
@@ -39,6 +42,7 @@ pub(crate) fn PdfPlacement(
     initial: Option<Appearance>,
     certificate: Option<TemplateFields>,
     #[props(default)] default_template: Option<String>,
+    #[props(default)] pdf_password: Option<String>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
     on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
@@ -51,6 +55,7 @@ pub(crate) fn PdfPlacement(
             initial,
             certificate,
             default_template,
+            pdf_password,
             es,
             on_change,
             on_blueprint,
@@ -65,13 +70,21 @@ fn PlacementEditor(
     initial: Option<Appearance>,
     certificate: Option<TemplateFields>,
     #[props(default)] default_template: Option<String>,
+    #[props(default)] pdf_password: Option<String>,
     es: bool,
     on_change: EventHandler<Option<Appearance>>,
     on_blueprint: Option<EventHandler<Option<PdfPlacementBlueprint>>>,
     on_retry: EventHandler<MouseEvent>,
 ) -> Element {
-    let transforms = use_memo(use_reactive((&document,), |(doc,)| {
-        firmica_pades::page_transforms(doc.bytes()).unwrap_or_default()
+    let transforms = use_memo(use_reactive((&document, &pdf_password), |(doc, pw)| {
+        let secret = pw.filter(|s| !s.is_empty()).map(SecretString::from);
+        firmica_pades::page_transforms_with_password(doc.bytes(), secret.as_ref())
+            .unwrap_or_default()
+    }));
+    let signature_fields = use_memo(use_reactive((&document, &pdf_password), |(doc, pw)| {
+        let secret = pw.filter(|s| !s.is_empty()).map(SecretString::from);
+        firmica_pades::list_signature_fields_with_password(doc.bytes(), secret.as_ref())
+            .unwrap_or_default()
     }));
 
     let initial_page = initial
@@ -82,6 +95,7 @@ fn PlacementEditor(
     let mut requested_page = use_signal(|| initial_page);
     let mut zoom_index = use_signal(|| 0_usize);
     let mut show_text = use_signal(|| false);
+    let mut external_error = use_signal(|| false);
     let mut request_seq = use_signal(|| 0_u64);
     let mut page_jump_input = use_signal(|| initial_page.to_string());
     let mut failed = use_signal(|| false);
@@ -213,8 +227,8 @@ fn PlacementEditor(
     let mut page_range_input = use_signal(String::new);
     let mut page_range_error = use_signal(|| false);
 
-    let session = use_memo(use_reactive((&document,), |(doc,)| {
-        PreviewSession::start(doc.bytes_arc(), None)
+    let session = use_memo(use_reactive((&document, &pdf_password), |(doc, pw)| {
+        PreviewSession::start(doc.bytes_arc(), pw.filter(|s| !s.is_empty()))
     }));
     use_effect(move || {
         let active_session = session();
@@ -258,6 +272,7 @@ fn PlacementEditor(
 
     let mut too_many_placements = use_signal(|| false);
     let doc_for_overlap = document.clone();
+    let pw_for_overlap = pdf_password.clone();
     use_effect(move || {
         let emit_none = |clear_appearance: bool| {
             if clear_appearance {
@@ -330,10 +345,17 @@ fn PlacementEditor(
                     appearance: Some(appearance.clone()),
                     ..PdfOptions::default()
                 };
-                let overlaps =
-                    firmica_pades::detect_placement_overlaps(doc_for_overlap.bytes(), &opts)
-                        .map(|items| items.len())
-                        .unwrap_or(0);
+                let secret = pw_for_overlap
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| SecretString::from(s.to_owned()));
+                let overlaps = firmica_pades::detect_placement_overlaps_with_password(
+                    doc_for_overlap.bytes(),
+                    &opts,
+                    secret.as_ref(),
+                )
+                .map(|items| items.len())
+                .unwrap_or(0);
                 if *overlap_count.peek() != overlaps {
                     overlap_count.set(overlaps);
                 }
@@ -583,6 +605,27 @@ fn PlacementEditor(
                                         AppIcon { icon: Icon::Type }
                                         {tr(es, "Texto", "Text")}
                                     }
+                                    if supports_external_viewer() {
+                                        {
+                                            let ext_bytes = document.bytes_arc();
+                                            let ext_name = document.name().to_owned();
+                                            rsx! {
+                                                Button {
+                                                    variant: ButtonVariant::Outline,
+                                                    size: ButtonSize::Small,
+                                                    onclick: move |_| {
+                                                        match open_pdf_externally(&ext_bytes, &ext_name) {
+                                                            Ok(()) => external_error.set(false),
+                                                            Err(_) => external_error.set(true),
+                                                        }
+                                                    },
+                                                    aria_label: tr(es, "Abrir PDF en el visor del sistema", "Open PDF in system viewer"),
+                                                    AppIcon { icon: Icon::Document }
+                                                    {tr(es, "Visor externo", "External viewer")}
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 Badge {
                                     variant: if total_marks > 0 { BadgeVariant::Primary } else { BadgeVariant::Warning },
@@ -599,6 +642,74 @@ fn PlacementEditor(
                                     onclick: move |_| add_box_on_current(),
                                     AppIcon { icon: Icon::Plus }
                                     {tr(es, "Añadir firma aquí", "Add mark here")}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if external_error() {
+                    Alert { variant: AlertVariant::Warning,
+                        {tr(es, "No se pudo abrir el visor externo de PDF del sistema.", "Could not open the system external PDF viewer.")}
+                    }
+                }
+                {
+                    let empty_fields: Vec<(String, u32, [f32; 4])> = signature_fields
+                        .read()
+                        .iter()
+                        .filter(|f| !f.is_signed)
+                        .filter_map(|f| {
+                            let p = f.page?;
+                            let rect = f.rectangle?;
+                            ((rect[2] - rect[0]).abs() > 1.0 && (rect[3] - rect[1]).abs() > 1.0)
+                                .then(|| {
+                                    let label = if f.qualified_name.is_empty() {
+                                        f.name.clone()
+                                    } else {
+                                        f.qualified_name.clone()
+                                    };
+                                    (label, p, rect)
+                                })
+                        })
+                        .collect();
+                    rsx! {
+                        if !empty_fields.is_empty() && !failed() {
+                            div { class: "chip-row pdf-field-chips",
+                                span { class: "field-sublabel",
+                                    {tr(es, "Campos de firma vacíos:", "Empty signature fields:")}
+                                }
+                                for (idx, (field_label, field_page, field_rect)) in empty_fields.into_iter().enumerate() {
+                                    Button {
+                                        key: "snap-field-{idx}-{field_page}",
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::Small,
+                                        onclick: move |_| {
+                                            let tr_opt = if (*page.peek()).is_some_and(|p| p.page == field_page) {
+                                                (*page.peek()).map(|p| p.transform)
+                                            } else {
+                                                transforms
+                                                    .peek()
+                                                    .get(field_page.saturating_sub(1) as usize)
+                                                    .copied()
+                                            };
+                                            if let Some(matrix) = tr_opt {
+                                                let pos = transform_to_position(matrix, field_rect);
+                                                scope.set(PageScope::Selected);
+                                                let mut map = boxes_by_page.write();
+                                                let list = map.entry(field_page).or_default();
+                                                if list.is_empty() {
+                                                    list.push(pos);
+                                                    selected_box.set(0);
+                                                } else {
+                                                    let slot = selected_box().min(list.len() - 1);
+                                                    list[slot] = pos;
+                                                }
+                                                drop(map);
+                                                go_to_page(field_page);
+                                            }
+                                        },
+                                        "{field_label} ({tr(es, \"Pág.\", \"P.\")} {field_page})"
+                                    }
                                 }
                             }
                         }
@@ -665,6 +776,80 @@ fn PlacementEditor(
                                     ),
                                 }
                                 PdfTextLayer { text: rendered.text.clone(), interactive: false }
+                                {
+                                    let page_fields: Vec<PdfSignatureFieldInfo> = signature_fields
+                                        .read()
+                                        .iter()
+                                        .filter(|f| f.page == Some(rendered.meta.page))
+                                        .filter(|f| {
+                                            f.rectangle.is_some_and(|r| {
+                                                (r[2] - r[0]).abs() > 1.0 && (r[3] - r[1]).abs() > 1.0
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let page_transform = rendered.meta.transform;
+                                    rsx! {
+                                        for (fidx, field) in page_fields.into_iter().enumerate() {
+                                            if let Some(rect) = field.rectangle {
+                                                {
+                                                    let fpos = transform_to_position(page_transform, rect);
+                                                    let fname = if field.qualified_name.is_empty() {
+                                                        field.name.clone()
+                                                    } else {
+                                                        field.qualified_name.clone()
+                                                    };
+                                                    if field.is_signed {
+                                                        let label = format!(
+                                                            "{}: {fname}",
+                                                            tr(es, "Firma existente", "Existing signature")
+                                                        );
+                                                        rsx! {
+                                                            div {
+                                                                key: "existing-sig-{current_page_num}-{fidx}",
+                                                                class: "pdf-field-overlay pdf-overlay-existing",
+                                                                style: "left:{fpos.x * 100.0}%; top:{fpos.y * 100.0}%; width:{fpos.width * 100.0}%; height:{fpos.height * 100.0}%;",
+                                                                title: "{label}",
+                                                                aria_label: "{label}",
+                                                                span { class: "pdf-field-overlay-tag", "{label}" }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        let label = format!(
+                                                            "{}: {fname}",
+                                                            tr(es, "Colocar en campo", "Snap to field")
+                                                        );
+                                                        rsx! {
+                                                            button {
+                                                                key: "empty-field-{current_page_num}-{fidx}",
+                                                                r#type: "button",
+                                                                class: "pdf-field-overlay pdf-overlay-empty-field",
+                                                                style: "left:{fpos.x * 100.0}%; top:{fpos.y * 100.0}%; width:{fpos.width * 100.0}%; height:{fpos.height * 100.0}%;",
+                                                                title: "{label}",
+                                                                aria_label: "{label}",
+                                                                onpointerdown: move |ev| ev.stop_propagation(),
+                                                                onclick: move |ev| {
+                                                                    ev.stop_propagation();
+                                                                    scope.set(PageScope::Selected);
+                                                                    let mut map = boxes_by_page.write();
+                                                                    let list = map.entry(current_page_num).or_default();
+                                                                    if list.is_empty() {
+                                                                        list.push(fpos);
+                                                                        selected_box.set(0);
+                                                                    } else {
+                                                                        let slot = selected_box().min(list.len() - 1);
+                                                                        list[slot] = fpos;
+                                                                    }
+                                                                },
+                                                                span { class: "pdf-field-overlay-tag", "{label}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if !loading() && page().is_some() && !failed() {
                                     for (index, p) in current_boxes.iter().copied().enumerate() {
                                         {

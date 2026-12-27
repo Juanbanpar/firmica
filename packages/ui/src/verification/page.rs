@@ -10,7 +10,7 @@ use super::report::{
 use crate::{
     algorithm_name, format_bytes, t, tr, use_locale, Alert, AlertVariant, AppIcon, Badge,
     BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item, Locale,
-    PageHeading, SelectedDocument, TextKey,
+    PageHeading, PdfDocumentViewer, PdfOverlayBox, PdfOverlayTone, SelectedDocument, TextKey,
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
@@ -264,6 +264,7 @@ pub fn VerificationPage(
     let mut policy_xml_state = use_signal(|| None::<(String, Vec<u8>)>);
     let mut policy_error = use_signal(|| false);
     let mut validation_model = use_signal(|| ValidationModel::Shell);
+    let mut selected_sig = use_signal(|| None::<(u64, usize)>);
 
     let mut verify_batch = move |inputs: Vec<SelectedDocument>, replace: bool| {
         if inputs.is_empty() {
@@ -1160,6 +1161,17 @@ pub fn VerificationPage(
                 match entry.result.as_ref() {
                     Some(Verification::Unsigned) => rsx! {
                         Alert { variant: AlertVariant::Info, {tr(es, "No se encontraron firmas digitales en este archivo.", "No digital signatures found in this file.")} }
+                        if entry.document.is_pdf() {
+                            Collapsible {
+                                key: "verify-pdf-unsigned-{entry.id}",
+                                title: tr(es, "Vista previa del documento PDF", "Preview PDF document").to_owned(),
+                                PdfDocumentViewer {
+                                    bytes: entry.document.bytes_arc(),
+                                    document_name: entry.document.name().to_owned(),
+                                    es,
+                                }
+                            }
+                        }
                     },
                     Some(Verification::Invalid) => rsx! {
                         Alert { variant: AlertVariant::Destructive, {tr(es, "El archivo o la firma están dañados.", "The file or signature is invalid.")} }
@@ -1247,11 +1259,53 @@ pub fn VerificationPage(
                                         }
                                     }
                                 }
+                                if entry.document.is_pdf() {
+                                    {
+                                        let entry_id = entry.id;
+                                        let active_overlay_idx = selected_sig()
+                                            .and_then(|(id, idx)| (id == entry_id).then_some(idx));
+                                        let overlays = build_verify_pdf_overlays(
+                                            entry.document.bytes(),
+                                            checks,
+                                            active_overlay_idx,
+                                            es,
+                                        );
+                                        let initial_page = overlays.first().map(|o| o.page);
+                                        let has_overlays = !overlays.is_empty();
+                                        let title = if has_overlays {
+                                            tr(
+                                                es,
+                                                "Vista previa del PDF y firmas visibles",
+                                                "PDF preview & visible signatures",
+                                            )
+                                        } else {
+                                            tr(es, "Vista previa del documento PDF", "Preview PDF document")
+                                        };
+                                        rsx! {
+                                            Collapsible {
+                                                key: "verify-pdf-{entry_id}",
+                                                title: title.to_owned(),
+                                                default_open: has_overlays,
+                                                PdfDocumentViewer {
+                                                    bytes: entry.document.bytes_arc(),
+                                                    document_name: entry.document.name().to_owned(),
+                                                    es,
+                                                    initial_page,
+                                                    overlays,
+                                                    on_select_overlay: move |sig_idx| {
+                                                        selected_sig.set(Some((entry_id, sig_idx)));
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 for (index, signature) in checks.iter().enumerate() {
                                     SignatureResult {
                                         key: "{entry.id}-{index}",
                                         es,
                                         signature: signature.clone(),
+                                        selected: selected_sig() == Some((entry.id, index)),
                                         etsi: entry
                                             .etsi_report
                                             .as_ref()
@@ -1581,10 +1635,63 @@ pub fn VerificationPage(
     }
 }
 
+fn build_verify_pdf_overlays(
+    pdf_bytes: &[u8],
+    checks: &[DocumentSignature],
+    selected_index: Option<usize>,
+    es: bool,
+) -> Vec<PdfOverlayBox> {
+    let Ok(fields) = firmica_pades::list_signature_fields(pdf_bytes) else {
+        return Vec::new();
+    };
+    let mut overlays = Vec::new();
+    for (sig_idx, field) in fields.into_iter().filter(|f| f.is_signed).enumerate() {
+        let (Some(page), Some(rect)) = (field.page, field.rectangle) else {
+            continue;
+        };
+        if (rect[2] - rect[0]).abs() <= 1.0 || (rect[3] - rect[1]).abs() <= 1.0 {
+            continue;
+        }
+        let check = checks.get(sig_idx);
+        let tone = match check.map(|s| s.check.status) {
+            Some(Integrity::Valid) => PdfOverlayTone::Valid,
+            Some(Integrity::Invalid) => PdfOverlayTone::Invalid,
+            _ => PdfOverlayTone::Warning,
+        };
+        let signer = check
+            .and_then(|s| {
+                s.certificate
+                    .as_ref()
+                    .and_then(|c| c.holder_name.as_deref())
+                    .or(s.check.subject.as_deref())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !field.qualified_name.is_empty() {
+                    field.qualified_name.as_str()
+                } else if !field.name.is_empty() {
+                    field.name.as_str()
+                } else {
+                    tr(es, "Firma", "Signature")
+                }
+            });
+        overlays.push(PdfOverlayBox {
+            page,
+            rectangle: rect,
+            label: format!("#{} · {signer}", sig_idx + 1),
+            tone,
+            index: sig_idx,
+            selected: selected_index == Some(sig_idx),
+        });
+    }
+    overlays
+}
+
 #[component]
 fn SignatureResult(
     es: bool,
     signature: DocumentSignature,
+    #[props(default)] selected: bool,
     #[props(default)] etsi: Option<EtsiSignatureValidation>,
 ) -> Element {
     let (status, badge_variant) = status_label(&signature, es);
@@ -1627,7 +1734,12 @@ fn SignatureResult(
         || signature.check.subject.is_some()
         || signature.certificate.is_some();
     rsx! {
-        Card { class: "verification-signature",
+        Card {
+            class: if selected {
+                "verification-signature signature-result-selected"
+            } else {
+                "verification-signature"
+            },
             div { class: "card-header-row",
                 h2 { "{status}" }
                 div { class: "chip-row",

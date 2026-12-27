@@ -21,6 +21,8 @@ pub(super) struct DocumentDetails {
     hash: String,
     format: Format,
     pdf_preview: Option<std::sync::Arc<[u8]>>,
+    pdf_document: Option<std::sync::Arc<[u8]>>,
+    pdf_password: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -60,12 +62,23 @@ impl Details {
         let certificate = first.certificate();
         let documents = reviews
             .iter()
-            .map(|review| DocumentDetails {
-                name: review.document_name().to_owned(),
-                size: review.document_size(),
-                hash: hex(review.document_hash()),
-                format: review.format().clone(),
-                pdf_preview: review.pdf_preview(),
+            .map(|review| {
+                let pdf_preview = review.pdf_preview();
+                let pdf_document = (pdf_preview.is_none()
+                    && matches!(review.format(), Format::Pades(_)))
+                .then(|| std::sync::Arc::from(review.document_bytes()));
+                let pdf_password = review
+                    .pdf_password()
+                    .map(|pw| secrecy::ExposeSecret::expose_secret(pw).to_owned());
+                DocumentDetails {
+                    name: review.document_name().to_owned(),
+                    size: review.document_size(),
+                    hash: hex(review.document_hash()),
+                    format: review.format().clone(),
+                    pdf_preview,
+                    pdf_document,
+                    pdf_password,
+                }
             })
             .collect();
         Self {
@@ -429,7 +442,22 @@ pub(super) fn Review(
                                 bytes: bytes.clone(),
                                 pages: pages.clone(),
                                 es: spanish,
+                                password: active.pdf_password.clone(),
+                                document_name: Some(active.name.clone()),
                                 on_ready: move |ready| preview_ready.set(ready),
+                            }
+                        }
+                    } else if let Some(doc_bytes) = active.pdf_document.clone() {
+                        for preview_key in [active_index] {
+                            Collapsible {
+                                key: "rev-doc-preview-{preview_key}",
+                                title: tr(spanish, "Vista previa del documento PDF", "Preview PDF document").to_owned(),
+                                ui::PdfDocumentViewer {
+                                    bytes: doc_bytes.clone(),
+                                    document_name: active.name.clone(),
+                                    es: spanish,
+                                    password: active.pdf_password.clone(),
+                                }
                             }
                         }
                     }
@@ -439,7 +467,19 @@ pub(super) fn Review(
                     bytes,
                     pages,
                     es: spanish,
+                    password: active.pdf_password.clone(),
+                    document_name: Some(active.name.clone()),
                     on_ready: move |ready| preview_ready.set(ready),
+                }
+            } else if let Some(doc_bytes) = active.pdf_document.clone() {
+                Collapsible {
+                    title: tr(spanish, "Vista previa del documento PDF", "Preview PDF document").to_owned(),
+                    ui::PdfDocumentViewer {
+                        bytes: doc_bytes,
+                        document_name: active.name.clone(),
+                        es: spanish,
+                        password: active.pdf_password.clone(),
+                    }
                 }
             }
             Collapsible { title: tr(spanish, "Detalles técnicos", "Technical details").to_owned(), class: "review-technical".to_owned(),

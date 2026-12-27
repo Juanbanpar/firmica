@@ -1,8 +1,12 @@
+#[cfg(feature = "local-signing")]
 use crate::signature_drawing::Strokes;
+#[cfg(feature = "local-signing")]
 use firmica_pades::MAX_PLACEMENTS;
+#[cfg(feature = "local-signing")]
 use firmica_signing::format::{
     Appearance, AppearanceStyle, EmbeddedFontData, SignaturePlacement, SignatureTemplate,
 };
+#[cfg(feature = "local-signing")]
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +37,7 @@ impl BoxPosition {
         self
     }
 
+    #[cfg(feature = "local-signing")]
     pub(super) fn cascaded(index: usize) -> Self {
         let step = ((index % 5) as f64) * 0.04;
         Self {
@@ -51,6 +56,7 @@ pub(super) struct Page {
     pub(super) transform: [f64; 6],
 }
 
+#[cfg(feature = "local-signing")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageScope {
     Selected,
@@ -58,6 +64,7 @@ pub(super) enum PageScope {
 }
 
 /// Result of projecting a [`PdfPlacementBlueprint`] onto concrete PDF pages.
+#[cfg(feature = "local-signing")]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PlacementBuild {
     Ready(Appearance),
@@ -67,6 +74,7 @@ pub(super) enum PlacementBuild {
 
 /// Reusable normalized PDF visible-signature layout that maps cleanly onto other
 /// PDFs with different page sizes, rotations, or page counts.
+#[cfg(feature = "local-signing")]
 #[derive(Clone, PartialEq)]
 pub struct PdfPlacementBlueprint {
     pub(super) all_pages: bool,
@@ -78,6 +86,7 @@ pub struct PdfPlacementBlueprint {
     pub(super) style: AppearanceStyle,
 }
 
+#[cfg(feature = "local-signing")]
 impl PdfPlacementBlueprint {
     /// Map this normalized layout onto `target_pdf`, using each page's own
     /// CropBox and rotation. Returns `None` if `target_pdf` cannot be parsed,
@@ -152,6 +161,7 @@ impl PdfPlacementBlueprint {
     }
 }
 
+#[cfg(feature = "local-signing")]
 pub(super) fn transform_to_rectangle(
     transform: [f64; 6],
     position: BoxPosition,
@@ -209,6 +219,7 @@ pub(super) fn transform_to_position(
 }
 
 /// Parse a user-entered page list such as `"1, 3-5, 8"` into sorted deduplicated one-based pages.
+#[cfg(feature = "local-signing")]
 pub(super) fn parse_page_selection(input: &str, total_pages: u32) -> Result<Vec<u32>, ()> {
     let trimmed = input.trim();
     if trimmed.is_empty() || total_pages == 0 {
@@ -245,6 +256,7 @@ pub(super) fn parse_page_selection(input: &str, total_pages: u32) -> Result<Vec<
     Ok(pages)
 }
 
+#[cfg(feature = "local-signing")]
 fn same_box(a: BoxPosition, b: BoxPosition) -> bool {
     (a.x - b.x).abs() < 1e-3
         && (a.y - b.y).abs() < 1e-3
@@ -252,6 +264,7 @@ fn same_box(a: BoxPosition, b: BoxPosition) -> bool {
         && (a.height - b.height).abs() < 1e-3
 }
 
+#[cfg(feature = "local-signing")]
 pub(super) fn detect_all_pages(
     map: &BTreeMap<u32, Vec<BoxPosition>>,
     total_pages: usize,
@@ -277,7 +290,7 @@ pub(super) fn detect_all_pages(
     Some(first.clone())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-signing"))]
 mod tests {
     use super::*;
     use firmica_signing::format::DrawingPosition;

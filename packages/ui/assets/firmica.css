@@ -1292,6 +1292,86 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   color: var(--ink);
 }
 
+.pdf-viewer {
+  display: grid;
+  gap: 0.55rem;
+  width: 100%;
+}
+
+.pdf-field-chips {
+  margin-bottom: 0.35rem;
+}
+
+.pdf-field-overlay {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 0.15rem 0.3rem;
+  border-radius: 0.25rem;
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 650;
+  text-align: left;
+  overflow: hidden;
+  transition: box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+button.pdf-field-overlay {
+  cursor: pointer;
+}
+
+.pdf-field-overlay-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.08rem 0.3rem;
+  border-radius: 0.2rem;
+  background: rgba(255, 255, 255, 0.92);
+  color: #111827;
+}
+
+.pdf-overlay-valid {
+  border: 2px solid #15803d;
+  background: rgba(22, 163, 74, 0.14);
+}
+
+.pdf-overlay-warning {
+  border: 2px solid #b45309;
+  background: rgba(217, 119, 6, 0.15);
+}
+
+.pdf-overlay-invalid {
+  border: 2px solid #b91c1c;
+  background: rgba(220, 38, 38, 0.16);
+}
+
+.pdf-overlay-empty-field {
+  border: 2px dashed #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.pdf-overlay-empty-field:hover {
+  background: rgba(37, 99, 235, 0.22);
+}
+
+.pdf-overlay-existing {
+  border: 2px dashed #64748b;
+  background: rgba(100, 116, 139, 0.14);
+  pointer-events: none;
+}
+
+.pdf-overlay-selected {
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.45);
+}
+
+.signature-result-selected {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
 .pdf-signature-box {
   position: absolute;
   z-index: 2;

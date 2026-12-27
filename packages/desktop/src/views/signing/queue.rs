@@ -347,6 +347,7 @@ pub(super) fn QueueSignatureWorkspace(
                 apply_notice: apply_notice(),
                 next_label: next_label.clone(),
                 next_disabled: any_incomplete || tsa_blocking,
+                pdf_password: (!active_pdf_password.is_empty()).then(|| active_pdf_password.clone()),
                 on_format_change: move |(next_format, incomplete)| {
                     let mut list = documents.write();
                     if let Some(entry) = list.get_mut(current_index) {
@@ -520,6 +521,7 @@ fn ActiveDocumentEditor(
     apply_notice: Option<String>,
     next_label: Option<String>,
     next_disabled: bool,
+    #[props(default)] pdf_password: Option<String>,
     on_format_change: EventHandler<(Format, bool)>,
     on_apply_all_pdfs: EventHandler<Option<PdfPlacementBlueprint>>,
     on_next: EventHandler<MouseEvent>,
@@ -536,6 +538,7 @@ fn ActiveDocumentEditor(
             initial_visible,
             pdf_count,
             default_template,
+            pdf_password,
             on_format_change,
             on_apply_all_pdfs,
             apply_notice,

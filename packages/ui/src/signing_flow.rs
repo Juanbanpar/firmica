@@ -299,6 +299,7 @@ pub fn SignatureStep(
     next_label: Option<String>,
     #[props(default)] next_disabled: bool,
     #[props(default)] default_template: Option<String>,
+    #[props(default)] pdf_password: Option<String>,
     on_next: EventHandler<MouseEvent>,
 ) -> Element {
     let current = format();
@@ -648,6 +649,7 @@ pub fn SignatureStep(
                         initial: appearance.clone(),
                         certificate: effective_certificate.clone(),
                         default_template: default_template.clone(),
+                        pdf_password: pdf_password.clone(),
                         es,
                         on_change: move |appearance| {
                             let mut options = match format.peek().clone() {
