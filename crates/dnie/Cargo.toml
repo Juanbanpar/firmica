@@ -1,6 +1,6 @@
 [package]
 name = "firmica-dnie"
-description = "Transport-agnostic Spanish DNIe 2.0/3.0/4.0 and ISO/IEC 7816-4 PKCS#15 protocol engine (pure-Rust PACE NFC + optional CWA-14890 contact SM)"
+description = "Transport-agnostic Spanish DNIe 2.0/3.0/4.0, FNMT CERES 4.30+, and ISO/IEC 7816-4 PKCS#15 protocol engine (100% pure-Rust PACE NFC & CWA-14890 contact SM)"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 
 [features]
 default = []
-cwa14890 = ["dep:openssl"]
+cwa14890 = ["dep:crypto-bigint"]
 test-cwa-keyset = ["cwa14890", "dep:serde", "dep:serde_json"]
 fuzzing = []
 
@@ -34,8 +34,9 @@ signature = "3.0.0"
 subtle = "2.6.1"
 thiserror.workspace = true
 x509-cert.workspace = true
+zeroize.workspace = true
 
-openssl = { workspace = true, optional = true }
+crypto-bigint = { workspace = true, features = ["alloc"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

@@ -85,6 +85,7 @@ pub(super) fn discover_pcsc_dnie(bytes: &[u8], output: &mut impl Write) -> Resul
                         pcsc_backend::CardProtocol::Iso7816Pkcs15 => {
                             PcscCardProtocol::Iso7816Pkcs15
                         }
+                        pcsc_backend::CardProtocol::FnmtCeres430 => PcscCardProtocol::FnmtCeres430,
                     },
                     pin_retries_left: card.pin_retries_left,
                     certificates: card

@@ -57,9 +57,9 @@ impl PcscDnieProvider {
         for card in result.cards {
             let auth = match card.protocol {
                 PcscCardProtocol::DnieNfcPace => Authentication::PinAndCan,
-                PcscCardProtocol::DnieCwa14890 | PcscCardProtocol::Iso7816Pkcs15 => {
-                    Authentication::Pin
-                }
+                PcscCardProtocol::DnieCwa14890
+                | PcscCardProtocol::Iso7816Pkcs15
+                | PcscCardProtocol::FnmtCeres430 => Authentication::Pin,
             };
             for cert in card.certificates {
                 let ref_bytes =
@@ -89,6 +89,7 @@ impl PcscDnieProvider {
             PcscCardProtocol::DnieCwa14890 => "DNIe PC/SC",
             PcscCardProtocol::DnieNfcPace => "DNIe NFC PACE",
             PcscCardProtocol::Iso7816Pkcs15 => "ISO 7816-4 PC/SC",
+            PcscCardProtocol::FnmtCeres430 => "FNMT CERES 4.30+ PC/SC",
         };
         let clean_label: String = label.chars().filter(|c| !c.is_control()).collect();
         let clean_reader: String = reader.chars().filter(|c| !c.is_control()).collect();
@@ -181,6 +182,7 @@ fn encode_reference(
         PcscCardProtocol::DnieCwa14890 => 1u8,
         PcscCardProtocol::DnieNfcPace => 2u8,
         PcscCardProtocol::Iso7816Pkcs15 => 3u8,
+        PcscCardProtocol::FnmtCeres430 => 4u8,
     };
     let label_bytes = label.as_bytes();
     let label_len = u16::try_from(label_bytes.len()).unwrap_or(u16::MAX);
@@ -202,6 +204,7 @@ fn decode_reference(bytes: &[u8]) -> Option<(PcscCardProtocol, u8, &str, &str)> 
         1 => PcscCardProtocol::DnieCwa14890,
         2 => PcscCardProtocol::DnieNfcPace,
         3 => PcscCardProtocol::Iso7816Pkcs15,
+        4 => PcscCardProtocol::FnmtCeres430,
         _ => return None,
     };
     let key_ref = bytes[1];

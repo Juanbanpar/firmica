@@ -11,6 +11,8 @@ pub enum PcscCardProtocol {
     DnieNfcPace,
     /// Standard ISO/IEC 7816-4 / PKCS#15 (`IsoApplet`) smart card without OpenSC.
     Iso7816Pkcs15,
+    /// Physical contact FNMT-RCM CERES 4.30+ (`CeresSc`, CEN CWA-14890 Secure Messaging).
+    FnmtCeres430,
 }
 
 /// One publicly visible certificate discovered on a PC/SC smart card.
