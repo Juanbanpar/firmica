@@ -8,9 +8,9 @@ use super::report::{
     VerifiedDocumentReport,
 };
 use crate::{
-    algorithm_name, format_bytes, tr, use_spanish, Alert, AlertVariant, AppIcon, Badge,
-    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item, PageHeading,
-    SelectedDocument,
+    algorithm_name, format_bytes, t, tr, use_locale, Alert, AlertVariant, AppIcon, Badge,
+    BadgeVariant, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Item, Locale,
+    PageHeading, SelectedDocument, TextKey,
 };
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
@@ -161,17 +161,23 @@ struct VerifiedEntry {
     etsi_report: Option<DocumentValidationReport>,
 }
 
-fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeVariant) {
+fn entry_badge(result: Option<&Verification>, locale: Locale) -> (&'static str, BadgeVariant) {
     match result {
-        None => (tr(es, "Comprobando…", "Checking…"), BadgeVariant::Secondary),
-        Some(Verification::Unsigned) => (tr(es, "Sin firma", "Unsigned"), BadgeVariant::Secondary),
+        None => (t(locale, TextKey::VerifyChecking), BadgeVariant::Secondary),
+        Some(Verification::Unsigned) => (
+            t(locale, TextKey::VerifyVerdictUnsigned),
+            BadgeVariant::Secondary,
+        ),
         Some(Verification::NeedsOriginal) => (
-            tr(es, "Falta original", "Needs original"),
+            t(locale, TextKey::VerifyVerdictIncomplete),
             BadgeVariant::Warning,
         ),
-        Some(Verification::Invalid) => (tr(es, "No válida", "Invalid"), BadgeVariant::Destructive),
+        Some(Verification::Invalid) => (
+            t(locale, TextKey::VerifyVerdictInvalid),
+            BadgeVariant::Destructive,
+        ),
         Some(Verification::Unsupported) => (
-            tr(es, "No compatible", "Unsupported"),
+            t(locale, TextKey::VerifyVerdictUnsupported),
             BadgeVariant::Warning,
         ),
         Some(Verification::Signatures(checks)) => {
@@ -179,13 +185,16 @@ fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeV
                 .iter()
                 .any(|sig| sig.check.status == Integrity::Invalid)
             {
-                (tr(es, "No válida", "Invalid"), BadgeVariant::Destructive)
+                (
+                    t(locale, TextKey::VerifyVerdictInvalid),
+                    BadgeVariant::Destructive,
+                )
             } else if checks
                 .iter()
                 .any(|sig| sig.later_pdf_revision == Some(true))
             {
                 (
-                    tr(es, "Con cambios", "Later changes"),
+                    t(locale, TextKey::VerifyVerdictIndeterminate),
                     BadgeVariant::Warning,
                 )
             } else if checks
@@ -193,28 +202,19 @@ fn entry_badge(result: Option<&Verification>, es: bool) -> (&'static str, BadgeV
                 .all(|sig| sig.check.status == Integrity::Valid)
                 && !checks.is_empty()
             {
-                let has_valid_ts = checks.iter().any(|sig| {
-                    sig.check.is_document_timestamp
-                        || sig
-                            .check
-                            .timestamp
-                            .as_ref()
-                            .is_some_and(|ts| ts.status == Integrity::Valid)
-                });
-                if has_valid_ts {
-                    (tr(es, "Íntegra · -T", "Intact · -T"), BadgeVariant::Success)
-                } else {
-                    (tr(es, "Íntegra", "Intact"), BadgeVariant::Success)
-                }
+                (
+                    t(locale, TextKey::VerifyVerdictValid),
+                    BadgeVariant::Success,
+                )
             } else {
                 (
-                    tr(es, "No compatible", "Unsupported"),
+                    t(locale, TextKey::VerifyVerdictUnsupported),
                     BadgeVariant::Secondary,
                 )
             }
         }
         Some(_) => (
-            tr(es, "No compatible", "Unsupported"),
+            t(locale, TextKey::VerifyVerdictUnsupported),
             BadgeVariant::Secondary,
         ),
     }
@@ -244,7 +244,8 @@ pub fn VerificationPage(
     #[props(default)] on_upgrade_ltv: Option<Callback<LtvUpgradeRequest, LtvUpgradeResult>>,
     #[props(default)] on_probe_qwac: Option<Callback<QwacProbeRequest, QwacProbeResult>>,
 ) -> Element {
-    let es = use_spanish();
+    let locale = use_locale();
+    let es = locale.is_spanish_family();
     let mut incoming = use_verification_input();
     let mut entries = use_signal(Vec::<VerifiedEntry>::new);
     let mut active_index = use_signal(|| 0_usize);
@@ -819,7 +820,7 @@ pub fn VerificationPage(
     let rows: Vec<(u64, String, usize, &'static str, BadgeVariant)> = list
         .iter()
         .map(|entry| {
-            let (badge_text, badge_variant) = entry_badge(entry.result.as_ref(), es);
+            let (badge_text, badge_variant) = entry_badge(entry.result.as_ref(), locale);
             (
                 entry.id,
                 entry.document.name().to_owned(),
@@ -837,13 +838,8 @@ pub fn VerificationPage(
     rsx! {
         main { class: "page verification-page",
             PageHeading {
-                title: tr(es, "Verificar firma", "Verify signature").to_owned(),
-                subtitle: tr(
-                    es,
-                    "Comprueba si un documento firmado (PDF, CAdES, XAdES, ASiC, JAdES, CB-AdES) está intacto y quién lo firmó, sin subir archivos.",
-                    "Check whether a signed file (PDF, CAdES, XAdES, ASiC, JAdES, CB-AdES) is intact and who signed it — without uploading files.",
-                )
-                .to_owned(),
+                title: t(locale, TextKey::VerifyTitle).to_owned(),
+                subtitle: t(locale, TextKey::VerifySubtitle).to_owned(),
             }
             Card {
                 id: "verify-drop-zone",
@@ -889,9 +885,9 @@ pub fn VerificationPage(
                 } else {
                     h2 {
                         if supports_many {
-                            {tr(es, "Elige o arrastra uno o varios archivos firmados", "Choose or drop one or more signed files")}
+                            {t(locale, TextKey::VerifyChoosePromptMany)}
                         } else {
-                            {tr(es, "Elige un archivo firmado", "Choose a signed file")}
+                            {t(locale, TextKey::VerifyChoosePromptSingle)}
                         }
                     }
                 }
@@ -899,19 +895,19 @@ pub fn VerificationPage(
                     Button { variant: ButtonVariant::Primary, disabled: busy(), onclick: move |_| choose_files(false),
                         if count > 0 {
                             if supports_many {
-                                {tr(es, "Elegir otros archivos…", "Choose other files…")}
+                                {t(locale, TextKey::VerifyChooseOtherFiles)}
                             } else {
-                                {tr(es, "Elegir otro archivo…", "Choose another file…")}
+                                {t(locale, TextKey::VerifyChooseAnotherFile)}
                             }
                         } else if supports_many {
-                            {tr(es, "Elegir archivos…", "Choose files…")}
+                            {t(locale, TextKey::VerifyChooseFiles)}
                         } else {
-                            {tr(es, "Elegir archivo…", "Choose file…")}
+                            {t(locale, TextKey::VerifyChooseFile)}
                         }
                     }
                     if supports_many && count > 0 && count < MAX_VERIFY_BATCH {
                         Button { variant: ButtonVariant::Outline, disabled: busy(), onclick: move |_| choose_files(true),
-                            {tr(es, "Añadir más…", "Add more…")}
+                            {t(locale, TextKey::VerifyAddMore)}
                         }
                     }
                     if count > 0 {
@@ -925,11 +921,11 @@ pub fn VerificationPage(
                                 save_notice.set(None);
                                 batch_limit_notice.set(false);
                             },
-                            {tr(es, "Limpiar", "Clear")}
+                            {t(locale, TextKey::VerifyClear)}
                         }
                     }
                 }
-                if busy() { Alert { variant: AlertVariant::Info, {tr(es, "Comprobando firma…", "Checking signature…")} } }
+                if busy() { Alert { variant: AlertVariant::Info, {t(locale, TextKey::VerifyChecking)} } }
                 if error() { Alert { variant: AlertVariant::Destructive, {tr(es, "No se pudo leer uno o más archivos.", "Could not read one or more files.")} } }
                 if batch_limit_notice() {
                     Alert { variant: AlertVariant::Warning,
@@ -995,7 +991,7 @@ pub fn VerificationPage(
             }
 
             if verified_count > 0 && on_save_report.is_some() {
-                Collapsible { title: tr(es, "Exportar informe de verificación", "Export verification report").to_owned(),
+                Collapsible { title: t(locale, TextKey::VerifyExportReport).to_owned(),
                     div { class: "actions",
                         Button {
                             variant: ButtonVariant::Outline,
@@ -1187,52 +1183,30 @@ pub fn VerificationPage(
                                     .and_then(|c| c.holder_name.as_deref())
                                     .or(s.check.subject.as_deref())
                             })
-                            .unwrap_or_else(|| tr(es, "firmante", "signer"));
+                            .unwrap_or_else(|| t(locale, TextKey::VerifyHeroSignerFallback));
                         let (hero_class, hero_title, hero_sub) = if !all_intact {
                             (
                                 "verdict-hero verdict-hero--bad",
-                                tr(
-                                    es,
-                                    "Atención: la firma no es válida o el documento fue modificado",
-                                    "Warning: signature is invalid or the document was modified",
-                                )
-                                .to_owned(),
-                                tr(
-                                    es,
-                                    "Revisa los detalles abajo antes de confiar en este documento.",
-                                    "Inspect the details below before trusting this document.",
-                                )
-                                .to_owned(),
+                                t(locale, TextKey::VerifyHeroInvalidTitle).to_owned(),
+                                t(locale, TextKey::VerifyHeroInvalidSub).to_owned(),
                             )
                         } else if any_trust_checked {
                             (
                                 "verdict-hero verdict-hero--ok",
-                                if es {
-                                    format!("Firma intacta · {first_holder}")
-                                } else {
-                                    format!("Intact signature · {first_holder}")
-                                },
-                                tr(
-                                    es,
-                                    "El contenido no ha cambiado desde la firma y se ha evaluado la confianza del certificado.",
-                                    "The document has not changed since signing and certificate trust has been evaluated.",
-                                )
-                                .to_owned(),
+                                format!(
+                                    "{} · {first_holder}",
+                                    t(locale, TextKey::VerifyHeroIntactPrefix)
+                                ),
+                                t(locale, TextKey::VerifyHeroIntactTrustedSub).to_owned(),
                             )
                         } else {
                             (
                                 "verdict-hero verdict-hero--ok",
-                                if es {
-                                    format!("Firma intacta · {first_holder}")
-                                } else {
-                                    format!("Intact signature · {first_holder}")
-                                },
-                                tr(
-                                    es,
-                                    "El archivo no se ha modificado desde que se firmó. Abre «Confianza (CA / TSL)» si necesitas verificar la autoridad emisora.",
-                                    "The file has not been altered since signing. Open “Trust (CA / TSL)” if you need to verify the issuing authority.",
-                                )
-                                .to_owned(),
+                                format!(
+                                    "{} · {first_holder}",
+                                    t(locale, TextKey::VerifyHeroIntactPrefix)
+                                ),
+                                t(locale, TextKey::VerifyHeroIntactOfflineSub).to_owned(),
                             )
                         };
                         rsx! {
@@ -1255,9 +1229,9 @@ pub fn VerificationPage(
                                         },
                                         AppIcon { icon: Icon::Copy }
                                         if copied() {
-                                            {tr(es, "Resumen copiado", "Summary copied")}
+                                            {t(locale, TextKey::VerifySummaryCopied)}
                                         } else {
-                                            {tr(es, "Copiar resumen", "Copy summary")}
+                                            {t(locale, TextKey::VerifyCopySummary)}
                                         }
                                     }
                                     if let Some(orig_name) = entry.original_name.as_deref() {
@@ -1327,7 +1301,7 @@ pub fn VerificationPage(
                                         let has_rev_urls = !ocsp_urls.is_empty() || !crl_urls.is_empty();
                                         rsx! {
                                             Collapsible {
-                                                title: tr(es, "Confianza (CA / TSL) y actualización LTV (opcional)", "Trust (CA / TSL) & LTV upgrade (opt-in)").to_owned(),
+                                                title: t(locale, TextKey::VerifyTrustLtvSection).to_owned(),
                                                 if has_rev_urls {
                                                     p { class: "supporting-text",
                                                         {tr(es, "URLs de revocación declaradas en el certificado (solo se consultan si marcas la casilla):", "Revocation URLs declared in the certificate (only contacted if you opt in):")}
@@ -1401,7 +1375,7 @@ pub fn VerificationPage(
                                                                             busy.set(false);
                                                                         });
                                                                     },
-                                                                    {tr(es, "Comprobar confianza (CA / TSL)…", "Verify trust (CA / TSL)…")}
+                                                                    {t(locale, TextKey::VerifyCheckTrustAction)}
                                                                 }
                                                             }
                                                         }
@@ -1470,7 +1444,7 @@ pub fn VerificationPage(
                                                                             busy.set(false);
                                                                         });
                                                                     },
-                                                                    {tr(es, "Sincronizar TSL UE (LOTL)…", "Sync EU TSL (LOTL)…")}
+                                                                    {t(locale, TextKey::VerifySyncLotlAction)}
                                                                 }
                                                             }
                                                         }
@@ -1501,7 +1475,7 @@ pub fn VerificationPage(
                                                                                 busy.set(false);
                                                                             });
                                                                         },
-                                                                        {tr(es, "Actualizar a LTV (B-LT / B-LTA)…", "Upgrade to LTV (B-LT / B-LTA)…")}
+                                                                        {t(locale, TextKey::VerifyUpgradeLtvAction)}
                                                                     }
                                                                 }
                                                             }

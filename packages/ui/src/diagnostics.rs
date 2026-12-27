@@ -1,4 +1,4 @@
-use crate::{tr, use_spanish, Badge, BadgeVariant, Card, PageHeading};
+use crate::{t, tr, use_locale, Badge, BadgeVariant, Card, Locale, PageHeading, TextKey};
 use dioxus::prelude::*;
 
 /// Status indicator for one live diagnostic check row.
@@ -15,13 +15,22 @@ pub enum DiagnosticStatus {
 }
 
 impl DiagnosticStatus {
-    fn badge(self, es: bool) -> (&'static str, BadgeVariant) {
+    fn badge(self, locale: Locale) -> (&'static str, BadgeVariant) {
         match self {
-            Self::Ok => (tr(es, "Correcto", "OK"), BadgeVariant::Success),
-            Self::Warn => (tr(es, "Atención", "Attention"), BadgeVariant::Warning),
-            Self::Info => (tr(es, "Info", "Info"), BadgeVariant::Secondary),
+            Self::Ok => (
+                t(locale, TextKey::DiagnosticStatusOk),
+                BadgeVariant::Success,
+            ),
+            Self::Warn => (
+                t(locale, TextKey::DiagnosticStatusWarning),
+                BadgeVariant::Warning,
+            ),
+            Self::Info => (
+                t(locale, TextKey::DiagnosticStatusInfo),
+                BadgeVariant::Secondary,
+            ),
             Self::Unavailable => (
-                tr(es, "No disponible", "Unavailable"),
+                t(locale, TextKey::DiagnosticStatusUnavailable),
                 BadgeVariant::Outline,
             ),
         }
@@ -55,7 +64,8 @@ pub fn Diagnostics(
     capabilities: Capabilities,
     #[props(default)] checks: Vec<DiagnosticCheck>,
 ) -> Element {
-    let es = use_spanish();
+    let locale = use_locale();
+    let es = locale.is_spanish_family();
     let (english, spanish) = match capabilities {
         Capabilities::Desktop => (
             "Sign local documents (PDF/PAdES, CAdES, XAdES, FacturaE, ASiC, JAdES, CB-AdES), verify signatures, PDF/A and eIDAS 2.0 credentials, and connect with browser portals using OS stores, Firefox NSS, PKCS#11 smart cards, direct PC/SC DNIe, or remote QES.",
@@ -81,13 +91,8 @@ pub fn Diagnostics(
     rsx! {
         main { class: "page",
             PageHeading {
-                title: tr(es, "Diagnóstico", "Diagnostics").to_owned(),
-                subtitle: tr(
-                    es,
-                    "Estado en tiempo real de las capacidades disponibles en este dispositivo.",
-                    "Live status of the capabilities available on this device.",
-                )
-                .to_owned(),
+                title: t(locale, TextKey::DiagnosticsTitle).to_owned(),
+                subtitle: t(locale, TextKey::DiagnosticsSubtitle).to_owned(),
             }
             Card {
                 p { {tr(es, spanish, english)} }
@@ -95,7 +100,7 @@ pub fn Diagnostics(
                     ul { class: "diag-list",
                         for check in checks {
                             {
-                                let (badge_label, badge_variant) = check.status.badge(es);
+                                let (badge_label, badge_variant) = check.status.badge(locale);
                                 rsx! {
                                     li { key: "{check.label}", class: "diag-row",
                                         div { class: "diag-row-main",

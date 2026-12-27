@@ -3,8 +3,9 @@
 
 use super::page::{DocumentPicker, ReportSaveOutcome, ReportSaveResult, VerificationReportFile};
 use crate::{
-    tr, Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card,
-    CheckField, Collapsible, Input, SelectedDocument, TabContent, TabList, TabTrigger, Tabs,
+    t, tr, try_use_locale, Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonSize,
+    ButtonVariant, Card, CheckField, Collapsible, Input, Locale, SelectedDocument, TabContent,
+    TabList, TabTrigger, Tabs, TextKey,
 };
 use dioxus::prelude::*;
 use firmica_core::verification::{
@@ -63,6 +64,7 @@ pub(super) fn StandaloneEidas2Panel(
     mut save_notice: Signal<Option<ReportSaveOutcome>>,
     active_pdf: Option<SelectedDocument>,
 ) -> Element {
+    let locale = try_use_locale().unwrap_or(if es { Locale::Es } else { Locale::En });
     let mut panel_error = use_signal(|| None::<String>);
 
     // 1. Standalone X.509 & RFC 3161
@@ -456,22 +458,18 @@ pub(super) fn StandaloneEidas2Panel(
 
     rsx! {
         Collapsible {
-            title: tr(
-                es,
-                "eIDAS 2.0, PDF/A-1..4 e inspección individual (EAA, QWAC, LoTE, X.509, TSA)",
-                "eIDAS 2.0, PDF/A-1..4 & standalone inspection (EAA, QWAC, LoTE, X.509, TSA)",
-            ).to_owned(),
+            title: t(locale, TextKey::VerifyEidas2Section).to_owned(),
             if let Some(err) = panel_error() {
                 Alert { variant: AlertVariant::Destructive, "{err}" }
             }
             Tabs {
                 default_value: "eaa".to_owned(),
                 TabList {
-                    TabTrigger { value: "eaa".to_owned(), {tr(es, "EAA / PID", "EAA / PID")} }
-                    TabTrigger { value: "qwac".to_owned(), "1-QWAC / 2-QWAC" }
-                    TabTrigger { value: "lote".to_owned(), "LoTE / LoLoTE" }
-                    TabTrigger { value: "pdfa".to_owned(), "PDF/A-1..4" }
-                    TabTrigger { value: "x509".to_owned(), {tr(es, "X.509 / TSA", "X.509 / TSA")} }
+                    TabTrigger { value: "eaa".to_owned(), {t(locale, TextKey::VerifyTabEaa)} }
+                    TabTrigger { value: "qwac".to_owned(), {t(locale, TextKey::VerifyTabQwac)} }
+                    TabTrigger { value: "lote".to_owned(), {t(locale, TextKey::VerifyTabLote)} }
+                    TabTrigger { value: "pdfa".to_owned(), {t(locale, TextKey::VerifyTabPdfa)} }
+                    TabTrigger { value: "x509".to_owned(), {t(locale, TextKey::VerifyTabX509)} }
                 }
 
                 TabContent { value: "eaa".to_owned(),

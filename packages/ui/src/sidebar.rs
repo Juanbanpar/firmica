@@ -1,6 +1,9 @@
 //! Collapsible Sidebar layout adapted from Dioxus Components (v0.7).
 
-use crate::{storage, tr, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon};
+use crate::{
+    storage, t, tr, use_locale, use_spanish, AppIcon, Button, ButtonSize, ButtonVariant, Icon,
+    TextKey,
+};
 use dioxus::prelude::*;
 
 const SIDEBAR_STORAGE_KEY: &str = "org.firmica.sidebar-open";
@@ -85,7 +88,7 @@ pub fn SidebarProvider(#[props(default)] class: String, children: Element) -> El
 #[component]
 pub fn Sidebar(#[props(default)] class: String, children: Element) -> Element {
     let ctx = use_sidebar();
-    let es = use_spanish();
+    let locale = use_locale();
     let state = if (ctx.open)() {
         "expanded"
     } else {
@@ -106,7 +109,7 @@ pub fn Sidebar(#[props(default)] class: String, children: Element) -> Element {
             "data-state": state,
             "data-collapsible": "icon",
             "data-mobile-open": if mobile_open { "true" } else { "false" },
-            aria_label: tr(es, "Navegación principal", "Main navigation"),
+            aria_label: t(locale, TextKey::NavMain),
             {children}
         }
     }

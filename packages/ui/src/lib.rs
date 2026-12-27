@@ -5,6 +5,7 @@ use firmica_core::{Inbox, Review, ReviewOutcome, ReviewState};
 mod chrome;
 mod components;
 mod diagnostics;
+mod i18n;
 #[cfg(feature = "local-signing")]
 mod pdf_placement;
 mod platform;
@@ -27,9 +28,13 @@ pub use components::{
     Collapsible, Input, Stylesheet, Switch, TabContent, TabList, TabTrigger, Tabs,
 };
 pub use diagnostics::{Capabilities, DiagnosticCheck, DiagnosticStatus, Diagnostics};
+pub use i18n::{t, Locale, TextKey};
 #[cfg(feature = "local-signing")]
 pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
-pub use preferences::{use_spanish, PreferencesPanel, PreferencesRoot};
+pub use preferences::{
+    try_use_locale, use_language_control, use_locale, use_spanish, LanguageControl,
+    PreferencesPanel, PreferencesRoot,
+};
 pub use presentation::{algorithm_name, format_bytes, hex_lower, hex_upper, signed_filename, tr};
 pub use sidebar::{
     use_sidebar, Sidebar, SidebarContent, SidebarContext, SidebarFooter, SidebarGroup,
@@ -63,7 +68,8 @@ pub fn InvocationReview(
     let mut review = use_signal(Review::default);
     let mut reply = use_signal(|| None::<async_channel::Sender<ReviewOutcome>>);
     let mut browser_origin = use_signal(|| None::<String>);
-    let es = use_spanish();
+    let locale = use_locale();
+    let es = locale.is_spanish_family();
     use_future(move || {
         let inbox = inbox.clone();
         async move {
@@ -160,7 +166,7 @@ pub fn InvocationReview(
         }
     };
     rsx! {
-        main { class: "page", lang: if es { "es" } else { "en" },
+        main { class: "page", lang: locale.code(),
             PageHeading {
                 title: tr(es, "Solicitudes externas", "External requests").to_owned(),
                 subtitle: tr(es, "Las invocaciones directas solo admiten revisión y cancelación.", "Direct invocations support review and cancellation only.").to_owned(),
@@ -210,6 +216,6 @@ pub fn InvocationReview(
 /// Platform routers supply their navigation links through this shared component.
 #[component]
 pub fn Navbar(children: Element) -> Element {
-    let es = use_spanish();
-    rsx! { nav { class: "navigation", aria_label: tr(es, "Navegación principal", "Main navigation"), {children} } }
+    let locale = use_locale();
+    rsx! { nav { class: "navigation", aria_label: t(locale, TextKey::NavMain), {children} } }
 }
