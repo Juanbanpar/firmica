@@ -1210,8 +1210,21 @@ mod tests {
         (pkey, b.build())
     }
 
+    fn ensure_openssl_providers() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            if let Ok(default) = openssl::provider::Provider::load(None, "default") {
+                std::mem::forget(default);
+            }
+            if let Ok(legacy) = openssl::provider::Provider::load(None, "legacy") {
+                std::mem::forget(legacy);
+            }
+        });
+    }
+
     #[test]
     fn unlocks_modern_aes256_pbes2_pkcs12_and_signs() {
+        ensure_openssl_providers();
         let (pkey, cert) = make_cert_and_key();
         let p12 = Pkcs12::builder()
             .name("Modern Test")
@@ -1241,8 +1254,7 @@ mod tests {
 
     #[test]
     fn unlocks_legacy_3des_and_rc2_40_fnmt_style_pkcs12() {
-        let _default = openssl::provider::Provider::load(None, "default").ok();
-        let _legacy = openssl::provider::Provider::load(None, "legacy").ok();
+        ensure_openssl_providers();
         let (pkey, cert) = make_cert_and_key();
         let p12 = Pkcs12::builder()
             .name("FNMT Legacy")

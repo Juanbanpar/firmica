@@ -1,6 +1,6 @@
 [package]
 name = "firmica-dnie"
-description = "Transport-agnostic Spanish DNIe 2.0/3.0/4.0 and ISO/IEC 7816-4 PKCS#15 protocol engine (pure-Rust PACE NFC + optional CWA-14890 contact SM)"
+description = "Transport-agnostic Spanish DNIe 2.0/3.0/4.0, FNMT CERES 4.30+, and ISO/IEC 7816-4 PKCS#15 protocol engine (100% pure-Rust PACE NFC & CWA-14890 contact SM)"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -10,13 +10,14 @@ repository.workspace = true
 
 [features]
 default = []
-cwa14890 = ["dep:openssl"]
+cwa14890 = ["dep:crypto-bigint"]
 test-cwa-keyset = ["cwa14890", "dep:serde", "dep:serde_json"]
 fuzzing = []
 
 [dependencies]
 aes = { version = "0.9.3", default-features = false }
 bp256.workspace = true
+bp384.workspace = true
 cbc = { version = "0.2.1", default-features = false, features = ["alloc", "block-padding"] }
 der = { workspace = true, features = ["std", "oid"] }
 elliptic-curve = { version = "0.14.3", default-features = false, features = ["arithmetic", "sec1"] }
@@ -24,7 +25,7 @@ firmica-signing = { workspace = true, features = ["verification"] }
 flate2.workspace = true
 getrandom = { version = "0.4.3", default-features = false, features = ["sys_rng"] }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
-p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 secrecy.workspace = true
 sha1_11.workspace = true
@@ -33,8 +34,9 @@ signature = "3.0.0"
 subtle = "2.6.1"
 thiserror.workspace = true
 x509-cert.workspace = true
+zeroize.workspace = true
 
-openssl = { workspace = true, optional = true }
+crypto-bigint = { workspace = true, features = ["alloc"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

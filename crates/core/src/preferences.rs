@@ -54,13 +54,96 @@ impl std::error::Error for PreferencesError {}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguagePreference {
-    /// Follow operating system / browser locale (Spanish or English).
+    /// Follow operating system / browser locale.
     #[default]
     System,
-    /// English interface.
+    /// English interface (`"en"`).
+    #[serde(rename = "en", alias = "english")]
     En,
-    /// Spanish interface.
+    /// Spanish interface (`"es"`).
+    #[serde(rename = "es", alias = "spanish")]
     Es,
+    /// Galician interface (`"gl"`).
+    #[serde(rename = "gl", alias = "galician")]
+    Galician,
+    /// Catalan interface (`"ca"`).
+    #[serde(rename = "ca", alias = "catalan")]
+    Catalan,
+    /// Basque interface (`"eu"`).
+    #[serde(rename = "eu", alias = "basque")]
+    Basque,
+    /// French interface (`"fr"`).
+    #[serde(rename = "fr", alias = "french")]
+    French,
+    /// Portuguese interface (`"pt"`).
+    #[serde(rename = "pt", alias = "portuguese")]
+    Portuguese,
+    /// German interface (`"de"`).
+    #[serde(rename = "de", alias = "german")]
+    German,
+    /// Italian interface (`"it"`).
+    #[serde(rename = "it", alias = "italian")]
+    Italian,
+}
+
+impl LanguagePreference {
+    /// Every supported language preference option in selector order.
+    pub const ALL: [Self; 10] = [
+        Self::System,
+        Self::Es,
+        Self::En,
+        Self::Galician,
+        Self::Catalan,
+        Self::Basque,
+        Self::French,
+        Self::Portuguese,
+        Self::German,
+        Self::Italian,
+    ];
+
+    /// Canonical serialized preference code (`"system"` or ISO 639-1 two-letter code).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::Es => "es",
+            Self::Galician => "gl",
+            Self::Catalan => "ca",
+            Self::Basque => "eu",
+            Self::French => "fr",
+            Self::Portuguese => "pt",
+            Self::German => "de",
+            Self::Italian => "it",
+        }
+    }
+
+    /// Parse a stored preference code (`"system"`, `"es"`, `"en"`, `"gl"`, `"ca"`, `"eu"`, `"fr"`, `"pt"`, `"de"`, `"it"`).
+    pub fn from_code(value: &str) -> Option<Self> {
+        let code = value.trim();
+        if code.eq_ignore_ascii_case("system") {
+            Some(Self::System)
+        } else if code.eq_ignore_ascii_case("en") {
+            Some(Self::En)
+        } else if code.eq_ignore_ascii_case("es") {
+            Some(Self::Es)
+        } else if code.eq_ignore_ascii_case("gl") {
+            Some(Self::Galician)
+        } else if code.eq_ignore_ascii_case("ca") {
+            Some(Self::Catalan)
+        } else if code.eq_ignore_ascii_case("eu") {
+            Some(Self::Basque)
+        } else if code.eq_ignore_ascii_case("fr") {
+            Some(Self::French)
+        } else if code.eq_ignore_ascii_case("pt") {
+            Some(Self::Portuguese)
+        } else if code.eq_ignore_ascii_case("de") {
+            Some(Self::German)
+        } else if code.eq_ignore_ascii_case("it") {
+            Some(Self::Italian)
+        } else {
+            None
+        }
+    }
 }
 
 /// UI color theme preference.
@@ -220,7 +303,7 @@ pub enum ValidationModelPreference {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralPreferences {
-    /// UI language (`system`, `en`, `es`).
+    /// UI language (`system`, `en`, `es`, `gl`, `ca`, `eu`, `fr`, `pt`, `de`, `it`).
     pub language: LanguagePreference,
     /// UI appearance (`system`, `light`, `dark`).
     pub appearance: AppearancePreference,
@@ -1110,5 +1193,55 @@ client_id = "firmica-client"
         );
         prefs.general.output_filename_template = "../escape.{ext}".to_owned();
         assert!(prefs.validate().is_err());
+    }
+
+    #[test]
+    fn language_preferences_roundtrip_all_iso_codes_through_json_and_toml() {
+        let cases = [
+            (LanguagePreference::System, "system"),
+            (LanguagePreference::En, "en"),
+            (LanguagePreference::Es, "es"),
+            (LanguagePreference::Galician, "gl"),
+            (LanguagePreference::Catalan, "ca"),
+            (LanguagePreference::Basque, "eu"),
+            (LanguagePreference::French, "fr"),
+            (LanguagePreference::Portuguese, "pt"),
+            (LanguagePreference::German, "de"),
+            (LanguagePreference::Italian, "it"),
+        ];
+        for (lang, expected_code) in cases {
+            assert_eq!(lang.as_str(), expected_code);
+            assert_eq!(LanguagePreference::from_code(expected_code), Some(lang));
+            assert_eq!(
+                LanguagePreference::from_code(&expected_code.to_ascii_uppercase()),
+                Some(lang)
+            );
+
+            let mut prefs = AppPreferences::default();
+            prefs.general.language = lang;
+            prefs.validate().unwrap();
+
+            let json = prefs.to_json_pretty().unwrap();
+            assert!(
+                json.contains(&format!("\"language\": \"{expected_code}\"")),
+                "expected serialized JSON code {expected_code} in:\n{json}"
+            );
+            let from_json = AppPreferences::from_json_str(&json).unwrap();
+            assert_eq!(from_json.general.language, lang);
+
+            let toml_text = prefs.to_toml_pretty().unwrap();
+            assert!(
+                toml_text.contains(&format!("language = \"{expected_code}\"")),
+                "expected serialized TOML code {expected_code} in:\n{toml_text}"
+            );
+            let from_toml = AppPreferences::from_toml_str(&toml_text).unwrap();
+            assert_eq!(from_toml.general.language, lang);
+        }
+
+        let invalid_json = r#"{"schema_version":2,"general":{"language":"xx"}}"#;
+        assert!(matches!(
+            AppPreferences::from_json_str(invalid_json),
+            Err(PreferencesError::Parse(_))
+        ));
     }
 }

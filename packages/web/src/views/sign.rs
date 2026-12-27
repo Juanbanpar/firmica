@@ -5,8 +5,11 @@
 //!    with full PDF visual signature placement studio.
 //! 2. Firmica / AutoFirma Local Bridge (`afirma://` + `wss://127.0.0.1`) for Spanish e-Gov
 //!    PKCS#11 smart cards, direct PC/SC DNIe, Firefox NSS, Windows CNG, and macOS Keychain.
-//! 3. European `Web eID` browser extension bridge (`window.postMessage`) for EU national PKCS#11 eIDs.
-//! 4. Experimental zero-install Chromium `WebUSB CCID` smart-card reader probe.
+//! 3. European `Web eID` browser extension bridge (`window.postMessage`) for EU national
+//!    PKCS#11 eIDs and DNIe: both authentication and full consent-bound document signing
+//!    (`web-eid:get-signing-certificate` + `web-eid:sign`).
+//! 4. Experimental Chromium `WebUSB CCID` probe (with honest reporting when stock Chromium
+//!    blocks standard USB Smart Card class `0x0B` under `kProtectedClasses`).
 
 use crate::bridges::{afirma, web_eid, webusb_ccid};
 use crate::browser_io::{download_bytes, load_preferences, pick_single_file};
@@ -33,9 +36,15 @@ use ui::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CertificateSource {
+    Pkcs12(usize),
+    WebEid,
+}
+
 #[derive(Clone, Debug)]
 struct UnlockedCertSummary {
-    index: usize,
+    source: CertificateSource,
     label: String,
     issuer: String,
     valid_range: String,
@@ -94,6 +103,65 @@ fn format_ymd(ts: SystemTime) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn build_cert_summary(
+    der: &[u8],
+    source: CertificateSource,
+    fallback_label: String,
+) -> UnlockedCertSummary {
+    let assessment = assess_document_signing(der, now_system_time()).ok();
+    let cn = assessment
+        .as_ref()
+        .and_then(|a| a.subject_name().map(str::to_owned))
+        .unwrap_or(fallback_label);
+    let issuer = assessment
+        .as_ref()
+        .and_then(|a| a.issuer_name().map(str::to_owned))
+        .unwrap_or_default();
+    let valid_range = assessment
+        .as_ref()
+        .map(|a| {
+            format!(
+                "{} – {}",
+                format_ymd(a.not_before()),
+                format_ymd(a.not_after())
+            )
+        })
+        .unwrap_or_default();
+    let expired = assessment
+        .as_ref()
+        .is_some_and(|a| a.restrictions().contains(&Restriction::Expired));
+    let qualified = assessment.as_ref().is_some_and(|a| a.is_qualified());
+    let template_fields = TemplateFields {
+        subject_cn: Some(cn.clone()),
+        issuer_cn: (!issuer.is_empty()).then_some(issuer.clone()),
+        subject_o: assessment
+            .as_ref()
+            .and_then(|a| a.subject_organization().map(str::to_owned)),
+        given_name: assessment
+            .as_ref()
+            .and_then(|a| a.subject_given_name().map(str::to_owned)),
+        surname: assessment
+            .as_ref()
+            .and_then(|a| a.subject_surname().map(str::to_owned)),
+        subject_serial: assessment
+            .as_ref()
+            .and_then(|a| a.subject_serial_number().map(str::to_owned)),
+        cert_serial: assessment.as_ref().map(|a| hex_upper(a.serial())),
+        reason: None,
+        location: None,
+        contact_info: None,
+    };
+    UnlockedCertSummary {
+        source,
+        label: cn,
+        issuer,
+        valid_range,
+        expired,
+        qualified,
+        template_fields,
+    }
 }
 
 fn summarize_cert_der(der: &[u8], source: &'static str) -> AuthenticatedCardInfo {
@@ -158,12 +226,18 @@ pub fn Sign() -> Element {
     let mut p12_file = use_signal(|| None::<SelectedDocument>);
     let mut p12_password = use_signal(|| Zeroizing::new(String::new()));
     let unlocked_entries = use_hook(|| Rc::new(RefCell::new(Vec::<Pkcs12Entry>::new())));
-    let mut cert_summaries = use_signal(Vec::<UnlockedCertSummary>::new);
-    let mut selected_cert_idx = use_signal(|| None::<usize>);
+    let mut p12_summaries = use_signal(Vec::<UnlockedCertSummary>::new);
+
+    // Web eID signing certificate state (private key stays strictly on the PKCS#11 / DNIe smart card).
+    let mut web_eid_cert = use_signal(|| None::<web_eid::WebEidSigningCertificate>);
+    let mut web_eid_summary = use_signal(|| None::<UnlockedCertSummary>);
+
+    // Active signing certificate selection (either local .p12 index or Web eID smart card).
+    let mut selected_source = use_signal(|| None::<CertificateSource>);
 
     // Bridge authentication / smart-card inspection feedback.
     let mut bridge_auth = use_signal(|| None::<AuthenticatedCardInfo>);
-    let mut webusb_info = use_signal(|| None::<String>);
+    let mut webusb_feedback = use_signal(|| None::<(AlertVariant, String)>);
 
     // Step 4 review consent + signed output.
     let mut acknowledged = use_signal(|| false);
@@ -241,63 +315,20 @@ pub fn Sign() -> Element {
                 let mut summaries = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
                     let der = &entry.key.identity().certificate_der;
-                    let assessment = assess_document_signing(der, now_system_time()).ok();
-                    let cn = assessment
-                        .as_ref()
-                        .and_then(|a| a.subject_name().map(str::to_owned))
-                        .or_else(|| entry.alias.clone())
+                    let fallback = entry
+                        .alias
+                        .clone()
                         .unwrap_or_else(|| format!("Certificate #{}", index + 1));
-                    let issuer = assessment
-                        .as_ref()
-                        .and_then(|a| a.issuer_name().map(str::to_owned))
-                        .unwrap_or_default();
-                    let valid_range = assessment
-                        .as_ref()
-                        .map(|a| {
-                            format!(
-                                "{} – {}",
-                                format_ymd(a.not_before()),
-                                format_ymd(a.not_after())
-                            )
-                        })
-                        .unwrap_or_default();
-                    let expired = assessment
-                        .as_ref()
-                        .is_some_and(|a| a.restrictions().contains(&Restriction::Expired));
-                    let qualified = assessment.as_ref().is_some_and(|a| a.is_qualified());
-                    let template_fields = TemplateFields {
-                        subject_cn: Some(cn.clone()),
-                        issuer_cn: (!issuer.is_empty()).then_some(issuer.clone()),
-                        subject_o: assessment
-                            .as_ref()
-                            .and_then(|a| a.subject_organization().map(str::to_owned)),
-                        given_name: assessment
-                            .as_ref()
-                            .and_then(|a| a.subject_given_name().map(str::to_owned)),
-                        surname: assessment
-                            .as_ref()
-                            .and_then(|a| a.subject_surname().map(str::to_owned)),
-                        subject_serial: assessment
-                            .as_ref()
-                            .and_then(|a| a.subject_serial_number().map(str::to_owned)),
-                        cert_serial: assessment.as_ref().map(|a| hex_upper(a.serial())),
-                        reason: None,
-                        location: None,
-                        contact_info: None,
-                    };
-                    summaries.push(UnlockedCertSummary {
-                        index,
-                        label: cn,
-                        issuer,
-                        valid_range,
-                        expired,
-                        qualified,
-                        template_fields,
-                    });
+                    summaries.push(build_cert_summary(
+                        der,
+                        CertificateSource::Pkcs12(index),
+                        fallback,
+                    ));
                 }
                 *entries_for_unlock.borrow_mut() = entries;
-                selected_cert_idx.set(Some(0));
-                cert_summaries.set(summaries);
+                selected_source.set(Some(CertificateSource::Pkcs12(0)));
+                acknowledged.set(false);
+                p12_summaries.set(summaries);
                 status_msg.set(Some((
                     AlertVariant::Success,
                     tr(
@@ -338,75 +369,182 @@ pub fn Sign() -> Element {
         }
     };
 
-    let sign_in_wasm = move |_| {
+    let select_web_eid_cert = move |_| {
+        if busy() {
+            return;
+        }
+        busy.set(true);
+        status_msg.set(None);
+        let lang = if es { "es" } else { "en" };
+        spawn(async move {
+            match web_eid::get_signing_certificate(lang).await {
+                Ok(cert) => {
+                    let summary = build_cert_summary(
+                        &cert.certificate_der,
+                        CertificateSource::WebEid,
+                        "Web eID".to_owned(),
+                    );
+                    web_eid_summary.set(Some(summary));
+                    web_eid_cert.set(Some(cert));
+                    selected_source.set(Some(CertificateSource::WebEid));
+                    acknowledged.set(false);
+                    status_msg.set(Some((
+                        AlertVariant::Success,
+                        tr(
+                            es,
+                            "Certificado de firma Web eID seleccionado. Configura el formato y revisa antes de firmar con tu PIN.",
+                            "Web eID signing certificate selected. Configure the format and review before signing with your PIN.",
+                        )
+                        .to_owned(),
+                    )));
+                }
+                Err(err) => status_msg.set(Some((AlertVariant::Warning, err))),
+            }
+            busy.set(false);
+        });
+    };
+
+    let sign_reviewed_document = move |_| {
         if busy() || !acknowledged() {
             return;
         }
         let Some(doc) = document.peek().clone() else {
             return;
         };
-        let Some(idx) = selected_cert_idx() else {
+        let Some(source) = selected_source() else {
             return;
         };
         let fmt = format();
         let current_prefs = prefs.peek().clone();
-        let mut entries_ref = entries_for_sign.borrow_mut();
-        let Some(entry) = entries_ref.get_mut(idx) else {
-            return;
-        };
-        let Some(alg) = entry.key.capabilities().first().map(|c| c.algorithm) else {
-            status_msg.set(Some((
-                AlertVariant::Destructive,
-                tr(
-                    es,
-                    "El certificado no admite algoritmos de firma.",
-                    "Certificate has no supported signing algorithm.",
-                )
-                .to_owned(),
-            )));
-            return;
-        };
-        let (doc_name, doc_bytes) = doc.into_signing_input();
-        let out_name =
-            current_prefs.format_output_filename(&doc_name, fmt.extension(), fmt.label(), "");
-        let prepared = SigningReview::prepare(
-            doc_name,
-            doc_bytes,
-            entry.key.identity(),
-            entry.key.capabilities(),
-            alg,
-            fmt,
-        );
-        match prepared {
-            Ok(review) => match review.approve().sign(&mut entry.key) {
-                Ok(signed_bytes) => {
-                    let result_doc = SelectedDocument::new(out_name.clone(), signed_bytes.clone());
-                    signed_output.set(Some(result_doc));
-                    acknowledged.set(false);
-                    status_msg.set(None);
-                    let mime = if out_name.ends_with(".pdf") {
-                        "application/pdf"
-                    } else {
-                        "application/octet-stream"
-                    };
-                    spawn(async move {
-                        let _ = download_bytes(&out_name, mime, &signed_bytes).await;
-                    });
+
+        match source {
+            CertificateSource::Pkcs12(idx) => {
+                let mut entries_ref = entries_for_sign.borrow_mut();
+                let Some(entry) = entries_ref.get_mut(idx) else {
+                    return;
+                };
+                let Some(alg) = entry.key.capabilities().first().map(|c| c.algorithm) else {
+                    status_msg.set(Some((
+                        AlertVariant::Destructive,
+                        tr(
+                            es,
+                            "El certificado no admite algoritmos de firma.",
+                            "Certificate has no supported signing algorithm.",
+                        )
+                        .to_owned(),
+                    )));
+                    return;
+                };
+                let (doc_name, doc_bytes) = doc.into_signing_input();
+                let out_name = current_prefs.format_output_filename(
+                    &doc_name,
+                    fmt.extension(),
+                    fmt.label(),
+                    "",
+                );
+                let prepared = SigningReview::prepare(
+                    doc_name,
+                    doc_bytes,
+                    entry.key.identity(),
+                    entry.key.capabilities(),
+                    alg,
+                    fmt,
+                );
+                match prepared {
+                    Ok(review) => match review.approve().sign(&mut entry.key) {
+                        Ok(signed_bytes) => {
+                            let result_doc =
+                                SelectedDocument::new(out_name.clone(), signed_bytes.clone());
+                            signed_output.set(Some(result_doc));
+                            acknowledged.set(false);
+                            status_msg.set(None);
+                            let mime = if out_name.ends_with(".pdf") {
+                                "application/pdf"
+                            } else {
+                                "application/octet-stream"
+                            };
+                            spawn(async move {
+                                let _ = download_bytes(&out_name, mime, &signed_bytes).await;
+                            });
+                        }
+                        Err(_) => status_msg.set(Some((
+                            AlertVariant::Destructive,
+                            tr(
+                                es,
+                                "No se pudo completar la firma en el navegador.",
+                                "Could not complete signing in the browser.",
+                            )
+                            .to_owned(),
+                        ))),
+                    },
+                    Err(_) => status_msg.set(Some((
+                        AlertVariant::Destructive,
+                        tr(
+                            es,
+                            "El certificado o el archivo no cumplen los requisitos para firmar (por ejemplo, certificado caducado o PDF cifrado).",
+                            "The certificate or file does not meet signing requirements (for example, expired certificate or encrypted PDF).",
+                        )
+                        .to_owned(),
+                    ))),
                 }
-                Err(_) => status_msg.set(Some((
-                    AlertVariant::Destructive,
-                    tr(es, "No se pudo completar la firma en el navegador.", "Could not complete signing in the browser.").to_owned(),
-                ))),
-            },
-            Err(_) => status_msg.set(Some((
-                AlertVariant::Destructive,
-                tr(
-                    es,
-                    "El certificado o el archivo no cumplen los requisitos para firmar (por ejemplo, certificado caducado o PDF cifrado).",
-                    "The certificate or file does not meet signing requirements (for example, expired certificate or encrypted PDF).",
-                )
-                .to_owned(),
-            ))),
+            }
+            CertificateSource::WebEid => {
+                let Some(cert) = web_eid_cert.peek().clone() else {
+                    return;
+                };
+                let (doc_name, doc_bytes) = doc.into_signing_input();
+                let out_name = current_prefs.format_output_filename(
+                    &doc_name,
+                    fmt.extension(),
+                    fmt.label(),
+                    "",
+                );
+                let alg = cert.preferred_algorithm;
+                let prepared =
+                    match web_eid::prepare_web_eid_document(doc_name, doc_bytes, &cert, alg, fmt) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            status_msg.set(Some((AlertVariant::Destructive, err)));
+                            return;
+                        }
+                    };
+                busy.set(true);
+                status_msg.set(Some((
+                    AlertVariant::Info,
+                    tr(
+                        es,
+                        "Introduce el PIN de firma en la ventana de Web eID para completar la operación…",
+                        "Enter your signing PIN in the Web eID dialog to complete signing…",
+                    )
+                    .to_owned(),
+                )));
+                let lang = if es { "es" } else { "en" };
+                spawn(async move {
+                    match web_eid::sign_hash(&cert, prepared.algorithm, &prepared.digest, lang)
+                        .await
+                    {
+                        Ok(sig_res) => {
+                            match web_eid::finalize_web_eid_document(prepared, &sig_res) {
+                                Ok(signed_bytes) => {
+                                    let mime = if out_name.ends_with(".pdf") {
+                                        "application/pdf"
+                                    } else {
+                                        "application/octet-stream"
+                                    };
+                                    let _ = download_bytes(&out_name, mime, &signed_bytes).await;
+                                    signed_output
+                                        .set(Some(SelectedDocument::new(out_name, signed_bytes)));
+                                    acknowledged.set(false);
+                                    status_msg.set(None);
+                                }
+                                Err(err) => status_msg.set(Some((AlertVariant::Destructive, err))),
+                            }
+                        }
+                        Err(err) => status_msg.set(Some((AlertVariant::Warning, err))),
+                    }
+                    busy.set(false);
+                });
+            }
         }
     };
 
@@ -525,7 +663,7 @@ pub fn Sign() -> Element {
             return;
         }
         busy.set(true);
-        webusb_info.set(None);
+        webusb_feedback.set(None);
         spawn(async move {
             match webusb_ccid::probe_usb_ccid_reader().await {
                 Ok(reader) => {
@@ -535,12 +673,18 @@ pub fn Sign() -> Element {
                     } else {
                         ""
                     };
-                    webusb_info.set(Some(format!(
-                        "{} · ATR: {}{}",
-                        reader.reader_name, atr_hex, dnie_tag
+                    webusb_feedback.set(Some((
+                        AlertVariant::Info,
+                        format!("{} · ATR: {}{}", reader.reader_name, atr_hex, dnie_tag),
                     )));
                 }
-                Err(err) => webusb_info.set(Some(err)),
+                Err(err) => {
+                    let variant = match err {
+                        webusb_ccid::WebUsbError::Cancelled => AlertVariant::Info,
+                        _ => AlertVariant::Warning,
+                    };
+                    webusb_feedback.set(Some((variant, err.user_message(es))));
+                }
             }
             busy.set(false);
         });
@@ -577,8 +721,14 @@ pub fn Sign() -> Element {
     }
 
     let current_doc = document();
-    let summaries = cert_summaries();
-    let selected_summary = selected_cert_idx().and_then(|i| summaries.get(i).cloned());
+    let local_summaries = p12_summaries();
+    let eid_summary = web_eid_summary();
+    let active_source = selected_source();
+    let selected_summary = match &active_source {
+        Some(CertificateSource::Pkcs12(idx)) => local_summaries.get(*idx).cloned(),
+        Some(CertificateSource::WebEid) => eid_summary.clone(),
+        None => None,
+    };
     let doc_meta = current_doc
         .as_ref()
         .map(|d| (d.name().to_owned(), d.bytes().len()));
@@ -593,6 +743,7 @@ pub fn Sign() -> Element {
             certificate_label: cert_label,
             busy: busy(),
             on_back: move |_| {
+                acknowledged.set(false);
                 if let Some(prev) = current_step.previous() {
                     step.set(prev);
                 }
@@ -604,8 +755,8 @@ pub fn Sign() -> Element {
                         p { class: "supporting-text",
                             {tr(
                                 es,
-                                "El documento se procesa únicamente en tu navegador. Puedes firmar con un archivo .p12/.pfx local o con el DNIe / tarjeta inteligente de tu ordenador.",
-                                "Your file is processed strictly inside your browser. Sign with a local .p12/.pfx file or with your computer's DNIe / smart card.",
+                                "El documento se procesa únicamente en tu navegador. Puedes firmar con un archivo .p12/.pfx local, con Web eID (DNIe / tarjeta PKCS#11) o con Firmica Escritorio.",
+                                "Your file is processed strictly inside your browser. Sign with a local .p12/.pfx file, with Web eID (DNIe / PKCS#11 smart card), or with Firmica Desktop.",
                             )}
                         }
                         div { class: "actions",
@@ -665,14 +816,20 @@ pub fn Sign() -> Element {
                                 Button { variant: ButtonVariant::Primary, size: ButtonSize::Small, disabled: busy(), onclick: choose_p12,
                                     {tr(es, "Elegir archivo .p12 / .pfx…", "Choose .p12 / .pfx file…")}
                                 }
-                                if !summaries.is_empty() {
+                                if !local_summaries.is_empty() {
                                     Button {
                                         variant: ButtonVariant::Ghost,
                                         size: ButtonSize::Small,
                                         onclick: move |_| {
                                             entries_for_clear.borrow_mut().clear();
-                                            cert_summaries.set(Vec::new());
-                                            selected_cert_idx.set(None);
+                                            p12_summaries.set(Vec::new());
+                                            if matches!(selected_source(), Some(CertificateSource::Pkcs12(_))) {
+                                                selected_source.set(if web_eid_cert().is_some() {
+                                                    Some(CertificateSource::WebEid)
+                                                } else {
+                                                    None
+                                                });
+                                            }
                                             p12_file.set(None);
                                             p12_password.set(Zeroizing::new(String::new()));
                                         },
@@ -694,11 +851,15 @@ pub fn Sign() -> Element {
                                     {tr(es, "Desbloquear certificado", "Unlock certificate")}
                                 }
                             }
-                            if !summaries.is_empty() {
-                                for item in &summaries {
+                            if !local_summaries.is_empty() {
+                                for item in &local_summaries {
                                     {
-                                        let idx = item.index;
-                                        let active = selected_cert_idx() == Some(idx);
+                                        let src = item.source.clone();
+                                        let idx = match src {
+                                            CertificateSource::Pkcs12(i) => i,
+                                            CertificateSource::WebEid => 0,
+                                        };
+                                        let active = active_source == Some(src.clone());
                                         rsx! {
                                             div { key: "cert-{idx}", class: "diag-row",
                                                 div { class: "diag-row-main",
@@ -716,70 +877,111 @@ pub fn Sign() -> Element {
                                                 Button {
                                                     variant: if active { ButtonVariant::Primary } else { ButtonVariant::Outline },
                                                     size: ButtonSize::Small,
-                                                    onclick: move |_| selected_cert_idx.set(Some(idx)),
+                                                    onclick: move |_| {
+                                                        selected_source.set(Some(src.clone()));
+                                                        acknowledged.set(false);
+                                                    },
                                                     if active { {tr(es, "Seleccionado", "Selected")} } else { {tr(es, "Usar", "Use")} }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                ContinueSigning {
-                                    es,
-                                    disabled: selected_cert_idx().is_none(),
-                                    onclick: move |_| step.set(SigningStep::Signature),
-                                }
                             }
                         }
 
                         div { class: "task-card",
-                            h3 { {tr(es, "2. DNIe, tarjeta PKCS#11 y almacén del sistema", "2. DNIe, PKCS#11 smart card & OS store")} }
+                            h3 { {tr(es, "2. DNIe y tarjetas PKCS#11 (Web eID)", "2. DNIe & PKCS#11 smart cards (Web eID)")} }
                             p {
                                 {tr(
                                     es,
-                                    "Conecta directamente con Firmica Escritorio o AutoFirma (el mismo puente local de AEAT, Sede Electrónica y Cl@ve) para firmar con tu DNIe, Firefox NSS o tarjeta inteligente.",
-                                    "Connects directly to Firmica Desktop or AutoFirma (the same local bridge used by AEAT and Cl@ve) to sign with your DNIe, Firefox NSS, or PKCS#11 smart card.",
+                                    "Firma documentos (PAdES con posición visual, CAdES, XAdES, FacturaE, JAdES) directamente en Chrome, Firefox, Edge o Safari usando la extensión abierta Web eID. El PIN solo se introduce en el diálogo nativo de Web eID tras tu revisión.",
+                                    "Sign documents (PAdES with visual placement, CAdES, XAdES, FacturaE, JAdES) directly in Chrome, Firefox, Edge, or Safari using the open-source Web eID extension. Your PIN is requested in the native Web eID dialog only after review.",
                                 )}
                             }
                             div { class: "actions",
-                                Button { variant: ButtonVariant::Primary, size: ButtonSize::Small, disabled: busy() || current_doc.is_none(), onclick: sign_via_afirma_desktop,
+                                Button { variant: ButtonVariant::Primary, size: ButtonSize::Small, disabled: busy(), onclick: select_web_eid_cert,
+                                    {tr(es, "Seleccionar certificado Web eID…", "Select Web eID certificate…")}
+                                }
+                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Small, disabled: busy(), onclick: auth_via_web_eid,
+                                    {tr(es, "Autenticar", "Authenticate")}
+                                }
+                            }
+                            if let Some(item) = &eid_summary {
+                                {
+                                    let active = active_source == Some(CertificateSource::WebEid);
+                                    rsx! {
+                                        div { class: "diag-row",
+                                            div { class: "diag-row-main",
+                                                span { class: "diag-row-label", "{item.label}" }
+                                                span { class: "diag-row-detail",
+                                                    "Web eID (PKCS#11)"
+                                                    if !item.issuer.is_empty() { " · {item.issuer}" }
+                                                    if !item.valid_range.is_empty() { " · {item.valid_range}" }
+                                                }
+                                            }
+                                            if item.expired {
+                                                Badge { variant: BadgeVariant::Destructive, {tr(es, "Caducado", "Expired")} }
+                                            } else if item.qualified {
+                                                Badge { variant: BadgeVariant::Success, "eIDAS QC" }
+                                            }
+                                            Button {
+                                                variant: if active { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                                size: ButtonSize::Small,
+                                                onclick: move |_| {
+                                                    selected_source.set(Some(CertificateSource::WebEid));
+                                                    acknowledged.set(false);
+                                                },
+                                                if active { {tr(es, "Seleccionado", "Selected")} } else { {tr(es, "Usar", "Use")} }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            hr {}
+                            h3 { {tr(es, "3. Firmica Escritorio / AutoFirma (puente local)", "3. Firmica Desktop / AutoFirma (local bridge)")} }
+                            p {
+                                {tr(
+                                    es,
+                                    "Conecta directamente con Firmica Escritorio o AutoFirma (el mismo puente local de AEAT, Sede Electrónica y Cl@ve) para firmar con tu DNIe (PC/SC), Firefox NSS o almacén del sistema.",
+                                    "Connects directly to Firmica Desktop or AutoFirma (the same local bridge used by AEAT and Cl@ve) to sign with your DNIe (PC/SC), Firefox NSS, or OS certificate store.",
+                                )}
+                            }
+                            div { class: "actions",
+                                Button { variant: ButtonVariant::Secondary, size: ButtonSize::Small, disabled: busy() || current_doc.is_none(), onclick: sign_via_afirma_desktop,
                                     {tr(es, "Firmar con Firmica Escritorio / AutoFirma", "Sign with Firmica Desktop / AutoFirma")}
                                 }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Small, disabled: busy(), onclick: auth_via_afirma_desktop,
                                     {tr(es, "Solo leer certificado", "Read certificate only")}
                                 }
                             }
-                            hr {}
-                            h3 { {tr(es, "3. eID europeo (Web eID)", "3. European eID (Web eID)")} }
-                            p {
-                                {tr(
-                                    es,
-                                    "Autentícate con tarjetas PKCS#11 europeas mediante la extensión de código abierto Web eID.",
-                                    "Authenticate with European PKCS#11 national eID cards via the open-source Web eID extension.",
-                                )}
-                            }
-                            div { class: "actions",
-                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Small, disabled: busy(), onclick: auth_via_web_eid,
-                                    {tr(es, "Autenticar con Web eID", "Authenticate with Web eID")}
-                                }
-                            }
                         }
                     }
 
-                    Collapsible { title: tr(es, "Lector USB directo sin instalación (WebUSB CCID · experimental en Chromium)", "Direct USB card reader without install (WebUSB CCID · experimental in Chromium)").to_owned(),
+                    if selected_summary.is_some() {
+                        ContinueSigning {
+                            es,
+                            disabled: busy(),
+                            onclick: move |_| step.set(SigningStep::Signature),
+                        }
+                    }
+
+                    Collapsible { title: tr(es, "Diagnóstico experimental WebUSB CCID (bloqueado en clase 0x0B por Chromium)", "Experimental WebUSB CCID probe (class 0x0B blocked by stock Chromium)").to_owned(),
                         p { class: "supporting-text",
                             {tr(
                                 es,
-                                "Solo en navegadores Chromium (Chrome/Edge/Brave) cuando el servicio PC/SC del sistema no bloquea el lector en exclusiva. Para uso diario en cualquier navegador, usa Firmica Escritorio arriba.",
-                                "Chromium-based browsers only when the OS PC/SC daemon does not hold exclusive access to the reader. For everyday use across all browsers, use Firmica Desktop above.",
+                                "Los navegadores Chromium estándar bloquean el acceso WebUSB a lectores de tarjeta inteligente de clase USB 0x0B (política de seguridad kProtectedClasses). Esta sonda solo funciona con interfaces vendor-class (0xFF) o entornos sin bloqueo; para firmar con DNIe o tarjeta PKCS#11, usa Web eID o Firmica Escritorio arriba.",
+                                "Stock Chromium browsers block WebUSB claimInterface() on standard USB Smart Card class 0x0B interfaces (kProtectedClasses security policy). This probe only succeeds on vendor-class (0xFF) interfaces or unlocked environments; to sign with DNIe or PKCS#11 smart cards, use Web eID or Firmica Desktop above.",
                             )}
                         }
                         div { class: "actions",
                             Button { variant: ButtonVariant::Outline, size: ButtonSize::Small, disabled: busy(), onclick: probe_webusb,
-                                {tr(es, "Detectar lector USB CCID / DNIe…", "Detect USB CCID reader / DNIe…")}
+                                {tr(es, "Probar lector USB CCID…", "Probe USB CCID reader…")}
                             }
                         }
-                        if let Some(info) = webusb_info() {
-                            Alert { variant: AlertVariant::Info, "{info}" }
+                        if let Some((variant, info)) = webusb_feedback() {
+                            Alert { variant, "{info}" }
                         }
                     }
 
@@ -814,6 +1016,7 @@ pub fn Sign() -> Element {
                 SigningStep::Review => {
                     let fmt = format();
                     let appearance_text = appearance_summary(&fmt, es);
+                    let is_web_eid = active_source == Some(CertificateSource::WebEid);
                     rsx! {
                         Card {
                             h2 { {tr(es, "Revisa antes de firmar", "Review before signing")} }
@@ -824,7 +1027,10 @@ pub fn Sign() -> Element {
                                 }
                                 if let Some(cert) = &selected_summary {
                                     dt { {tr(es, "Certificado", "Certificate")} }
-                                    dd { "{cert.label}" }
+                                    dd {
+                                        "{cert.label}"
+                                        if is_web_eid { " · Web eID (PKCS#11)" }
+                                    }
                                 }
                                 dt { {tr(es, "Formato", "Format")} }
                                 dd { "{fmt.label()}" }
@@ -865,15 +1071,19 @@ pub fn Sign() -> Element {
                                 )}
                             }
                             div { class: "actions",
-                                Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: move |_| step.set(SigningStep::Signature),
+                                Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: move |_| { acknowledged.set(false); step.set(SigningStep::Signature); },
                                     {tr(es, "Volver", "Back")}
                                 }
                                 Button {
                                     variant: ButtonVariant::Primary,
                                     disabled: busy() || !acknowledged() || !preview_ready(),
-                                    onclick: sign_in_wasm,
+                                    onclick: sign_reviewed_document,
                                     AppIcon { icon: Icon::Sign }
-                                    {tr(es, "Firmar y descargar", "Sign and download")}
+                                    if is_web_eid {
+                                        {tr(es, "Firmar con Web eID y descargar", "Sign with Web eID and download")}
+                                    } else {
+                                        {tr(es, "Firmar y descargar", "Sign and download")}
+                                    }
                                 }
                             }
                         }

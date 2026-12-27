@@ -5,7 +5,7 @@
 #[cfg(feature = "cwa14890")]
 use crate::cwa14890::CwaSecureChannel;
 use crate::{
-    pace::{probe_card_access, PaceSecureChannel},
+    pace::{probe_card_access_info, PacePassword, PaceSecureChannel},
     pkcs15::{discover_pkcs15_certificates, ChannelOps},
     transport::{
         decode_pin_retry_sw, encode_apdu, probe_pin_retries_plain, transmit_apdu, ApduResponse,
@@ -42,6 +42,8 @@ pub enum CardProtocol {
     DnieNfcPace = 2,
     /// Standard ISO/IEC 7816-4 / PKCS#15 (`IsoApplet`) smart card without OpenSC.
     Iso7816Pkcs15 = 3,
+    /// Physical FNMT-RCM CERES 4.30+ (`CeresSc`) contact chip (CEN CWA-14890 Secure Messaging).
+    FnmtCeres430 = 4,
 }
 
 /// One publicly visible certificate discovered on a card.
@@ -131,6 +133,36 @@ pub fn is_dnie_atr(atr: &[u8]) -> bool {
     atr.windows(5).any(|w| w == [0x6A, 0x44, 0x4E, 0x49, 0x65])
 }
 
+/// Extract the `(major, minor_bcd)` version bytes (`atr[15]`, `atr[16]`) if `atr` matches the
+/// FNMT-RCM CERES `CeresSc.ATR_TC` template (`3B 7F ?? 00 00 00 6A 46 4E 4D 54 ... 03 90 00`).
+pub fn ceres_version(atr: &[u8]) -> Option<(u8, u8)> {
+    // Matches `ctt-gob-es/jmulticard` `CeresSc.ATR_TC` / `ATR_MASK_TC`:
+    //   0..2  : 3B 7F
+    //   2     : masked (0x00)
+    //   3..11 : 00 00 00 6A 46 4E 4D 54 ("\0\0\0jFNMT")
+    //   11..17: masked (bytes 15..=16 hold major / minor BCD version, e.g. 0x04, 0x30 for 4.30)
+    //   17..20: 03 90 00
+    if atr.len() != 20 {
+        return None;
+    }
+    if atr[0] == 0x3B
+        && atr[1] == 0x7F
+        && atr[3..11] == [0x00, 0x00, 0x00, 0x6A, 0x46, 0x4E, 0x4D, 0x54]
+        && atr[17..20] == [0x03, 0x90, 0x00]
+    {
+        Some((atr[15], atr[16]))
+    } else {
+        None
+    }
+}
+
+/// Detect whether an ATR matches an **FNMT-RCM CERES 4.30+** (`CeresSc`) card with CWA-14890
+/// Secure Messaging. Legacy CERES `< 4.30` cards return `false` (fail-closed).
+pub fn is_ceres_430_atr(atr: &[u8]) -> bool {
+    ceres_version(atr)
+        .is_some_and(|(major, minor)| major > 0x04 || (major == 0x04 && minor >= 0x30))
+}
+
 /// Discover DNIe / ISO 7816-4 certificates (or PACE CAN prompt) over any [`ApduTransport`].
 pub fn discover_on_transport<T: ApduTransport>(
     reader_name: &str,
@@ -139,7 +171,7 @@ pub fn discover_on_transport<T: ApduTransport>(
     result: &mut DiscoveryResult,
 ) -> Result<(), DnieError> {
     // 1. Check contactless PACE first (if EF.CardAccess is present AND PKCS#15 fails pre-PACE)
-    if let Some(curve) = probe_card_access(&mut transport) {
+    if let Some(pace_info) = probe_card_access_info(&mut transport) {
         let pre_pace_check = transmit_apdu(
             &mut transport,
             &encode_apdu(0x00, 0xA4, 0x08, 0x00, &[0x50, 0x15, 0x50, 0x31], Some(0)),
@@ -151,12 +183,13 @@ pub fn discover_on_transport<T: ApduTransport>(
             let Some(can_secret) = can else {
                 result.pace_prompts.push(PaceCardPrompt {
                     reader_name: reader_name.to_owned(),
-                    parameter_id: curve.parameter_id(),
+                    parameter_id: pace_info.curve.parameter_id(),
                 });
                 return Ok(());
             };
+            let password = PacePassword::can(can_secret.clone());
             let sm =
-                PaceSecureChannel::establish(&mut transport, can_secret.expose_secret(), curve)?;
+                PaceSecureChannel::establish_with_password(&mut transport, &password, pace_info)?;
             let mut ch = ActiveChannel {
                 transport,
                 mode: ChannelMode::Pace(sm),
@@ -184,9 +217,15 @@ pub fn discover_on_transport<T: ApduTransport>(
         }
     }
 
-    // 2. Check physical contact Spanish DNIe (ATR contains `jDNIe` + CWA-14890 SM)
+    // 2. Check physical contact Spanish DNIe (`jDNIe`) or FNMT CERES 4.30+ (`jFNMT` >= 4.30)
     #[cfg(feature = "cwa14890")]
-    if is_dnie_atr(transport.atr()) {
+    if let Some(protocol) = if is_dnie_atr(transport.atr()) {
+        Some(CardProtocol::DnieCwa14890)
+    } else if is_ceres_430_atr(transport.atr()) {
+        Some(CardProtocol::FnmtCeres430)
+    } else {
+        None
+    } {
         if let Ok(sm) = CwaSecureChannel::establish(&mut transport) {
             let mut ch = ActiveChannel {
                 transport,
@@ -197,7 +236,7 @@ pub fn discover_on_transport<T: ApduTransport>(
                 if !entries.is_empty() {
                     result.cards.push(DiscoveredCard {
                         reader_name: reader_name.to_owned(),
-                        protocol: CardProtocol::DnieCwa14890,
+                        protocol,
                         pin_retries_left: retries,
                         certificates: entries
                             .into_iter()
@@ -295,14 +334,16 @@ pub fn open_signing_key_on_transport<T: ApduTransport>(
     pin: SecretString,
     can: Option<SecretString>,
 ) -> Result<DnieSigningKey<T>, DnieError> {
-    let (mut channel, pin_ref) = if let Some(curve) = probe_card_access(&mut transport) {
+    let (mut channel, pin_ref) = if let Some(pace_info) = probe_card_access_info(&mut transport) {
         let pre_check = transmit_apdu(
             &mut transport,
             &encode_apdu(0x00, 0xA4, 0x08, 0x00, &[0x50, 0x15, 0x50, 0x31], Some(0)),
         )?;
         if pre_check.sw1 == 0x69 && pre_check.sw2 == 0x82 {
             let can_val = can.ok_or(DnieError::TokenCanIncorrect)?;
-            let sm = PaceSecureChannel::establish(&mut transport, can_val.expose_secret(), curve)?;
+            let password = PacePassword::can(can_val);
+            let sm =
+                PaceSecureChannel::establish_with_password(&mut transport, &password, pace_info)?;
             (
                 ActiveChannel {
                     transport,
@@ -352,7 +393,7 @@ fn open_contact_channel<T: ApduTransport>(
     mut transport: T,
 ) -> Result<(ActiveChannel<T>, u8), DnieError> {
     #[cfg(feature = "cwa14890")]
-    if is_dnie_atr(transport.atr()) {
+    if is_dnie_atr(transport.atr()) || is_ceres_430_atr(transport.atr()) {
         if let Ok(sm) = CwaSecureChannel::establish(&mut transport) {
             return Ok((
                 ActiveChannel {
@@ -607,12 +648,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_dnie_atr_signature() {
+    fn recognizes_dnie_and_ceres_430_atr_signatures_and_rejects_legacy_ceres() {
         let dnie3 = [
             0x3B, 0x7F, 0x96, 0x00, 0x00, 0x00, 0x6A, 0x44, 0x4E, 0x49, 0x65, 0x10, 0x02, 0x4C,
             0x34, 0x01, 0x13, 0x03, 0x90, 0x00,
         ];
         assert!(is_dnie_atr(&dnie3));
+        assert!(!is_ceres_430_atr(&dnie3));
+
+        // Official FNMT CERES 4.30 ATR (`3B 7F 96 00 00 00 6A 46 4E 4D 54 ... 04 30 03 90 00`)
+        let ceres_430 = [
+            0x3B, 0x7F, 0x96, 0x00, 0x00, 0x00, 0x6A, 0x46, 0x4E, 0x4D, 0x54, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x30, 0x03, 0x90, 0x00,
+        ];
+        assert!(is_ceres_430_atr(&ceres_430));
+        assert_eq!(ceres_version(&ceres_430), Some((0x04, 0x30)));
+        assert!(!is_dnie_atr(&ceres_430));
+
+        // CERES 4.31 and 5.00 also match >= 4.30
+        let mut ceres_431 = ceres_430;
+        ceres_431[16] = 0x31;
+        assert!(is_ceres_430_atr(&ceres_431));
+        let mut ceres_500 = ceres_430;
+        ceres_500[15] = 0x05;
+        ceres_500[16] = 0x00;
+        assert!(is_ceres_430_atr(&ceres_500));
+
+        // Legacy CERES 4.20 and 3.00 must fail closed (proprietary CLA 0x90, not CWA-14890)
+        let mut ceres_420 = ceres_430;
+        ceres_420[16] = 0x20;
+        assert!(!is_ceres_430_atr(&ceres_420));
+        assert_eq!(ceres_version(&ceres_420), Some((0x04, 0x20)));
+
+        let mut ceres_300 = ceres_430;
+        ceres_300[15] = 0x03;
+        ceres_300[16] = 0x00;
+        assert!(!is_ceres_430_atr(&ceres_300));
+
+        // Wrong trailing status or wrong length must fail closed
+        let mut burned = ceres_430;
+        burned[18] = 0x65;
+        burned[19] = 0x81;
+        assert!(!is_ceres_430_atr(&burned));
         assert!(!is_dnie_atr(&[0x3B, 0x80, 0x80, 0x01, 0x01]));
+        assert!(!is_ceres_430_atr(&[0x3B, 0x80, 0x80, 0x01, 0x01]));
     }
 }

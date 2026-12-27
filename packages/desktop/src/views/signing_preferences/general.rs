@@ -4,11 +4,11 @@ use crate::{
     Route,
 };
 use dioxus::prelude::*;
-use firmica_core::preferences::{OverwriteBehavior, SignatureLevel};
+use firmica_core::preferences::{LanguagePreference, OverwriteBehavior, SignatureLevel};
 use firmica_signing::SignatureAlgorithm;
 use ui::{
-    algorithm_name, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, CheckField, Icon, Input,
-    Item,
+    algorithm_name, t, tr, use_language_control, AppIcon, Button, ButtonSize, ButtonVariant, Card,
+    CheckField, Icon, Input, Item, Locale, TextKey,
 };
 
 fn parse_file_format(raw: &str, fallback: FileFormatChoice) -> FileFormatChoice {
@@ -61,6 +61,9 @@ pub(super) fn GeneralTab(
     mut on_edit: EventHandler<()>,
 ) -> Element {
     let cfg = draft.read().clone();
+    let lang_control = use_language_control();
+    let locale = lang_control.locale();
+    let active_language = lang_control.preference();
     let mut no_proxy_raw = use_signal(|| cfg.network.proxy.no_proxy.join(", "));
     let current_no_proxy = cfg.network.proxy.no_proxy.clone();
     use_effect(move || {
@@ -94,6 +97,38 @@ pub(super) fn GeneralTab(
                 )}
             }
             div { class: "field-grid",
+                label { class: "field-label",
+                    {t(locale, TextKey::PreferencesLanguage)}
+                    select {
+                        id: "prefs-general-language",
+                        class: "dx-input",
+                        disabled: !lang_control.loaded(),
+                        value: active_language.as_str(),
+                        onchange: move |e: FormEvent| {
+                            let next = LanguagePreference::from_code(&e.value())
+                                .unwrap_or(LanguagePreference::System);
+                            lang_control.set(next);
+                        },
+                        for option_lang in LanguagePreference::ALL {
+                            {
+                                let option_label = match option_lang {
+                                    LanguagePreference::System => {
+                                        t(locale, TextKey::PreferencesLanguageSystem)
+                                    }
+                                    other => Locale::from_preference(other, locale).native_name(),
+                                };
+                                rsx! {
+                                    option {
+                                        key: "general-lang-{option_lang.as_str()}",
+                                        value: option_lang.as_str(),
+                                        selected: active_language == option_lang,
+                                        "{option_label}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 label { class: "field-label",
                     {tr(es, "Nivel de firma por defecto (AdES)", "Default signature level (AdES)")}
                     select {

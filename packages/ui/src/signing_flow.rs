@@ -1,6 +1,6 @@
 use crate::{
-    format_bytes, tr, AppIcon, Button, ButtonSize, ButtonVariant, Card, Collapsible, Icon, Input,
-    Item, PdfPlacementBlueprint, Switch,
+    format_bytes, t, tr, try_use_locale, AppIcon, Button, ButtonSize, ButtonVariant, Card,
+    Collapsible, Icon, Input, Item, Locale, PdfPlacementBlueprint, Switch, TextKey,
 };
 use dioxus::prelude::*;
 use firmica_signing::format::{
@@ -115,12 +115,12 @@ impl SigningStep {
         }
     }
 
-    fn title(self, es: bool) -> &'static str {
+    fn title(self, locale: Locale) -> &'static str {
         match self {
-            Self::Document => tr(es, "Documento", "Document"),
-            Self::Certificate => tr(es, "Certificado", "Certificate"),
-            Self::Signature => tr(es, "Firma", "Signature"),
-            Self::Review => tr(es, "Revisar y firmar", "Review and sign"),
+            Self::Document => t(locale, TextKey::SigningStepDocument),
+            Self::Certificate => t(locale, TextKey::SigningStepCertificate),
+            Self::Signature => t(locale, TextKey::SigningStepSignature),
+            Self::Review => t(locale, TextKey::SigningStepReview),
         }
     }
 }
@@ -139,6 +139,7 @@ pub fn SigningLayout(
     on_close_review: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
+    let locale = try_use_locale().unwrap_or(if es { Locale::Es } else { Locale::En });
     use_effect(use_reactive((&step, &finished), |_| {
         document::eval(
             r#"window.scrollTo(0, 0);
@@ -170,30 +171,30 @@ pub fn SigningLayout(
             header { class: "workflow-toolbar",
                 if back {
                     Button { class: "workflow-back", variant: ButtonVariant::Ghost, disabled: busy, onclick: on_back, "data-native-back": "true",
-                        aria_label: tr(es, "Atrás", "Back"),
+                        aria_label: t(locale, TextKey::ActionBack),
                         AppIcon { icon: Icon::Back }
                     }
                 } else if let Some(close) = on_close_review.filter(|_| step == SigningStep::Review && !finished) {
                     Button { class: "workflow-back", variant: ButtonVariant::Ghost, disabled: busy, onclick: close, "data-native-back": "true",
-                        aria_label: tr(es, "Cancelar revisión", "Cancel review"),
+                        aria_label: t(locale, TextKey::ActionCancelReview),
                         AppIcon { icon: Icon::Back }
                     }
                 }
-                h1 { if finished { {tr(es, "Resultado", "Result")} } else { {step.title(es)} } }
+                h1 { if finished { {t(locale, TextKey::SigningResultHeading)} } else { {step.title(locale)} } }
             }
             if !finished {
                 p { class: "mobile-progress",
-                    {tr(es, "Paso", "Step")} " {number} " {tr(es, "de", "of")} " 4"
+                    {t(locale, TextKey::SigningStepProgressWord)} " {number} " {t(locale, TextKey::SigningStepOfWord)} " 4"
                 }
             }
         } else if !mobile && !finished {
-            ol { class: "signing-steps", role: "list", aria_label: tr(es, "Pasos de la firma", "Signing steps"),
+            ol { class: "signing-steps", role: "list", aria_label: t(locale, TextKey::SigningStepsAria),
                 for (index, item) in labels.into_iter().enumerate() {
                     li {
                         aria_current: (item == step).then_some("step"),
                         "data-complete": if index + 1 < number { "true" } else { "false" },
                         span { class: "step-number", "{index + 1}" }
-                        span { {item.title(es)} }
+                        span { {item.title(locale)} }
                     }
                 }
             }
@@ -201,7 +202,7 @@ pub fn SigningLayout(
         div { class: "signing-layout",
             if show_summary {
                 if let Some((name, size)) = document {
-                    aside { class: "selection-strip", aria_label: tr(es, "Selección actual", "Current selection"),
+                    aside { class: "selection-strip", aria_label: t(locale, TextKey::SigningCurrentSelection),
                         Item { label: name, icon: Icon::Document, description: format_bytes(size) }
                         if let Some(cert) = certificate_label.filter(|_| step == SigningStep::Signature) {
                             Item { label: cert, icon: Icon::Certificate }
@@ -214,7 +215,7 @@ pub fn SigningLayout(
                 if back && !mobile {
                     Button { variant: ButtonVariant::Ghost, disabled: busy, onclick: on_back,
                         AppIcon { icon: Icon::Back }
-                        {tr(es, "Atrás", "Back")}
+                        {t(locale, TextKey::ActionBack)}
                     }
                 }
             }
@@ -233,30 +234,31 @@ pub fn SigningResult(
     on_verify: Option<EventHandler<MouseEvent>>,
     #[props(default)] action_error: bool,
 ) -> Element {
+    let locale = try_use_locale().unwrap_or(if es { Locale::Es } else { Locale::En });
     rsx! {
         Card { class: "result-card",
             span { class: "entry-icon", AppIcon { icon: Icon::Done } }
-            h2 { role: "status", {tr(es, "Documento firmado", "Document signed")} }
+            h2 { role: "status", {t(locale, TextKey::SigningResultDocumentSigned)} }
             if let Some(output) = output { p { class: "wrap-value supporting-text", "{output}" } }
             div { class: "actions",
                 if let Some(open) = on_open {
-                    Button { onclick: open, {tr(es, "Abrir copia firmada", "Open signed copy")} }
+                    Button { onclick: open, {t(locale, TextKey::SigningResultOpenCopy)} }
                 }
                 if let Some(share) = on_share {
-                    Button { onclick: share, {tr(es, "Compartir…", "Share…")} }
+                    Button { onclick: share, {t(locale, TextKey::SigningResultShare)} }
                 }
                 if let Some(verify) = on_verify {
                     Button { variant: ButtonVariant::Primary, onclick: verify,
-                        {tr(es, "Verificar archivo", "Verify file")}
+                        {t(locale, TextKey::SigningResultVerifyFile)}
                     }
                 }
                 Button { variant: if on_verify.is_some() { ButtonVariant::Ghost } else { ButtonVariant::Primary },
-                    onclick: on_reset, "data-native-back": "true", {tr(es, "Firmar otro", "Sign another")}
+                    onclick: on_reset, "data-native-back": "true", {t(locale, TextKey::SigningResultSignAnother)}
                 }
             }
             if action_error {
                 crate::Alert { variant: crate::AlertVariant::Destructive,
-                    {tr(es, "No se pudo abrir la copia firmada.", "Could not open the signed copy.")}
+                    {t(locale, TextKey::SigningResultOpenError)}
                 }
             }
         }
@@ -266,9 +268,10 @@ pub fn SigningResult(
 /// Button for a user's deliberate transition to the next signing step.
 #[component]
 pub fn ContinueSigning(es: bool, disabled: bool, onclick: EventHandler<MouseEvent>) -> Element {
+    let locale = try_use_locale().unwrap_or(if es { Locale::Es } else { Locale::En });
     rsx! {
         Button { variant: ButtonVariant::Primary, disabled, onclick,
-            {tr(es, "Continuar", "Continue")}
+            {t(locale, TextKey::ActionContinue)}
             AppIcon { icon: Icon::Next }
         }
     }

@@ -248,6 +248,7 @@ fn protocol_code(protocol: PcscCardProtocol) -> u8 {
         PcscCardProtocol::DnieCwa14890 => 1,
         PcscCardProtocol::DnieNfcPace => 2,
         PcscCardProtocol::Iso7816Pkcs15 => 3,
+        PcscCardProtocol::FnmtCeres430 => 4,
     }
 }
 
@@ -256,6 +257,7 @@ fn decode_protocol(code: u8) -> Result<PcscCardProtocol, WorkerError> {
         1 => Ok(PcscCardProtocol::DnieCwa14890),
         2 => Ok(PcscCardProtocol::DnieNfcPace),
         3 => Ok(PcscCardProtocol::Iso7816Pkcs15),
+        4 => Ok(PcscCardProtocol::FnmtCeres430),
         _ => Err(WorkerError::Protocol),
     }
 }

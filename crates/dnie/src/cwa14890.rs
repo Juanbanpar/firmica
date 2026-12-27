@@ -1,26 +1,54 @@
-//! CEN CWA-14890 Secure Messaging (2-key 3DES-CBC + ISO 9797-1 Alg 3 Retail MAC)
-//! and mutual authentication for contact Spanish DNIe 2.0 / 3.0 / 4.0 smart cards.
+//! Pure-Rust CEN CWA-14890 Secure Messaging (2-key 3DES-CBC + ISO 9797-1 Alg 3 Retail MAC)
+//! and mutual authentication for contact Spanish DNIe 2.0 / 3.0 / 4.0 and FNMT-RCM CERES
+//! 4.30+ (`CeresSc`) smart cards.
 //!
-//! Uses OpenSSL 3's default-provider `DES-EDE-ECB`/`DES-EDE-CBC` (`K1||K1||K1` single-DES
-//! equivalence for Retail MAC so OpenSSL 3's legacy provider is never required).
+//! Uses `crypto-bigint` Montgomery modular exponentiation, pure-Rust FIPS 46-3 DES/3DES
+//! (`crate::des`), `sha1`, `getrandom`, `subtle`, and `zeroize` with zero OpenSSL or
+//! `unsafe` code.
 
 use crate::{
-    cwa_keys::{DnieCwaKeySet, DNIE_KEYSET_GEN1, DNIE_KEYSET_GEN2},
+    cwa_keys::{
+        DnieCwaKeySet, CERES_430_KEYSET, CERES_430_ROOT_CAR, DNIE_KEYSET_GEN1, DNIE_KEYSET_GEN2,
+    },
+    des::{des_ede2_cbc_decrypt, des_ede2_cbc_encrypt, retail_mac as des_retail_mac},
     transport::{encode_apdu, transmit_apdu, transmit_single, ApduResponse, ApduTransport},
     DnieError,
 };
-use openssl::{
-    bn::{BigNum, BigNumContext},
-    rand::rand_bytes,
-    sha::sha1,
-    symm::{Cipher, Crypter, Mode},
+use crypto_bigint::{
+    modular::{BoxedMontyForm, BoxedMontyParams},
+    BoxedUint, CheckedSub as _, Odd,
 };
+use sha1_11::{Digest as _, Sha1};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroize as _;
 
 /// Active CEN CWA-14890 Secure Messaging session (`CLA = 0x0C`, 3DES-CBC + Retail MAC).
 pub struct CwaSecureChannel {
     k_enc: [u8; 16],
     k_mac: [u8; 16],
     ssc: u64,
+}
+
+impl Drop for CwaSecureChannel {
+    fn drop(&mut self) {
+        self.k_enc.zeroize();
+        self.k_mac.zeroize();
+        self.ssc.zeroize();
+    }
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h = Sha1::new();
+    h.update(data);
+    h.finalize().into()
+}
+
+fn fill_random(buf: &mut [u8]) -> Result<(), DnieError> {
+    getrandom::fill(buf).map_err(|_| DnieError::Unavailable)
+}
+
+fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 #[cfg(feature = "test-cwa-keyset")]
@@ -146,8 +174,9 @@ impl CwaSecureChannel {
         let ef_601f = read_plain_ef_by_path(transport, &[0x60, 0x1F])?;
 
         // Select test keyset ONLY when compiled with `test-cwa-keyset`, `FIRMICA_TEST_CWA_KEYSET`
-        // is set, and the card's EF 6020 carries the synthetic simulator CAR `ESTEST01`.
-        let keyset = select_keyset(&ef_6020)?;
+        // is set, and the card's EF 6020 carries the synthetic simulator CAR `esRDIt00`.
+        // Otherwise match FNMT CERES 4.30+ (by ATR or FNMT CAR) or DNIe Gen2 / Gen1.
+        let keyset = select_keyset(transport.atr(), &ef_6020)?;
 
         // 3. Recover and verify card public key (pk_icc) via ISO 9796-2 CVC chain
         let (sub_ca_n, sub_ca_e) =
@@ -225,8 +254,8 @@ impl CwaSecureChannel {
         //    H = SHA-1(PRND1(74) || K_IFD(32) || RND.ICC(8) || SN.ICC_8(8))
         let mut prnd1 = [0u8; 74];
         let mut k_ifd = [0u8; 32];
-        rand_bytes(&mut prnd1).map_err(|_| DnieError::Unavailable)?;
-        rand_bytes(&mut k_ifd).map_err(|_| DnieError::Unavailable)?;
+        fill_random(&mut prnd1)?;
+        fill_random(&mut k_ifd)?;
 
         let mut ext_plain = Vec::with_capacity(1 + 74 + 32 + 20 + 1);
         ext_plain.push(0x6A);
@@ -237,7 +266,7 @@ impl CwaSecureChannel {
         hash_in.extend_from_slice(&k_ifd);
         hash_in.extend_from_slice(rnd_icc);
         hash_in.extend_from_slice(&sn_icc);
-        ext_plain.extend_from_slice(&sha1(&hash_in));
+        ext_plain.extend_from_slice(&sha1_digest(&hash_in));
         ext_plain.push(0xBC);
 
         let sig_ext = rsa_raw_modexp_min(&ext_plain, keyset.ifd_pin_d(), keyset.ifd_pin_n())?;
@@ -248,12 +277,13 @@ impl CwaSecureChannel {
         )?
         .is_ok()
         {
+            k_ifd.zeroize();
             return Err(DnieError::TokenIdentity);
         }
 
         // 8. INTERNAL AUTHENTICATE (CWA-14890 §9.2.3)
         let mut rnd_ifd = [0u8; 8];
-        rand_bytes(&mut rnd_ifd).map_err(|_| DnieError::Unavailable)?;
+        fill_random(&mut rnd_ifd)?;
         let mut int_in = Vec::with_capacity(16);
         int_in.extend_from_slice(&rnd_ifd);
         int_in.extend_from_slice(keyset.sn_ifd_pin());
@@ -262,12 +292,14 @@ impl CwaSecureChannel {
             &encode_apdu(0x00, 0x88, 0x00, 0x00, &int_in, Some(128)),
         )?;
         if !int_resp.is_ok() || int_resp.data.len() != 128 {
+            k_ifd.zeroize();
             return Err(DnieError::Protocol);
         }
 
         let dec_int = rsa_raw_modexp(&int_resp.data, keyset.ifd_pin_d(), keyset.ifd_pin_n())?;
         let rec_int = rsa_recover_iso9796_min(&dec_int, &icc_e, &icc_n)?;
         if rec_int.len() != 128 || rec_int[0] != 0x6A || rec_int[127] != 0xBC {
+            k_ifd.zeroize();
             return Err(DnieError::Protocol);
         }
         let prnd2 = &rec_int[1..75];
@@ -279,7 +311,8 @@ impl CwaSecureChannel {
         verify_in.extend_from_slice(k_icc);
         verify_in.extend_from_slice(&rnd_ifd);
         verify_in.extend_from_slice(keyset.sn_ifd_pin());
-        if !openssl::memcmp::eq(recv_hash, &sha1(&verify_in)) {
+        if !ct_bytes_eq(recv_hash, &sha1_digest(&verify_in)) {
+            k_ifd.zeroize();
             return Err(DnieError::Protocol);
         }
 
@@ -288,8 +321,10 @@ impl CwaSecureChannel {
         for i in 0..32 {
             k_seed[i] = k_ifd[i] ^ k_icc[i];
         }
+        k_ifd.zeroize();
         let k_enc = derive_des_key(&k_seed, 1);
         let k_mac = derive_des_key(&k_seed, 2);
+        k_seed.zeroize();
         let mut ssc_bytes = [0u8; 8];
         ssc_bytes[..4].copy_from_slice(&rnd_icc[4..8]);
         ssc_bytes[4..8].copy_from_slice(&rnd_ifd[4..8]);
@@ -418,7 +453,7 @@ impl CwaSecureChannel {
         mac_in.extend_from_slice(&self.ssc.to_be_bytes());
         mac_in.extend_from_slice(&iso7816_pad8(&resp_protected));
         let expected_mac = retail_mac(&self.k_mac, &mac_in)?;
-        if received_mac.len() != 8 || !openssl::memcmp::eq(received_mac, &expected_mac) {
+        if received_mac.len() != 8 || !ct_bytes_eq(received_mac, &expected_mac) {
             return Err(DnieError::Protocol);
         }
 
@@ -440,7 +475,7 @@ impl CwaSecureChannel {
     }
 }
 
-fn select_keyset(ef_6020: &[u8]) -> Result<SelectedKeySet, DnieError> {
+fn select_keyset(atr: &[u8], ef_6020: &[u8]) -> Result<SelectedKeySet, DnieError> {
     #[cfg(feature = "test-cwa-keyset")]
     if ef_6020.windows(8).any(|w| w == b"esRDIt00") {
         if let Ok(path) = std::env::var("FIRMICA_TEST_CWA_KEYSET") {
@@ -449,6 +484,11 @@ fn select_keyset(ef_6020: &[u8]) -> Result<SelectedKeySet, DnieError> {
                 serde_json::from_slice(&raw).map_err(|_| DnieError::Protocol)?;
             return Ok(SelectedKeySet::TestOwned(Box::new(parsed)));
         }
+    }
+
+    if crate::session::is_ceres_430_atr(atr) || ef_6020.windows(8).any(|w| w == CERES_430_ROOT_CAR)
+    {
+        return Ok(SelectedKeySet::Static(&CERES_430_KEYSET));
     }
 
     if ef_6020
@@ -550,7 +590,7 @@ pub fn recover_cvc_rsa_key(
     let mut full = Vec::with_capacity(msg_part.len() + pu_rem.len());
     full.extend_from_slice(msg_part);
     full.extend_from_slice(pu_rem);
-    if !openssl::memcmp::eq(recv_hash, &sha1(&full)) {
+    if !ct_bytes_eq(recv_hash, &sha1_digest(&full)) {
         return Err(DnieError::Protocol);
     }
     // Official DGP CVCs encode `n (128 bytes) || e (4 bytes: 00 01 00 01)`.
@@ -565,67 +605,69 @@ pub fn recover_cvc_rsa_key(
     Ok((n, e))
 }
 
-fn rsa_raw_modexp(msg: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, DnieError> {
-    if modulus.is_empty() || exp.is_empty() {
+fn uint_to_fixed_be(val: &BoxedUint, len: usize) -> Result<Vec<u8>, DnieError> {
+    let raw = val.to_be_bytes();
+    if raw.len() >= len {
+        // Ensure any leading bytes above `len` are zero.
+        if raw[..raw.len() - len].iter().any(|&b| b != 0) {
+            return Err(DnieError::Protocol);
+        }
+        Ok(raw[raw.len() - len..].to_vec())
+    } else {
+        let mut out = vec![0u8; len];
+        out[len - raw.len()..].copy_from_slice(&raw);
+        Ok(out)
+    }
+}
+
+fn boxed_mod_exp(
+    msg: &[u8],
+    exp: &[u8],
+    modulus: &[u8],
+) -> Result<(BoxedUint, BoxedUint), DnieError> {
+    if modulus.is_empty() || exp.is_empty() || msg.is_empty() {
         return Err(DnieError::Protocol);
     }
-    let mut ctx = BigNumContext::new().map_err(|_| DnieError::Unavailable)?;
-    let m = BigNum::from_slice(msg).map_err(|_| DnieError::Unavailable)?;
-    let e = BigNum::from_slice(exp).map_err(|_| DnieError::Unavailable)?;
-    let n = BigNum::from_slice(modulus).map_err(|_| DnieError::Unavailable)?;
-    let mut out = BigNum::new().map_err(|_| DnieError::Unavailable)?;
-    out.mod_exp(&m, &e, &n, &mut ctx)
-        .map_err(|_| DnieError::Unavailable)?;
-    out.to_vec_padded(modulus.len() as i32)
-        .map_err(|_| DnieError::Unavailable)
+    let max_bytes = modulus.len().max(exp.len()).max(msg.len());
+    let bit_prec = ((max_bytes * 8) as u32).next_multiple_of(64);
+    let n = BoxedUint::from_be_slice(modulus, bit_prec).map_err(|_| DnieError::Protocol)?;
+    let m = BoxedUint::from_be_slice(msg, bit_prec).map_err(|_| DnieError::Protocol)?;
+    let e = BoxedUint::from_be_slice(exp, bit_prec).map_err(|_| DnieError::Protocol)?;
+    let odd_n = Odd::new(n.clone())
+        .into_option()
+        .ok_or(DnieError::Protocol)?;
+    let params = BoxedMontyParams::new(odd_n);
+    let res = BoxedMontyForm::new(m, &params).pow(&e).retrieve();
+    Ok((res, n))
+}
+
+fn rsa_raw_modexp(msg: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, DnieError> {
+    let (out, _) = boxed_mod_exp(msg, exp, modulus)?;
+    uint_to_fixed_be(&out, modulus.len())
 }
 
 fn rsa_raw_modexp_min(msg: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, DnieError> {
-    let mut ctx = BigNumContext::new().map_err(|_| DnieError::Unavailable)?;
-    let m = BigNum::from_slice(msg).map_err(|_| DnieError::Unavailable)?;
-    let e = BigNum::from_slice(exp).map_err(|_| DnieError::Unavailable)?;
-    let n = BigNum::from_slice(modulus).map_err(|_| DnieError::Unavailable)?;
-    let mut s = BigNum::new().map_err(|_| DnieError::Unavailable)?;
-    s.mod_exp(&m, &e, &n, &mut ctx)
-        .map_err(|_| DnieError::Unavailable)?;
-    let mut alt = BigNum::new().map_err(|_| DnieError::Unavailable)?;
-    alt.checked_sub(&n, &s)
-        .map_err(|_| DnieError::Unavailable)?;
+    let (s, n) = boxed_mod_exp(msg, exp, modulus)?;
+    let alt = n.checked_sub(&s).into_option().ok_or(DnieError::Protocol)?;
     let chosen = if alt < s { alt } else { s };
-    chosen
-        .to_vec_padded(modulus.len() as i32)
-        .map_err(|_| DnieError::Unavailable)
+    uint_to_fixed_be(&chosen, modulus.len())
 }
 
 fn rsa_recover_iso9796_min(sig: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, DnieError> {
-    if modulus.is_empty() || exp.is_empty() {
-        return Err(DnieError::Protocol);
-    }
-    let mut ctx = BigNumContext::new().map_err(|_| DnieError::Unavailable)?;
-    let s = BigNum::from_slice(sig).map_err(|_| DnieError::Unavailable)?;
-    let e = BigNum::from_slice(exp).map_err(|_| DnieError::Unavailable)?;
-    let n = BigNum::from_slice(modulus).map_err(|_| DnieError::Unavailable)?;
-    let mut r = BigNum::new().map_err(|_| DnieError::Unavailable)?;
-    r.mod_exp(&s, &e, &n, &mut ctx)
-        .map_err(|_| DnieError::Unavailable)?;
-    let bytes = r
-        .to_vec_padded(modulus.len() as i32)
-        .map_err(|_| DnieError::Unavailable)?;
+    let (r, n) = boxed_mod_exp(sig, exp, modulus)?;
+    let bytes = uint_to_fixed_be(&r, modulus.len())?;
     if bytes.last() == Some(&0xBC) {
         return Ok(bytes);
     }
-    let mut alt = BigNum::new().map_err(|_| DnieError::Unavailable)?;
-    alt.checked_sub(&n, &r)
-        .map_err(|_| DnieError::Unavailable)?;
-    alt.to_vec_padded(modulus.len() as i32)
-        .map_err(|_| DnieError::Unavailable)
+    let alt = n.checked_sub(&r).into_option().ok_or(DnieError::Protocol)?;
+    uint_to_fixed_be(&alt, modulus.len())
 }
 
 fn derive_des_key(seed: &[u8; 32], counter: u32) -> [u8; 16] {
     let mut input = Vec::with_capacity(36);
     input.extend_from_slice(seed);
     input.extend_from_slice(&counter.to_be_bytes());
-    let h = sha1(&input);
+    let h = sha1_digest(&input);
     let mut key = [0u8; 16];
     for i in 0..16 {
         let b = h[i] & 0xFE;
@@ -638,72 +680,12 @@ fn derive_des_key(seed: &[u8; 32], counter: u32) -> [u8; 16] {
     key
 }
 
-fn single_des_ecb_encrypt(key8: &[u8], block: &[u8; 8]) -> Result<[u8; 8], DnieError> {
-    let mut k24 = [0u8; 24];
-    k24[..8].copy_from_slice(key8);
-    k24[8..16].copy_from_slice(key8);
-    k24[16..24].copy_from_slice(key8);
-    let mut c = Crypter::new(Cipher::des_ede3_ecb(), Mode::Encrypt, &k24, None)
-        .map_err(|_| DnieError::Unavailable)?;
-    c.pad(false);
-    let mut out = [0u8; 16];
-    let n = c
-        .update(block, &mut out)
-        .map_err(|_| DnieError::Unavailable)?;
-    let m = c
-        .finalize(&mut out[n..])
-        .map_err(|_| DnieError::Unavailable)?;
-    if n + m != 8 {
-        return Err(DnieError::Unavailable);
-    }
-    let mut res = [0u8; 8];
-    res.copy_from_slice(&out[..8]);
-    Ok(res)
-}
-
-fn single_des_ecb_decrypt(key8: &[u8], block: &[u8; 8]) -> Result<[u8; 8], DnieError> {
-    let mut k24 = [0u8; 24];
-    k24[..8].copy_from_slice(key8);
-    k24[8..16].copy_from_slice(key8);
-    k24[16..24].copy_from_slice(key8);
-    let mut c = Crypter::new(Cipher::des_ede3_ecb(), Mode::Decrypt, &k24, None)
-        .map_err(|_| DnieError::Unavailable)?;
-    c.pad(false);
-    let mut out = [0u8; 16];
-    let n = c
-        .update(block, &mut out)
-        .map_err(|_| DnieError::Unavailable)?;
-    let m = c
-        .finalize(&mut out[n..])
-        .map_err(|_| DnieError::Unavailable)?;
-    if n + m != 8 {
-        return Err(DnieError::Unavailable);
-    }
-    let mut res = [0u8; 8];
-    res.copy_from_slice(&out[..8]);
-    Ok(res)
-}
-
-/// ISO/IEC 9797-1 MAC Algorithm 3 (Retail MAC) over 8-byte-aligned `data` using 16-byte `k_mac`.
+/// ISO/IEC 9797-1 MAC Algorithm 3 (Retail MAC) over 8-byte-aligned `data_padded` using 16-byte `k_mac`.
 pub fn retail_mac(k_mac: &[u8; 16], data_padded: &[u8]) -> Result<[u8; 8], DnieError> {
-    let k1 = &k_mac[..8];
-    let k2 = &k_mac[8..16];
-    let mut state = [0u8; 8];
-    for chunk in data_padded.as_chunks::<8>().0 {
-        for i in 0..8 {
-            state[i] ^= chunk[i];
-        }
-        state = single_des_ecb_encrypt(k1, &state)?;
+    if !data_padded.len().is_multiple_of(8) {
+        return Err(DnieError::Protocol);
     }
-    state = single_des_ecb_decrypt(k2, &state)?;
-    single_des_ecb_encrypt(k1, &state)
-}
-
-fn expand_2key_3des(k16: &[u8; 16]) -> [u8; 24] {
-    let mut k24 = [0u8; 24];
-    k24[..16].copy_from_slice(k16);
-    k24[16..24].copy_from_slice(&k16[..8]);
-    k24
+    Ok(des_retail_mac(k_mac, data_padded))
 }
 
 fn des_ede_cbc_encrypt_nopad(
@@ -711,19 +693,10 @@ fn des_ede_cbc_encrypt_nopad(
     iv: &[u8; 8],
     data: &[u8],
 ) -> Result<Vec<u8>, DnieError> {
-    let k24 = expand_2key_3des(k_enc);
-    let mut c = Crypter::new(Cipher::des_ede3_cbc(), Mode::Encrypt, &k24, Some(iv))
-        .map_err(|_| DnieError::Unavailable)?;
-    c.pad(false);
-    let mut out = vec![0u8; data.len() + 8];
-    let n = c
-        .update(data, &mut out)
-        .map_err(|_| DnieError::Unavailable)?;
-    let m = c
-        .finalize(&mut out[n..])
-        .map_err(|_| DnieError::Unavailable)?;
-    out.truncate(n + m);
-    Ok(out)
+    if !data.len().is_multiple_of(8) {
+        return Err(DnieError::Protocol);
+    }
+    Ok(des_ede2_cbc_encrypt(k_enc, iv, data))
 }
 
 fn des_ede_cbc_decrypt_nopad(
@@ -731,19 +704,10 @@ fn des_ede_cbc_decrypt_nopad(
     iv: &[u8; 8],
     data: &[u8],
 ) -> Result<Vec<u8>, DnieError> {
-    let k24 = expand_2key_3des(k_enc);
-    let mut c = Crypter::new(Cipher::des_ede3_cbc(), Mode::Decrypt, &k24, Some(iv))
-        .map_err(|_| DnieError::Unavailable)?;
-    c.pad(false);
-    let mut out = vec![0u8; data.len() + 8];
-    let n = c
-        .update(data, &mut out)
-        .map_err(|_| DnieError::Unavailable)?;
-    let m = c
-        .finalize(&mut out[n..])
-        .map_err(|_| DnieError::Unavailable)?;
-    out.truncate(n + m);
-    Ok(out)
+    if !data.len().is_multiple_of(8) {
+        return Err(DnieError::Protocol);
+    }
+    Ok(des_ede2_cbc_decrypt(k_enc, iv, data))
 }
 
 fn iso7816_pad8(data: &[u8]) -> Vec<u8> {
@@ -868,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn dnie_gen1_and_gen2_c_cv_ca_verify_against_root_ca_keys() {
+    fn dnie_gen1_gen2_cvc_chains_and_ceres_430_keyset_verify_in_pure_rust() {
         for ks in [&DNIE_KEYSET_GEN1, &DNIE_KEYSET_GEN2] {
             let (sub_n, sub_e) = recover_cvc_rsa_key(ks.c_cv_ca, ks.root_ca_n, ks.root_ca_e)
                 .expect("official DGP C_CV_CA must verify against DGP Root CA");
@@ -879,5 +843,35 @@ mod tests {
             assert_eq!(ifd_n, ks.ifd_pin_n);
             assert_eq!(ifd_e, ks.root_ca_e);
         }
+
+        // FNMT CERES 4.30+ (`CeresSc`) terminal CVC chain is rooted at FNMT's card-resident
+        // `esTCR\x60\x00\x11` key while card EF.6020 uses `CA_COMPONENT_PUBLIC_KEY` (`ROOT_CA_N_GEN1`).
+        // Verify: (a) both CVCs unwrap cleanly, (b) `IFD_N_CERES_430` / `IFD_D_CERES_430` form a
+        // mathematically valid RSA-1024 keypair for e=65537, and (c) `select_keyset` picks CERES
+        // 4.30+ both by ATR and by CAR.
+        assert!(strip_cvc_outer(CERES_430_KEYSET.c_cv_ca)
+            .unwrap()
+            .ends_with(&CERES_430_ROOT_CAR));
+        assert!(strip_cvc_outer(CERES_430_KEYSET.c_cv_ifd_pin)
+            .unwrap()
+            .ends_with(CERES_430_KEYSET.cvc_intca_keyref));
+        let mut msg = [0u8; 128];
+        msg[0] = 0x6A;
+        msg[127] = 0xBC;
+        let enc =
+            rsa_raw_modexp(&msg, CERES_430_KEYSET.root_ca_e, CERES_430_KEYSET.ifd_pin_n).unwrap();
+        let dec =
+            rsa_raw_modexp(&enc, CERES_430_KEYSET.ifd_pin_d, CERES_430_KEYSET.ifd_pin_n).unwrap();
+        assert_eq!(dec, msg);
+
+        let ceres_atr = [
+            0x3B, 0x7F, 0x96, 0x00, 0x00, 0x00, 0x6A, 0x46, 0x4E, 0x4D, 0x54, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x30, 0x03, 0x90, 0x00,
+        ];
+        let by_atr = select_keyset(&ceres_atr, &[]).unwrap();
+        assert_eq!(by_atr.ifd_pin_n(), CERES_430_KEYSET.ifd_pin_n);
+        assert_eq!(by_atr.sn_ifd_pin(), CERES_430_KEYSET.sn_ifd_pin);
+        let by_car = select_keyset(&[], CERES_430_KEYSET.c_cv_ca).unwrap();
+        assert_eq!(by_car.ifd_pin_n(), CERES_430_KEYSET.ifd_pin_n);
     }
 }

@@ -1,5 +1,9 @@
-use crate::{tr, Card};
+use crate::{
+    i18n::{t, Locale, TextKey},
+    Card,
+};
 use dioxus::prelude::*;
+use firmica_core::preferences::LanguagePreference;
 use serde::Deserialize;
 
 const READ_PREFERENCES: &str = r#"
@@ -25,43 +29,6 @@ try {
     return false;
 }
 "#;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Language {
-    #[default]
-    System,
-    English,
-    Spanish,
-}
-
-impl Language {
-    const fn value(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::English => "en",
-            Self::Spanish => "es",
-        }
-    }
-
-    fn from_preference(value: Option<&str>) -> Self {
-        match value {
-            Some("en") => Self::English,
-            Some("es") => Self::Spanish,
-            _ => Self::System,
-        }
-    }
-
-    fn system(languages: &[String]) -> Self {
-        languages
-            .iter()
-            .find_map(|tag| match tag.split('-').next() {
-                Some(language) if language.eq_ignore_ascii_case("es") => Some(Self::Spanish),
-                Some(language) if language.eq_ignore_ascii_case("en") => Some(Self::English),
-                _ => None,
-            })
-            .unwrap_or(Self::English)
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Appearance {
@@ -91,27 +58,24 @@ impl Appearance {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Preferences {
-    language: Language,
+    language: LanguagePreference,
     appearance: Appearance,
-    system_language: Language,
+    system_locale: Locale,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            language: Language::System,
+            language: LanguagePreference::System,
             appearance: Appearance::System,
-            system_language: Language::English,
+            system_locale: Locale::En,
         }
     }
 }
 
 impl Preferences {
-    fn locale(self) -> Language {
-        match self.language {
-            Language::System => self.system_language,
-            preferred => preferred,
-        }
+    const fn locale(self) -> Locale {
+        Locale::from_preference(self.language, self.system_locale)
     }
 }
 
@@ -126,9 +90,13 @@ struct StoredPreferences {
 impl From<StoredPreferences> for Preferences {
     fn from(stored: StoredPreferences) -> Self {
         Self {
-            language: Language::from_preference(stored.language.as_deref()),
+            language: stored
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_code)
+                .unwrap_or(LanguagePreference::System),
             appearance: Appearance::from_preference(stored.appearance.as_deref()),
-            system_language: Language::system(&stored.system),
+            system_locale: Locale::from_system_languages(&stored.system),
         }
     }
 }
@@ -140,9 +108,81 @@ struct PreferencesState {
     saved: Signal<bool>,
 }
 
-/// Read the effective language anywhere in the app.
+impl PreferencesState {
+    fn apply(mut self, next: Preferences) {
+        self.current.set(next);
+        let writer = document::eval(WRITE_PREFERENCES);
+        if writer
+            .send((next.language.as_str(), next.appearance.value()))
+            .is_err()
+        {
+            self.saved.set(false);
+            return;
+        }
+        spawn(async move {
+            let saved = writer.join::<bool>().await.unwrap_or(false);
+            if *self.current.peek() == next {
+                self.saved.set(saved);
+            }
+        });
+    }
+}
+
+/// Reactive handle for reading and changing the active [`LanguagePreference`].
+#[derive(Clone, Copy)]
+pub struct LanguageControl {
+    state: PreferencesState,
+}
+
+impl LanguageControl {
+    /// Current persisted language preference (`System` or an explicit language override).
+    pub fn preference(self) -> LanguagePreference {
+        self.state.current.read().language
+    }
+
+    /// Effective resolved [`Locale`].
+    pub fn locale(self) -> Locale {
+        self.state.current.read().locale()
+    }
+
+    /// Whether stored preferences have finished loading from the platform WebView store.
+    pub fn loaded(self) -> bool {
+        (self.state.loaded)()
+    }
+
+    /// Update and persist the active language preference immediately.
+    pub fn set(self, language: LanguagePreference) {
+        let current = *(self.state.current.peek());
+        self.state.apply(Preferences {
+            language,
+            ..current
+        });
+    }
+}
+
+/// Access the reactive language controller anywhere under [`PreferencesRoot`].
+pub fn use_language_control() -> LanguageControl {
+    LanguageControl {
+        state: use_context::<PreferencesState>(),
+    }
+}
+
+/// Read the active UI [`Locale`] anywhere under [`PreferencesRoot`].
+pub fn use_locale() -> Locale {
+    use_context::<PreferencesState>().current.read().locale()
+}
+
+/// Read the active UI [`Locale`] when inside [`PreferencesRoot`], or `None` outside it.
+pub fn try_use_locale() -> Option<Locale> {
+    try_use_context::<PreferencesState>().map(|state| state.current.read().locale())
+}
+
+/// Read whether legacy bilingual UI text should fall back to Spanish.
+///
+/// Returns `true` for Spanish (`es`) and co-official languages of Spain (`gl`, `ca`, `eu`),
+/// and `false` for English and other EU locales.
 pub fn use_spanish() -> bool {
-    use_context::<PreferencesState>().current.read().locale() == Language::Spanish
+    use_locale().is_spanish_family()
 }
 
 /// Provide application-wide locale and appearance using the platform WebView preferences store.
@@ -166,9 +206,9 @@ pub fn PreferencesRoot(children: Element) -> Element {
         loaded.set(true);
     });
     let preferences = current();
-    let effective_lang = preferences.locale().value();
+    let effective_lang = preferences.locale().code();
     use_effect(move || {
-        let lang = current().locale().value();
+        let lang = current().locale().code();
         let _ = document::eval(&format!("document.documentElement.lang = '{lang}';"));
     });
     rsx! {
@@ -178,57 +218,57 @@ pub fn PreferencesRoot(children: Element) -> Element {
     }
 }
 
+fn language_option_label(option: LanguagePreference, active_locale: Locale) -> &'static str {
+    match option {
+        LanguagePreference::System => t(active_locale, TextKey::PreferencesLanguageSystem),
+        other => Locale::from_preference(other, active_locale).native_name(),
+    }
+}
+
 /// Centralized language and theme settings. Changes apply immediately.
 #[component]
 pub fn PreferencesPanel() -> Element {
-    let mut state = use_context::<PreferencesState>();
+    let state = use_context::<PreferencesState>();
     let settings = state.current.read();
-    let es = settings.locale() == Language::Spanish;
+    let locale = settings.locale();
     let enabled = (state.loaded)();
     let update = EventHandler::new(move |next: Preferences| {
-        state.current.set(next);
-        let writer = document::eval(WRITE_PREFERENCES);
-        if writer
-            .send((next.language.value(), next.appearance.value()))
-            .is_err()
-        {
-            state.saved.set(false);
-            return;
-        }
-        spawn(async move {
-            let saved = writer.join::<bool>().await.unwrap_or(false);
-            if *state.current.peek() == next {
-                state.saved.set(saved);
-            }
-        });
+        state.apply(next);
     });
     rsx! {
         Card { class: "preferences-card",
             fieldset { class: "dx-radio-group", disabled: !enabled,
-                legend { {tr(es, "Idioma", "Language")} }
-                for (value, label) in [
-                    (Language::System, tr(es, "Sistema", "System")),
-                    (Language::English, "English"),
-                    (Language::Spanish, "Español"),
-                ] {
-                    label { class: "dx-radio-item",
-                        input { r#type: "radio", name: "firmica-language", value: value.value(),
-                            checked: settings.language == value,
-                            onchange: move |_| update.call(Preferences { language: value, ..(state.current)() }),
+                legend { {t(locale, TextKey::PreferencesLanguage)} }
+                for value in LanguagePreference::ALL {
+                    {
+                        let label = language_option_label(value, locale);
+                        rsx! {
+                            label { key: "lang-{value.as_str()}", class: "dx-radio-item",
+                                input {
+                                    r#type: "radio",
+                                    name: "firmica-language",
+                                    value: value.as_str(),
+                                    checked: settings.language == value,
+                                    onchange: move |_| update.call(Preferences { language: value, ..(state.current)() }),
+                                }
+                                "{label}"
+                            }
                         }
-                        "{label}"
                     }
                 }
             }
             fieldset { class: "dx-radio-group", disabled: !enabled,
-                legend { {tr(es, "Apariencia", "Appearance")} }
+                legend { {t(locale, TextKey::PreferencesAppearance)} }
                 for (value, label) in [
-                    (Appearance::System, tr(es, "Automática", "Auto")),
-                    (Appearance::Light, tr(es, "Clara", "Light")),
-                    (Appearance::Dark, tr(es, "Oscura", "Dark")),
+                    (Appearance::System, t(locale, TextKey::PreferencesAppearanceSystem)),
+                    (Appearance::Light, t(locale, TextKey::PreferencesAppearanceLight)),
+                    (Appearance::Dark, t(locale, TextKey::PreferencesAppearanceDark)),
                 ] {
-                    label { class: "dx-radio-item",
-                        input { r#type: "radio", name: "firmica-appearance", value: value.value(),
+                    label { key: "appearance-{value.value()}", class: "dx-radio-item",
+                        input {
+                            r#type: "radio",
+                            name: "firmica-appearance",
+                            value: value.value(),
                             checked: settings.appearance == value,
                             onchange: move |_| update.call(Preferences { appearance: value, ..(state.current)() }),
                         }
@@ -237,7 +277,7 @@ pub fn PreferencesPanel() -> Element {
                 }
             }
             if !(state.saved)() {
-                p { role: "status", {tr(es, "Los ajustes están activos durante esta sesión.", "These settings apply for this session.")} }
+                p { role: "status", {t(locale, TextKey::PreferencesSessionNotice)} }
             }
         }
     }
@@ -255,14 +295,29 @@ mod tests {
             appearance: Some("dark".into()),
         };
         let mut preferences = Preferences::from(stored);
-        assert!(preferences.locale() == Language::Spanish);
+        assert_eq!(preferences.locale(), Locale::Gl);
+        assert!(preferences.locale().is_spanish_family());
         assert_eq!(preferences.appearance.value(), "dark");
-        preferences.language = Language::English;
-        assert_eq!(preferences.locale().value(), "en");
-        assert_eq!(Language::system(&["fr".into()]).value(), "en");
-        assert_eq!(
-            Appearance::from_preference(Some("invalid")).value(),
-            "system"
-        );
+
+        preferences.language = LanguagePreference::En;
+        assert_eq!(preferences.locale(), Locale::En);
+        assert_eq!(preferences.locale().code(), "en");
+
+        let stored_french = StoredPreferences {
+            system: vec!["fr-FR".into()],
+            language: None,
+            appearance: None,
+        };
+        assert_eq!(Preferences::from(stored_french).locale(), Locale::Fr);
+
+        let stored_override = StoredPreferences {
+            system: vec!["en-US".into()],
+            language: Some("eu".into()),
+            appearance: Some("invalid".into()),
+        };
+        let overridden = Preferences::from(stored_override);
+        assert_eq!(overridden.locale(), Locale::Eu);
+        assert!(overridden.locale().is_spanish_family());
+        assert_eq!(overridden.appearance.value(), "system");
     }
 }
