@@ -36,6 +36,15 @@ pub enum EaaError {
     /// Unsupported cryptographic algorithm or JWK/COSE_Key curve.
     #[error("unsupported cryptographic algorithm")]
     UnsupportedAlgorithm,
+    /// Malformed `openid-credential-offer://`, `openid4vp://`, or non-public/non-HTTPS URL.
+    #[error("invalid or non-public OpenID4VC URI")]
+    InvalidUri,
+    /// Malformed OpenID4VCI / OpenID4VP request, metadata, or response object.
+    #[error("invalid OpenID4VC protocol message or metadata")]
+    InvalidProtocolRequest,
+    /// Presented credentials did not satisfy the DCQL query.
+    #[error("credentials did not satisfy DCQL query")]
+    DcqlMismatch,
     /// Underlying signing key failure.
     #[error("signing key error: {0}")]
     Signing(#[from] SigningError),

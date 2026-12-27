@@ -41,6 +41,7 @@
 
 pub mod csc;
 pub mod lote;
+pub mod oid4vc;
 pub mod proxy;
 mod public_ip;
 pub mod qwac;
@@ -70,6 +71,11 @@ pub use lote::{
     validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,
     LoTEValidationJobConfig, LoTEValidationJobSummary, MAX_JOB_POINTERS, MAX_LOTE_DOWNLOAD_BYTES,
     MAX_LOTE_URL_LEN,
+};
+pub use oid4vc::{
+    fetch_credential_offer, fetch_issuer_metadata, fetch_vp_request_object, post_vp_response,
+    request_c_nonce, request_credential, validate_oid4vc_url, Oid4vcClient, Oid4vcNetError,
+    VpDirectPostResult, MAX_OID4VC_RESPONSE_BYTES, MAX_OID4VC_URL_LEN,
 };
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
