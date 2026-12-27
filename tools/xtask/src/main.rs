@@ -1,11 +1,11 @@
-//! Workspace build tasks. Application builds continue to use Dioxus's asset and bundling pipeline.
+//! Workspace desktop build and OS packaging tasks.
+//! Application builds continue to use Dioxus's asset and bundling pipeline.
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{env, path::PathBuf, process::Command};
 
 mod desktop;
-mod install_dx;
-mod preview;
 
 #[derive(Parser)]
 struct Cli {
@@ -19,10 +19,6 @@ enum Task {
     Build(desktop::Options),
     /// Package the desktop application with its companion worker.
     Bundle(desktop::Options),
-    /// Install the checksum-pinned Dioxus CLI used by CI.
-    InstallDx,
-    /// Build the PDF preview worker for native Dioxus apps.
-    Preview,
 }
 
 fn main() -> Result<()> {
@@ -35,8 +31,6 @@ fn main() -> Result<()> {
     match Cli::parse().task {
         Task::Build(options) => desktop::run(&root, false, options),
         Task::Bundle(options) => desktop::run(&root, true, options),
-        Task::InstallDx => install_dx::run(),
-        Task::Preview => preview::build(&root, &preview::target_directory(&root)?),
     }
 }
 

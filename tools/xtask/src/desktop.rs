@@ -1,13 +1,34 @@
 use crate::{cargo, output, run as checked};
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use std::{fs, path::Path, process::Command};
+use serde::Deserialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(windows, test))]
 mod windows;
+
+#[derive(Deserialize)]
+struct Metadata {
+    target_directory: PathBuf,
+}
+
+fn target_directory(root: &Path) -> Result<PathBuf> {
+    let stdout = output(cargo().current_dir(root).args([
+        "metadata",
+        "--locked",
+        "--no-deps",
+        "--format-version",
+        "1",
+    ]))?;
+    Ok(serde_json::from_str::<Metadata>(&stdout)?.target_directory)
+}
 
 #[derive(Args)]
 pub struct Options {
@@ -30,8 +51,7 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
     let suffix = if windows_host { ".exe" } else { "" };
     let release = options.release || (bundle && !options.debug);
     let profile = if release { "release" } else { "debug" };
-    let target = crate::preview::target_directory(root)?;
-    crate::preview::build(root, &target)?;
+    let target = target_directory(root)?;
     let mut build = cargo();
     build
         .current_dir(root)
@@ -117,8 +137,7 @@ pub fn run(root: &Path, bundle: bool, options: Options) -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn runtime_assets(assets: &Path) -> Result<Vec<std::path::PathBuf>> {
-    use std::path::PathBuf;
+fn runtime_assets(assets: &Path) -> Result<Vec<PathBuf>> {
     let mut stylesheet = None;
     for entry in fs::read_dir(assets)
         .with_context(|| format!("cannot read application assets at {}", assets.display()))?
@@ -126,9 +145,6 @@ fn runtime_assets(assets: &Path) -> Result<Vec<std::path::PathBuf>> {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
-        if name == crate::preview::DIRECTORY && entry.file_type()?.is_dir() {
-            continue;
-        }
         let hash = name
             .to_str()
             .and_then(|name| name.strip_prefix("firmica-dxh"))
@@ -144,19 +160,5 @@ fn runtime_assets(assets: &Path) -> Result<Vec<std::path::PathBuf>> {
         }
         stylesheet = Some(PathBuf::from(name));
     }
-    let mut paths = vec![stylesheet.context("missing desktop stylesheet")?];
-    let preview = Path::new(crate::preview::DIRECTORY);
-    let entries = fs::read_dir(assets.join(preview))?.collect::<std::io::Result<Vec<_>>>()?;
-    if entries.len() != crate::preview::FILES.len() {
-        bail!("unexpected PDF preview asset count");
-    }
-    for name in crate::preview::FILES {
-        let path = preview.join(name);
-        let metadata = fs::symlink_metadata(assets.join(&path))?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            bail!("invalid bundled PDF preview asset {}", path.display());
-        }
-        paths.push(path);
-    }
-    Ok(paths)
+    Ok(vec![stylesheet.context("missing desktop stylesheet")?])
 }

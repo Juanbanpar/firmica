@@ -4,17 +4,15 @@ Contributions are welcome. Prefer small, focused changes backed by tests using s
 
 ## Development Setup
 
-1. Install stable Rust, `dioxus-cli 0.7.10`, and `wasm-bindgen-cli 0.2.129`:
+1. Install stable Rust and `dioxus-cli 0.7.10`:
    ```sh
    cargo install dioxus-cli --version 0.7.10 --locked
-   rustup target add wasm32-unknown-unknown
-   cargo install wasm-bindgen-cli --version 0.2.129 --locked
    ```
-2. Build and run the desktop client with its companion worker and offline PDF preview:
+2. Build and run the desktop client with its companion worker:
    ```sh
    cargo xtask build
    ```
-   See [README.md](README.md#quick-start) for Windows, macOS, Android, iOS, and Web prerequisites.
+   Or for fast local hot reload with plain `dx serve`, build the worker once (`cargo build --locked -p firmica-key-worker`) and run `dx serve --platform desktop` in `packages/desktop`. See [README.md](README.md#quick-start) for Windows, macOS, Android, iOS, and Web prerequisites.
 
 ## Before Opening a Pull Request
 
@@ -23,8 +21,8 @@ Run the standard checks locally:
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all --check
-cargo test --locked --workspace --exclude firmica-pdf-preview --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa
-cargo clippy --locked --workspace --exclude firmica-pdf-preview --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
+cargo test --locked --workspace --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa
+cargo clippy --locked --workspace --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --no-deps
 cargo test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
 ```

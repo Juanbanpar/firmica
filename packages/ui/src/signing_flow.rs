@@ -36,6 +36,11 @@ impl SelectedDocument {
         &self.bytes
     }
 
+    /// Cheap clone of the shared document byte buffer.
+    pub(crate) fn bytes_arc(&self) -> Arc<[u8]> {
+        self.bytes.clone()
+    }
+
     /// Report whether this document looks like a PDF by header or filename extension.
     pub fn is_pdf(&self) -> bool {
         self.bytes.starts_with(b"%PDF-") || self.name.to_ascii_lowercase().ends_with(".pdf")

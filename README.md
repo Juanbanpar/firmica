@@ -38,19 +38,17 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for the complete feature-by-feature com
 
 ## Quick Start
 
-Install stable Rust, the pinned Dioxus CLI **0.7.10**, `wasm-bindgen-cli 0.2.129` (for the offline WASM PDF preview), and the [Dioxus native prerequisites](https://dioxuslabs.com/learn/0.7/guides/platforms/).
+Install stable Rust, the pinned Dioxus CLI **0.7.10**, and the [Dioxus native prerequisites](https://dioxuslabs.com/learn/0.7/guides/platforms/).
 
 ```sh
 cargo install dioxus-cli --version 0.7.10 --locked
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
-# Build desktop app, offline PDF preview, and companion key worker together:
+# Build desktop app and staged companion key worker together:
 cargo xtask build
 ./target/dx/firmica/debug/linux/app/firmica
 ```
 
-For UI-only hot reload without the staged key worker, run `cargo xtask preview` once and then `dx serve --platform desktop` inside `packages/desktop`. If an incremental build retains stale assets, remove the app folder under `target/dx` before rebuilding.
+For fast local development with plain `dx serve`, build the companion worker once (`cargo build --locked -p firmica-key-worker`) and run `dx serve --platform desktop` inside `packages/desktop` (debug builds automatically locate `target/debug/firmica-key-worker` under the same ownership and permission checks; release builds resolve strictly beside the `firmica` executable). If an incremental build retains stale assets, remove the app folder under `target/dx` before rebuilding.
 
 ### Packaging
 
@@ -79,7 +77,7 @@ For UI-only hot reload without the staged key worker, run `cargo xtask preview` 
 
 - **Mobile & Web:**
   ```sh
-  cargo xtask preview
+  rustup target add wasm32-unknown-unknown # for Web only
   dx build --package web --platform web
   cd packages/mobile && dx serve --platform android # or --platform ios on macOS
   ```
@@ -175,16 +173,16 @@ Bare `afirma://sign` desktop invocations without a live browser reply support re
 | `crates/signing`, `crates/cades`, `crates/pades`, `crates/xades`, `crates/asic`, `crates/jades`, `crates/cbades`, `crates/eaa` | Shared `SigningKey` trait (+ opt-in pure-Rust `software-key` with PQC ML-DSA/SLH-DSA and pure-Rust `.p12`/`.pfx` reader), crypto-agility & format options, `-B`/`-EPES`/`-T`/`-LT`/`-LTA` (+ opt-in legacy) encoders, CB-AdES, Evidence Records, SD-JWT VC / ISO 18013-5 mdoc / Token Status Lists / OpenID4VCI / OpenID4VP + DCQL, and offline verifiers |
 | `crates/certificates`, `crates/validation` | OpenSSL software key wrappers / public inspection, and ETSI EN 319 102-1 / RFC 5280 / OCSP / CRL / TS 119 612 TSL / EU DSS `constraint.xml` / ETSI & DSS XML+JSON reporting |
 | `crates/key-worker`, `crates/providers` | Resource-controlled companion key worker and desktop certificate store adapters |
-| `crates/pdf-preview` | Offline WASM PDF page renderer (`hayro`) |
-| `tools/xtask`, `tools/dnie-sim` | Companion-worker staging, PDF preview build, OS packaging tasks, and standalone DNIe simulator (`dnie-sim` PC/SC, PKCS#11, and `nfc-bridge`) |
+| `crates/pdf-preview` | Pure-Rust offline PDF page renderer (`hayro`) and accessible text extractor (`hayro-interpret`) |
+| `tools/xtask`, `tools/dnie-sim` | Companion-worker staging, OS packaging tasks, and standalone DNIe simulator (`dnie-sim` PC/SC, PKCS#11, and `nfc-bridge`) |
 
 ## Testing & Verification
 
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all --check
-cargo test --locked --workspace --exclude firmica-pdf-preview --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa
-cargo clippy --locked --workspace --exclude firmica-pdf-preview --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
+cargo test --locked --workspace --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa
+cargo clippy --locked --workspace --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude desktop --exclude mobile --exclude web --exclude ui --features firmica-core/signing,firmica-transport/desktop,firmica-transport/mobile,firmica-transport/tsa --no-deps
 cargo test --locked --manifest-path fuzz/Cargo.toml --target-dir target --test corpus
 ```
