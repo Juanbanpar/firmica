@@ -25,7 +25,11 @@ pub mod session;
 pub mod transport;
 
 pub use error::DnieError;
-pub use pace::{parse_ef_card_access, probe_card_access, PaceCurve, PaceSecureChannel};
+pub use pace::{
+    derive_mrz_key_seed, icao_check_digit, parse_ef_card_access, parse_ef_card_access_all,
+    parse_ef_card_access_info, probe_card_access, probe_card_access_info, PaceCipher, PaceCurve,
+    PaceInfo, PacePassword, PaceSecureChannel,
+};
 pub use pkcs15::{
     discover_pkcs15_certificates, maybe_decompress_dnie_cert, parse_cdf, parse_odf, parse_prkdf,
     ChannelOps, OdfPaths, ParsedCertRef, ParsedPrk, Pkcs15CertEntry,

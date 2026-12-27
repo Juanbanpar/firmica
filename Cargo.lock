@@ -2513,6 +2513,7 @@ dependencies = [
  "aes",
  "base64 0.22.1",
  "bp256",
+ "bp384",
  "cbc",
  "der 0.7.10",
  "elliptic-curve",

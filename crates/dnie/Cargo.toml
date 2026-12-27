@@ -17,6 +17,7 @@ fuzzing = []
 [dependencies]
 aes = { version = "0.9.3", default-features = false }
 bp256.workspace = true
+bp384.workspace = true
 cbc = { version = "0.2.1", default-features = false, features = ["alloc", "block-padding"] }
 der = { workspace = true, features = ["std", "oid"] }
 elliptic-curve = { version = "0.14.3", default-features = false, features = ["arithmetic", "sec1"] }
@@ -24,7 +25,7 @@ firmica-signing = { workspace = true, features = ["verification"] }
 flate2.workspace = true
 getrandom = { version = "0.4.3", default-features = false, features = ["sys_rng"] }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
-p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 secrecy.workspace = true
 sha1_11.workspace = true

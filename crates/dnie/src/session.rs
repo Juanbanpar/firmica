@@ -5,7 +5,7 @@
 #[cfg(feature = "cwa14890")]
 use crate::cwa14890::CwaSecureChannel;
 use crate::{
-    pace::{probe_card_access, PaceSecureChannel},
+    pace::{probe_card_access_info, PacePassword, PaceSecureChannel},
     pkcs15::{discover_pkcs15_certificates, ChannelOps},
     transport::{
         decode_pin_retry_sw, encode_apdu, probe_pin_retries_plain, transmit_apdu, ApduResponse,
@@ -139,7 +139,7 @@ pub fn discover_on_transport<T: ApduTransport>(
     result: &mut DiscoveryResult,
 ) -> Result<(), DnieError> {
     // 1. Check contactless PACE first (if EF.CardAccess is present AND PKCS#15 fails pre-PACE)
-    if let Some(curve) = probe_card_access(&mut transport) {
+    if let Some(pace_info) = probe_card_access_info(&mut transport) {
         let pre_pace_check = transmit_apdu(
             &mut transport,
             &encode_apdu(0x00, 0xA4, 0x08, 0x00, &[0x50, 0x15, 0x50, 0x31], Some(0)),
@@ -151,12 +151,13 @@ pub fn discover_on_transport<T: ApduTransport>(
             let Some(can_secret) = can else {
                 result.pace_prompts.push(PaceCardPrompt {
                     reader_name: reader_name.to_owned(),
-                    parameter_id: curve.parameter_id(),
+                    parameter_id: pace_info.curve.parameter_id(),
                 });
                 return Ok(());
             };
+            let password = PacePassword::can(can_secret.clone());
             let sm =
-                PaceSecureChannel::establish(&mut transport, can_secret.expose_secret(), curve)?;
+                PaceSecureChannel::establish_with_password(&mut transport, &password, pace_info)?;
             let mut ch = ActiveChannel {
                 transport,
                 mode: ChannelMode::Pace(sm),
@@ -295,14 +296,16 @@ pub fn open_signing_key_on_transport<T: ApduTransport>(
     pin: SecretString,
     can: Option<SecretString>,
 ) -> Result<DnieSigningKey<T>, DnieError> {
-    let (mut channel, pin_ref) = if let Some(curve) = probe_card_access(&mut transport) {
+    let (mut channel, pin_ref) = if let Some(pace_info) = probe_card_access_info(&mut transport) {
         let pre_check = transmit_apdu(
             &mut transport,
             &encode_apdu(0x00, 0xA4, 0x08, 0x00, &[0x50, 0x15, 0x50, 0x31], Some(0)),
         )?;
         if pre_check.sw1 == 0x69 && pre_check.sw2 == 0x82 {
             let can_val = can.ok_or(DnieError::TokenCanIncorrect)?;
-            let sm = PaceSecureChannel::establish(&mut transport, can_val.expose_secret(), curve)?;
+            let password = PacePassword::can(can_val);
+            let sm =
+                PaceSecureChannel::establish_with_password(&mut transport, &password, pace_info)?;
             (
                 ActiveChannel {
                     transport,
