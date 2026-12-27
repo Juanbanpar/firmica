@@ -3,7 +3,6 @@ use firmica_pades::MAX_PLACEMENTS;
 use firmica_signing::format::{
     Appearance, AppearanceStyle, EmbeddedFontData, SignaturePlacement, SignatureTemplate,
 };
-use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +44,7 @@ impl BoxPosition {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Page {
     pub(super) page: u32,
     pub(super) pages: u32,

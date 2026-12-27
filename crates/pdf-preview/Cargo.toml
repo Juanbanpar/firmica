@@ -1,6 +1,6 @@
 [package]
 name = "firmica-pdf-preview"
-description = "Offline WebAssembly PDF page renderer for visible signature placement"
+description = "Pure-Rust offline PDF page renderer and accessible text extractor for signature preview and placement"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -8,11 +8,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[lib]
-crate-type = ["cdylib"]
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[dependencies]
 firmica-signing.workspace = true
-hayro = { version = "=0.9.0", features = ["embed-fonts"] }
-js-sys = "0.3"
-wasm-bindgen = "=0.2.129"
+hayro = { version = "=0.9.0", features = ["embed-fonts", "embed-cmaps"] }
+thiserror.workspace = true

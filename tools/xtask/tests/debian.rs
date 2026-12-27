@@ -113,10 +113,6 @@ fn debian_payload_and_desktop_entry() {
         copyright,
         "usr/bin/firmica",
         "usr/bin/firmica-key-worker",
-        "usr/lib/Firmica/assets/pdf-preview/renderer.js",
-        "usr/lib/Firmica/assets/pdf-preview/renderer_bg.wasm",
-        "usr/lib/Firmica/assets/pdf-preview/worker.js",
-        "usr/lib/Firmica/assets/pdf-preview/LICENSE.txt",
     ]
     .into_iter()
     .map(PathBuf::from)

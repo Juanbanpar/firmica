@@ -8,7 +8,6 @@ on:
       - 'crates/**'
       - 'packages/mobile/**'
       - 'packages/ui/**'
-      - 'tools/xtask/**'
   workflow_dispatch:
 
 permissions:
@@ -29,12 +28,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-ios-sim,wasm32-unknown-unknown
-      - name: Install Dioxus CLI, PDF preview tools and signature verifiers
-        run: |
-          cargo +stable xtask install-dx
-          cargo +stable install wasm-bindgen-cli --version 0.2.129 --locked
-          brew install poppler libxmlsec1
+      - run: rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-ios-sim
+      - name: Install verified Dioxus CLI 0.7.10
+        uses: ./.github/actions/install-dx
+      - name: Install signature verifiers
+        run: brew install poppler libxmlsec1
       - name: Fetch locked workspace dependencies
         run: cargo +stable fetch --locked
       - name: Discover and boot iOS Simulator
@@ -60,7 +58,6 @@ jobs:
           PY
       - name: Build and lint the iOS app
         run: |
-          cargo +stable xtask preview
           dx build --frozen --package mobile --platform ios --target aarch64-apple-ios-sim --features ios-simulator-checks
           cargo +stable clippy --frozen -p mobile --target aarch64-apple-ios-sim --all-targets \
             --features ios-simulator-checks -- -D warnings

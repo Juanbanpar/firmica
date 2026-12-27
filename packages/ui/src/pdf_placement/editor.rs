@@ -2,14 +2,16 @@ use super::geometry::{
     detect_all_pages, parse_page_selection, transform_to_position, BoxPosition, Page, PageScope,
     PdfPlacementBlueprint, PlacementBuild,
 };
-use super::preview::{start_preview_bridge, stream_pdf_chunks};
+use super::preview::{
+    zoom_dimension, PdfAccessibleTextPanel, PdfTextLayer, PreviewFrame, PreviewSession, ZOOM_STEPS,
+};
 use crate::signature_drawing::{load_default_drawing, DrawingImage, DrawingPad, Strokes};
 use crate::signature_templates::{load_default_template, preview_template_text, TemplateEditor};
 use crate::{
     tr, Alert, AlertVariant, AppIcon, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant,
     Collapsible, Icon, Input, SelectedDocument, Switch, TabContent, TabList, TabTrigger, Tabs,
 };
-use dioxus::{document::Eval, prelude::*};
+use dioxus::prelude::*;
 use firmica_signing::format::{
     Appearance, AppearanceFont, AppearanceFontStyle, AppearanceStyle, DrawingPosition,
     EmbeddedFontData, PdfOptions, SignatureTemplate, TemplateFields, TextHorizontalAlign,
@@ -72,7 +74,16 @@ fn PlacementEditor(
         firmica_pades::page_transforms(doc.bytes()).unwrap_or_default()
     }));
 
-    let mut bridge = use_signal(|| None::<Eval>);
+    let initial_page = initial
+        .as_ref()
+        .and_then(Appearance::primary_page)
+        .unwrap_or(1);
+    let mut frame = use_signal(|| None::<PreviewFrame>);
+    let mut requested_page = use_signal(|| initial_page);
+    let mut zoom_index = use_signal(|| 0_usize);
+    let mut show_text = use_signal(|| false);
+    let mut request_seq = use_signal(|| 0_u64);
+    let mut page_jump_input = use_signal(|| initial_page.to_string());
     let mut failed = use_signal(|| false);
     let mut loading = use_signal(|| true);
     let mut page = use_signal(|| None::<Page>);
@@ -202,42 +213,48 @@ fn PlacementEditor(
     let mut page_range_input = use_signal(String::new);
     let mut page_range_error = use_signal(|| false);
 
-    let initial_page = initial
-        .as_ref()
-        .and_then(Appearance::primary_page)
-        .unwrap_or(1);
-    let render_doc = document.clone();
-    let mounted = move |_| {
-        if !has_initial {
+    let session = use_memo(use_reactive((&document,), |(doc,)| {
+        PreviewSession::start(doc.bytes_arc(), None)
+    }));
+    use_effect(move || {
+        let active_session = session();
+        let target_page = requested_page();
+        let (_, max_dim) = zoom_dimension(zoom_index());
+        let seq = request_seq.peek().wrapping_add(1);
+        request_seq.set(seq);
+        loading.set(true);
+        if !has_initial && page.peek().is_none() {
             on_change.call(None);
         }
-        if let Some(handler) = on_blueprint {
-            handler.call(None);
+        if !has_initial && page.peek().is_none() {
+            if let Some(handler) = on_blueprint {
+                handler.call(None);
+            }
         }
-        let Some(mut evaluator) = start_preview_bridge(
-            render_doc.bytes().len(),
-            initial_page,
-            "sign-pdf-page",
-            false,
-        ) else {
-            failed.set(true);
-            loading.set(false);
-            return;
-        };
-        bridge.set(Some(evaluator));
-        let render_doc = render_doc.clone();
         spawn(async move {
-            if stream_pdf_chunks(&evaluator, render_doc.bytes()) {
-                while let Ok(rendered) = evaluator.recv::<Page>().await {
+            match active_session.render_page(target_page, max_dim).await {
+                Ok(rendered) => {
+                    if *request_seq.peek() != seq {
+                        return;
+                    }
+                    let meta = rendered.meta;
+                    frame.set(Some(rendered));
+                    page.set(Some(meta));
+                    page_jump_input.set(meta.page.to_string());
+                    failed.set(false);
                     loading.set(false);
-                    page.set(Some(rendered));
+                }
+                Err(()) => {
+                    if *request_seq.peek() != seq {
+                        return;
+                    }
+                    failed.set(true);
+                    loading.set(false);
+                    on_change.call(None);
                 }
             }
-            failed.set(true);
-            loading.set(false);
-            on_change.call(None);
         });
-    };
+    });
 
     let mut too_many_placements = use_signal(|| false);
     let doc_for_overlap = document.clone();
@@ -348,16 +365,8 @@ fn PlacementEditor(
             return;
         }
         selected_box.set(0);
-        loading.set(true);
-        if bridge
-            .peek()
-            .as_ref()
-            .is_none_or(|bridge| bridge.send(target).is_err())
-        {
-            failed.set(true);
-            loading.set(false);
-            on_change.call(None);
-        }
+        page_jump_input.set(target.to_string());
+        requested_page.set(target);
     };
 
     let current_page_num = page().map_or(initial_page, |p| p.page);
@@ -505,7 +514,28 @@ fn PlacementEditor(
                                     AppIcon { icon: Icon::Back }
                                 }
                                 span { class: "pdf-page-counter",
-                                    {tr(es, "Página", "Page")} " {current.page} / {current.pages}"
+                                    {tr(es, "Página", "Page")}
+                                    if current.pages > 1 {
+                                        input {
+                                            r#type: "number",
+                                            class: "pdf-page-jump-input",
+                                            min: "1",
+                                            max: "{current.pages}",
+                                            value: "{page_jump_input}",
+                                            aria_label: tr(es, "Ir a la página", "Go to page"),
+                                            oninput: move |ev| page_jump_input.set(ev.value()),
+                                            onchange: move |_| {
+                                                if let Ok(target) = page_jump_input().trim().parse::<u32>() {
+                                                    go_to_page(target.clamp(1, current.pages));
+                                                } else {
+                                                    page_jump_input.set(current.page.to_string());
+                                                }
+                                            },
+                                        }
+                                        " / {current.pages}"
+                                    } else {
+                                        " {current.page} / {current.pages}"
+                                    }
                                 }
                                 Button {
                                     variant: ButtonVariant::Outline,
@@ -515,8 +545,45 @@ fn PlacementEditor(
                                     aria_label: tr(es, "Página siguiente", "Next page"),
                                     AppIcon { icon: Icon::Next }
                                 }
+                                if current.pages > 2 && current.page < current.pages {
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::Small,
+                                        disabled: loading(),
+                                        onclick: move |_| go_to_page(current.pages),
+                                        aria_label: tr(es, "Ir a la última página", "Go to last page"),
+                                        {tr(es, "Última", "Last")}
+                                    }
+                                }
                             }
                             div { class: "pdf-stage-meta",
+                                div { class: "pdf-zoom-controls",
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::Small,
+                                        disabled: zoom_index() == 0,
+                                        onclick: move |_| zoom_index.set(zoom_index().saturating_sub(1)),
+                                        aria_label: tr(es, "Alejar vista previa", "Zoom out preview"),
+                                        "−"
+                                    }
+                                    span { class: "pdf-zoom-label", "{zoom_dimension(zoom_index()).0}%" }
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::Small,
+                                        disabled: zoom_index() + 1 >= ZOOM_STEPS.len(),
+                                        onclick: move |_| zoom_index.set((zoom_index() + 1).min(ZOOM_STEPS.len() - 1)),
+                                        aria_label: tr(es, "Acercar vista previa", "Zoom in preview"),
+                                        "+"
+                                    }
+                                    Button {
+                                        variant: if show_text() { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                                        size: ButtonSize::Small,
+                                        onclick: move |_| show_text.set(!show_text()),
+                                        aria_label: tr(es, "Alternar texto accesible de la página", "Toggle accessible page text"),
+                                        AppIcon { icon: Icon::Type }
+                                        {tr(es, "Texto", "Text")}
+                                    }
+                                }
                                 Badge {
                                     variant: if total_marks > 0 { BadgeVariant::Primary } else { BadgeVariant::Warning },
                                     if total_marks == 1 {
@@ -538,106 +605,156 @@ fn PlacementEditor(
                     }
                 }
 
-                div { class: "pdf-page", hidden: page().is_none() || failed(),
-                    onpointermove: move |event| {
-                        let Some(drag) = dragging() else { return; };
-                        let at = event.client_coordinates();
-                        let Some((x, y)) = last_touch.replace(Some((at.x, at.y))) else { return; };
-                        let (width, height) = canvas_size();
-                        if width <= 0.0 || height <= 0.0 { return; }
-                        let (dx, dy) = ((at.x - x) / width, (at.y - y) / height);
-                        let existing = match scope() {
-                            PageScope::All => all_boxes.peek().get(drag.box_index).copied(),
-                            PageScope::Selected => boxes_by_page
-                                .peek()
-                                .get(&current_page_num)
-                                .and_then(|list| list.get(drag.box_index).copied()),
-                        };
-                        let Some(mut next) = existing else {
-                            return;
-                        };
-                        match drag.mode {
-                            DragMode::Move => {
-                                next.x += dx;
-                                next.y += dy;
-                            }
-                            DragMode::Resize => {
-                                next.width += dx;
-                                next.height += dy;
-                            }
-                        }
-                        update_box(drag.box_index, next);
-                    },
-                    onpointerup: move |_| dragging.set(None),
-                    onpointercancel: move |_| dragging.set(None),
-                    onpointerleave: move |_| dragging.set(None),
-                    canvas {
-                        id: "sign-pdf-page",
-                        onmounted: mounted,
-                        onresize: move |event| {
-                            if let Ok(size) = event.get_content_box_size() {
-                                canvas_size.set((size.width, size.height));
-                            }
-                        },
-                        aria_label: tr(es, "Vista previa de la página PDF", "PDF page preview"),
-                    }
-                    if !loading() && page().is_some() && !failed() {
-                        for (index, p) in current_boxes.iter().copied().enumerate() {
-                            {
-                                let is_selected = index == active_box_index;
-                                let can_delete = scope() == PageScope::Selected || current_boxes.len() > 1;
-                                rsx! {
-                                    div {
-                                        key: "box-{current_page_num}-{index}",
-                                        class: "pdf-signature-box",
-                                        "data-selected": if is_selected { "true" } else { "false" },
-                                        "data-layout": if drawing_position() == DrawingPosition::BesideText { "beside" } else { "above" },
-                                        "data-border": if show_border() { "true" } else { "false" },
-                                        style: "left:{p.x * 100.0}%; top:{p.y * 100.0}%; width:{p.width * 100.0}%; height:{p.height * 100.0}%;",
-                                        onpointerdown: move |event| {
-                                            selected_box.set(index);
-                                            let at = event.client_coordinates();
-                                            last_touch.set(Some((at.x, at.y)));
-                                            dragging.set(Some(DragState { box_index: index, mode: DragMode::Move }));
-                                        },
-                                        div { class: "pdf-signature-box-inner",
-                                            if !active_drawing.is_empty() {
-                                                div { class: "pdf-box-drawing",
-                                                    DrawingImage { drawing: active_drawing.clone() }
+                if let Some(rendered) = frame() {
+                    if !failed() {
+                        div { class: "pdf-scroll-viewport",
+                            div {
+                                class: "pdf-page",
+                                style: format!(
+                                    "--pdf-aspect: {}; --pdf-zoom: {};",
+                                    rendered.aspect_ratio(),
+                                    f64::from(zoom_dimension(zoom_index()).0) / 100.0
+                                ),
+                                onpointermove: move |event| {
+                                    let Some(drag) = dragging() else { return; };
+                                    let at = event.client_coordinates();
+                                    let Some((x, y)) = last_touch.replace(Some((at.x, at.y))) else { return; };
+                                    let (width, height) = canvas_size();
+                                    if width <= 0.0 || height <= 0.0 { return; }
+                                    let (dx, dy) = ((at.x - x) / width, (at.y - y) / height);
+                                    let existing = match scope() {
+                                        PageScope::All => all_boxes.peek().get(drag.box_index).copied(),
+                                        PageScope::Selected => boxes_by_page
+                                            .peek()
+                                            .get(&current_page_num)
+                                            .and_then(|list| list.get(drag.box_index).copied()),
+                                    };
+                                    let Some(mut next) = existing else {
+                                        return;
+                                    };
+                                    match drag.mode {
+                                        DragMode::Move => {
+                                            next.x += dx;
+                                            next.y += dy;
+                                        }
+                                        DragMode::Resize => {
+                                            next.width += dx;
+                                            next.height += dy;
+                                        }
+                                    }
+                                    update_box(drag.box_index, next);
+                                },
+                                onpointerup: move |_| dragging.set(None),
+                                onpointercancel: move |_| dragging.set(None),
+                                onpointerleave: move |_| dragging.set(None),
+                                img {
+                                    id: "sign-pdf-page",
+                                    class: "pdf-page-image",
+                                    src: "{rendered.data_uri}",
+                                    draggable: "false",
+                                    onresize: move |event| {
+                                        if let Ok(size) = event.get_content_box_size() {
+                                            canvas_size.set((size.width, size.height));
+                                        }
+                                    },
+                                    alt: format!(
+                                        "{} {} / {}",
+                                        tr(es, "Vista previa de la página PDF", "PDF page preview"),
+                                        rendered.meta.page,
+                                        rendered.meta.pages
+                                    ),
+                                }
+                                PdfTextLayer { text: rendered.text.clone(), interactive: false }
+                                if !loading() && page().is_some() && !failed() {
+                                    for (index, p) in current_boxes.iter().copied().enumerate() {
+                                        {
+                                            let is_selected = index == active_box_index;
+                                            let can_delete = scope() == PageScope::Selected || current_boxes.len() > 1;
+                                            rsx! {
+                                                div {
+                                                    key: "box-{current_page_num}-{index}",
+                                                    class: "pdf-signature-box",
+                                                    tabindex: "0",
+                                                    role: "group",
+                                                    aria_label: format!(
+                                                        "{} {}",
+                                                        tr(es, "Recuadro de firma (usa las flechas para mover)", "Signature box (use arrow keys to move)"),
+                                                        index + 1
+                                                    ),
+                                                    "data-selected": if is_selected { "true" } else { "false" },
+                                                    "data-layout": if drawing_position() == DrawingPosition::BesideText { "beside" } else { "above" },
+                                                    "data-border": if show_border() { "true" } else { "false" },
+                                                    style: "left:{p.x * 100.0}%; top:{p.y * 100.0}%; width:{p.width * 100.0}%; height:{p.height * 100.0}%;",
+                                                    onfocus: move |_| selected_box.set(index),
+                                                    onkeydown: move |event: KeyboardEvent| {
+                                                        let step = if event.modifiers().shift() { 0.01 } else { 0.03 };
+                                                        let mut next = p;
+                                                        match event.key() {
+                                                            Key::ArrowLeft => next.x -= step,
+                                                            Key::ArrowRight => next.x += step,
+                                                            Key::ArrowUp => next.y -= step,
+                                                            Key::ArrowDown => next.y += step,
+                                                            _ => return,
+                                                        }
+                                                        event.prevent_default();
+                                                        selected_box.set(index);
+                                                        update_box(index, next);
+                                                    },
+                                                    onpointerdown: move |event| {
+                                                        selected_box.set(index);
+                                                        let at = event.client_coordinates();
+                                                        last_touch.set(Some((at.x, at.y)));
+                                                        dragging.set(Some(DragState { box_index: index, mode: DragMode::Move }));
+                                                    },
+                                                    div { class: "pdf-signature-box-inner",
+                                                        if !active_drawing.is_empty() {
+                                                            div { class: "pdf-box-drawing",
+                                                                DrawingImage { drawing: active_drawing.clone() }
+                                                            }
+                                                        }
+                                                        if !preview_text.is_empty() {
+                                                            span { class: "pdf-box-text", "{preview_text}" }
+                                                        }
+                                                    }
+                                                    if is_selected && can_delete {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "pdf-box-remove",
+                                                            aria_label: tr(es, "Quitar esta firma", "Remove this mark"),
+                                                            onpointerdown: move |event| event.stop_propagation(),
+                                                            onclick: move |event| {
+                                                                event.stop_propagation();
+                                                                remove_box_on_current(index);
+                                                            },
+                                                            AppIcon { icon: Icon::Close }
+                                                        }
+                                                    }
+                                                    if is_selected {
+                                                        span {
+                                                            class: "pdf-resize-handle",
+                                                            aria_hidden: "true",
+                                                            onpointerdown: move |event| {
+                                                                event.stop_propagation();
+                                                                selected_box.set(index);
+                                                                let at = event.client_coordinates();
+                                                                last_touch.set(Some((at.x, at.y)));
+                                                                dragging.set(Some(DragState { box_index: index, mode: DragMode::Resize }));
+                                                            },
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                            if !preview_text.is_empty() {
-                                                span { class: "pdf-box-text", "{preview_text}" }
-                                            }
-                                        }
-                                        if is_selected && can_delete {
-                                            button {
-                                                r#type: "button",
-                                                class: "pdf-box-remove",
-                                                aria_label: tr(es, "Quitar esta firma", "Remove this mark"),
-                                                onpointerdown: move |event| event.stop_propagation(),
-                                                onclick: move |event| {
-                                                    event.stop_propagation();
-                                                    remove_box_on_current(index);
-                                                },
-                                                AppIcon { icon: Icon::Close }
-                                            }
-                                        }
-                                        if is_selected {
-                                            span {
-                                                class: "pdf-resize-handle",
-                                                aria_hidden: "true",
-                                                onpointerdown: move |event| {
-                                                    event.stop_propagation();
-                                                    selected_box.set(index);
-                                                    let at = event.client_coordinates();
-                                                    last_touch.set(Some((at.x, at.y)));
-                                                    dragging.set(Some(DragState { box_index: index, mode: DragMode::Resize }));
-                                                },
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if show_text() {
+                            PdfAccessibleTextPanel {
+                                text: rendered.text.clone(),
+                                page: rendered.meta.page,
+                                pages: rendered.meta.pages,
+                                es,
                             }
                         }
                     }

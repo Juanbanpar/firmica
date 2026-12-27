@@ -12,6 +12,7 @@ repository.workspace = true
 dioxus.workspace = true
 firmica-core.workspace = true
 firmica-pades = { workspace = true, optional = true }
+firmica-pdf-preview = { workspace = true, optional = true }
 firmica-signing.workspace = true
 async-channel.workspace = true
 base64 = { workspace = true, optional = true }
@@ -22,4 +23,4 @@ js-sys = "0.3"
 
 [features]
 verification = ["dep:base64", "firmica-core/signing", "dep:firmica-pades"]
-local-signing = ["verification"]
+local-signing = ["verification", "dep:firmica-pdf-preview"]

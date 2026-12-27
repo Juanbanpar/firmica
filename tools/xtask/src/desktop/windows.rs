@@ -147,11 +147,7 @@ mod tests {
     fn portable_zip_contains_only_the_runtime_payload() {
         let temp = tempfile::tempdir().unwrap();
         let application = temp.path().join("App space & 'apostrophe'");
-        let preview = application.join("assets").join(crate::preview::DIRECTORY);
-        fs::create_dir_all(&preview).unwrap();
-        for name in crate::preview::FILES {
-            fs::write(preview.join(name), b"fixture").unwrap();
-        }
+        fs::create_dir_all(application.join("assets")).unwrap();
         for name in BINARIES.into_iter().chain(NOTICES).chain([
             "assets/firmica-dxh123def.css",
             "firmica.pdb",
@@ -171,11 +167,6 @@ mod tests {
                 .chain(NOTICES)
                 .chain(["assets/firmica-dxh123def.css"])
                 .map(str::to_owned)
-                .chain(
-                    crate::preview::FILES
-                        .iter()
-                        .map(|name| format!("assets/pdf-preview/{name}"))
-                )
                 .collect()
         );
         fs::remove_file(application.join("firmica-key-worker.exe")).unwrap();

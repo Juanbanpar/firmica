@@ -1181,15 +1181,50 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
 }
 
 .pdf-page-counter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   font-size: 0.86rem;
   font-weight: 600;
   color: var(--muted);
   white-space: nowrap;
 }
 
+.pdf-page-jump-input {
+  width: 3.4rem;
+  padding: 0.15rem 0.35rem;
+  font: inherit;
+  text-align: center;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+}
+
+.pdf-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.pdf-zoom-label {
+  min-width: 2.75rem;
+  text-align: center;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.pdf-scroll-viewport {
+  width: 100%;
+  max-height: 70vh;
+  overflow: auto;
+  padding: 0.25rem 0;
+}
+
 .pdf-page {
   position: relative;
-  width: min(100%, calc(60vh * var(--pdf-aspect, 0.7)));
+  width: calc(min(100%, calc(60vh * var(--pdf-aspect, 0.7))) * var(--pdf-zoom, 1));
   margin-inline: auto;
   border: 1px solid var(--border);
   border-radius: 0.35rem;
@@ -1200,15 +1235,66 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
 
 .pdf-page[hidden] { display: none; }
 
-.pdf-page canvas {
+.pdf-page canvas,
+.pdf-page-image {
   display: block;
   width: 100%;
   height: auto;
   border-radius: 0.3rem;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.pdf-text-layer-selectable {
+  pointer-events: auto;
+  user-select: text;
+}
+
+.pdf-text-line {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  overflow: hidden;
+  line-height: 1;
+}
+
+.pdf-text-layer-selectable .pdf-text-line::selection {
+  background: rgba(37, 99, 235, 0.28);
+  color: transparent;
+}
+
+.pdf-accessible-text {
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  max-height: 18rem;
+  overflow: auto;
+}
+
+.pdf-accessible-text-body {
+  margin: 0;
+  font-family: inherit;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
 }
 
 .pdf-signature-box {
   position: absolute;
+  z-index: 2;
   display: flex;
   align-items: stretch;
   border: 2px solid #2c7a5f;
@@ -1490,7 +1576,7 @@ textarea.dx-input { min-height: 4.5rem; resize: vertical; }
   gap: 0.5rem;
 }
 .review-pdf figcaption { font-size: 0.9rem; font-weight: 650; }
-.review-pdf .pdf-page { width: min(100%, 34rem); }
+.review-pdf .pdf-page { width: calc(min(100%, 34rem) * var(--pdf-zoom, 1)); }
 .review-technical { width: 100%; }
 
 /* -------------------------------------------------------------------------- */

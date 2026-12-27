@@ -65,22 +65,58 @@ impl From<firmica_providers::Error> for Error {
     }
 }
 
-/// Resolve only beside the running application, including extracted packages.
-/// A trusted installation must protect both executables from modification.
+/// Resolve the companion `firmica-key-worker` executable.
+///
+/// Release builds resolve strictly beside the running application executable.
+/// In debug builds only, when running from a Dioxus `target/dx/...` development
+/// directory (for example `dx serve --platform desktop`), falls back to the
+/// workspace `target/debug/firmica-key-worker` binary under the exact same
+/// regular-file, ownership, and permission checks.
 pub fn packaged_worker() -> Result<PathBuf, Error> {
     let application = std::env::current_exe().map_err(|_| Error::MissingWorker)?;
-    worker_beside(&application)
+    if let Ok(path) = worker_beside(&application) {
+        return Ok(path);
+    }
+    #[cfg(debug_assertions)]
+    if let Ok(path) = worker_in_dx_debug_target(&application) {
+        return Ok(path);
+    }
+    Err(Error::MissingWorker)
+}
+
+fn worker_filename() -> &'static str {
+    if cfg!(windows) {
+        "firmica-key-worker.exe"
+    } else {
+        "firmica-key-worker"
+    }
 }
 
 fn worker_beside(application: &Path) -> Result<PathBuf, Error> {
     let path = application
         .parent()
         .ok_or(Error::MissingWorker)?
-        .join(if cfg!(windows) {
-            "firmica-key-worker.exe"
-        } else {
-            "firmica-key-worker"
-        });
+        .join(worker_filename());
+    validate_worker_path(application, path)
+}
+
+#[cfg(debug_assertions)]
+fn worker_in_dx_debug_target(application: &Path) -> Result<PathBuf, Error> {
+    // Dioxus `dx serve` / `dx build` places the binary under `<target>/dx/<app>/debug/<os>/app/<bin>`.
+    let mut cursor = application.parent();
+    while let Some(dir) = cursor {
+        if dir.file_name().is_some_and(|name| name == "dx") {
+            if let Some(target_root) = dir.parent() {
+                let candidate = target_root.join("debug").join(worker_filename());
+                return validate_worker_path(application, candidate);
+            }
+        }
+        cursor = dir.parent();
+    }
+    Err(Error::MissingWorker)
+}
+
+fn validate_worker_path(application: &Path, path: PathBuf) -> Result<PathBuf, Error> {
     let metadata = path.symlink_metadata().map_err(|_| Error::MissingWorker)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(Error::MissingWorker);
@@ -1309,6 +1345,29 @@ mod tests {
                 Err(Error::MissingWorker)
             ));
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dx_debug_worker_lookup_resolves_target_debug_worker_with_same_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("target/dx/firmica/debug/linux/app");
+        let debug_dir = temp.path().join("target/debug");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&debug_dir).unwrap();
+        let application = app_dir.join(if cfg!(windows) {
+            "firmica.exe"
+        } else {
+            "firmica"
+        });
+        fs::write(&application, b"synthetic dx application").unwrap();
+        assert!(matches!(
+            worker_in_dx_debug_target(&application),
+            Err(Error::MissingWorker)
+        ));
+        let worker = debug_dir.join(worker_filename());
+        fs::write(&worker, b"synthetic debug worker").unwrap();
+        assert_eq!(worker_in_dx_debug_target(&application).unwrap(), worker);
     }
 
     #[test]

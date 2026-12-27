@@ -2681,8 +2681,7 @@ version = "0.1.0"
 dependencies = [
  "firmica-signing",
  "hayro",
- "js-sys",
- "wasm-bindgen",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7587,6 +7586,7 @@ dependencies = [
  "dioxus",
  "firmica-core",
  "firmica-pades",
+ "firmica-pdf-preview",
  "firmica-signing",
  "js-sys",
  "serde",
@@ -8607,10 +8607,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "zip",
 ]

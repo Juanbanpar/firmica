@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Workspace build, PDF preview generation, and desktop packaging tasks"
+description = "Workspace desktop build and OS packaging tasks"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -13,7 +13,5 @@ anyhow = "1"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
-sha2.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile.workspace = true
