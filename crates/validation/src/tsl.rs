@@ -487,6 +487,7 @@ pub fn parse_trusted_list(xml_bytes: &[u8]) -> Result<TrustedListSummary, TslErr
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 500_000,
+            ..Default::default()
         },
     )
     .map_err(|_| TslError::Invalid)?;

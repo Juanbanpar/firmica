@@ -563,6 +563,7 @@ fn decode_remote_xml_batch(
     let opts = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: 4096,
+        ..Default::default()
     };
     let doc =
         roxmltree::Document::parse_with_options(text, opts).map_err(|_| RequestError::Invalid)?;

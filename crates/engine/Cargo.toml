@@ -40,7 +40,7 @@ thiserror.workspace = true
 base64.workspace = true
 ciborium.workspace = true
 firmica-signing = { workspace = true, features = ["verification", "software-key"] }
-lopdf = { version = "0.45.0", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 ml-dsa = { workspace = true, features = ["getrandom", "pkcs8"] }
 openssl.workspace = true
 pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "std"] }

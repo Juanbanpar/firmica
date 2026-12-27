@@ -188,6 +188,7 @@ pub(crate) fn parse_and_verify_manifest(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 10_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;
@@ -309,6 +310,7 @@ pub(crate) fn parse_and_verify_archive_manifest(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 10_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;

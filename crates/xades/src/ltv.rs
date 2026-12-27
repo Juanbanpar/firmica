@@ -705,6 +705,7 @@ pub(crate) fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
 }

@@ -18,7 +18,7 @@ use crypto_bigint::{
     modular::{BoxedMontyForm, BoxedMontyParams},
     BoxedUint, CheckedSub as _, Odd,
 };
-use sha1_11::{Digest as _, Sha1};
+use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize as _;
 

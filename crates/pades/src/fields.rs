@@ -205,7 +205,11 @@ pub fn create_signature_field_with_password(
         "FT" => "Sig",
         "T" => pdf_text_string(&spec.name),
         "P" => page_id,
-        "Rect" => spec.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+        "Rect" => spec
+            .rectangle
+            .into_iter()
+            .map(|v| Object::Real(f64::from(v)))
+            .collect::<Vec<_>>(),
         "F" => 4_i64,
     };
     if let Some(lock) = &spec.field_lock {

@@ -623,7 +623,9 @@ pub(crate) fn prepare_signature_revision(
                 if let Some(rect) = custom_rect {
                     field_dict.set(
                         "Rect",
-                        rect.into_iter().map(Object::Real).collect::<Vec<_>>(),
+                        rect.into_iter()
+                            .map(|v| Object::Real(f64::from(v)))
+                            .collect::<Vec<_>>(),
                     );
                 }
             }
@@ -639,7 +641,9 @@ pub(crate) fn prepare_signature_revision(
                 if let Some(rect) = custom_rect {
                     widget_dict.set(
                         "Rect",
-                        rect.into_iter().map(Object::Real).collect::<Vec<_>>(),
+                        rect.into_iter()
+                            .map(|v| Object::Real(f64::from(v)))
+                            .collect::<Vec<_>>(),
                     );
                 }
                 update.new_document.set_object(field.widget_id, widget_dict);
@@ -681,7 +685,7 @@ pub(crate) fn prepare_signature_revision(
                 primary
                     .rectangle
                     .into_iter()
-                    .map(Object::Real)
+                    .map(|v| Object::Real(f64::from(v)))
                     .collect::<Vec<_>>(),
             );
             widget.set("AP", dictionary! { "N" => stream });
@@ -717,7 +721,7 @@ pub(crate) fn prepare_signature_revision(
                     "Rect" => placement
                         .rectangle
                         .into_iter()
-                        .map(Object::Real)
+                        .map(|v| Object::Real(f64::from(v)))
                         .collect::<Vec<_>>(),
                     "F" => 4,
                     "AP" => dictionary! { "N" => stream },
@@ -825,7 +829,10 @@ pub(super) fn append_blank_page(
     let page_dict = dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
-        "MediaBox" => media_box.into_iter().map(Object::Real).collect::<Vec<_>>(),
+        "MediaBox" => media_box
+            .into_iter()
+            .map(|v| Object::Real(f64::from(v)))
+            .collect::<Vec<_>>(),
         "Resources" => Dictionary::new(),
     };
     let page_id = update.new_document.add_object(page_dict.clone());

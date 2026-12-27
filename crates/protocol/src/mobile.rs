@@ -384,6 +384,7 @@ fn xml_fields(bytes: &[u8], operation: Operation) -> Result<Fields, MobileError>
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 130,
+            ..Default::default()
         },
     )
     .map_err(|_| MobileError::Invalid)?;

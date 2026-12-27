@@ -326,6 +326,7 @@ pub fn parse_triphase_xml(raw: &[u8]) -> Result<TriphaseData, TriphaseError> {
     let opts = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: 8192,
+        ..Default::default()
     };
     let doc = roxmltree::Document::parse_with_options(text, opts)
         .map_err(|_| TriphaseError::MalformedPayload)?;

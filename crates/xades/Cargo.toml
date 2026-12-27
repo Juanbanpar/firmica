@@ -12,8 +12,8 @@ categories = ["cryptography", "encoding"]
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }
-bergshamra-c14n = "0.11.0"
-bergshamra-xml = "0.11.0"
+bergshamra-c14n = "0.12"
+bergshamra-xml = "0.12"
 roxmltree.workspace = true
 base64.workspace = true
 der = { workspace = true, features = ["derive"] }

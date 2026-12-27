@@ -12,15 +12,15 @@ categories = ["cryptography", "authentication"]
 
 [dependencies]
 base64.workspace = true
-bergshamra-c14n = "0.11.0"
-bergshamra-xml = "0.11.0"
+bergshamra-c14n = "0.12"
+bergshamra-xml = "0.12"
 der = { workspace = true, features = ["derive"] }
 x509-cert.workspace = true
 firmica-signing = { workspace = true, features = ["verification"] }
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha1 = "0.10"
+sha1.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

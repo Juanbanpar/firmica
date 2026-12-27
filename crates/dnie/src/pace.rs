@@ -6,7 +6,7 @@
 //! Supports `brainpoolP256r1` (ID 13), `secp256r1` (ID 12), `brainpoolP384r1` (ID 16),
 //! and `secp384r1` (ID 15), with both 6-digit `CAN` (`0x02`) and `MRZ` (`0x01`) password
 //! derivation. Uses only pure-Rust cryptography (`bp256`, `bp384`, `p256`, `p384`, `aes`,
-//! `cbc`, `sha1_11`, `sha2_11`, `getrandom`, `subtle`) with zero C/OpenSSL dependencies.
+//! `cbc`, `sha1`, `sha2`, `getrandom`, `subtle`) with zero C/OpenSSL dependencies.
 
 use crate::{
     transport::{encode_apdu, transmit_apdu, transmit_single, ApduResponse, ApduTransport},
@@ -25,8 +25,8 @@ use elliptic_curve::{
     sec1::{FromSec1Point, Sec1Point, ToSec1Point},
 };
 use secrecy::{ExposeSecret, SecretBox, SecretString};
-use sha1_11::{Digest as _, Sha1};
-use sha2_11::Sha256;
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;

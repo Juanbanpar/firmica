@@ -130,6 +130,7 @@ fn verify_xml_lote(
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 500_000,
+            ..Default::default()
         },
     )
     .map_err(|_| LoTEError::Invalid)?;

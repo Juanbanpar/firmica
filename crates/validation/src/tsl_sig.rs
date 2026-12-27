@@ -125,6 +125,7 @@ pub fn parse_verified_trusted_list_with_policy(
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 500_000,
+            ..Default::default()
         },
     )
     .map_err(|_| TslError::Invalid)?;

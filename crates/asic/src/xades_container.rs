@@ -95,6 +95,7 @@ pub(crate) fn append_xades_signature(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;
@@ -333,6 +334,7 @@ pub(crate) fn verify_xades_signatures(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;

@@ -519,6 +519,7 @@ pub fn extract_validation_data(
                 roxmltree::ParsingOptions {
                     allow_dtd: false,
                     nodes_limit: 100_000,
+                    ..Default::default()
                 },
             )
             .map_err(|_| AsicError::InvalidContainer)?;
@@ -603,6 +604,7 @@ fn inspect_asic_xades_ltv(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;
@@ -668,6 +670,7 @@ fn compute_asic_xades_archive_input(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| AsicError::InvalidContainer)?;

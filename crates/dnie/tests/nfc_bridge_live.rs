@@ -17,7 +17,7 @@ use firmica_dnie::{
 };
 use firmica_signing::{verification::Integrity, SignatureAlgorithm};
 use secrecy::SecretString;
-use sha2_11::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},

@@ -7,7 +7,7 @@ use firmica_signing::{
     limits::MAX_CONTENT_BYTES,
     verification::{legacy_sha1_digest, Integrity, SignatureCheck},
 };
-use lopdf::{encryption, Dictionary, Document, LoadOptions, Object, ObjectId, StringFormat};
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use secrecy::{ExposeSecret, SecretString};
 use std::{collections::BTreeSet, fmt::Write as _};
 
@@ -150,7 +150,6 @@ pub fn verify_with_password(
                     &final_document,
                     id,
                     signature,
-                    document.encryption_state.as_ref(),
                     password,
                     start,
                     end,
@@ -425,7 +424,6 @@ fn check_pdf(
     final_document: &Document,
     id: lopdf::ObjectId,
     signature: &Dictionary,
-    encryption_state: Option<&encryption::EncryptionState>,
     password: Option<&SecretString>,
     start: usize,
     end: usize,
@@ -475,15 +473,8 @@ fn check_pdf(
     while let Some(high) = digits.next() {
         raw_contents.push(high * 16 + digits.next().unwrap_or_default());
     }
-    if let Some(state) = encryption_state {
-        // lopdf::Document::decrypt runs decrypt_object on /Sig /Contents even though
-        // ISO 32000-1 §7.6.1 leaves /Contents unencrypted; verify exact equivalence.
-        let mut expected = Object::String(raw_contents.clone(), StringFormat::Hexadecimal);
-        let _ = encryption::decrypt_object(state, id, &mut expected);
-        if expected.as_str().ok() != Some(parsed_contents) {
-            return Err(Integrity::Invalid);
-        }
-    } else if raw_contents.as_slice() != parsed_contents {
+    // ISO 32000-1 §7.6.2 leaves /Sig /Contents unencrypted; lopdf 0.48+ preserves it in clear.
+    if raw_contents.as_slice() != parsed_contents {
         return Err(Integrity::Invalid);
     }
 
@@ -513,14 +504,7 @@ fn check_pdf(
     }
     let dict = doc.get_dictionary(id).map_err(|_| Integrity::Invalid)?;
     let sentinel_byte = if marker == b"00" { 0u8 } else { 255u8 };
-    let expected_sentinel = if let Some(state) = doc.encryption_state.as_ref() {
-        let mut obj = Object::String(vec![sentinel_byte], StringFormat::Hexadecimal);
-        let _ = encryption::decrypt_object(state, id, &mut obj);
-        obj.as_str().map_err(|_| Integrity::Invalid)?.to_vec()
-    } else {
-        vec![sentinel_byte]
-    };
-    if dict.get(b"Contents").and_then(Object::as_str).ok() != Some(expected_sentinel.as_slice())
+    if dict.get(b"Contents").and_then(Object::as_str).ok() != Some(&[sentinel_byte][..])
         || range(dict)? != [start, end, size]
         || dict.get(b"SubFilter").and_then(Object::as_name).ok() != Some(subfilter)
     {
@@ -749,18 +733,9 @@ fn classify_later_revisions(
                 let (Ok(old_d), Ok(new_d)) = (old_obj.as_dict(), final_obj.as_dict()) else {
                     return LaterRevisionKind::SuspiciousContentChange;
                 };
-                let expected_final_contents =
-                    if let Some(state) = final_doc.encryption_state.as_ref() {
-                        let mut obj =
-                            Object::String(sig_raw_contents.to_vec(), StringFormat::Hexadecimal);
-                        let _ = encryption::decrypt_object(state, sig_id, &mut obj);
-                        obj.as_str().ok().map(ToOwned::to_owned)
-                    } else {
-                        Some(sig_raw_contents.to_vec())
-                    };
                 if only_allowed_dict_changes(old_d, new_d, &[b"Contents"])
                     && new_d.get(b"Contents").and_then(Object::as_str).ok()
-                        == expected_final_contents.as_deref()
+                        == Some(sig_raw_contents)
                 {
                     continue;
                 }

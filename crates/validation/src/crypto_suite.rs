@@ -186,6 +186,7 @@ pub fn parse_crypto_suite_xml(xml: &[u8]) -> Result<CryptographicSuiteCatalog, C
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
+            ..Default::default()
         },
     )
     .map_err(|_| CryptoSuiteError::InvalidFormat)?;

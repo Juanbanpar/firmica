@@ -62,7 +62,7 @@ firmica-validation = { version = "0.1.0", path = "crates/validation" }
 
 # Shared dependencies
 async-channel = "2"
-base64 = "0.22"
+base64 = "0.23"
 bp256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha256", "pkcs8", "std"] }
 bp384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "sha384", "pkcs8", "std"] }
 cesu8 = "1.1"
@@ -80,20 +80,20 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pk
 openssl = "0.10.82"
 p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "sha512"] }
 pcsc = "2.9"
-pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+pem-rfc7468 = { version = "1", features = ["alloc"] }
 percent-encoding = "2.3"
 pkcs11-client = "0.1.1"
 reqwest = { version = "0.12", default-features = false }
 ripemd = { version = "0.2.0", default-features = false, features = ["alloc", "oid"] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 rustix = "1"
 secrecy = "0.10.3"
 security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1_11 = { package = "sha1", version = "0.11.0" }
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 sha3 = "0.12.0"
 shake = "0.1.0"
 slh-dsa = { version = "0.2.0", default-features = false, features = ["alloc", "zeroize"] }

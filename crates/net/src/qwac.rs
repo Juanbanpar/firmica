@@ -212,9 +212,14 @@ async fn capture_peer_tls_chain(
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    #[allow(deprecated)]
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| QwacFetchError::Connection)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;

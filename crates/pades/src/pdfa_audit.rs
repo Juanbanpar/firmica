@@ -743,6 +743,7 @@ fn check_xmp_and_info(
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
+            ..Default::default()
         },
     );
     let Ok(xmp_doc) = parsed_xml else {
@@ -1188,7 +1189,7 @@ fn check_graphics_and_transparency(
             for key in [b"CA".as_slice(), b"ca".as_slice()] {
                 if let Ok(val) = dict.get(key) {
                     let alpha = match val {
-                        Object::Real(f) => Some(*f as f64),
+                        Object::Real(f) => Some(*f),
                         Object::Integer(i) => Some(*i as f64),
                         _ => None,
                     };
@@ -1632,7 +1633,7 @@ fn is_zero_area_rect(doc: &Document, dict: &Dictionary) -> bool {
         return false;
     }
     let num = |o: &Object| match o {
-        Object::Real(f) => Some(*f as f64),
+        Object::Real(f) => Some(*f),
         Object::Integer(i) => Some(*i as f64),
         _ => None,
     };

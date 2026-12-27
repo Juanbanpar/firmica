@@ -9,7 +9,7 @@ use firmica_signing::{
     CertificateIdentity, SignatureAlgorithm, SigningCapability, SigningInput, SigningKey,
 };
 use secrecy::SecretString;
-use sha2_11::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x509_cert::{
     der::{asn1::ObjectIdentifier, Decode},

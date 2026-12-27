@@ -18,8 +18,8 @@ use aes::{
     Aes128, Aes192, Aes256,
 };
 use hmac::{Hmac, KeyInit, Mac};
-use sha1_11::{Digest, Sha1};
-use sha2_11::{Sha256, Sha384, Sha512};
+use sha1::{Digest, Sha1};
+use sha2::{Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 

@@ -39,11 +39,11 @@ impl Pkcs11Provider {
         hash.update(module.as_os_str().as_encoded_bytes());
         hash.update(b"\0");
         hash.update(fingerprint);
-        let hash = hash.finalize();
+        let hash: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(Self {
             executable,
             module,
-            id: ProviderId::new(format!("pkcs11-{hash:x}")),
+            id: ProviderId::new(format!("pkcs11-{hash}")),
             fingerprint,
         })
     }

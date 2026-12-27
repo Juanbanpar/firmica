@@ -62,6 +62,7 @@ impl Peer {
         for certificate in CertificateDer::pem_file_iter(&authority).unwrap() {
             roots.add(certificate.unwrap()).unwrap();
         }
+        #[allow(deprecated)]
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

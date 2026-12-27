@@ -20,7 +20,7 @@ use firmica_signing::{
 };
 use rsa::{pkcs1::DecodeRsaPublicKey, pkcs1v15, traits::PublicKeyParts, PublicKey as RsaPublicKey};
 use secrecy::{ExposeSecret, SecretString};
-use sha2_11::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::hazmat::PrehashVerifier;
 use x509_cert::Certificate;
 

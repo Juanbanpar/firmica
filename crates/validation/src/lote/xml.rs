@@ -25,6 +25,7 @@ pub fn parse_lote_xml(xml_bytes: &[u8]) -> Result<LoTESummary, LoTEError> {
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 500_000,
+            ..Default::default()
         },
     )
     .map_err(|_| LoTEError::Invalid)?;

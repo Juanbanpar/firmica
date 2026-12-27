@@ -530,6 +530,7 @@ pub fn parse_validation_policy_xml(
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| ValidationPolicyXmlError::InvalidXml)?;

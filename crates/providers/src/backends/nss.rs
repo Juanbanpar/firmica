@@ -31,11 +31,14 @@ impl NssProvider {
         if !directory.is_absolute() || !executable.is_absolute() {
             return Err(WorkerError::InvalidInput.into());
         }
-        let hash = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+        let hash: String = Sha256::digest(directory.as_os_str().as_encoded_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Ok(Self {
             executable,
             directory,
-            id: ProviderId::new(format!("nss-{hash:x}")),
+            id: ProviderId::new(format!("nss-{hash}")),
         })
     }
 }

@@ -144,6 +144,7 @@ pub fn extract_signature_details(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| VerificationError::Invalid)?;
@@ -287,6 +288,7 @@ fn verify_all_inner(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| VerificationError::Invalid)?;

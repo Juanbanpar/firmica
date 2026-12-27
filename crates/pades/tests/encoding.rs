@@ -1210,7 +1210,7 @@ fn pades_compensates_rotated_pages_and_supports_signature_rotation() {
             form.dict.get(key).ok()?.as_array().ok().map(|arr| {
                 arr.iter()
                     .map(|v| match v {
-                        Object::Real(r) => *r,
+                        Object::Real(r) => *r as f32,
                         Object::Integer(i) => *i as f32,
                         _ => panic!("expected numeric entry"),
                     })

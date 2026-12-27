@@ -65,8 +65,12 @@ pub fn classpath() -> std::ffi::OsString {
                 .unwrap();
             bytes
         };
+        let actual: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            actual,
             expected,
             "reference artifact checksum mismatch: {}",
             destination.display()

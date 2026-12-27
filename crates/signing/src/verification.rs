@@ -311,19 +311,19 @@ pub fn check_rsa_pkcs1_with_digest(
         return Integrity::Invalid.into();
     };
     let ok = match digest {
-        DigestAlgorithm::Sha1 => pkcs1v15::VerifyingKey::<sha1_11::Sha1>::new(rsa_pub)
+        DigestAlgorithm::Sha1 => pkcs1v15::VerifyingKey::<sha1::Sha1>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
-        DigestAlgorithm::Sha224 => pkcs1v15::VerifyingKey::<sha2_11::Sha224>::new(rsa_pub)
+        DigestAlgorithm::Sha224 => pkcs1v15::VerifyingKey::<sha2::Sha224>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
-        DigestAlgorithm::Sha256 => pkcs1v15::VerifyingKey::<sha2_11::Sha256>::new(rsa_pub)
+        DigestAlgorithm::Sha256 => pkcs1v15::VerifyingKey::<sha2::Sha256>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
-        DigestAlgorithm::Sha384 => pkcs1v15::VerifyingKey::<sha2_11::Sha384>::new(rsa_pub)
+        DigestAlgorithm::Sha384 => pkcs1v15::VerifyingKey::<sha2::Sha384>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
-        DigestAlgorithm::Sha512 => pkcs1v15::VerifyingKey::<sha2_11::Sha512>::new(rsa_pub)
+        DigestAlgorithm::Sha512 => pkcs1v15::VerifyingKey::<sha2::Sha512>::new(rsa_pub)
             .verify(message, &sig)
             .is_ok(),
         DigestAlgorithm::Sha3_224 => pkcs1v15::VerifyingKey::<sha3::Sha3_224>::new(rsa_pub)
@@ -425,27 +425,27 @@ pub fn check_rsa_pss_with_params(
         };
         match hash_alg {
             DigestAlgorithm::Sha1 => {
-                pss::VerifyingKey::<sha1_11::Sha1>::new_with_salt_len(rsa_pub, salt_len)
+                pss::VerifyingKey::<sha1::Sha1>::new_with_salt_len(rsa_pub, salt_len)
                     .verify(message, &sig)
                     .is_ok()
             }
             DigestAlgorithm::Sha224 => {
-                pss::VerifyingKey::<sha2_11::Sha224>::new_with_salt_len(rsa_pub, salt_len)
+                pss::VerifyingKey::<sha2::Sha224>::new_with_salt_len(rsa_pub, salt_len)
                     .verify(message, &sig)
                     .is_ok()
             }
             DigestAlgorithm::Sha256 => {
-                pss::VerifyingKey::<sha2_11::Sha256>::new_with_salt_len(rsa_pub, salt_len)
+                pss::VerifyingKey::<sha2::Sha256>::new_with_salt_len(rsa_pub, salt_len)
                     .verify(message, &sig)
                     .is_ok()
             }
             DigestAlgorithm::Sha384 => {
-                pss::VerifyingKey::<sha2_11::Sha384>::new_with_salt_len(rsa_pub, salt_len)
+                pss::VerifyingKey::<sha2::Sha384>::new_with_salt_len(rsa_pub, salt_len)
                     .verify(message, &sig)
                     .is_ok()
             }
             DigestAlgorithm::Sha512 => {
-                pss::VerifyingKey::<sha2_11::Sha512>::new_with_salt_len(rsa_pub, salt_len)
+                pss::VerifyingKey::<sha2::Sha512>::new_with_salt_len(rsa_pub, salt_len)
                     .verify(message, &sig)
                     .is_ok()
             }

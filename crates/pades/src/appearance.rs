@@ -393,7 +393,11 @@ pub fn preview_with_password(
         let annotation = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Stamp",
-            "Rect" => placement.rectangle.into_iter().map(Object::Real).collect::<Vec<_>>(),
+            "Rect" => placement
+                .rectangle
+                .into_iter()
+                .map(|v| Object::Real(f64::from(v)))
+                .collect::<Vec<_>>(),
             "F" => 4,
             "AP" => dictionary! { "N" => stream },
         });
@@ -560,8 +564,8 @@ pub(super) fn add(
         let alpha = f32::from(style.opacity_percent.unwrap_or(100)) / 100.0;
         Some(document.add_object(dictionary! {
             "Type" => "ExtGState",
-            "ca" => Object::Real(alpha),
-            "CA" => Object::Real(alpha),
+            "ca" => Object::Real(f64::from(alpha)),
+            "CA" => Object::Real(f64::from(alpha)),
         }))
     } else {
         None
@@ -840,13 +844,21 @@ pub(super) fn add(
     }
     let mut form_dict = dictionary! {
         "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
-        "BBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
+        "BBox" => vec![
+            0.into(),
+            0.into(),
+            Object::Real(f64::from(width)),
+            Object::Real(f64::from(height)),
+        ],
         "Resources" => resources,
     };
     if let Some(matrix) = matrix {
         form_dict.set(
             "Matrix",
-            matrix.into_iter().map(Object::Real).collect::<Vec<_>>(),
+            matrix
+                .into_iter()
+                .map(|v| Object::Real(f64::from(v)))
+                .collect::<Vec<_>>(),
         );
     }
     document.add_object(Stream::new(form_dict, graphics.into_bytes()))

@@ -63,9 +63,6 @@ gtk = { version = "0.18.2", optional = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pkcs11-client.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-base64.workspace = true
-
 [features]
 default = ["desktop"]
 desktop = ["dep:dioxus", "dioxus/desktop", "dep:rfd", "dep:ui", "dep:gtk"]

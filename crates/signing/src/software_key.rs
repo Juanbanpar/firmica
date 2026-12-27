@@ -451,7 +451,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha1,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha1_11::Sha1>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha1::Sha1>::new(key.clone())
                 .sign(message)
                 .to_bytes()
                 .to_vec(),
@@ -462,7 +462,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha1,
                 SigningInput::Sha1Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha1_11::Sha1>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha1::Sha1>::new(key.clone())
                 .sign_prehash(digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -474,7 +474,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha256>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
                 .sign(message)
                 .to_bytes()
                 .to_vec(),
@@ -485,7 +485,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
                 SigningInput::Sha256Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha256>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
                 .sign_prehash(digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -497,7 +497,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha384,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha384>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone())
                 .sign(message)
                 .to_bytes()
                 .to_vec(),
@@ -508,7 +508,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha384,
                 SigningInput::Sha384Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha384>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone())
                 .sign_prehash(digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -520,7 +520,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha512,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha512>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
                 .sign(message)
                 .to_bytes()
                 .to_vec(),
@@ -531,7 +531,7 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha512,
                 SigningInput::Sha512Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2_11::Sha512>::new(key.clone())
+            ) => pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
                 .sign_prehash(digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -609,7 +609,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha256,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2_11::Sha256>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha256>::new(key.clone())
                 .try_sign_with_rng(&mut SysRngAdapter, message)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -618,7 +618,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha256,
                 SigningInput::Sha256Digest(digest),
-            ) => pss::SigningKey::<sha2_11::Sha256>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha256>::new(key.clone())
                 .sign_prehash_with_rng(&mut SysRngAdapter, digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -627,7 +627,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha384,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2_11::Sha384>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha384>::new(key.clone())
                 .try_sign_with_rng(&mut SysRngAdapter, message)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -636,7 +636,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha384,
                 SigningInput::Sha384Digest(digest),
-            ) => pss::SigningKey::<sha2_11::Sha384>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha384>::new(key.clone())
                 .sign_prehash_with_rng(&mut SysRngAdapter, digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -645,7 +645,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha512,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2_11::Sha512>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha512>::new(key.clone())
                 .try_sign_with_rng(&mut SysRngAdapter, message)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()
@@ -654,7 +654,7 @@ impl SigningKey for SoftwareKey {
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha512,
                 SigningInput::Sha512Digest(digest),
-            ) => pss::SigningKey::<sha2_11::Sha512>::new(key.clone())
+            ) => pss::SigningKey::<sha2::Sha512>::new(key.clone())
                 .sign_prehash_with_rng(&mut SysRngAdapter, digest)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_bytes()

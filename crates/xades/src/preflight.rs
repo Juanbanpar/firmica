@@ -44,6 +44,7 @@ pub fn is_facturae_xml(content: &[u8]) -> bool {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     ) else {
         return false;
@@ -120,6 +121,7 @@ pub(super) fn plan_countersign(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| XadesError::InvalidXml)?;
@@ -257,6 +259,7 @@ pub(super) fn parse(content: &[u8]) -> Result<roxmltree::Document<'_>, XadesErro
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| XadesError::InvalidXml)?;
@@ -292,6 +295,7 @@ pub(super) fn parse_cosign(
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            ..Default::default()
         },
     )
     .map_err(|_| XadesError::InvalidXml)?;

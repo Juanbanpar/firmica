@@ -10,5 +10,5 @@ repository.workspace = true
 
 [dependencies]
 firmica-signing.workspace = true
-hayro = { version = "=0.9.0", features = ["embed-fonts", "embed-cmaps"] }
+hayro = { version = "0.10", features = ["embed-fonts", "embed-cmaps"] }
 thiserror.workspace = true

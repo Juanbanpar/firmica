@@ -23,8 +23,11 @@ impl PublicCertificateSource {
     /// Rejects invalid or oversized public files.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let entries = inspect_public_certificates(bytes)?;
-        let hash = Sha256::digest(bytes);
-        let id = ProviderId::new(format!("public-file-{hash:x}"));
+        let hash: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let id = ProviderId::new(format!("public-file-{hash}"));
         let certificates = entries
             .into_iter()
             .enumerate()

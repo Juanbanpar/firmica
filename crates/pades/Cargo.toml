@@ -17,18 +17,18 @@ visual-diff = ["dep:hayro"]
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }
 firmica-cades.workspace = true
-lopdf = { version = "0.45.0", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 der.workspace = true
-flate2 = "1"
+flate2.workspace = true
 encoding_rs = "0.8"
-read-fonts = "0.46"
+read-fonts = "0.47"
 roxmltree.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
-hayro = { version = "0.9.0", optional = true }
+hayro = { version = "0.10", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-lopdf = { version = "0.45.0", default-features = false, features = ["wasm_js"] }
+lopdf = { version = "0.48", default-features = false, features = ["wasm_js"] }
 
 [dev-dependencies]
 firmica-signing = { workspace = true, features = ["verification", "software-key"] }

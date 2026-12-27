@@ -584,6 +584,7 @@ fn render_signer_roles(
                 roxmltree::ParsingOptions {
                     allow_dtd: false,
                     nodes_limit: 2048,
+                    ..Default::default()
                 },
             )
             .map_err(|_| XadesError::InvalidXml)?;

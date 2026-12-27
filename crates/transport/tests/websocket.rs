@@ -145,6 +145,7 @@ async fn concurrent_connections_admit_and_deliver_only_once() {
 #[tokio::test]
 async fn listener_certificate_requires_explicit_trust() {
     let peer = Peer::start().await;
+    #[allow(deprecated)]
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

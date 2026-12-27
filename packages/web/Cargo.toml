@@ -17,7 +17,6 @@ firmica-protocol.workspace = true
 firmica-signing = { workspace = true, features = ["verification", "software-key", "pkcs12"] }
 firmica-validation.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 ui = { workspace = true, features = ["local-signing"] }
 zeroize.workspace = true
 

@@ -45,11 +45,14 @@ impl KeyStoreProvider {
         if bytes.is_empty() || bytes.len() > maximum {
             return Err(WorkerError::InvalidInput.into());
         }
-        let digest = Sha256::digest(bytes);
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let store = KeyStore::load(format, executable, container, password, cancelled)?;
         Ok(Self {
             store: Some(store),
-            id: ProviderId::new(format!("{kind}-{digest:x}")),
+            id: ProviderId::new(format!("{kind}-{digest}")),
         })
     }
 
