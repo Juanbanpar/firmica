@@ -36,7 +36,20 @@ struct FlowNavigation(Signal<bool>);
 
 static INBOX: std::sync::OnceLock<firmica_core::Inbox> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "android")]
+fn open_android_pdf(bytes: &[u8], display_name: &str) -> Result<(), &'static str> {
+    let activity = android::signing::Activity::current().ok_or("no-activity")?;
+    activity
+        .open_external_pdf(bytes, display_name)
+        .map_err(|_| "open-failed")
+}
+
 fn main() {
+    #[cfg(target_os = "android")]
+    ui::register_external_pdf_opener(open_android_pdf);
+    #[cfg(target_os = "ios")]
+    ui::register_external_pdf_opener(mobile::ios::documents::preview_pdf);
+
     let config = dioxus::mobile::Config::new().with_custom_event_handler(|event, _| {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         match event {

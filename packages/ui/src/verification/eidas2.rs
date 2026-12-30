@@ -466,6 +466,7 @@ pub(super) fn StandaloneEidas2Panel(
                 default_value: "eaa".to_owned(),
                 TabList {
                     TabTrigger { value: "eaa".to_owned(), {t(locale, TextKey::VerifyTabEaa)} }
+                    TabTrigger { value: "oid4vc".to_owned(), "OID4VC" }
                     TabTrigger { value: "qwac".to_owned(), {t(locale, TextKey::VerifyTabQwac)} }
                     TabTrigger { value: "lote".to_owned(), {t(locale, TextKey::VerifyTabLote)} }
                     TabTrigger { value: "pdfa".to_owned(), {t(locale, TextKey::VerifyTabPdfa)} }
@@ -657,6 +658,10 @@ pub(super) fn StandaloneEidas2Panel(
                             }
                         }
                     }
+                }
+
+                TabContent { value: "oid4vc".to_owned(),
+                    super::oid4vc::Oid4vcPanel { es, busy, on_pick }
                 }
 
                 TabContent { value: "qwac".to_owned(),
@@ -1347,7 +1352,7 @@ pub(super) fn StandaloneEidas2Panel(
     }
 }
 
-fn indication_variant(indication: ValidationIndication) -> BadgeVariant {
+pub(super) fn indication_variant(indication: ValidationIndication) -> BadgeVariant {
     match indication {
         ValidationIndication::TotalPassed => BadgeVariant::Success,
         ValidationIndication::Indeterminate => BadgeVariant::Warning,
@@ -1374,7 +1379,7 @@ fn resolve_status_list(
     }
 }
 
-fn decode_certs_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn decode_certs_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
     if let Ok(text) = std::str::from_utf8(bytes) {
         if text.contains("-----BEGIN CERTIFICATE-----") {
             let mut out = Vec::new();

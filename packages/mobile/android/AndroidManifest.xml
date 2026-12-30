@@ -26,5 +26,10 @@
                 <data android:scheme="afirma" />
             </intent-filter>
         </activity>
+        <provider
+            android:name="dev.dioxus.main.PdfPreviewProvider"
+            android:authorities="${applicationId}.pdfpreview"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

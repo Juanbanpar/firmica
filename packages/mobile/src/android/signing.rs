@@ -182,6 +182,35 @@ impl Activity {
         Ok(())
     }
 
+    pub(crate) fn open_external_pdf(&self, bytes: &[u8], display_name: &str) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > MAX_EXPORT_BYTES {
+            return Err(Failure::TooLarge);
+        }
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|_| Failure::Unavailable)?;
+        let name_jstr = env
+            .new_string(display_name)
+            .map_err(|_| Failure::Unavailable)?;
+        let data_arr = env
+            .byte_array_from_slice(bytes)
+            .map_err(|_| Failure::Unavailable)?;
+        let result = env.call_method(
+            self.object.as_obj(),
+            "openExternalPdfPreview",
+            "(Ljava/lang/String;[B)Z",
+            &[JValue::Object(&name_jstr), JValue::Object(&data_arr)],
+        );
+        match result.and_then(jni::objects::JValueOwned::z) {
+            Ok(true) => Ok(()),
+            _ => {
+                let _ = env.exception_clear();
+                Err(Failure::Unavailable)
+            }
+        }
+    }
+
     fn dispatch(&self, id: jlong, action: Action<'_>) -> Result<()> {
         if matches!(action, Action::Open { limit } if !(1..=MAX_EXPORT_BYTES).contains(&limit)) {
             return Err(Failure::TooLarge);

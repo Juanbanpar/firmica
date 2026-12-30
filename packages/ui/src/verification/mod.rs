@@ -1,6 +1,7 @@
 //! Offline signature verification UI and exportable receipt formatting.
 
 mod eidas2;
+mod oid4vc;
 mod page;
 mod report;
 

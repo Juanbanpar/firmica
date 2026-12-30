@@ -44,6 +44,8 @@ pub mod detect;
 pub mod ers;
 pub mod etsi_validation;
 pub mod ltv;
+#[cfg(feature = "eaa")]
+mod oid4vp_trust;
 pub mod signing;
 pub mod verification;
 
@@ -158,3 +160,5 @@ pub use firmica_validation::{
     SERVICE_STATUS_RECOGNISED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC,
     SERVICE_TYPE_OCSP_QC, SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
+#[cfg(feature = "eaa")]
+pub use oid4vp_trust::{verify_vp_request_with_trust, VpVerifierTrustInput, VpVerifierTrustReport};
