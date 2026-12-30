@@ -270,6 +270,53 @@ class MainActivity : WryActivity() {
         }
     }
 
+    @Suppress("unused")
+    private fun openExternalPdfPreview(displayName: String, bytes: ByteArray): Boolean {
+        if (bytes.isEmpty() || bytes.size > 21 * 1024 * 1024) return false
+        return try {
+            val dir = java.io.File(cacheDir, "pdf-preview")
+            if (!dir.exists()) dir.mkdirs()
+            dir.listFiles()?.forEach { old -> runCatching { old.delete() } }
+            val tokenBytes = ByteArray(16)
+            SecureRandom().nextBytes(tokenBytes)
+            val token = tokenBytes.joinToString("") { "%02x".format(it) }
+            val fileName = "$token.pdf"
+            val target = java.io.File(dir, fileName)
+            target.writeBytes(bytes)
+            target.setReadOnly()
+
+            val stem = displayName
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .substringBeforeLast('.')
+                .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                .take(40)
+                .ifEmpty { "document" }
+            val safeDisplay = "$stem.pdf"
+            PdfPreviewProvider.registerDisplayName(fileName, safeDisplay)
+
+            val uri = Uri.Builder()
+                .scheme("content")
+                .authority("$packageName.pdfpreview")
+                .appendPath(fileName)
+                .build()
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "application/pdf")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    intent.clipData = android.content.ClipData.newRawUri(safeDisplay, uri)
+                    startActivity(intent)
+                } catch (_: RuntimeException) {
+                    // No PDF viewer installed or chooser dismissed.
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun completeExport(request: Long, uri: Uri, bytes: ByteArray) {
         try {
             val displayName = runCatching { documents.displayName(uri) }.getOrNull()
@@ -1105,4 +1152,80 @@ internal object ManagedSigningKeys {
         store.deleteEntry(alias)
         check(!store.containsAlias(alias))
     }
+}
+
+/**
+ * Strictly read-only ContentProvider serving temporary in-memory PDF previews to
+ * external Android PDF viewers via `FLAG_GRANT_READ_URI_PERMISSION`.
+ */
+class PdfPreviewProvider : android.content.ContentProvider() {
+    companion object {
+        private val FILE_PATTERN = Regex("^[0-9a-f]{32}\\.pdf$")
+        private val displayNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        fun registerDisplayName(fileName: String, displayName: String) {
+            displayNames.clear()
+            displayNames[fileName] = displayName
+        }
+    }
+
+    override fun onCreate(): Boolean = true
+
+    private fun resolveFile(uri: Uri): java.io.File? {
+        val ctx = context ?: return null
+        val segments = uri.pathSegments
+        if (segments.size != 1) return null
+        val name = segments[0]
+        if (!FILE_PATTERN.matches(name)) return null
+        val dir = java.io.File(ctx.cacheDir, "pdf-preview")
+        val file = java.io.File(dir, name)
+        return if (file.isFile) file else null
+    }
+
+    override fun getType(uri: Uri): String? =
+        if (resolveFile(uri) != null) "application/pdf" else null
+
+    override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor {
+        if (mode != "r") throw SecurityException("Read-only preview provider")
+        val file = resolveFile(uri) ?: throw java.io.FileNotFoundException("Preview not found")
+        return android.os.ParcelFileDescriptor.open(
+            file,
+            android.os.ParcelFileDescriptor.MODE_READ_ONLY
+        )
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?
+    ): android.database.Cursor? {
+        val file = resolveFile(uri) ?: return null
+        val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = android.database.MatrixCursor(cols, 1)
+        val displayName = displayNames[file.name] ?: "document.pdf"
+        val row = Array<Any?>(cols.size) { idx ->
+            when (cols[idx]) {
+                OpenableColumns.DISPLAY_NAME -> displayName
+                OpenableColumns.SIZE -> file.length()
+                else -> null
+            }
+        }
+        cursor.addRow(row)
+        return cursor
+    }
+
+    override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? =
+        throw UnsupportedOperationException("Read-only preview provider")
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int =
+        throw UnsupportedOperationException("Read-only preview provider")
+
+    override fun update(
+        uri: Uri,
+        values: android.content.ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?
+    ): Int = throw UnsupportedOperationException("Read-only preview provider")
 }

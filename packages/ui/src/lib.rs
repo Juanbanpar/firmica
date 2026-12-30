@@ -30,7 +30,10 @@ pub use components::{
 pub use diagnostics::{Capabilities, DiagnosticCheck, DiagnosticStatus, Diagnostics};
 pub use i18n::{t, Locale, TextKey};
 #[cfg(feature = "verification")]
-pub use pdf_placement::{PdfDocumentViewer, PdfOverlayBox, PdfOverlayTone};
+pub use pdf_placement::{
+    register_external_pdf_opener, ExternalPdfOpener, PdfDocumentViewer, PdfOverlayBox,
+    PdfOverlayTone,
+};
 #[cfg(feature = "local-signing")]
 pub use pdf_placement::{PdfPlacementBlueprint, ReviewAppearance};
 pub use preferences::{

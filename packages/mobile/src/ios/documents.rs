@@ -91,6 +91,35 @@ pub async fn show_export(name: &str, bytes: Vec<u8>, share: bool) -> Result<(), 
     Ok(())
 }
 
+/// Present a read-only iOS QuickLook preview (`UIDocumentInteractionController`) for
+/// an in-memory PDF document. Registered with [`ui::register_external_pdf_opener`].
+pub fn preview_pdf(bytes: &[u8], display_name: &str) -> Result<(), &'static str> {
+    if bytes.is_empty() || bytes.len() > MAX_SIGNED_DOCUMENT_BYTES {
+        return Err("invalid-size");
+    }
+    let stem: String = std::path::Path::new(display_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(40)
+        .collect();
+    let safe_name = if stem.is_empty() {
+        "document.pdf".to_owned()
+    } else {
+        format!("{stem}.pdf")
+    };
+    let c_name = CString::new(safe_name).map_err(|_| "invalid-name")?;
+    let mut staged = StagedExport::write(&c_name, bytes).map_err(|_| "stage-failed")?;
+    let path = staged.0.as_ref().ok_or("stage-failed")?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid-path")?;
+    // UIKit copies the path before dispatching to the main queue and removes the directory on dismiss.
+    unsafe { firmica_ios_show_export(c_path.as_ptr(), false) };
+    staged.0.take();
+    Ok(())
+}
+
 async fn export_staged(name: CString, bytes: Vec<u8>) -> Result<(), PickerError> {
     let staged = tokio::task::spawn_blocking(move || StagedExport::write(&name, &bytes))
         .await

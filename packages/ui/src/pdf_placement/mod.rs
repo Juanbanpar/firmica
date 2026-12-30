@@ -9,6 +9,7 @@ mod preview;
 
 #[cfg(feature = "local-signing")]
 pub(crate) use editor::PdfPlacement;
+pub use external_viewer::{register_external_pdf_opener, ExternalPdfOpener};
 #[cfg(feature = "local-signing")]
 pub use geometry::PdfPlacementBlueprint;
 #[cfg(feature = "local-signing")]

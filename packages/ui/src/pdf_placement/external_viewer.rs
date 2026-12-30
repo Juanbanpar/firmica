@@ -6,16 +6,38 @@
 //! schedules object-URL revocation. Firmica always retains and signs the immutable
 //! in-memory bytes and never re-reads the temporary preview file.
 
+use std::sync::OnceLock;
+
+/// Platform callback registered by mobile hosts (Android/iOS) to open a read-only
+/// PDF preview in the OS viewer (`ACTION_VIEW` / `UIDocumentInteractionController`).
+pub type ExternalPdfOpener = fn(&[u8], &str) -> Result<(), &'static str>;
+
+static CUSTOM_OPENER: OnceLock<ExternalPdfOpener> = OnceLock::new();
+
+/// Register a platform-specific external PDF viewer callback (used by Android and iOS).
+pub fn register_external_pdf_opener(opener: ExternalPdfOpener) {
+    let _ = CUSTOM_OPENER.set(opener);
+}
+
 /// Report whether the current target supports opening a PDF in an external viewer.
-pub(super) const fn supports_external_viewer() -> bool {
-    cfg!(any(
-        target_arch = "wasm32",
-        all(
-            not(target_os = "android"),
-            not(target_os = "ios"),
-            any(target_os = "linux", target_os = "macos", windows)
-        )
-    ))
+pub(super) fn supports_external_viewer() -> bool {
+    CUSTOM_OPENER.get().is_some()
+        || cfg!(any(
+            target_arch = "wasm32",
+            all(
+                not(target_os = "android"),
+                not(target_os = "ios"),
+                any(target_os = "linux", target_os = "macos", windows)
+            )
+        ))
+}
+
+/// Open a read-only PDF preview in the platform's external viewer.
+pub(super) fn open_pdf_externally(bytes: &[u8], display_name: &str) -> Result<(), &'static str> {
+    if let Some(opener) = CUSTOM_OPENER.get() {
+        return opener(bytes, display_name);
+    }
+    open_pdf_platform_default(bytes, display_name)
 }
 
 #[cfg(all(
@@ -24,13 +46,13 @@ pub(super) const fn supports_external_viewer() -> bool {
     not(target_os = "ios"),
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-pub(super) fn open_pdf_externally(bytes: &[u8], display_name: &str) -> Result<(), &'static str> {
+fn open_pdf_platform_default(bytes: &[u8], display_name: &str) -> Result<(), &'static str> {
     let path = write_readonly_preview_copy(bytes, display_name)?;
     launch_os_viewer(&path)
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn open_pdf_externally(bytes: &[u8], _display_name: &str) -> Result<(), &'static str> {
+fn open_pdf_platform_default(bytes: &[u8], _display_name: &str) -> Result<(), &'static str> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let encoded = STANDARD.encode(bytes);
     let script = r#"
@@ -54,7 +76,7 @@ pub(super) fn open_pdf_externally(bytes: &[u8], _display_name: &str) -> Result<(
         any(target_os = "linux", target_os = "macos", windows)
     )
 )))]
-pub(super) fn open_pdf_externally(_bytes: &[u8], _display_name: &str) -> Result<(), &'static str> {
+fn open_pdf_platform_default(_bytes: &[u8], _display_name: &str) -> Result<(), &'static str> {
     Err("unsupported")
 }
 
