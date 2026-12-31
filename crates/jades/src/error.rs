@@ -3,6 +3,7 @@
 use firmica_signing::SigningError;
 
 /// Failure to encode or upgrade a JAdES signature.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum JadesError {
     /// Input payload, certificate chain, or produced output exceeds safety limits.
@@ -35,6 +36,7 @@ pub enum JadesError {
 }
 
 /// Failure to read a JAdES signature document during offline verification.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VerificationError {
     /// Input is structurally malformed JAdES JSON or compact JWS.

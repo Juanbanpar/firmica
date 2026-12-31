@@ -76,7 +76,9 @@ pub use firmica_pades::{
     inspect_pdfa_with_password, pdfa_audit_summary_fields, PdfAAuditReport, PdfACategory,
     PdfAConformance, PdfAFinding, PdfAFlavor, PdfAProfile, PdfASeverity,
 };
-#[cfg(feature = "software-key")]
+#[cfg(feature = "pkcs12")]
+pub use firmica_signing::pkcs12;
+#[cfg(any(feature = "software-key", feature = "pkcs12"))]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
 pub use firmica_signing::{
     agility::{CryptoAgilityPolicy, RsaPaddingPreference},

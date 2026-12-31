@@ -319,7 +319,7 @@ pub fn export_etsi_validation_report_with_context_xml(
                     .first()
                     .map(|e| e.validation_time)
             })
-            .unwrap_or_else(SystemTime::now);
+            .unwrap_or_else(crate::time::current_time);
 
         let (main_ind, sub_ind, best_time, kind_label) =
             if let Some(ts) = context.standalone_timestamps.first() {

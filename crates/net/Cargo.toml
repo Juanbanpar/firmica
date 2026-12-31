@@ -11,30 +11,73 @@ keywords = ["rfc3161", "tsa", "ocsp", "crl", "eidas"]
 categories = ["network-programming", "cryptography"]
 
 [features]
-default = []
+default = [
+    "tsa",
+    "revocation",
+    "tsl",
+    "lote",
+    "qwac",
+    "status-list",
+    "csc",
+    "oid4vc",
+    "triphase",
+    "ltv",
+]
+tsa = []
+revocation = ["dep:base64", "dep:der", "dep:firmica-validation"]
+tsl = ["dep:firmica-validation", "dep:roxmltree", "dep:sha2"]
+lote = ["dep:firmica-validation", "dep:sha2"]
+qwac = ["dep:tokio-rustls", "dep:webpki-roots"]
+status-list = ["dep:firmica-eaa"]
+csc = [
+    "dep:base64",
+    "dep:der",
+    "dep:firmica-signing",
+    "dep:firmica-validation",
+    "dep:secrecy",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:x509-cert",
+]
+oid4vc = ["dep:firmica-eaa", "dep:secrecy", "dep:serde", "dep:serde_json"]
+triphase = ["dep:base64", "dep:firmica-signing", "dep:roxmltree", "dep:serde", "dep:serde_json"]
+ltv = [
+    "tsa",
+    "revocation",
+    "dep:firmica-engine",
+    "dep:firmica-signing",
+    "dep:firmica-validation",
+    "dep:getrandom",
+    "dep:secrecy",
+]
 fuzzing = []
 test-loopback = []
 
 [dependencies]
-base64.workspace = true
-der.workspace = true
-firmica-eaa.workspace = true
-firmica-signing = { workspace = true, features = ["verification"] }
-firmica-validation.workspace = true
+base64 = { workspace = true, optional = true }
+der = { workspace = true, optional = true }
+firmica-eaa = { workspace = true, optional = true }
+firmica-engine = { workspace = true, optional = true }
+firmica-signing = { workspace = true, features = ["verification"], optional = true }
+firmica-validation = { workspace = true, optional = true }
+getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-roxmltree.workspace = true
-secrecy.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
+roxmltree = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 url.workspace = true
-webpki-roots = "1"
+webpki-roots = { version = "1", optional = true }
+x509-cert = { workspace = true, optional = true }
 
 [dev-dependencies]
 bergshamra-c14n = "0.12"
 openssl.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

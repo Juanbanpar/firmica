@@ -11,6 +11,7 @@ members = [
     "crates/core",
     "crates/engine",
     "crates/net",
+    "crates/cli",
     "crates/transport",
     "crates/signing",
     "crates/certificates",
@@ -40,18 +41,18 @@ dioxus = { version = "=0.7.10" }
 
 # Workspace crates
 ui = { path = "packages/ui" }
-firmica-protocol = { path = "crates/protocol" }
+firmica-protocol = { version = "0.1.0", path = "crates/protocol" }
 firmica-core = { path = "crates/core" }
 firmica-engine = { version = "0.1.0", path = "crates/engine" }
 firmica-net = { version = "0.1.0", path = "crates/net" }
-firmica-transport = { path = "crates/transport" }
+firmica-transport = { version = "0.1.0", path = "crates/transport" }
 firmica-signing = { version = "0.1.0", path = "crates/signing" }
 firmica-certificates = { path = "crates/certificates" }
-firmica-dnie = { path = "crates/dnie" }
+firmica-dnie = { version = "0.1.0", path = "crates/dnie" }
 firmica-providers = { path = "crates/providers" }
 firmica-cades = { version = "0.1.0", path = "crates/cades" }
 firmica-pades = { version = "0.1.0", path = "crates/pades" }
-firmica-pdf-preview = { path = "crates/pdf-preview" }
+firmica-pdf-preview = { version = "0.1.0", path = "crates/pdf-preview" }
 firmica-xades = { version = "0.1.0", path = "crates/xades" }
 firmica-asic = { version = "0.1.0", path = "crates/asic" }
 firmica-jades = { version = "0.1.0", path = "crates/jades" }

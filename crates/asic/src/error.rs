@@ -4,6 +4,7 @@ use firmica_xades::XadesError;
 use thiserror::Error;
 
 /// Errors returned while encoding or verifying ASiC-S / ASiC-E containers.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum AsicError {
     /// Malformed ZIP structure, invalid `mimetype`, unsafe path/symlink, or invalid XML/manifest.

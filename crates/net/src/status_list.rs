@@ -188,13 +188,8 @@ pub fn fetch_verified_status_list_blocking(
     fallback_issuer_cert_der: Option<&[u8]>,
     proxy: Option<&ProxyConfig>,
 ) -> Result<TokenStatusList, StatusListFetchError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| StatusListFetchError::Connection)?;
-    rt.block_on(fetch_verified_status_list(
-        raw_url,
-        fallback_issuer_cert_der,
-        proxy,
-    ))
+    crate::blocking::block_on_safe(
+        fetch_verified_status_list(raw_url, fallback_issuer_cert_der, proxy),
+        || StatusListFetchError::Connection,
+    )
 }

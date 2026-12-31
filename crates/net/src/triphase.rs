@@ -559,18 +559,15 @@ impl TriphaseBatchClient {
         let certs_param = encode_cert_chain_b64url(&chain)?;
         let mut batch_b64url = B64URL.encode(raw_batch);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| TriphaseError::Connection)?;
-
         // Phase 1: Pre-sign
         let field_name = match format {
             TriphaseBatchFormat::Json => "json",
             TriphaseBatchFormat::Xml => "xml",
         };
         let pre_body = format!("{field_name}={batch_b64url}&certs={certs_param}");
-        let pre_resp = rt.block_on(self.post_form(&pre_url, &pre_body))?;
+        let pre_resp = crate::blocking::block_on_safe(self.post_form(&pre_url, &pre_body), || {
+            TriphaseError::Connection
+        })?;
         if cancelled() {
             return Err(TriphaseError::Cancelled);
         }
@@ -607,7 +604,9 @@ impl TriphaseBatchClient {
         // Phase 3: Post-sign
         let post_body =
             format!("{field_name}={batch_b64url}&certs={certs_param}&tridata={tridata_b64url}");
-        rt.block_on(self.post_form(&post_url, &post_body))
+        crate::blocking::block_on_safe(self.post_form(&post_url, &post_body), || {
+            TriphaseError::Connection
+        })
     }
 
     fn validate_url(&self, raw: &str) -> Result<Url, TriphaseError> {

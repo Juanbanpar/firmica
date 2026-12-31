@@ -5,8 +5,12 @@
 //! each PNG page image with normalized top-left coordinate transforms and extracted
 //! accessible text lines for screen readers, selection, and search.
 
+pub mod placement;
 mod text;
 
+pub use placement::{
+    normalized_to_pdf_rectangle, parse_page_spec, pdf_rectangle_to_normalized, NormalizedBox,
+};
 pub use text::{ExtractedText, TextLine};
 
 use hayro::{
@@ -94,9 +98,18 @@ impl Preview {
         if bytes.len() > MAX_PREVIEW_BYTES {
             return Err(Error::TooLarge);
         }
+        Self::open_owned(bytes.to_vec(), password)
+    }
+
+    /// Zero-copy owned variant of [`Self::open_with_password`] avoiding an extra
+    /// PDF buffer clone when the caller already owns `Vec<u8>`.
+    pub fn open_owned(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, Error> {
+        if bytes.len() > MAX_PREVIEW_BYTES {
+            return Err(Error::TooLarge);
+        }
         let pdf = match password.filter(|pw| !pw.is_empty()) {
-            Some(pw) => Pdf::new_with_password(bytes.to_vec(), pw).map_err(|_| Error::Open)?,
-            None => Pdf::new(bytes.to_vec()).map_err(|_| Error::Open)?,
+            Some(pw) => Pdf::new_with_password(bytes, pw).map_err(|_| Error::Open)?,
+            None => Pdf::new(bytes).map_err(|_| Error::Open)?,
         };
         let pages = u32::try_from(pdf.pages().len()).map_err(|_| Error::InvalidDimensions)?;
         if pages == 0 {

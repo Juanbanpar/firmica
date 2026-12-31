@@ -45,7 +45,7 @@ impl Default for VpVerifierTrustInput<'_> {
             extra_intermediates: &[],
             ocsp_responses: &[],
             crls: &[],
-            validation_time: SystemTime::now(),
+            validation_time: firmica_validation::current_time(),
             require_revocation_check: false,
         }
     }
@@ -142,7 +142,7 @@ pub fn verify_vp_request_with_trust(
             checks_performed.push("JWS signature verified against pre-registered key".into());
             let (leaf_subject, leaf_issuer, leaf_fingerprint_sha256) = cert_der
                 .as_deref()
-                .map(describe_cert)
+                .map(|c| describe_cert(c, trust.validation_time))
                 .unwrap_or((None, None, None));
             warnings.push(
                 "Pre-registered verifier key; X.509 CA chain trust and revocation not applicable."
@@ -175,7 +175,8 @@ pub fn verify_vp_request_with_trust(
                 _ => "JWS signature verified against x5c leaf certificate".into(),
             });
 
-            let (leaf_subject, leaf_issuer, leaf_fingerprint_sha256) = describe_cert(leaf_der);
+            let (leaf_subject, leaf_issuer, leaf_fingerprint_sha256) =
+                describe_cert(leaf_der, trust.validation_time);
 
             let mut intermediates: Vec<Vec<u8>> = chain.iter().skip(1).cloned().collect();
             intermediates.extend(trust.extra_intermediates.iter().cloned());
@@ -297,9 +298,12 @@ pub fn verify_vp_request_with_trust(
     }
 }
 
-fn describe_cert(cert_der: &[u8]) -> (Option<String>, Option<String>, Option<[u8; 32]>) {
+fn describe_cert(
+    cert_der: &[u8],
+    validation_time: SystemTime,
+) -> (Option<String>, Option<String>, Option<[u8; 32]>) {
     let fp = Some(certificate_fingerprint(cert_der));
-    match assess_document_signing(cert_der, SystemTime::now()) {
+    match assess_document_signing(cert_der, validation_time) {
         Ok(assessment) => (
             Some(assessment.subject().to_owned()),
             Some(assessment.issuer().to_owned()),

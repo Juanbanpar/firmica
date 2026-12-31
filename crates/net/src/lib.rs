@@ -39,39 +39,63 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[allow(dead_code)]
+mod blocking;
+#[cfg(feature = "csc")]
 pub mod csc;
+#[cfg(feature = "lote")]
 pub mod lote;
+#[cfg(feature = "ltv")]
+pub mod ltv;
+#[cfg(feature = "oid4vc")]
 pub mod oid4vc;
 pub mod proxy;
 mod public_ip;
+#[cfg(feature = "qwac")]
 pub mod qwac;
+pub mod resolver;
+#[cfg(feature = "revocation")]
 pub mod revocation;
+#[cfg(feature = "status-list")]
 pub mod status_list;
+#[cfg(feature = "triphase")]
 pub mod triphase;
+#[cfg(feature = "tsa")]
 pub mod tsa;
+#[cfg(feature = "tsl")]
 pub mod tsl;
 
 #[cfg(test)]
 #[path = "../tests/support/tls.rs"]
 mod test_tls;
 
+#[cfg(feature = "csc")]
 pub use csc::{
     build_authorization_url, build_credential_rar, digest_algorithm_to_csc_oid, generate_pkce_pair,
-    signature_algorithm_to_csc_oid, validate_csc_base_url, CscAuthInfo, CscAuthorizeRequest,
-    CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
+    signature_algorithm_to_csc_oid, validate_csc_base_url, BlockingCscHashSigner, CscAuthInfo,
+    CscAuthorizeRequest, CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
     CscCredentialInfoResponse, CscCredentialsListRequest, CscCredentialsListResponse,
-    CscDocumentDigest, CscError, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
+    CscDocumentDigest, CscError, CscHashSigner, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
     CscOAuthTokenResponse, CscParResponse, CscPkceChallenge, CscRarAuthorizationDetail,
     CscSignDocItem, CscSignDocRequest, CscSignDocResponse, CscSignHashRequest, CscSignHashResponse,
-    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, MAX_CSC_RESPONSE_BYTES,
-    MAX_CSC_URL_LEN,
+    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
+    MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
+#[cfg(feature = "lote")]
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
     validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,
     LoTEValidationJobConfig, LoTEValidationJobSummary, MAX_JOB_POINTERS, MAX_LOTE_DOWNLOAD_BYTES,
     MAX_LOTE_URL_LEN,
 };
+#[cfg(feature = "ltv")]
+pub use ltv::{
+    check_document_trust_with_etsi, check_document_trust_with_policy,
+    check_document_trust_with_policy_and_er, fetch_aia_intermediates, fetch_chain_revocations,
+    load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv,
+    upgrade_document_ltv_with_pdf_password, OnlineLtvError,
+};
+#[cfg(feature = "oid4vc")]
 pub use oid4vc::{
     fetch_credential_offer, fetch_issuer_metadata, fetch_vp_request_object, post_vp_response,
     request_c_nonce, request_credential, validate_oid4vc_url, Oid4vcClient, Oid4vcNetError,
@@ -79,10 +103,13 @@ pub use oid4vc::{
 };
 pub use proxy::{ProxyConfig, ProxyError};
 pub use public_ip::is_public as is_public_ip;
+#[cfg(feature = "qwac")]
 pub use qwac::{
     parse_tls_binding_link_header, probe_website_qwac, validate_qwac_url, QwacFetchError,
     QwacWebsiteProbe, MAX_QWAC_BINDING_BYTES, MAX_QWAC_URL_LEN,
 };
+pub use resolver::PublicIpResolver;
+#[cfg(feature = "revocation")]
 pub use revocation::{
     build_ocsp_get_url, decode_aia_certificates, fetch_aia_certificates,
     fetch_aia_certificates_blocking, fetch_aia_certificates_blocking_with_proxy,
@@ -93,11 +120,13 @@ pub use revocation::{
     validate_revocation_url, RevocationError, MAX_AIA_CERTIFICATES, MAX_AIA_RESPONSE_BYTES,
     MAX_OCSP_GET_REQUEST_BYTES,
 };
+#[cfg(feature = "status-list")]
 pub use status_list::{
     fetch_status_list_bytes, fetch_verified_status_list, fetch_verified_status_list_blocking,
     validate_status_list_url, StatusListFetchError, MAX_STATUS_LIST_DOWNLOAD_BYTES,
     MAX_STATUS_LIST_URL_LEN,
 };
+#[cfg(feature = "triphase")]
 pub use triphase::{
     encode_cert_chain_b64url, parse_presign_batch_json, parse_triphase_xml,
     serialize_triphase_json, serialize_triphase_xml, validate_triphase_url, BatchDataResult,
@@ -105,10 +134,12 @@ pub use triphase::{
     MAX_TRIPHASE_PRESIGN_BYTES, MAX_TRIPHASE_RESPONSE_BYTES, MAX_TRIPHASE_SIGNS,
     MAX_TRIPHASE_URL_LEN,
 };
+#[cfg(feature = "tsa")]
 pub use tsa::{
     request_timestamp, request_timestamp_blocking, request_timestamp_blocking_with_proxy,
     request_timestamp_with_proxy, validate_tsa_url, TsaError,
 };
+#[cfg(feature = "tsl")]
 pub use tsl::{
     discover_lotl_pivot_urls, fetch_member_state_tsl_via_lotl, fetch_tsl_xml,
     fetch_verified_trusted_list, fetch_verified_trusted_list_blocking, resolve_lotl_pivot_chain,

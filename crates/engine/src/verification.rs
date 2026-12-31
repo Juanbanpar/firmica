@@ -28,6 +28,7 @@ pub const MAX_ORIGINAL_BYTES: usize = firmica_signing::limits::MAX_CONTENT_BYTES
 /// (LTV/timestamp updates, legitimate co-signatures, or suspicious shadow modifications).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PdfLaterRevisionKind {
     /// Signature covers the entire PDF (no bytes other than trailing whitespace follow).
     None,
@@ -58,6 +59,7 @@ impl From<firmica_pades::LaterRevisionKind> for PdfLaterRevisionKind {
 /// Recognized electronic signature container format.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignatureFormat {
     /// PDF Advanced Electronic Signature (PAdES / CMS in PDF).
     Pades,
@@ -93,6 +95,7 @@ impl SignatureFormat {
 /// Unverified X.509 certificate claims parsed locally from a verified signature's
 /// embedded signing certificate. Never establishes trust-chain, revocation, or legal status.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CertificateSummary {
     /// Common name or organization claimed by the subject, when present.
     pub holder_name: Option<String>,
@@ -144,6 +147,7 @@ impl CertificateSummary {
 /// Qualified trust status against a caller-supplied ETSI TS 119 612 Trusted List (TSL).
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum QualifiedTrustStatus {
     /// No Trusted List evaluation was requested.
     #[default]
@@ -196,7 +200,7 @@ impl Default for TrustVerificationOptions {
             extra_certificates_der: Vec::new(),
             ocsp_responses_der: Vec::new(),
             crls_der: Vec::new(),
-            reference_time: SystemTime::now(),
+            reference_time: firmica_validation::current_time(),
         }
     }
 }
@@ -246,10 +250,15 @@ pub enum Verification {
     Unsupported,
 }
 
-/// Inspect the selected bytes by format. The original, when supplied, is used
-/// only for detached CMS. No files, network or platform certificate stores are accessed.
+/// Inspect the selected bytes by format using the current wall clock. The original,
+/// when supplied, is used only for detached CMS. No files, network or platform
+/// certificate stores are accessed.
 pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
-    let now = SystemTime::now();
+    verify_at(bytes, original, firmica_validation::current_time())
+}
+
+/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
+pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
     let _ = (now, original);
 
     #[cfg(feature = "pades")]
@@ -493,7 +502,9 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
                     .collect(),
             ),
             Err(firmica_jades::VerificationError::Invalid) => Verification::Invalid,
-            Err(firmica_jades::VerificationError::Unsupported) => Verification::Unsupported,
+            Err(firmica_jades::VerificationError::Unsupported) | Err(_) => {
+                Verification::Unsupported
+            }
         };
     }
 
@@ -542,15 +553,37 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
 ///
 /// Performs no network I/O or OS trust-store access; callers must supply any trust
 /// anchors or revocation responses explicitly in `options`.
+/// Inspect `bytes` and evaluate certificate-chain trust, optional OCSP/CRL revocation,
+/// and eIDAS Trusted List qualification against `options`.
+///
+/// Automatically extracts embedded intermediate certificates from the signed document
+/// (e.g. PDF `/DSS`, CMS `SignedData.certificates`, XAdES `CertificateValues`, JAdES
+/// `x5c`/`xVals`, CB-AdES `x5chain`/`valData`) and merges them with
+/// `options.extra_certificates_der`. For full ETSI EN 319 102-1 policy validation
+/// (including `constraint.xml`, timestamps, POE, and standardized reports), prefer
+/// [`crate::validate_document`].
 pub fn verify_with_trust(
     bytes: &[u8],
     original: Option<&[u8]>,
     options: &TrustVerificationOptions,
 ) -> Verification {
-    let mut outcome = verify(bytes, original);
+    let mut outcome = verify_at(bytes, original, options.reference_time);
     if let Verification::Signatures(ref mut signatures) = outcome {
-        for sig in signatures.iter_mut() {
-            sig.trust = evaluate_signature_trust(sig, options);
+        let embedded = crate::etsi_validation::extract_embedded_certificates(bytes, original);
+        if embedded.is_empty() {
+            for sig in signatures.iter_mut() {
+                sig.trust = evaluate_signature_trust(sig, options);
+            }
+        } else {
+            let mut merged = options.clone();
+            for cert in embedded {
+                if !merged.extra_certificates_der.contains(&cert) {
+                    merged.extra_certificates_der.push(cert);
+                }
+            }
+            for sig in signatures.iter_mut() {
+                sig.trust = evaluate_signature_trust(sig, &merged);
+            }
         }
     }
     outcome

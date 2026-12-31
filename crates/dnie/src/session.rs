@@ -13,7 +13,7 @@ use crate::{
     },
     DnieError,
 };
-use der::{asn1::ObjectIdentifier, Decode, Encode};
+use der::{asn1::ObjectIdentifier, Decode};
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
@@ -595,25 +595,8 @@ fn is_valid_ecdsa_der(sig: &[u8]) -> bool {
 }
 
 fn ecdsa_fixed_to_der(raw: &[u8], coord_len: usize) -> Result<Vec<u8>, SigningError> {
-    if raw.len() != coord_len * 2 {
-        return Err(SigningError::BackendFailure);
-    }
-    let r = der::asn1::UintRef::new(&raw[..coord_len]).map_err(|_| SigningError::BackendFailure)?;
-    let s = der::asn1::UintRef::new(&raw[coord_len..]).map_err(|_| SigningError::BackendFailure)?;
-    let mut seq = Vec::new();
-    r.encode_to_vec(&mut seq)
-        .map_err(|_| SigningError::BackendFailure)?;
-    s.encode_to_vec(&mut seq)
-        .map_err(|_| SigningError::BackendFailure)?;
-    let mut out = vec![0x30];
-    if seq.len() < 0x80 {
-        out.push(seq.len() as u8);
-    } else {
-        out.push(0x81);
-        out.push(seq.len() as u8);
-    }
-    out.extend_from_slice(&seq);
-    Ok(out)
+    firmica_signing::ecdsa_encoding::ecdsa_fixed_to_der(raw, coord_len)
+        .map_err(|_| SigningError::BackendFailure)
 }
 
 fn wrap_digest_info_sha256(digest: &[u8]) -> Vec<u8> {

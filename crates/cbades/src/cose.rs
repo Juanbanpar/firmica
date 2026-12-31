@@ -432,6 +432,7 @@ pub fn encode_cose_signature(
             out[coord_len * 2 - s.len()..].copy_from_slice(s);
             Ok(out)
         }
+        _ => Err(CbadesError::UnsupportedAlgorithm),
     }
 }
 

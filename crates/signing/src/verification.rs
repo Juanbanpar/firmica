@@ -1,15 +1,16 @@
 use crate::{format::SignatureProductionPlace, DigestAlgorithm, SignatureAlgorithm};
 use der::{asn1::ObjectIdentifier, Decode, Encode, Reader, SliceReader, Tag, Tagged};
-use ring::{digest, signature as ring_sig};
 use rsa::{
     pkcs1::DecodeRsaPublicKey, pkcs1v15, pss, traits::PublicKeyParts, PublicKey as RsaPublicKey,
 };
+use sha1::Digest as _;
 use signature::{hazmat::PrehashVerifier, Verifier};
 use x509_cert::{spki::AlgorithmIdentifierOwned, Certificate};
 
 const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const RSA_PSS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+#[cfg(feature = "legacy-crypto")]
 const DSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
 const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
@@ -37,10 +38,7 @@ const SHA3_512_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.
 /// `SigningCertificate` (RFC 2634 / RFC 3161 §2.4.2 / XAdES 1.3.2) certificate bindings
 /// or PDF `/VRI` SHA-1 keys.
 pub fn legacy_sha1_digest(data: &[u8]) -> [u8; 20] {
-    let out = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data);
-    let mut bytes = [0u8; 20];
-    bytes.copy_from_slice(out.as_ref());
-    bytes
+    sha1::Sha1::digest(data).into()
 }
 
 /// Offline cryptographic check of an embedded RFC 3161 `TimeStampToken`.
@@ -49,6 +47,7 @@ pub fn legacy_sha1_digest(data: &[u8]) -> [u8; 20] {
 /// matches the timestamped signature or document bytes. Does not verify TSA
 /// certificate-chain trust, revocation, or legal qualification.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimestampCheck {
     /// Cryptographic integrity of the token and its message-imprint binding.
     pub status: Integrity,
@@ -82,6 +81,7 @@ impl From<Integrity> for TimestampCheck {
 
 /// A cryptographic check of one signature, independent of certificate trust.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignatureCheck {
     /// Subject claimed by the certificate whose public key verified the signature.
     pub subject: Option<String>,
@@ -111,6 +111,7 @@ pub struct SignatureCheck {
 
 /// The outcome of checking a signature's cryptographic integrity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Integrity {
     /// The signed bytes and public-key signature match.
     Valid,
@@ -213,10 +214,7 @@ pub fn check_signature(
             if spki.algorithm.oid != ED25519_OID || spki.algorithm.parameters.is_some() {
                 return Integrity::Unsupported.into();
             }
-            if ring_sig::UnparsedPublicKey::new(&ring_sig::ED25519, key)
-                .verify(message, value)
-                .is_err()
-            {
+            if !verify_ed25519(key, message, value) {
                 return Integrity::Invalid.into();
             }
             valid_check(tbs, Some(SignatureAlgorithm::Ed25519), certificate)
@@ -225,10 +223,17 @@ pub fn check_signature(
             if spki.algorithm.oid != ED448_OID || spki.algorithm.parameters.is_some() {
                 return Integrity::Unsupported.into();
             }
-            if !verify_ed448(key, message, value) {
-                return Integrity::Invalid.into();
+            #[cfg(feature = "ed448")]
+            {
+                if !verify_ed448(key, message, value) {
+                    return Integrity::Invalid.into();
+                }
+                valid_check(tbs, Some(SignatureAlgorithm::Ed448), certificate)
             }
-            valid_check(tbs, Some(SignatureAlgorithm::Ed448), certificate)
+            #[cfg(not(feature = "ed448"))]
+            {
+                Integrity::Unsupported.into()
+            }
         }
         SignatureAlgorithm::DsaSha1 | SignatureAlgorithm::DsaSha256 => {
             check_dsa_with_digest(certificate, algorithm.digest(), message, value)
@@ -240,10 +245,17 @@ pub fn check_signature(
             if spki.algorithm.oid != expected_oid || spki.algorithm.parameters.is_some() {
                 return Integrity::Unsupported.into();
             }
-            if !crate::pqc::verify_pqc_raw(pqc, key, message, value) {
-                return Integrity::Invalid.into();
+            #[cfg(feature = "pqc")]
+            {
+                if !crate::pqc::verify_pqc_raw(pqc, key, message, value) {
+                    return Integrity::Invalid.into();
+                }
+                valid_check(tbs, Some(pqc), certificate)
             }
-            valid_check(tbs, Some(pqc), certificate)
+            #[cfg(not(feature = "pqc"))]
+            {
+                Integrity::Unsupported.into()
+            }
         }
         _ => Integrity::Unsupported.into(),
     }
@@ -283,23 +295,7 @@ pub fn check_rsa_pkcs1_with_digest(
         | DigestAlgorithm::Ripemd160 => None,
     };
 
-    // Fast-path with `ring` for standard >=2048-bit SHA-2 RSA signatures.
-    let ring_alg = match digest {
-        DigestAlgorithm::Sha256 => Some(&ring_sig::RSA_PKCS1_2048_8192_SHA256),
-        DigestAlgorithm::Sha384 => Some(&ring_sig::RSA_PKCS1_2048_8192_SHA384),
-        DigestAlgorithm::Sha512 => Some(&ring_sig::RSA_PKCS1_2048_8192_SHA512),
-        _ => None,
-    };
-    if let Some(alg) = ring_alg {
-        if ring_sig::UnparsedPublicKey::new(alg, key_bytes)
-            .verify(message, value)
-            .is_ok()
-        {
-            return valid_check(tbs, matched_alg, certificate);
-        }
-    }
-
-    // Pure-Rust `rsa` fallback: handles 1024..=8192-bit keys, SHA-1, SHA-224, SHA-3, RIPEMD-160.
+    // Pure-Rust `rsa` verification: handles 1024..=8192-bit keys, SHA-1, SHA-2, SHA-3, RIPEMD-160.
     let Ok(rsa_pub) = RsaPublicKey::from_pkcs1_der(key_bytes) else {
         return Integrity::Invalid.into();
     };
@@ -392,24 +388,6 @@ pub fn check_rsa_pss_with_params(
     } else {
         None
     };
-
-    // Fast-path with `ring` for standard >=2048-bit SHA-2 PSS with saltLen == hashLen.
-    if hash_alg == mgf1_alg && salt_len == hash_alg.digest_len() {
-        let ring_alg = match hash_alg {
-            DigestAlgorithm::Sha256 => Some(&ring_sig::RSA_PSS_2048_8192_SHA256),
-            DigestAlgorithm::Sha384 => Some(&ring_sig::RSA_PSS_2048_8192_SHA384),
-            DigestAlgorithm::Sha512 => Some(&ring_sig::RSA_PSS_2048_8192_SHA512),
-            _ => None,
-        };
-        if let Some(alg) = ring_alg {
-            if ring_sig::UnparsedPublicKey::new(alg, key_bytes)
-                .verify(message, value)
-                .is_ok()
-            {
-                return valid_check(tbs, matched_alg, certificate);
-            }
-        }
-    }
 
     let Ok(rsa_pub) = RsaPublicKey::from_pkcs1_der(key_bytes) else {
         return Integrity::Invalid.into();
@@ -641,11 +619,32 @@ pub fn check_ecdsa_with_digest(
     } else if curve == P521_OID {
         verify_p521_prehash(key, &prehash, value, fixed_ecdsa)
     } else if curve == BRAINPOOL_P256R1_OID {
-        verify_bp256_prehash(key, &prehash, value, fixed_ecdsa)
+        #[cfg(feature = "brainpool")]
+        {
+            verify_bp256_prehash(key, &prehash, value, fixed_ecdsa)
+        }
+        #[cfg(not(feature = "brainpool"))]
+        {
+            return Integrity::Unsupported.into();
+        }
     } else if curve == BRAINPOOL_P384R1_OID {
-        verify_bp384_prehash(key, &prehash, value, fixed_ecdsa)
+        #[cfg(feature = "brainpool")]
+        {
+            verify_bp384_prehash(key, &prehash, value, fixed_ecdsa)
+        }
+        #[cfg(not(feature = "brainpool"))]
+        {
+            return Integrity::Unsupported.into();
+        }
     } else if curve == BRAINPOOL_P512R1_OID {
-        crate::brainpool512::verify_prehash(key, &prehash, value, fixed_ecdsa)
+        #[cfg(feature = "brainpool")]
+        {
+            crate::brainpool512::verify_prehash(key, &prehash, value, fixed_ecdsa)
+        }
+        #[cfg(not(feature = "brainpool"))]
+        {
+            return Integrity::Unsupported.into();
+        }
     } else {
         return Integrity::Unsupported.into();
     };
@@ -656,6 +655,7 @@ pub fn check_ecdsa_with_digest(
 }
 
 /// Check a FIPS 186-4 DSA signature against `certificate`'s public key.
+#[cfg(feature = "legacy-crypto")]
 pub fn check_dsa_with_digest(
     certificate: &Certificate,
     digest: DigestAlgorithm,
@@ -690,6 +690,31 @@ pub fn check_dsa_with_digest(
     valid_check(tbs, matched_alg, certificate)
 }
 
+/// Check a FIPS 186-4 DSA signature against `certificate`'s public key (requires `legacy-crypto`).
+#[cfg(not(feature = "legacy-crypto"))]
+pub fn check_dsa_with_digest(
+    _certificate: &Certificate,
+    _digest: DigestAlgorithm,
+    _message: &[u8],
+    _value: &[u8],
+) -> SignatureCheck {
+    Integrity::Unsupported.into()
+}
+
+fn verify_ed25519(key_bytes: &[u8], message: &[u8], value: &[u8]) -> bool {
+    let Ok(arr): Result<&[u8; 32], _> = key_bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(arr) else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::try_from(value) else {
+        return false;
+    };
+    vk.verify_strict(message, &sig).is_ok()
+}
+
+#[cfg(feature = "ed448")]
 fn verify_ed448(key_bytes: &[u8], message: &[u8], value: &[u8]) -> bool {
     let Ok(arr): Result<&[u8; 57], _> = key_bytes.try_into() else {
         return false;
@@ -742,6 +767,7 @@ fn verify_p521_prehash(key_bytes: &[u8], prehash: &[u8], value: &[u8], fixed_ecd
     sig.is_ok_and(|s| vk.verify_prehash(prehash, &s).is_ok())
 }
 
+#[cfg(feature = "brainpool")]
 fn verify_bp256_prehash(key_bytes: &[u8], prehash: &[u8], value: &[u8], fixed_ecdsa: bool) -> bool {
     use bp256::r1::{ecdsa::Signature, BrainpoolP256r1};
     let Ok(vk) = ecdsa::VerifyingKey::<BrainpoolP256r1>::from_sec1_bytes(key_bytes) else {
@@ -755,6 +781,7 @@ fn verify_bp256_prehash(key_bytes: &[u8], prehash: &[u8], value: &[u8], fixed_ec
     sig.is_ok_and(|s| vk.verify_prehash(prehash, &s).is_ok())
 }
 
+#[cfg(feature = "brainpool")]
 fn verify_bp384_prehash(key_bytes: &[u8], prehash: &[u8], value: &[u8], fixed_ecdsa: bool) -> bool {
     use bp384::r1::{ecdsa::Signature, BrainpoolP384r1};
     let Ok(vk) = ecdsa::VerifyingKey::<BrainpoolP384r1>::from_sec1_bytes(key_bytes) else {

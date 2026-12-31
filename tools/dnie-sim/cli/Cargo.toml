@@ -1,12 +1,13 @@
 [package]
 name = "dnie-sim"
 description = "CLI for the reusable multi-interface Spanish DNIe simulator (PKCS#11 config init, vpcd/PC/SC virtual card daemon, live fault-injection controller, and CA export)"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+keywords = ["dnie", "smartcard", "simulator", "cli", "testing"]
+categories = ["command-line-utilities", "development-tools::testing"]
 
 [dependencies]
 clap.workspace = true

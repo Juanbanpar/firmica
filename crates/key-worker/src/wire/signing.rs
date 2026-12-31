@@ -142,6 +142,7 @@ fn input_code(input: InputKind) -> u8 {
         InputKind::Sha3_256Digest => 6,
         InputKind::Sha3_384Digest => 7,
         InputKind::Sha3_512Digest => 8,
+        _ => 0,
     }
 }
 fn decode_input(code: u8) -> Result<InputKind, WorkerError> {
@@ -327,6 +328,7 @@ pub(crate) fn decode_sign_request(
         InputKind::Sha3_512Digest => {
             SigningInput::Sha3_512Digest(message.try_into().map_err(|_| WorkerError::Protocol)?)
         }
+        _ => return Err(WorkerError::Protocol),
     };
     Ok((algorithm, input))
 }

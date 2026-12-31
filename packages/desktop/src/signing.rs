@@ -1148,7 +1148,7 @@ fn batch_output_paths(directory: &Path, reviews: &[SigningReview]) -> Result<Vec
     let mut paths = Vec::with_capacity(reviews.len());
     for review in reviews {
         let extension = review.format().extension();
-        let base = ui::signed_filename(review.document_name(), extension);
+        let base = firmica_signing::format::signed_filename(review.document_name(), extension);
         let suffix = format!(".{extension}");
         let stem = base.strip_suffix(&suffix).unwrap_or(&base);
         let mut candidate = base.clone();

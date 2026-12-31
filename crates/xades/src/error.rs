@@ -1,6 +1,7 @@
 use firmica_signing::SigningError;
 
 /// Static failures, without document contents or native diagnostics.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum XadesError {
     /// Input, node count, nesting, certificates or output exceeds a limit.

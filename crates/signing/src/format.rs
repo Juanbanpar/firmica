@@ -1026,6 +1026,7 @@ impl From<ContentMode> for CadesOptions {
 
 /// ISO 32000-2 §12.8.2.2.2 PDF `/DocMDP` certification permission level (`/P`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DocMdpPermission {
     /// `/P 1`: No changes to the document are permitted; any change invalidates the signature.
     NoChanges,
@@ -1058,6 +1059,7 @@ impl DocMdpPermission {
 
 /// ISO 32000-1 §12.8.2.3 FieldMDP / `/SigFieldLock` action locking AcroForm fields after signing.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PdfFieldLock {
     /// `/Action /All`: lock all form fields in the PDF document.
     All,
@@ -1134,6 +1136,7 @@ pub struct PdfOptions {
 
 /// Placement of content relative to an XML Signature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum XmlMode {
     /// Insert into UTF-8 XML; sign canonical XML without comments.
     Enveloped,
@@ -1146,6 +1149,7 @@ pub enum XmlMode {
 
 /// Optional claimed signing location (`<xades:SignatureProductionPlace>` per ETSI EN 319 132-1).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignatureProductionPlace {
     /// City (`<xades:City>`).
     pub city: Option<String>,
@@ -1509,6 +1513,33 @@ impl Format {
             Self::Cbades(_) => "cose",
         }
     }
+}
+
+/// Suggest a safe output filename derived from a source document name/path and
+/// signature format extension (sanitizing path separators, control characters,
+/// and Windows-reserved filename characters).
+pub fn signed_filename(document: &str, extension: &str) -> String {
+    let name = document.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .trim_matches(['.', ' ']);
+    let sanitized: String = stem
+        .chars()
+        .filter(|character| !character.is_control())
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .take(48)
+        .collect();
+    let stem = if sanitized.is_empty() {
+        "document"
+    } else {
+        &sanitized
+    };
+    format!("{stem}-signed.{extension}")
 }
 
 #[cfg(test)]

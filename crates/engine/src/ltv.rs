@@ -92,23 +92,36 @@ pub fn collect_revocation_urls(signatures: &[DocumentSignature]) -> (Vec<String>
 
 /// Embed offline [`ValidationMaterial`] (certificates, CRLs, OCSP responses) into
 /// a valid PAdES (`/DSS`), CAdES (`SignedData`), XAdES (`CertificateValues` /
-/// `RevocationValues`), ASiC-S/E, or JAdES (`xVals` / `rVals`) signature to produce
-/// a **B-LT** document.
+/// `RevocationValues`), ASiC-S/E, JAdES (`xVals` / `rVals`), or CB-AdES (`valData`)
+/// signature to produce a **B-LT** document.
 pub fn embed_validation_data(
     document_bytes: &[u8],
     original_bytes: Option<&[u8]>,
     material: &ValidationMaterial,
 ) -> Result<Vec<u8>, LtvError> {
+    embed_validation_data_with_pdf_password(document_bytes, original_bytes, material, None)
+}
+
+/// Password-aware variant of [`embed_validation_data`] supporting encrypted PDFs.
+pub fn embed_validation_data_with_pdf_password(
+    document_bytes: &[u8],
+    original_bytes: Option<&[u8]>,
+    material: &ValidationMaterial,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Result<Vec<u8>, LtvError> {
+    #[cfg(not(feature = "pades"))]
+    let _ = pdf_password;
     let format = eligible_ltv_format(document_bytes, original_bytes)?;
     match format {
         #[cfg(feature = "pades")]
-        SignatureFormat::Pades => firmica_pades::add_dss(
+        SignatureFormat::Pades => firmica_pades::add_dss_with_password(
             document_bytes,
             &firmica_pades::ValidationData {
                 certificates: material.certificates.clone(),
                 crls: material.crls.clone(),
                 ocsps: material.ocsps.clone(),
             },
+            pdf_password,
         )
         .map_err(|_| LtvError::EncodingFailed),
         #[cfg(feature = "cades")]
@@ -151,14 +164,24 @@ pub fn embed_validation_data(
             },
         )
         .map_err(|_| LtvError::EncodingFailed),
+        #[cfg(feature = "cbades")]
+        SignatureFormat::Cbades => firmica_cbades::add_validation_data(
+            document_bytes,
+            &firmica_cbades::CbadesValidationData {
+                certificates_der: material.certificates.clone(),
+                crls_der: material.crls.clone(),
+                ocsps_der: material.ocsps.clone(),
+            },
+        )
+        .map_err(|_| LtvError::EncodingFailed),
         #[allow(unreachable_patterns)]
         _ => Err(LtvError::UnsupportedFormat),
     }
 }
 
 /// Append a cryptographically verified RFC 3161 archive or document timestamp
-/// (**B-LTA**) to a valid PAdES, CAdES, XAdES, ASiC-S/E, or JAdES document using
-/// a caller-supplied sans-IO TSA exchange callback.
+/// (**B-LTA**) to a valid PAdES, CAdES, XAdES, ASiC-S/E, JAdES, or CB-AdES document
+/// using a caller-supplied sans-IO TSA exchange callback.
 ///
 /// `exchange_tsa` receives only the DER-encoded RFC 3161 `TimeStampReq` containing
 /// the hash imprint (never raw document bytes) and returns the DER `TimeStampResp`.
@@ -172,20 +195,45 @@ pub fn upgrade_archive_timestamp<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, LtvError>,
 {
+    upgrade_archive_timestamp_with_pdf_password(
+        document_bytes,
+        original_bytes,
+        tsa_digest,
+        nonce,
+        None,
+        exchange_tsa,
+    )
+}
+
+/// Password-aware variant of [`upgrade_archive_timestamp`] supporting encrypted PDFs.
+pub fn upgrade_archive_timestamp_with_pdf_password<F>(
+    document_bytes: &[u8],
+    original_bytes: Option<&[u8]>,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    pdf_password: Option<&secrecy::SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, LtvError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, LtvError>,
+{
     if nonce == 0 {
         return Err(LtvError::TimestampFailed);
     }
     let format = eligible_ltv_format(document_bytes, original_bytes)?;
+    #[cfg(not(feature = "pades"))]
+    let _ = pdf_password;
     #[cfg(not(any(feature = "pades", feature = "cades")))]
     let _ = (tsa_digest, exchange_tsa);
     match format {
         #[cfg(feature = "pades")]
         SignatureFormat::Pades => {
             let mut tsa_err: Option<LtvError> = None;
-            let res = firmica_pades::timestamp_pdf_with_digest(
+            let res = firmica_pades::timestamp_pdf_with_digest_and_password(
                 document_bytes,
                 tsa_digest,
                 nonce,
+                pdf_password,
                 |req_der| match exchange_tsa(req_der) {
                     Ok(resp) => Ok(resp),
                     Err(e) => {
@@ -258,6 +306,18 @@ where
             let token = firmica_cades::extract_verified_timestamp_token(&resp, &imprint, nonce)
                 .map_err(|_| LtvError::TimestampFailed)?;
             firmica_jades::add_archive_timestamp(document_bytes, &token)
+                .map_err(|_| LtvError::EncodingFailed)
+        }
+        #[cfg(all(feature = "cbades", feature = "cades"))]
+        SignatureFormat::Cbades => {
+            let imprint = firmica_cbades::archive_timestamp_input(document_bytes, original_bytes)
+                .map_err(|_| LtvError::EncodingFailed)?;
+            let req = firmica_cades::build_timestamp_request(tsa_digest, &imprint, nonce)
+                .map_err(|_| LtvError::EncodingFailed)?;
+            let resp = exchange_tsa(&req)?;
+            let token = firmica_cades::extract_verified_timestamp_token(&resp, &imprint, nonce)
+                .map_err(|_| LtvError::TimestampFailed)?;
+            firmica_cbades::add_archive_timestamp(document_bytes, original_bytes, &token)
                 .map_err(|_| LtvError::EncodingFailed)
         }
         #[allow(unreachable_patterns)]

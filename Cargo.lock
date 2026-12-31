@@ -2513,6 +2513,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "firmica-engine",
+ "firmica-net",
+ "firmica-signing",
+ "firmica-validation",
+ "pem-rfc7468 1.0.0",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "firmica-core"
 version = "0.1.0"
 dependencies = [
@@ -2547,6 +2565,7 @@ dependencies = [
  "getrandom 0.4.4",
  "p256",
  "p384",
+ "pcsc",
  "rsa",
  "secrecy",
  "serde",
@@ -2602,6 +2621,7 @@ dependencies = [
  "openssl",
  "pkcs8",
  "secrecy",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "signature",
@@ -2661,8 +2681,10 @@ dependencies = [
  "bergshamra-c14n",
  "der 0.7.10",
  "firmica-eaa",
+ "firmica-engine",
  "firmica-signing",
  "firmica-validation",
+ "getrandom 0.4.4",
  "openssl",
  "reqwest",
  "roxmltree",
@@ -2676,6 +2698,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -2743,7 +2766,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
- "tokio",
  "windows-sys 0.61.2",
  "x509-cert 0.2.5",
 ]
@@ -2772,9 +2794,9 @@ dependencies = [
  "pem-rfc7468 1.0.0",
  "pkcs8",
  "rand_core 0.10.1",
- "ring",
  "ripemd",
  "rsa",
+ "serde",
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sha3",
@@ -2816,6 +2838,7 @@ dependencies = [
  "bergshamra-xml",
  "der 0.7.10",
  "firmica-signing",
+ "js-sys",
  "openssl",
  "roxmltree",
  "serde",
