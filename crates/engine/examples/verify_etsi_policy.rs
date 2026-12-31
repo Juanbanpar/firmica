@@ -4,12 +4,13 @@
 //! Run with:
 //! `cargo run -p firmica-engine --example verify_etsi_policy -- <signed-doc> <anchors-or-tsl> [constraint.xml]`
 
-use firmica_engine::{
-    ltv::load_trust_anchors, parse_trusted_list, parse_validation_policy_xml, validate_document,
-    DssReportContext, EtsiValidationPolicy, ReportExportOptions,
-};
-
+#[cfg(feature = "validation")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use firmica_engine::{
+        ltv::load_trust_anchors, parse_trusted_list, parse_validation_policy_xml,
+        validate_document, DssReportContext, EtsiValidationPolicy, ReportExportOptions,
+    };
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 || args.len() > 4 {
         eprintln!(
@@ -44,4 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = DssReportContext::default();
     println!("{}", report.to_dss_simple_json(&ctx, &opts)?);
     Ok(())
+}
+
+#[cfg(not(feature = "validation"))]
+fn main() {
+    eprintln!("Build with `--features validation` to run this example.");
 }

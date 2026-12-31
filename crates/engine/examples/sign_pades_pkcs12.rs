@@ -3,7 +3,7 @@
 //! Run with:
 //! `cargo run -p firmica-engine --features pades,pkcs12 --example sign_pades_pkcs12 -- <signer.p12> <password> <input.pdf> <output.pdf>`
 
-#[cfg(all(feature = "pades", feature = "pkcs12"))]
+#[cfg(all(feature = "pades", feature = "pkcs12", feature = "validation"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use firmica_engine::{
         format::{Format, PdfOptions},
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(all(feature = "pades", feature = "pkcs12")))]
+#[cfg(not(all(feature = "pades", feature = "pkcs12", feature = "validation")))]
 fn main() {
-    eprintln!("Build with `--features pades,pkcs12` to run this example.");
+    eprintln!("Build with `--features pades,pkcs12,validation` to run this example.");
 }

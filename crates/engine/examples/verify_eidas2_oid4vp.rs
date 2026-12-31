@@ -4,7 +4,7 @@
 //! Run with:
 //! `cargo run -p firmica-engine --features eaa --example verify_eidas2_oid4vp -- <request.jwt> <expected-client-id> <ca-anchors.pem>`
 
-#[cfg(feature = "eaa")]
+#[cfg(all(feature = "eaa", feature = "validation"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use firmica_engine::{
         ltv::load_trust_anchors, verify_vp_request_with_trust, VpVerifierTrustInput,
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(feature = "eaa"))]
+#[cfg(not(all(feature = "eaa", feature = "validation")))]
 fn main() {
-    eprintln!("Build with `--features eaa` to run this example.");
+    eprintln!("Build with `--features eaa,validation` to run this example.");
 }

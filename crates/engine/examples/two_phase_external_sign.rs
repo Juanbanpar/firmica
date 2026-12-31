@@ -4,7 +4,7 @@
 //! Run with:
 //! `cargo run -p firmica-engine --features cades,software-key --example two_phase_external_sign -- <key.pem> <chain.pem> <input.bin> <output.p7s>`
 
-#[cfg(all(feature = "cades", feature = "software-key"))]
+#[cfg(all(feature = "cades", feature = "software-key", feature = "validation"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use firmica_engine::{
         format::{ContentMode, Format},
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(all(feature = "cades", feature = "software-key")))]
+#[cfg(not(all(feature = "cades", feature = "software-key", feature = "validation")))]
 fn main() {
-    eprintln!("Build with `--features cades,software-key` to run this example.");
+    eprintln!("Build with `--features cades,software-key,validation` to run this example.");
 }

@@ -1,6 +1,6 @@
 //! Integration tests for RFC 4998 ASN.1 ERS and RFC 6283 XMLERS in `firmica-engine`.
 
-#![cfg(all(feature = "cades", feature = "xades"))]
+#![cfg(all(feature = "cades", feature = "xades", feature = "validation"))]
 
 use der::{
     asn1::{GeneralizedTime, ObjectIdentifier, OctetString, Uint},

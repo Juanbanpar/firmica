@@ -11,7 +11,8 @@
     feature = "xades",
     feature = "asic",
     feature = "jades",
-    feature = "software-key"
+    feature = "software-key",
+    feature = "validation"
 ))]
 
 use firmica_engine::{

@@ -1,3 +1,5 @@
+#![cfg(feature = "validation")]
+
 #[allow(unused_imports)]
 use firmica_engine::{
     detect_format,
