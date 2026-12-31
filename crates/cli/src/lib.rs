@@ -1068,19 +1068,177 @@ fn run_sign_cbades(args: SignCbadesArgs) -> Result<(String, i32), CliError> {
 }
 
 fn parse_pdfa_flavor(s: &str) -> Option<PdfAFlavor> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "1a" => Some(PdfAFlavor::PdfA1a),
-        "1b" => Some(PdfAFlavor::PdfA1b),
-        "2a" => Some(PdfAFlavor::PdfA2a),
-        "2b" => Some(PdfAFlavor::PdfA2b),
-        "2u" => Some(PdfAFlavor::PdfA2u),
-        "3a" => Some(PdfAFlavor::PdfA3a),
-        "3b" => Some(PdfAFlavor::PdfA3b),
-        "3u" => Some(PdfAFlavor::PdfA3u),
-        "4" => Some(PdfAFlavor::PdfA4),
-        "4e" => Some(PdfAFlavor::PdfA4e),
-        "4f" => Some(PdfAFlavor::PdfA4f),
-        _ => None,
+    helpers::parse_pdfa_flavor(s)
+}
+
+/// Reusable pure-Rust CLI helpers shared between standalone `firmica-cli` and
+/// the desktop binary's headless subcommands (zero GUI, OpenSSL, or PC/SC deps).
+pub mod helpers {
+    use super::*;
+    use firmica_engine::{LoTESummary, PdfAAuditReport, PdfASeverity};
+    use firmica_signing::SigningCapability;
+
+    /// Auto-detect the default signing [`Format`] for `bytes` (PAdES for PDF,
+    /// FacturaE/XAdES for XML, attached CAdES otherwise).
+    pub fn detect_default_format(bytes: &[u8]) -> Format {
+        detect_format(bytes).unwrap_or_else(|| Format::cades(ContentMode::Attached))
+    }
+
+    /// Parse a short PDF/A profile label (`"1a"`, `"1b"`, `"2b"`, `"3u"`, `"4"`, etc.).
+    pub fn parse_pdfa_flavor(label: &str) -> Option<PdfAFlavor> {
+        PdfAFlavor::parse_label(label)
+    }
+
+    /// Load one or more DER-encoded X.509 certificates from a PEM bundle or single DER file.
+    pub fn load_certs_from_file(path: &Path) -> Result<Vec<Vec<u8>>, CliError> {
+        let bytes = read_bounded(path, MAX_INPUT_BYTES)?;
+        let anchors = load_trust_anchors(&bytes)
+            .map_err(|_| CliError::ReadInput(path.display().to_string()))?;
+        if !anchors.is_empty() {
+            return Ok(anchors.into_iter().map(|a| a.certificate_der).collect());
+        }
+        Ok(vec![bytes])
+    }
+
+    /// Load CA trust anchors and ETSI TS 119 612 TSL XML files from a list of paths.
+    pub fn load_anchors_and_tsls_from_paths(
+        paths: &[PathBuf],
+    ) -> Result<(Vec<TrustAnchor>, Vec<TrustedListSummary>), CliError> {
+        super::load_anchors_and_tsls_from_paths(paths)
+    }
+
+    /// Build an offline [`EtsiValidationPolicy`] from explicit CA anchor and TSL paths.
+    pub fn build_policy_from_paths(
+        anchors: &[PathBuf],
+        tsls: &[PathBuf],
+    ) -> Result<EtsiValidationPolicy, CliError> {
+        let mut policy = EtsiValidationPolicy {
+            require_revocation_check: false,
+            ..EtsiValidationPolicy::default()
+        };
+        for p in anchors {
+            for der in load_certs_from_file(p)? {
+                if let Some(a) = TrustAnchor::from_der(der) {
+                    policy.trust_anchors.push(a);
+                }
+            }
+        }
+        for p in tsls {
+            let bytes = read_bounded(p, MAX_INPUT_BYTES)?;
+            if let Ok(tsl) = parse_trusted_list(&bytes) {
+                policy.trust_anchors.extend(tsl.anchors.clone());
+                policy.trusted_lists.push(tsl);
+            }
+        }
+        Ok(policy)
+    }
+
+    /// Read a passphrase from `--password-env`, `--password-stdin`, or `--empty-password`.
+    pub fn read_password(
+        env_var: Option<&str>,
+        from_stdin: bool,
+        allow_empty: bool,
+    ) -> Result<SecretString, CliError> {
+        super::read_password(env_var, from_stdin, allow_empty)
+    }
+
+    /// Pick a sensible modern default [`SignatureAlgorithm`] from advertised capabilities.
+    pub fn pick_default_algorithm(caps: &[SigningCapability]) -> Option<SignatureAlgorithm> {
+        const PREFERRED: &[SignatureAlgorithm] = &[
+            SignatureAlgorithm::EcdsaP256Sha256,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            SignatureAlgorithm::RsaPssSha256,
+            SignatureAlgorithm::RsaPkcs1v15Sha256,
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ];
+        for &alg in PREFERRED {
+            if caps.iter().any(|c| c.algorithm == alg) {
+                return Some(alg);
+            }
+        }
+        caps.first().map(|c| c.algorithm)
+    }
+
+    /// Parse and optionally cryptographically verify an ETSI TS 119 602 LoTE/LoLoTE file.
+    pub fn verify_lote_file(
+        input: &Path,
+        signers: &[PathBuf],
+    ) -> Result<(LoTESummary, Vec<LoTEAnalysisRecord>), CliError> {
+        let raw = read_bounded(input, MAX_LOTE_BYTES)?;
+        let now = firmica_validation::current_time();
+        let summary = if signers.is_empty() {
+            parse_lote(&raw).map_err(|e| CliError::Operation(e.to_string()))?
+        } else {
+            let mut anchors = Vec::new();
+            for p in signers {
+                for der in load_certs_from_file(p)? {
+                    if let Some(a) = TrustAnchor::from_der(der) {
+                        anchors.push(a);
+                    }
+                }
+            }
+            parse_verified_lote_with_policy(&raw, &anchors, now, &LoTEVerificationPolicy::default())
+                .map_err(|e| CliError::Operation(e.to_string()))?
+        };
+        let records = vec![LoTEAnalysisRecord {
+            id: input.display().to_string(),
+            url: input.display().to_string(),
+            summary: summary.clone(),
+            validation_time: now,
+        }];
+        Ok((summary, records))
+    }
+
+    /// Audit a PDF file for ISO 19005-1/-2/-3/-4 PDF/A structural conformance.
+    pub fn audit_pdfa_file(
+        input: &Path,
+        profile: Option<&str>,
+    ) -> Result<PdfAAuditReport, CliError> {
+        let raw = read_bounded(input, MAX_INPUT_BYTES)?;
+        if let Some(prof) = profile {
+            let flavor = parse_pdfa_flavor(prof).ok_or_else(|| {
+                CliError::InvalidArguments(format!(
+                    "unknown PDF/A profile '{prof}' (expected 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e, or 4f)"
+                ))
+            })?;
+            audit_pdfa_against(&raw, flavor)
+                .map_err(|e| CliError::Operation(format!("PDF/A audit failed: {e}")))
+        } else {
+            audit_pdfa(&raw).map_err(|e| CliError::Operation(format!("PDF/A audit failed: {e}")))
+        }
+    }
+
+    /// Format a [`PdfAAuditReport`] into the canonical CLI JSON representation.
+    pub fn format_pdfa_report_json(report: &PdfAAuditReport) -> serde_json::Value {
+        let findings: Vec<serde_json::Value> = report
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "clause": f.clause,
+                    "category": f.category.as_str(),
+                    "severity": match f.severity {
+                        PdfASeverity::Error => "error",
+                        PdfASeverity::Warning => "warning",
+                    },
+                    "object_id": f.object_id.map(|(o, g)| format!("{o} {g} R")),
+                    "message": f.message,
+                })
+            })
+            .collect();
+        json!({
+            "profile": report.profile_label(),
+            "compliant": report.compliant,
+            "pdf_version": report.pdf_version,
+            "checked_objects": report.checked_objects,
+            "checked_fonts": report.checked_fonts,
+            "checked_annotations": report.checked_annotations,
+            "checked_embedded_files": report.checked_embedded_files,
+            "error_count": report.error_count(),
+            "warning_count": report.warning_count(),
+            "findings": findings,
+        })
     }
 }
 

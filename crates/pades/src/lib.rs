@@ -37,6 +37,7 @@ mod font;
 mod modification;
 mod pdfa;
 mod pdfa_audit;
+pub mod placement;
 mod preflight;
 mod revision;
 mod verification;
@@ -78,6 +79,7 @@ pub use pdfa_audit::{
     audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, pdfa_audit_summary_fields,
     PdfAAuditReport, PdfACategory, PdfAFinding, PdfAFlavor, PdfASeverity,
 };
+pub use placement::{NormalizedBox, PdfPlacementBlueprint, PlacementBuild};
 pub use preflight::{
     preflight, preflight_with_password, resolve_pages, resolve_pages_with_password,
 };

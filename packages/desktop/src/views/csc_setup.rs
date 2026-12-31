@@ -750,6 +750,11 @@ fn session_error_text(err: &CscSessionError, es: bool) -> String {
             "El proveedor no devolvió ninguna credencial de firma válida para esta cuenta.",
             "The provider returned no eligible signing credentials for this account.",
         ),
+        _ => tr(
+            es,
+            "No se pudo completar la sesión CSC API v2.",
+            "Could not complete the CSC API v2 session.",
+        ),
     }
     .to_owned()
 }
