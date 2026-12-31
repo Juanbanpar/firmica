@@ -15,6 +15,8 @@ members = [
     "crates/transport",
     "crates/signing",
     "crates/certificates",
+    "crates/ccid",
+    "crates/local-tls",
     "crates/dnie",
     "crates/providers",
     "crates/cades",
@@ -49,6 +51,8 @@ firmica-cli = { version = "0.1.0", path = "crates/cli" }
 firmica-transport = { version = "0.1.0", path = "crates/transport" }
 firmica-signing = { version = "0.1.0", path = "crates/signing" }
 firmica-certificates = { path = "crates/certificates" }
+firmica-ccid = { version = "0.1.0", path = "crates/ccid" }
+firmica-local-tls = { version = "0.1.0", path = "crates/local-tls" }
 firmica-dnie = { version = "0.1.0", path = "crates/dnie" }
 firmica-providers = { path = "crates/providers" }
 firmica-cades = { version = "0.1.0", path = "crates/cades" }

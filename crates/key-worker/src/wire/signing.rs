@@ -270,6 +270,7 @@ pub(crate) fn decode_signature(
     })
 }
 
+#[cfg(feature = "keystore")]
 fn import_error_code(error: ImportError) -> u8 {
     match error {
         ImportError::InvalidContainer => 1,
@@ -333,6 +334,7 @@ pub(crate) fn decode_sign_request(
     Ok((algorithm, input))
 }
 
+#[cfg(feature = "keystore")]
 pub(crate) fn encode_import_error(error: ImportError) -> [u8; 2] {
     [IMPORT_ERROR, import_error_code(error)]
 }

@@ -1,22 +1,38 @@
+#[cfg(any(feature = "pkcs11", feature = "nss"))]
+use super::fields::Decoder;
+#[cfg(feature = "pkcs11")]
 use super::{
-    fields::{put, Decoder},
+    fields::put,
     frame::{frame, Frame, MAX_REPLY_BYTES},
 };
+use crate::WorkerError;
+#[cfg(feature = "pkcs11")]
 use crate::{
-    Pkcs11Certificate, Pkcs11Pins, Pkcs11Token, WorkerError, MAX_CERTIFICATE_BYTES,
-    MAX_PASSWORD_BYTES,
+    Pkcs11Certificate, Pkcs11Pins, Pkcs11Token, MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES,
 };
+#[cfg(feature = "pkcs11")]
 use pkcs11_client::SecretText;
+#[cfg(feature = "pkcs11")]
 use secrecy::{ExposeSecret, ExposeSecretMut};
-use std::path::{Path, PathBuf};
+#[cfg(any(feature = "pkcs11", feature = "nss"))]
+use std::path::Path;
+#[cfg(feature = "pkcs11")]
+use std::path::PathBuf;
 
+#[cfg(feature = "pkcs11")]
 pub(crate) const DISCOVER: u8 = 9;
+#[cfg(feature = "pkcs11")]
 pub(crate) const DISCOVERED: u8 = 10;
 pub(crate) const DISCOVERY_ERROR: u8 = 11;
+#[cfg(feature = "pkcs11")]
 pub(crate) const OPEN: u8 = 12;
+#[cfg(any(feature = "pkcs11", feature = "nss"))]
 const MAX_MODULE_PATH_BYTES: usize = 4096;
+#[cfg(feature = "pkcs11")]
 const MAX_URI_BYTES: usize = 4096;
+#[cfg(feature = "pkcs11")]
 pub(crate) const MAX_TOKENS: usize = 32;
+#[cfg(feature = "pkcs11")]
 pub(crate) const MAX_OBJECTS: usize = 128;
 const FAILURE: u8 = 1;
 const CLEANUP_FAILURE: u8 = 2;
@@ -32,6 +48,7 @@ const PIN_INCORRECT: u8 = 11;
 const CAN_INCORRECT: u8 = 12;
 const TOKEN_REMOVED: u8 = 13;
 
+#[cfg(any(feature = "pkcs11", feature = "nss"))]
 pub(crate) fn module_text(module: &Path) -> Result<&str, WorkerError> {
     module
         .to_str()
@@ -40,6 +57,7 @@ pub(crate) fn module_text(module: &Path) -> Result<&str, WorkerError> {
         .ok_or(WorkerError::InvalidInput)
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn request(module: &Path, fingerprint: Option<[u8; 32]>) -> Result<Frame, WorkerError> {
     let mut bytes = vec![DISCOVER];
     put(&mut bytes, module_text(module)?.as_bytes())?;
@@ -50,6 +68,7 @@ pub(crate) fn request(module: &Path, fingerprint: Option<[u8; 32]>) -> Result<Fr
     Ok(frame(bytes))
 }
 
+#[cfg(any(feature = "pkcs11", feature = "nss"))]
 pub(super) fn decode_module<'a>(decoder: &mut Decoder<'a>) -> Result<&'a Path, WorkerError> {
     let path = std::str::from_utf8(decoder.blob(MAX_MODULE_PATH_BYTES)?)
         .map_err(|_| WorkerError::Protocol)?;
@@ -57,6 +76,7 @@ pub(super) fn decode_module<'a>(decoder: &mut Decoder<'a>) -> Result<&'a Path, W
     Ok(Path::new(path))
 }
 
+#[cfg(feature = "pkcs11")]
 fn decode_fingerprint(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, WorkerError> {
     match decoder.blob(32)? {
         [] => Ok(None),
@@ -64,6 +84,7 @@ fn decode_fingerprint(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, Wor
     }
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn decode_request(bytes: &[u8]) -> Result<(&Path, Option<[u8; 32]>), WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != DISCOVER {
@@ -75,6 +96,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> Result<(&Path, Option<[u8; 32]>), 
     Ok((path, fingerprint))
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn open_request(
     module: &Path,
     fingerprint: Option<[u8; 32]>,
@@ -110,6 +132,7 @@ pub(crate) fn open_request(
     Ok(output)
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) struct OpenRequest {
     pub(crate) module: PathBuf,
     pub(crate) fingerprint: Option<[u8; 32]>,
@@ -118,6 +141,7 @@ pub(crate) struct OpenRequest {
     pub(crate) context: Option<SecretText>,
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     let mut decoder = Decoder(bytes);
     if decoder.byte()? != OPEN {
@@ -143,10 +167,12 @@ pub(crate) fn decode_open(bytes: &[u8]) -> Result<OpenRequest, WorkerError> {
     })
 }
 
+#[cfg(feature = "pkcs11")]
 fn valid_pin(pin: &str) -> bool {
     pin.len() <= MAX_PASSWORD_BYTES && !pin.contains('\0')
 }
 
+#[cfg(any(feature = "pkcs11", feature = "nss", feature = "dnie"))]
 pub(crate) fn error_reply(error: WorkerError) -> Vec<u8> {
     match error {
         WorkerError::TokenPinIncorrect { retries_left } => {
@@ -202,6 +228,7 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<WorkerError> {
     }
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn encode_reply(tokens: &[Pkcs11Token]) -> Result<Frame, WorkerError> {
     let mut bytes = vec![DISCOVERED, tokens.len() as u8];
     for token in tokens {
@@ -218,6 +245,7 @@ pub(crate) fn encode_reply(tokens: &[Pkcs11Token]) -> Result<Frame, WorkerError>
     Ok(frame(bytes))
 }
 
+#[cfg(feature = "pkcs11")]
 pub(crate) fn decode_reply(bytes: &[u8]) -> Result<Vec<Pkcs11Token>, WorkerError> {
     let mut decoder = Decoder(bytes);
     match decoder.byte()? {
@@ -253,6 +281,7 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> Result<Vec<Pkcs11Token>, WorkerError
     Ok(tokens)
 }
 
+#[cfg(feature = "pkcs11")]
 fn decode_uri(decoder: &mut Decoder<'_>) -> Result<String, WorkerError> {
     let uri =
         std::str::from_utf8(decoder.blob(MAX_URI_BYTES)?).map_err(|_| WorkerError::Protocol)?;
@@ -262,13 +291,14 @@ fn decode_uri(decoder: &mut Decoder<'_>) -> Result<String, WorkerError> {
     Ok(uri.to_owned())
 }
 
+#[cfg(feature = "pkcs11")]
 fn valid_uri(uri: &str) -> bool {
     uri.starts_with("pkcs11:")
         && !uri.contains('?')
         && uri.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pkcs11"))]
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;

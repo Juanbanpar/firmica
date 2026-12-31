@@ -28,7 +28,7 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml --all --check
       - run: cargo +stable fmt --manifest-path tools/dnie-sim/Cargo.toml --all --check
-      - run: cargo +stable test --locked -p firmica-core -p firmica-providers -p firmica-pdf-preview -p xtask --features firmica-core/signing
+      - run: cargo +stable test --locked -p firmica-core -p firmica-providers -p firmica-pdf-preview -p firmica-ccid -p firmica-local-tls -p xtask --features firmica-core/signing
       - name: Verify firmica-engine per-format features and doctests
         run: |
           cargo +stable test --locked -p firmica-engine --doc
@@ -50,7 +50,7 @@ jobs:
           cargo +stable test --locked -p firmica-dnie --all-features
       - name: Verify publishable crate tarballs (dry-run, no publish)
         run: |
-          cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net -p firmica-dnie -p firmica-pdf-preview -p firmica-protocol -p firmica-transport -p firmica-cli
+          cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net -p firmica-dnie -p firmica-ccid -p firmica-local-tls -p firmica-pdf-preview -p firmica-protocol -p firmica-transport -p firmica-cli
           cargo +stable package --locked --no-verify --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-core -p dnie-sim-vpcd -p dnie-sim-pkcs11 -p dnie-sim
       - name: Verify standalone DNIe simulator workspace (core, PKCS#11 cdylib, vpcd, CLI)
         run: |

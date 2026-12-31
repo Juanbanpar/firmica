@@ -13,7 +13,7 @@ unsafe extern "C" {
 }
 
 /// Reject extended ACLs, including inherited entries, on private files and directories.
-pub(crate) fn ensure_no_acl(file: &File) -> io::Result<()> {
+pub fn ensure_no_acl(file: &File) -> io::Result<()> {
     // SAFETY: the descriptor is live. Darwin returns an owned ACL or NULL/errno;
     // ENOENT means no ACL property on this existing descriptor, not a missing path.
     let acl = unsafe { acl_get_fd(file.as_raw_fd()) };

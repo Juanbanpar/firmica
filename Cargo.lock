@@ -1445,6 +1445,7 @@ dependencies = [
  "firmica-cli",
  "firmica-core",
  "firmica-engine",
+ "firmica-local-tls",
  "firmica-net",
  "firmica-protocol",
  "firmica-providers",
@@ -2503,6 +2504,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-ccid"
+version = "0.1.0"
+
+[[package]]
 name = "firmica-certificates"
 version = "0.1.0"
 dependencies = [
@@ -2672,6 +2677,23 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "firmica-local-tls"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "der 0.7.10",
+ "dirs",
+ "firmica-transport",
+ "openssl",
+ "rustix",
+ "secrecy",
+ "tempfile",
+ "thiserror 2.0.24",
+ "windows-sys 0.61.2",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -7914,6 +7936,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "dioxus",
+ "firmica-ccid",
  "firmica-core",
  "firmica-dnie",
  "firmica-protocol",

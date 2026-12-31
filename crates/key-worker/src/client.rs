@@ -1,14 +1,24 @@
-use crate::{deadline::Deadline, process, wire, Pkcs8Certificates, OPERATION_TIMEOUT};
-use crate::{WorkerError, MAX_SIGNING_INPUT_BYTES};
+#[cfg(feature = "keystore")]
+use crate::Pkcs8Certificates;
+use crate::{
+    deadline::Deadline, process, wire, WorkerError, MAX_SIGNING_INPUT_BYTES, OPERATION_TIMEOUT,
+};
 use firmica_signing::{
     CertificateIdentity, Signature, SignatureAlgorithm, SigningCapability, SigningError,
     SigningInput, SigningKey,
 };
-use secrecy::{ExposeSecret, SecretBox, SecretString};
-use std::{path::Path, time::Duration};
+use secrecy::ExposeSecret;
+#[cfg(feature = "keystore")]
+use secrecy::{SecretBox, SecretString};
+#[cfg(feature = "keystore")]
+use std::path::Path;
+use std::time::Duration;
 
+#[cfg(feature = "nss")]
 pub(crate) mod nss;
+#[cfg(feature = "dnie")]
 pub(crate) mod pcsc_dnie;
+#[cfg(feature = "pkcs11")]
 pub(crate) mod pkcs11;
 
 /// A signing-key proxy with no private-key export operation, `Clone` or `Debug`.
@@ -24,9 +34,15 @@ pub struct WorkerKey {
 }
 
 impl WorkerKey {
+    #[cfg(any(
+        feature = "keystore",
+        feature = "pkcs11",
+        feature = "nss",
+        feature = "dnie"
+    ))]
     fn connect(
         spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
-        frame: SecretBox<Vec<u8>>,
+        frame: secrecy::SecretBox<Vec<u8>>,
         work_timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, WorkerError> {
@@ -88,7 +104,10 @@ impl WorkerKey {
         let mut process = this.process.take().ok_or(WorkerError::Unavailable)?;
         let deadline = Deadline::new(OPERATION_TIMEOUT, cancelled);
         let result = (|| {
-            process.send(&SecretBox::new(Box::new(vec![wire::CLOSE])), deadline)?;
+            process.send(
+                &secrecy::SecretBox::new(Box::new(vec![wire::CLOSE])),
+                deadline,
+            )?;
             let reply = process.receive(deadline)?;
             if reply.expose_secret() != &[wire::CLOSED] {
                 return Err(wire::pkcs11::decode_error(reply.expose_secret())
@@ -159,6 +178,7 @@ impl WorkerKey {
     }
 }
 
+#[cfg(feature = "keystore")]
 impl WorkerKey {
     /// Import an encrypted PKCS#8 key with the explicitly paired certificate.
     /// The worker validates the public-key association without signing a probe.
@@ -195,6 +215,12 @@ impl WorkerKey {
     }
 }
 
+#[cfg(any(
+    feature = "keystore",
+    feature = "pkcs11",
+    feature = "nss",
+    feature = "dnie"
+))]
 pub(crate) fn start(
     spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
     cancelled: &dyn Fn() -> bool,
@@ -209,6 +235,7 @@ pub(crate) fn start(
     }
 }
 
+#[cfg(any(feature = "pkcs11", feature = "nss", feature = "dnie"))]
 fn discover<T>(
     spawn: impl FnOnce() -> Result<process::Process, WorkerError>,
     request: wire::Frame,
@@ -226,7 +253,7 @@ fn discover<T>(
     result.map_err(|error| process.abort(error))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "pkcs11"))]
 mod lifecycle_tests {
     use super::*;
     use crate::{discover_pkcs11, Pkcs11Pins};

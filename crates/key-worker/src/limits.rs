@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+/// Maximum encoded PKCS#12 size (8 MiB).
+pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum UTF-8 password length accepted before launching a worker.
 pub const MAX_PASSWORD_BYTES: usize = 4096;
 /// Maximum signing operations permitted inside one opened worker session.
@@ -21,5 +23,6 @@ pub const MAX_CPU_SECONDS: u64 = 5;
 /// Deadline for starting the worker, non-interactive work and checked close.
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum wait for a combined PKCS#11 authentication or signing call.
+#[cfg(any(feature = "pkcs11", feature = "dnie"))]
 pub(crate) const TOKEN_INTERACTION_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const TERMINATION_TIMEOUT: Duration = Duration::from_secs(10);
