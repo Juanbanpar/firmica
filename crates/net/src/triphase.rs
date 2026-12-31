@@ -11,7 +11,11 @@
 //!   sizes ([`MAX_TRIPHASE_PRESIGN_BYTES`]) so a hostile server cannot force unbounded
 //!   private-key operations.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::is_public,
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+};
 use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE as B64URL},
     Engine,
@@ -23,11 +27,7 @@ use reqwest::{
     Client, StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -40,7 +40,6 @@ pub const MAX_TRIPHASE_SIGNS: usize = 100;
 /// Maximum decoded byte size of a single `PRE` blob to sign locally (1 MiB).
 pub const MAX_TRIPHASE_PRESIGN_BYTES: usize = 1024 * 1024;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -503,9 +502,13 @@ fn decode_flexible_b64(raw: &str) -> Result<Vec<u8>, TriphaseError> {
         .map_err(|_| TriphaseError::MalformedPayload)
 }
 
-/// SSRF-hardened client executing AutoFirma's 3-phase remote batch protocol.
+/// SSRF-hardened client executing AutoFirma's 3-phase remote batch protocol
+/// with connection pooling backed by [`PublicIpResolver`].
+#[derive(Clone, Debug)]
 pub struct TriphaseBatchClient {
     proxy: Option<ProxyConfig>,
+    direct_client: Option<Client>,
+    proxied_client: Option<Client>,
     #[cfg(any(test, feature = "test-loopback"))]
     allow_loopback_http: bool,
 }
@@ -519,8 +522,33 @@ impl Default for TriphaseBatchClient {
 impl TriphaseBatchClient {
     /// Construct a production SSRF-hardened client (requires public `https://` endpoints).
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
+        let direct_client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicIpResolver))
+            .https_only(true)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .build()
+            .ok();
+        let proxied_client = proxy.as_ref().and_then(|cfg| {
+            let reqwest_proxy = reqwest::Proxy::all(cfg.url().as_str()).ok()?;
+            Client::builder()
+                .redirect(Policy::none())
+                .no_proxy()
+                .proxy(reqwest_proxy)
+                .https_only(true)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                .build()
+                .ok()
+        });
         Self {
             proxy,
+            direct_client,
+            proxied_client,
             #[cfg(any(test, feature = "test-loopback"))]
             allow_loopback_http: false,
         }
@@ -529,8 +557,18 @@ impl TriphaseBatchClient {
     /// Test-only client allowing `http://127.0.0.1:<port>` loopback mock servers.
     #[cfg(any(test, feature = "test-loopback"))]
     pub fn new_loopback_for_tests() -> Self {
+        let direct_client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .build()
+            .ok();
         Self {
             proxy: None,
+            direct_client,
+            proxied_client: None,
             allow_loopback_http: true,
         }
     }
@@ -632,7 +670,9 @@ impl TriphaseBatchClient {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                if is_non_public_ip_error(&e) {
+                    TriphaseError::NonPublicAddress
+                } else if e.is_timeout() {
                     TriphaseError::Timeout
                 } else {
                     TriphaseError::Connection
@@ -662,38 +702,16 @@ impl TriphaseBatchClient {
     }
 
     async fn build_client_for(&self, url: &Url) -> Result<Client, TriphaseError> {
-        let mut builder = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT);
-
         #[cfg(any(test, feature = "test-loopback"))]
         if self.allow_loopback_http {
-            return builder.build().map_err(|_| TriphaseError::Connection);
+            return self.direct_client.clone().ok_or(TriphaseError::Connection);
         }
 
         let host = url.host_str().ok_or(TriphaseError::InvalidUrl)?;
-        let port = url
-            .port_or_known_default()
-            .ok_or(TriphaseError::InvalidUrl)?;
-        if let Some(proxy) = self.proxy.as_ref().filter(|p| !p.bypasses_host(host)) {
-            let reqwest_proxy =
-                reqwest::Proxy::all(proxy.url().as_str()).map_err(|_| TriphaseError::Connection)?;
-            builder = builder.proxy(reqwest_proxy);
-        } else {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| TriphaseError::Connection)?
-                .take(MAX_ADDRESSES)
-                .collect();
-            if addrs.is_empty() || addrs.iter().any(|a| !is_public(a.ip())) {
-                return Err(TriphaseError::NonPublicAddress);
-            }
-            builder = builder.resolve_to_addrs(host, &addrs);
+        if self.proxy.as_ref().is_some_and(|p| !p.bypasses_host(host)) {
+            return self.proxied_client.clone().ok_or(TriphaseError::Connection);
         }
-        builder.build().map_err(|_| TriphaseError::Connection)
+        self.direct_client.clone().ok_or(TriphaseError::Connection)
     }
 }
 

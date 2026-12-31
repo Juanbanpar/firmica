@@ -9,39 +9,59 @@
 #![deny(missing_docs)]
 
 mod assessment;
+#[cfg(feature = "full")]
 mod chain;
+#[cfg(feature = "full")]
 mod crypto_policy;
+#[cfg(feature = "full")]
 mod crypto_suite;
+#[cfg(feature = "full")]
 mod dss_reports;
+#[cfg(feature = "full")]
 pub mod eaa;
+#[cfg(feature = "full")]
 mod etsi_engine;
+#[cfg(feature = "full")]
 pub mod lote;
+#[cfg(feature = "full")]
 mod mra;
+#[cfg(feature = "full")]
 mod policy_xml;
+#[cfg(feature = "full")]
 mod qualification;
+#[cfg(feature = "full")]
 pub mod qwac;
+#[cfg(feature = "full")]
 mod report;
 mod restrictions;
+#[cfg(feature = "full")]
 mod revocation;
 mod time;
+#[cfg(feature = "full")]
 mod tsl;
+#[cfg(feature = "full")]
 mod tsl_sig;
+#[cfg(feature = "full")]
 mod validators;
 
 pub use assessment::{
     assess_document_signing, AssessmentError, CertificateAssessment, KeyUsageFlags, QcType,
     Restriction, UncheckedCheck,
 };
+#[cfg(feature = "full")]
 pub use chain::{
     verify_certificate_chain, verify_certificate_chain_with_model, ChainStatus, ChainVerification,
     TrustAnchor, ValidationModel,
 };
+#[cfg(feature = "full")]
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
+#[cfg(feature = "full")]
 pub use crypto_suite::{
     parse_crypto_suite_json, parse_crypto_suite_xml, CryptoSuiteError, CryptographicSuiteCatalog,
     CryptographicSuiteEntry, SuitabilityRecommendation, DSSC_XML_NS, ETSI_19322_NS,
     MAX_CRYPTO_SUITE_BYTES,
 };
+#[cfg(feature = "full")]
 pub use dss_reports::{
     export_dss_detailed_report_json, export_dss_detailed_report_xml,
     export_dss_diagnostic_data_json, export_dss_diagnostic_data_xml,
@@ -50,17 +70,20 @@ pub use dss_reports::{
     DSS_DETAILED_REPORT_NS, DSS_DIAGNOSTIC_DATA_NS, DSS_SIMPLE_CERTIFICATE_REPORT_NS,
     DSS_SIMPLE_REPORT_NS,
 };
+#[cfg(feature = "full")]
 pub use eaa::{
     export_dss_eaa_report_json, export_dss_eaa_report_xml, validate_eaa_qualification,
     AttestationQualification, AttestationStatus, EaaFormat, EaaQualificationInput,
     EaaValidationReport, OID_QCT_PID, OID_QCT_WAL, SERVICE_TYPE_EAA_Q,
 };
+#[cfg(feature = "full")]
 pub use etsi_engine::{
     validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
     EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
     SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
     ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
 };
+#[cfg(feature = "full")]
 pub use lote::{
     export_dss_lote_analysis_json, export_dss_lote_analysis_xml, match_trusted_entity_at_time,
     parse_lote, parse_lote_json, parse_lote_xml, parse_verified_lote,
@@ -76,10 +99,12 @@ pub use lote::{
     LOTE_TYPE_EU_WALLET_PROVIDERS, LOTE_TYPE_EU_WRPAC_PROVIDERS, LOTE_TYPE_EU_WRPRC_PROVIDERS,
     MAX_LOTE_BYTES,
 };
+#[cfg(feature = "full")]
 pub use mra::{
     apply_mra_equivalence, MutualRecognitionAgreement, QualifierMapping, ServiceStatusMapping,
     ServiceTypeMapping, TrustServiceEquivalence, MRA_EQUIVALENCE_ENACTED,
 };
+#[cfg(feature = "full")]
 pub use policy_xml::{
     parse_validation_policy_xml, CaCertificateConstraints, ContainerConstraints,
     CounterSignatureConstraints, EidasConstraints, EvidenceRecordConstraints,
@@ -88,17 +113,20 @@ pub use policy_xml::{
     SigningCertificateConstraints, TimestampConstraints, UnsignedAttributesConstraints,
     ValidationPolicyXmlError, DSS_POLICY_NS, MAX_POLICY_XML_BYTES,
 };
+#[cfg(feature = "full")]
 pub use qualification::{
     evaluate_certificate_qualification, evaluate_signature_qualification,
     evaluate_signature_qualification_with_ades, evaluate_timestamp_qualification,
     CertificateQualification, SignatureQualification, TimestampQualification,
 };
+#[cfg(feature = "full")]
 pub use qwac::{
     dns_name_matches, export_dss_qwac_report_json, export_dss_qwac_report_xml, extract_hostname,
     validate_qwac, QwacBindingCheck, QwacProfile, QwacValidationInput, QwacValidationReport,
     OID_EKU_SERVER_AUTH, OID_EKU_TLS_BINDING, OID_POLICY_QCP_WEB, OID_POLICY_QNCP_WEB,
     OID_POLICY_QNCP_WEB_GEN, OID_QCT_WEB,
 };
+#[cfg(feature = "full")]
 pub use report::{
     export_etsi_validation_report_json, export_etsi_validation_report_with_context_json,
     export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml, ReportError,
@@ -106,6 +134,7 @@ pub use report::{
     OBJECT_TYPE_CERTIFICATE, OBJECT_TYPE_CRL, OBJECT_TYPE_EVIDENCE_RECORD, OBJECT_TYPE_OCSP,
     OBJECT_TYPE_PUBLIC_KEY, OBJECT_TYPE_SIGNED_DATA, OBJECT_TYPE_TIMESTAMP,
 };
+#[cfg(feature = "full")]
 pub use revocation::{
     build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce, verify_crl,
     verify_crl_detailed, verify_ocsp_response, verify_ocsp_response_detailed,
@@ -113,6 +142,7 @@ pub use revocation::{
 };
 pub use time::current_time;
 pub use time::{format_iso8601_time, parse_iso8601_time};
+#[cfg(feature = "full")]
 pub use tsl::{
     parse_trusted_list, CriteriaAssert, CriteriaList, KeyUsageCriterion, OtherTslPointer,
     QualificationElement, ServiceStatusInterval, TrustService, TrustedListSummary, TslError,
@@ -124,9 +154,11 @@ pub use tsl::{
     SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC, SERVICE_TYPE_OCSP_QC,
     SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
+#[cfg(feature = "full")]
 pub use tsl_sig::{
     parse_verified_trusted_list, parse_verified_trusted_list_with_policy, TslVerificationPolicy,
 };
+#[cfg(feature = "full")]
 pub use validators::{
     validate_certificate_etsi, validate_evidence_record_etsi, validate_timestamp_etsi,
     CertificateValidationInput, CertificateValidationReport, StandaloneEvidenceRecordInput,

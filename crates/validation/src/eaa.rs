@@ -28,7 +28,9 @@ pub const OID_QCT_PID: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.19
 pub const OID_QCT_WAL: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.4.0.194126.1.2");
 
 /// Wire format of the validated attestation.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EaaFormat {
     /// RFC 9901 SD-JWT VC (`dc+sd-jwt` / `vc+sd-jwt`).
     SdJwtVc,
@@ -48,7 +50,9 @@ impl EaaFormat {
 
 /// Revocation / suspension state of an EAA or PID from an IETF Token Status List
 /// (mirrors EU DSS 6.5.2 `AttestationStatus`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AttestationStatus {
     /// `0x00`: Credential is valid (not revoked or suspended).
     Valid,
@@ -77,7 +81,9 @@ impl AttestationStatus {
 
 /// eIDAS 2.0 legal qualification outcome for an attestation (mirrors EU DSS 6.5.2
 /// `AttestationQualification`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AttestationQualification {
     /// Qualified Electronic Attestation of Attributes (issued by a granted QTSP on EUTL).
     Qeaa,
@@ -176,6 +182,7 @@ pub struct EaaQualificationInput<'a> {
 
 /// Offline eIDAS 2.0 EAA / QEAA / PuB-EAA / PID qualification report.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EaaValidationReport {
     /// Wire format (`SdJwtVc` or `Mdoc`).
     pub format: EaaFormat,

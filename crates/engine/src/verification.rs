@@ -169,6 +169,7 @@ pub enum QualifiedTrustStatus {
 /// Optional chain trust, revocation, and eIDAS Trusted List evaluation attached to a
 /// [`DocumentSignature`]. Always defaults to unchecked in pure offline [`verify`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrustEvaluation {
     /// RFC 5280 certificate path validation result, when trust evaluation was run.
     pub chain: Option<ChainStatus>,
@@ -207,6 +208,7 @@ impl Default for TrustVerificationOptions {
 
 /// A check and, for PDF, coverage and dictionary metadata of the opened file.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocumentSignature {
     /// Signature container format.
     pub format: SignatureFormat,
@@ -237,6 +239,7 @@ pub struct DocumentSignature {
 /// Outcome of inspecting a signed document.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Verification {
     /// A valid PDF or XML document without a signature.
     Unsigned,

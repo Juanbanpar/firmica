@@ -23,6 +23,7 @@ mod des;
 mod error;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
+pub mod nfc;
 pub mod pace;
 #[cfg(feature = "pcsc")]
 pub mod pcsc_transport;

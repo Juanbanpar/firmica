@@ -308,7 +308,9 @@ pub(crate) fn NfcDnieSelector(
                                                 key: "nfc-cert-{idx}",
                                                 value: "{idx}",
                                                 selected: selected.as_ref().is_some_and(|s| s.cert.cert_sha256 == cert.cert_sha256),
-                                                "{cert.holder_display()} — {cert.summary_line(es)}"
+                                                "{} — {}",
+                                                mobile::nfc_dnie::holder_display(cert),
+                                                mobile::nfc_dnie::summary_line(cert, es)
                                             }
                                         }
                                     }

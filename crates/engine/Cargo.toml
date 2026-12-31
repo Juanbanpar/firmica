@@ -11,7 +11,7 @@ keywords = ["eidas", "pades", "xades", "cades", "signature"]
 categories = ["cryptography", "authentication", "encoding"]
 
 [features]
-default = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa"]
+default = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa", "validation"]
 cades = ["dep:firmica-cades"]
 pades = ["dep:firmica-pades", "cades"]
 xades = ["dep:firmica-xades"]
@@ -19,13 +19,14 @@ asic = ["dep:firmica-asic", "cades", "xades"]
 jades = ["dep:firmica-jades", "cades"]
 cbades = ["dep:firmica-cbades", "cades"]
 eaa = ["dep:firmica-eaa", "cbades"]
+validation = ["dep:base64", "firmica-validation/full", "firmica-signing/verification"]
 software-key = ["firmica-signing/software-key"]
 pkcs12 = ["firmica-signing/pkcs12"]
-serde = ["dep:serde", "firmica-signing/serde"]
+serde = ["dep:serde", "firmica-signing/serde", "firmica-validation/serde"]
 
 [dependencies]
-firmica-signing = { workspace = true, features = ["verification"] }
-firmica-validation.workspace = true
+firmica-signing.workspace = true
+firmica-validation = { version = "0.1.0", path = "../validation", default-features = false }
 firmica-cades = { workspace = true, optional = true }
 firmica-pades = { workspace = true, optional = true }
 firmica-xades = { workspace = true, optional = true }
@@ -33,7 +34,7 @@ firmica-asic = { workspace = true, optional = true }
 firmica-jades = { workspace = true, optional = true }
 firmica-cbades = { workspace = true, optional = true }
 firmica-eaa = { workspace = true, optional = true }
-base64.workspace = true
+base64 = { workspace = true, optional = true }
 der.workspace = true
 secrecy.workspace = true
 serde = { workspace = true, optional = true }

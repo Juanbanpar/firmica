@@ -34,6 +34,7 @@ use x509_cert::Certificate;
 
 /// ETSI EN 319 102-1 §5.1.2 main validation indication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ValidationIndication {
     /// Cryptographic, certificate chain, revocation, POE, and policy checks all passed.
     TotalPassed,
@@ -67,6 +68,7 @@ impl ValidationIndication {
 /// ETSI EN 319 102-1 §5.1.3 validation sub-indication explaining a `TotalFailed` or `Indeterminate` result.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ValidationSubIndication {
     /// Signature container or certificate format failed syntax/structure validation.
     FormatFailure,
@@ -191,7 +193,9 @@ impl ValidationSubIndication {
 }
 
 /// Source of a Proof of Existence (POE) in ETSI EN 319 102-1 §5.6.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PoeKind {
     /// Embedded signature time-stamp (`signature-time-stamp`, `<xades:SignatureTimeStamp>`, `sigTst`).
     SignatureTimestamp,
@@ -209,6 +213,7 @@ pub enum PoeKind {
 
 /// A verified Proof of Existence (POE) establishing that a signature existed no later than `time`.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProofOfExistence {
     /// Proven existence instant.
     pub time: SystemTime,
@@ -246,6 +251,7 @@ pub struct EvidenceRecordValidationInput {
 
 /// Validation result for an individual embedded RFC 3161 timestamp.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimestampValidationResult {
     /// Timestamp role.
     pub kind: PoeKind,
@@ -290,6 +296,7 @@ pub struct SignatureValidationInput {
 /// Enforcement severity for an individual ETSI EN 319 102-1 validation constraint
 /// (analogous to EU DSS `constraint.xml` `FAIL`/`WARN`/`INFORM`/`IGNORE` levels).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConstraintLevel {
     /// Failing the check downgrades the signature indication (`TotalFailed` or `Indeterminate`).
     #[default]
@@ -304,6 +311,7 @@ pub enum ConstraintLevel {
 
 /// Per-constraint severity configuration for [`EtsiValidationPolicy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ValidationConstraintLevels {
     /// Severity when no valid OCSP/CRL revocation data is available for a trusted leaf certificate.
     pub revocation_missing: ConstraintLevel,
@@ -403,6 +411,7 @@ impl Default for EtsiValidationPolicy {
 
 /// Result of an individual ETSI EN 319 102-1 validation building block (FC, ISC, CV, XCV, SAV, POE).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildingBlockResult {
     /// Building block code (`"FC"`, `"ISC"`, `"CV"`, `"POE"`, `"XCV"`, `"SAV"`).
     pub name: String,
@@ -416,6 +425,7 @@ pub struct BuildingBlockResult {
 
 /// Complete ETSI EN 319 102-1 + TS 119 172-4 validation outcome for one electronic signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EtsiSignatureValidation {
     /// Container format label (e.g. `"CAdES"`, `"PAdES"`, `"XAdES"`, `"ASiC-S"`, `"ASiC-E"`, `"JAdES"`).
     pub format_label: String,

@@ -3,51 +3,16 @@ use crate::signature_drawing::Strokes;
 #[cfg(feature = "local-signing")]
 use firmica_pades::MAX_PLACEMENTS;
 #[cfg(feature = "local-signing")]
+use firmica_pdf_preview::placement::{normalized_to_pdf_rectangle, parse_page_spec};
+use firmica_pdf_preview::placement::{pdf_rectangle_to_normalized, NormalizedBox};
+#[cfg(feature = "local-signing")]
 use firmica_signing::format::{
     Appearance, AppearanceStyle, EmbeddedFontData, SignaturePlacement, SignatureTemplate,
 };
 #[cfg(feature = "local-signing")]
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct BoxPosition {
-    pub(super) x: f64,
-    pub(super) y: f64,
-    pub(super) width: f64,
-    pub(super) height: f64,
-}
-
-impl Default for BoxPosition {
-    fn default() -> Self {
-        Self {
-            x: 0.58,
-            y: 0.83,
-            width: 0.36,
-            height: 0.11,
-        }
-    }
-}
-
-impl BoxPosition {
-    pub(super) fn fitted(mut self) -> Self {
-        self.width = self.width.clamp(0.06, 1.0);
-        self.height = self.height.clamp(0.04, 1.0);
-        self.x = self.x.clamp(0.0, 1.0 - self.width);
-        self.y = self.y.clamp(0.0, 1.0 - self.height);
-        self
-    }
-
-    #[cfg(feature = "local-signing")]
-    pub(super) fn cascaded(index: usize) -> Self {
-        let step = ((index % 5) as f64) * 0.04;
-        Self {
-            x: (0.58 - step).max(0.06),
-            y: (0.83 - step * 1.4).max(0.06),
-            ..Self::default()
-        }
-        .fitted()
-    }
-}
+pub(super) type BoxPosition = NormalizedBox;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Page {
@@ -166,94 +131,17 @@ pub(super) fn transform_to_rectangle(
     transform: [f64; 6],
     position: BoxPosition,
 ) -> Option<[f32; 4]> {
-    let [a, b, c, d, x, y] = transform;
-    let determinant = a * d - b * c;
-    if !determinant.is_finite() || determinant == 0.0 {
-        return None;
-    }
-    let mut rectangle = [
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-    ];
-    for u in [position.x, position.x + position.width] {
-        for v in [position.y, position.y + position.height] {
-            let px = ((d * (u - x) - c * (v - y)) / determinant) as f32;
-            let py = ((a * (v - y) - b * (u - x)) / determinant) as f32;
-            if !px.is_finite() || !py.is_finite() {
-                return None;
-            }
-            rectangle[0] = rectangle[0].min(px);
-            rectangle[1] = rectangle[1].min(py);
-            rectangle[2] = rectangle[2].max(px);
-            rectangle[3] = rectangle[3].max(py);
-        }
-    }
-    (rectangle[0] < rectangle[2] && rectangle[1] < rectangle[3]).then_some(rectangle)
+    normalized_to_pdf_rectangle(transform, position)
 }
 
-pub(super) fn transform_to_position(
-    transform: [f64; 6],
-    [left, bottom, right, top]: [f32; 4],
-) -> BoxPosition {
-    let [a, b, c, d, x, y] = transform;
-    let (left, bottom, right, top) = (
-        f64::from(left),
-        f64::from(bottom),
-        f64::from(right),
-        f64::from(top),
-    );
-    let points = [(left, bottom), (left, top), (right, bottom), (right, top)];
-    let horizontal = points.map(|(u, v)| a * u + c * v + x);
-    let vertical = points.map(|(u, v)| b * u + d * v + y);
-    let x = horizontal.into_iter().fold(f64::INFINITY, f64::min);
-    let y = vertical.into_iter().fold(f64::INFINITY, f64::min);
-    BoxPosition {
-        x,
-        y,
-        width: horizontal.into_iter().fold(f64::NEG_INFINITY, f64::max) - x,
-        height: vertical.into_iter().fold(f64::NEG_INFINITY, f64::max) - y,
-    }
-    .fitted()
+pub(super) fn transform_to_position(transform: [f64; 6], rect: [f32; 4]) -> BoxPosition {
+    pdf_rectangle_to_normalized(transform, rect).unwrap_or_default()
 }
 
 /// Parse a user-entered page list such as `"1, 3-5, 8"` into sorted deduplicated one-based pages.
 #[cfg(feature = "local-signing")]
 pub(super) fn parse_page_selection(input: &str, total_pages: u32) -> Result<Vec<u32>, ()> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() || total_pages == 0 {
-        return Err(());
-    }
-    let mut pages = Vec::new();
-    for segment in trimmed.split(',') {
-        let part = segment.trim();
-        if part.is_empty() {
-            return Err(());
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            let from: u32 = start.trim().parse().map_err(|_| ())?;
-            let to: u32 = end.trim().parse().map_err(|_| ())?;
-            if from == 0 || to == 0 || from > to || to > total_pages {
-                return Err(());
-            }
-            for page in from..=to {
-                pages.push(page);
-                if pages.len() > MAX_PLACEMENTS {
-                    return Err(());
-                }
-            }
-        } else {
-            let page: u32 = part.parse().map_err(|_| ())?;
-            if page == 0 || page > total_pages {
-                return Err(());
-            }
-            pages.push(page);
-        }
-    }
-    pages.sort_unstable();
-    pages.dedup();
-    Ok(pages)
+    parse_page_spec(input, total_pages, MAX_PLACEMENTS).ok_or(())
 }
 
 #[cfg(feature = "local-signing")]

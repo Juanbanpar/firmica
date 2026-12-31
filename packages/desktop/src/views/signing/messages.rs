@@ -166,6 +166,11 @@ pub(super) fn restriction_text(restriction: Restriction, es: bool) -> &'static s
             "el periodo de uso de la clave privada ha terminado",
             "private-key usage period has ended",
         ),
+        _ => tr(
+            es,
+            "restricción del certificado",
+            "certificate signing restriction",
+        ),
     }
 }
 

@@ -6,7 +6,11 @@
 //! [`ProxyConfig`], caps response sizes to [`MAX_OID4VC_RESPONSE_BYTES`], and delegates
 //! protocol parsing/validation to `firmica-eaa`.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::is_public,
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+};
 use firmica_eaa::{
     build_issuer_metadata_url, parse_vp_request_object, CredentialIssuerMetadata, CredentialOffer,
     CredentialRequest, CredentialResponse, EaaError, NonceResponse, VerifiedVpRequestObject,
@@ -20,10 +24,7 @@ use reqwest::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use url::{Host, Url};
 
 /// Maximum accepted OpenID4VC HTTPS endpoint URL length.
@@ -31,7 +32,6 @@ pub const MAX_OID4VC_URL_LEN: usize = MAX_OID4VCI_URL_LEN;
 /// Maximum accepted OpenID4VC HTTP response body size (4 MiB).
 pub const MAX_OID4VC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -117,19 +117,53 @@ pub fn validate_oid4vc_url(raw: &str) -> Result<Url, Oid4vcNetError> {
     Ok(url)
 }
 
-/// SSRF-hardened asynchronous OpenID4VCI / OpenID4VP client with explicit proxy support.
-#[derive(Clone, Debug, Default)]
+/// SSRF-hardened asynchronous OpenID4VCI / OpenID4VP client with connection pooling
+/// backed by [`PublicIpResolver`] and explicit proxy support.
+#[derive(Clone, Debug)]
 pub struct Oid4vcClient {
     proxy: Option<ProxyConfig>,
+    direct_client: Option<Client>,
+    proxied_client: Option<Client>,
     #[cfg(test)]
     test_client: Option<Client>,
+}
+
+impl Default for Oid4vcClient {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl Oid4vcClient {
     /// Construct a new OpenID4VC client using an optional explicit [`ProxyConfig`].
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
+        let direct_client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicIpResolver))
+            .redirect(Policy::none())
+            .https_only(true)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .build()
+            .ok();
+        let proxied_client = proxy.as_ref().and_then(|cfg| {
+            let req_proxy = cfg.to_reqwest_proxy().ok()?;
+            Client::builder()
+                .no_proxy()
+                .proxy(req_proxy)
+                .redirect(Policy::none())
+                .https_only(true)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                .build()
+                .ok()
+        });
         Self {
             proxy,
+            direct_client,
+            proxied_client,
             #[cfg(test)]
             test_client: None,
         }
@@ -144,35 +178,15 @@ impl Oid4vcClient {
         let use_proxy = self
             .proxy
             .as_ref()
-            .filter(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
+            .is_some_and(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
 
-        let mut builder = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .https_only(true)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT);
-
-        if let Some(cfg) = use_proxy {
-            let req_proxy = cfg
-                .to_reqwest_proxy()
-                .map_err(|_| Oid4vcNetError::InvalidUrl)?;
-            builder = builder.proxy(req_proxy);
-        } else if let Some(Host::Domain(domain)) = url.host() {
-            let port = url.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|_| Oid4vcNetError::Connection)?
-                .take(MAX_ADDRESSES)
-                .collect();
-            if addrs.is_empty() || addrs.iter().any(|addr| !is_public(addr.ip())) {
-                return Err(Oid4vcNetError::NonPublicAddress);
-            }
-            builder = builder.resolve_to_addrs(domain, &addrs);
+        if use_proxy {
+            return self
+                .proxied_client
+                .clone()
+                .ok_or(Oid4vcNetError::InvalidUrl);
         }
-
-        builder.build().map_err(|_| Oid4vcNetError::Connection)
+        self.direct_client.clone().ok_or(Oid4vcNetError::Connection)
     }
 
     fn resolve_url(&self, raw: &str) -> Result<Url, Oid4vcNetError> {
@@ -428,7 +442,9 @@ pub async fn post_vp_response(
 }
 
 fn map_reqwest_err(e: reqwest::Error) -> Oid4vcNetError {
-    if e.is_timeout() {
+    if is_non_public_ip_error(&e) {
+        Oid4vcNetError::NonPublicAddress
+    } else if e.is_timeout() {
         Oid4vcNetError::Timeout
     } else {
         Oid4vcNetError::Connection
@@ -598,6 +614,8 @@ mod tests {
 
         let client = Oid4vcClient {
             proxy: None,
+            direct_client: None,
+            proxied_client: None,
             test_client: Some(Client::builder().no_proxy().build().unwrap()),
         };
 
@@ -708,6 +726,8 @@ mod tests {
 
         let client = Oid4vcClient {
             proxy: None,
+            direct_client: None,
+            proxied_client: None,
             test_client: Some(Client::builder().no_proxy().build().unwrap()),
         };
         let mut vp_resp = VpTokenResponse::new(None);
@@ -756,6 +776,8 @@ mod tests {
 
         let client = Oid4vcClient {
             proxy: None,
+            direct_client: None,
+            proxied_client: None,
             test_client: Some(Client::builder().no_proxy().build().unwrap()),
         };
         // Mismatched outer client_id MUST fail closed

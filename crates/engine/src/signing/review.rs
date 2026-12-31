@@ -164,6 +164,7 @@ impl SigningReview {
         pdf_password: Option<secrecy::SecretString>,
         generate_preview: bool,
     ) -> Result<Self, ApprovalError> {
+        let _ = generate_preview;
         if name.len() > 4096 || name.trim().is_empty() {
             return Err(ApprovalError::InvalidDocumentName);
         }

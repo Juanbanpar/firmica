@@ -41,6 +41,7 @@ pub struct CertificateValidationInput {
 
 /// Complete standalone ETSI EN 319 102-1 + TS 119 172-4 validation report for a single X.509 certificate.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CertificateValidationReport {
     /// Validation clock instant used.
     pub validation_time: SystemTime,
@@ -435,6 +436,7 @@ pub struct StandaloneTimestampValidationInput {
 
 /// Complete standalone ETSI EN 319 102-1 validation report for an RFC 3161 timestamp token.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StandaloneTimestampValidationReport {
     /// Validation clock instant used.
     pub validation_time: SystemTime,
@@ -552,6 +554,7 @@ pub struct StandaloneEvidenceRecordInput {
 
 /// Complete standalone ETSI EN 319 102-1 / RFC 4998 / RFC 6283 Evidence Record validation report.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StandaloneEvidenceRecordReport {
     /// Format label (`"ERS-ASN1"` or `"XMLERS"`).
     pub format_label: String,

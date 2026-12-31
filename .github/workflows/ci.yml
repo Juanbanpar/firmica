@@ -49,7 +49,9 @@ jobs:
           cargo +stable test --locked -p firmica-dnie
           cargo +stable test --locked -p firmica-dnie --all-features
       - name: Verify publishable crate tarballs (dry-run, no publish)
-        run: cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net
+        run: |
+          cargo +stable package --locked --no-verify -p firmica-signing -p firmica-validation -p firmica-cades -p firmica-pades -p firmica-xades -p firmica-asic -p firmica-jades -p firmica-cbades -p firmica-eaa -p firmica-engine -p firmica-net -p firmica-dnie -p firmica-pdf-preview -p firmica-protocol -p firmica-transport -p firmica-cli
+          cargo +stable package --locked --no-verify --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-core -p dnie-sim-vpcd -p dnie-sim-pkcs11 -p dnie-sim
       - name: Verify standalone DNIe simulator workspace (core, PKCS#11 cdylib, vpcd, CLI)
         run: |
           cargo +stable build --locked --manifest-path tools/dnie-sim/Cargo.toml -p dnie-sim-pkcs11

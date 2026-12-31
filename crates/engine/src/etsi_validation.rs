@@ -30,6 +30,7 @@ use std::time::SystemTime;
 
 /// Complete ETSI EN 319 102-1 offline validation report for a document.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocumentValidationReport {
     /// Detected signature container format, when signatures were found.
     pub format: Option<SignatureFormat>,

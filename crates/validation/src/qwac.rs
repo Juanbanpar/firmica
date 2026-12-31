@@ -50,7 +50,9 @@ const OID_EKU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 const SIG_D_OBJECT_ID_BY_URI_HASH: &str = "http://uri.etsi.org/19182/ObjectIdByURIHash";
 
 /// EU DSS 6.5.2 / ETSI TS 119 411-5 V2.1.1 QWAC classification outcome.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum QwacProfile {
     /// Direct 1-QWAC TLS server certificate qualified under EUTL (`QWAC_1`).
     Qwac1,
@@ -98,6 +100,7 @@ pub struct QwacValidationInput {
 
 /// Summary of the parsed & verified 2-QWAC `TLS-Certificate-Binding-v1` JAdES signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QwacBindingCheck {
     /// Whether the Compact JAdES binding signature verified cryptographically and structurally.
     pub signature_valid: bool,
@@ -117,6 +120,7 @@ pub struct QwacBindingCheck {
 
 /// Detailed offline ETSI TS 119 411-5 QWAC validation outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QwacValidationReport {
     /// Final determined QWAC profile (`Qwac1`, `Qwac2`, `TlsByQwac2`, or `NotQwac`).
     pub profile: QwacProfile,
