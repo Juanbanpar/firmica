@@ -5,6 +5,15 @@
 //! callers must obtain consent and apply certificate policy before signing.
 //! Implementations may block for native cryptography or token I/O; call them off
 //! the main thread.
+//!
+//! # Example
+//! ```
+//! use firmica_signing::{DigestAlgorithm, SignatureAlgorithm};
+//!
+//! let digest = DigestAlgorithm::Sha256.digest(b"hello firmica");
+//! assert_eq!(digest.len(), 32);
+//! assert_eq!(SignatureAlgorithm::EcdsaP256Sha256.digest(), DigestAlgorithm::Sha256);
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

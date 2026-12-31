@@ -4,6 +4,17 @@
 //!
 //! Pure offline assessment: accesses no files, network, native crypto
 //! libraries, or system trust stores, and does not authorize private-key use.
+//!
+//! # Example
+//! ```
+//! # #[cfg(feature = "full")]
+//! # {
+//! use firmica_validation::EtsiValidationPolicy;
+//!
+//! let policy = EtsiValidationPolicy::offline_with_anchors(Vec::new());
+//! assert!(!policy.require_revocation_check);
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

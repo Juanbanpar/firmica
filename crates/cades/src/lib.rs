@@ -19,14 +19,21 @@
 //! provider cleanup succeeds before publishing output.
 //!
 //! # Example
+//! ```
+//! use firmica_cades::verify;
+//!
+//! assert!(verify(b"not a cms signature", None).is_err());
+//! ```
+//!
+//! # Signing Example
 //! ```no_run
-//! use firmica_cades::{sign, ContentMode, SigningOptions};
+//! use firmica_cades::{sign, CadesSigningOptions, ContentMode};
 //! use firmica_signing::{SignatureAlgorithm, SigningKey};
 //! use std::time::SystemTime;
 //!
 //! fn encode(key: &mut dyn SigningKey, document: &[u8]) -> Result<Vec<u8>, firmica_cades::CadesError> {
 //!     // The caller has already selected an identity and authorized this operation.
-//!     sign(key, document, SigningOptions {
+//!     sign(key, document, CadesSigningOptions {
 //!         algorithm: SignatureAlgorithm::RsaPkcs1v15Sha256,
 //!         mode: ContentMode::Detached,
 //!         signing_time: SystemTime::now(),
@@ -72,6 +79,11 @@ pub use ltv::{
     extract_validation_data_per_signer, inspect_ltv, CadesLtvSummary, CadesPolicyStoreInput,
     CadesSignerTimestamps, CadesValidationData,
 };
+
+/// Consistent format-crate alias for [`SigningOptions`].
+pub type CadesSigningOptions = SigningOptions;
+/// Consistent format-crate alias for [`CadesValidationData`].
+pub type ValidationData = CadesValidationData;
 pub use timestamp::{
     add_timestamp_token, add_timestamp_token_for_signature, build_content_timestamp_request,
     build_timestamp_request, build_timestamp_request_digest, build_timestamp_request_slices,

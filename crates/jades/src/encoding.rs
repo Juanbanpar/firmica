@@ -81,6 +81,18 @@ pub fn sign_compact(
     Ok(compact)
 }
 
+/// Sign `payload` as a **JAdES-B-B** JWS Compact Serialization, returning UTF-8 bytes
+/// (`Vec<u8>`) for uniform byte-oriented handling alongside CAdES/PAdES/XAdES/CB-AdES.
+pub fn sign_compact_bytes(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<Vec<u8>, JadesError> {
+    sign_compact(key, payload, algorithm, options, signing_time).map(String::into_bytes)
+}
+
 /// Sign `payload` as a **JAdES-B-B** JWS Flattened JSON Serialization document.
 pub fn sign_json(
     key: &mut dyn SigningKey,
@@ -102,6 +114,18 @@ pub fn sign_json(
         return Err(JadesError::InputTooLarge);
     }
     Ok(json)
+}
+
+/// Sign `payload` as a **JAdES-B-B** JWS Flattened JSON Serialization document, returning
+/// UTF-8 bytes (`Vec<u8>`) for uniform byte-oriented handling alongside CAdES/PAdES/XAdES/CB-AdES.
+pub fn sign_json_bytes(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    signing_time: SystemTime,
+) -> Result<Vec<u8>, JadesError> {
+    sign_json(key, payload, algorithm, options, signing_time).map(String::into_bytes)
 }
 
 /// Sign `payload` with full ETSI TS 119 182-1 §5.2 [`JadesExtendedOptions`] in Compact,

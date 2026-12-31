@@ -16,6 +16,13 @@
 //!
 //! Parsing and signing may block; run them off the main thread and confirm
 //! provider cleanup succeeds before publishing output.
+//!
+//! # Example
+//! ```
+//! use firmica_pades::{verify, VerificationError};
+//!
+//! assert_eq!(verify(b"not a pdf"), Err(VerificationError::Invalid));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

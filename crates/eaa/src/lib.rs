@@ -16,6 +16,14 @@
 //! Strictly sans-IO and offline: performs no network or filesystem access. Pair with
 //! `firmica-validation::eaa` for LoTE/TSL qualification (`EU_QEAA`, `EU_PUBEAA`, `PID`) and
 //! `firmica-net::status_list` / `firmica-net::oid4vc` for opt-in SSRF-hardened retrieval.
+//!
+//! # Example
+//! ```
+//! use firmica_eaa::build_issuer_metadata_url;
+//!
+//! let url = build_issuer_metadata_url("https://issuer.example.eu").unwrap();
+//! assert_eq!(url, "https://issuer.example.eu/.well-known/openid-credential-issuer");
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

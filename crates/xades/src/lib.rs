@@ -11,6 +11,15 @@
 //!
 //! Scope limits: never resolves DTDs, external entities, files, URLs, or XSLT, and does
 //! not perform certificate trust/revocation checks or network access.
+//!
+//! # Example
+//! ```
+//! use firmica_xades::{is_facturae_xml, verify_all};
+//!
+//! let xml = b"<doc><body/></doc>";
+//! assert!(!is_facturae_xml(xml));
+//! assert!(verify_all(xml).unwrap().is_empty());
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -46,6 +55,9 @@ pub use ltv::{
     extract_validation_data, inspect_ltv, XadesLtvSummary, XadesPolicyStoreInput,
     XadesValidationData, XADES141,
 };
+
+/// Consistent format-crate alias for [`XadesValidationData`].
+pub type ValidationData = XadesValidationData;
 pub use preflight::{
     is_facturae_xml, preflight, preflight_cosign, preflight_countersign, preflight_facturae,
 };

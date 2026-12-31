@@ -10,6 +10,13 @@
 //!   multiple payload files, CAdES manifests + signatures, XAdES `<asic:XAdESSignatures>`,
 //!   standalone timestamp/archive-timestamp manifests, co-signing, counter-signing,
 //!   per-entry LTV upgrades, and embedded ASN.1 / XML Evidence Records with in-place renewal.
+//!
+//! # Example
+//! ```
+//! use firmica_asic::{verify, AsicError};
+//!
+//! assert_eq!(verify(b"not a zip container"), Err(AsicError::InvalidContainer));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -35,6 +42,9 @@ pub use ltv::{
     extract_validation_data, inspect_ltv, signature_timestamp_input,
     signature_timestamp_input_for_entry, AsicLtvSummary, AsicValidationData,
 };
+
+/// Consistent format-crate alias for [`AsicValidationData`].
+pub type ValidationData = AsicValidationData;
 pub use verification::{verify, AsicSignatureCheck, AsicTimestampCheck, AsicVerification};
 
 /// ETSI EN 319 162-1 ASiC-S MIME type (`application/vnd.etsi.asic-s+zip`).

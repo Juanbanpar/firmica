@@ -8,6 +8,13 @@
 //! public-key signature integrity, recursive `cSig` counter-signatures, and any
 //! embedded `sigTst` / `adoTst` / `arcTst` RFC 3161 tokens. It does not establish
 //! certificate-chain trust, revocation, or legal qualification.
+//!
+//! # Example
+//! ```
+//! use firmica_jades::{verify, VerificationError};
+//!
+//! assert_eq!(verify(b"not a jws"), Err(VerificationError::Unsupported));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -26,9 +33,9 @@ pub use encoding::{
     add_signature_timestamp, add_signature_timestamp_for_signature,
     all_data_objects_timestamp_input, cosign_detached_general_json, cosign_general_json,
     countersign_json, countersign_signature_at, sign_attached_unencoded_json, sign_compact,
-    sign_detached_http_headers_json, sign_detached_rfc7515, sign_detached_uri,
+    sign_compact_bytes, sign_detached_http_headers_json, sign_detached_rfc7515, sign_detached_uri,
     sign_detached_uri_hash_json, sign_detached_uri_hash_with_options, sign_general_json,
-    sign_general_json_with_timestamp, sign_json, sign_json_with_timestamp,
+    sign_general_json_with_timestamp, sign_json, sign_json_bytes, sign_json_with_timestamp,
     sign_with_extended_options, JadesDetachedInput,
 };
 pub use error::{JadesError, VerificationError};
@@ -45,6 +52,9 @@ pub use ltv::{
     extract_validation_data, extract_validation_data_detached, inspect_ltv, inspect_ltv_detached,
     JadesLtvSummary, JadesPolicyStoreInput, JadesValidationData,
 };
+
+/// Consistent format-crate alias for [`JadesValidationData`].
+pub type ValidationData = JadesValidationData;
 pub use qwac::{
     sign_tls_certificate_binding, verify_tls_certificate_binding, TlsCertificateBinding,
     MAX_BOUND_TLS_CERTS, MAX_TLS_BINDING_BYTES, QWAC2_TLS_BINDING_CTY,

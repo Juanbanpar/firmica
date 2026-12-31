@@ -30,7 +30,10 @@ pub enum CscError {
     /// Remote server returned 401/403 authorization error.
     #[error("CSC server rejected authorization or SAD")]
     Unauthorized,
-    /// Remote server returned non-200 HTTP status or malformed/oversized JSON response.
+    /// Remote server returned an unexpected HTTP status code (e.g. 302, 400, 500).
+    #[error("CSC server returned unexpected HTTP status {0}")]
+    HttpStatus(u16),
+    /// Remote server returned malformed or oversized JSON response.
     #[error("CSC server returned an invalid or oversized response")]
     InvalidResponse,
     /// Requested digest or signature algorithm is not mapped to a CSC v2 OID.

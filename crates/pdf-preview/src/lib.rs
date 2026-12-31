@@ -4,6 +4,15 @@
 //! `hayro` (no JavaScript build step or `wasm-bindgen` worker required) and pairs
 //! each PNG page image with normalized top-left coordinate transforms and extracted
 //! accessible text lines for screen readers, selection, and search.
+//!
+//! # Example
+//! ```
+//! use firmica_pdf_preview::{parse_page_spec, NormalizedBox};
+//!
+//! assert_eq!(parse_page_spec("1, 3-4, last", 6, 16), Some(vec![1, 3, 4, 6]));
+//! let fitted = NormalizedBox { x: 0.9, y: 0.9, width: 0.3, height: 0.2 }.fitted();
+//! assert!(fitted.x + fitted.width <= 1.0001);
+//! ```
 
 pub mod placement;
 mod text;

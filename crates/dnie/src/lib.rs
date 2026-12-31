@@ -10,6 +10,14 @@
 //! Enable the optional `cwa14890` feature to include CEN CWA-14890 contact Spanish
 //! DNIe and FNMT CERES 4.30+ mutual authentication and 2-key 3DES-CBC / Retail MAC
 //! Secure Messaging.
+//!
+//! # Example
+//! ```
+//! use firmica_dnie::validate_can;
+//!
+//! assert!(validate_can("123456").is_ok());
+//! assert!(validate_can("12345").is_err());
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
