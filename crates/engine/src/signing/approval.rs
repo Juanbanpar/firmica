@@ -23,7 +23,8 @@ use std::time::SystemTime;
 /// CLI workflows.
 ///
 /// Enforces the exact same leaf certificate constraints, size limits, and format
-/// preflight checks as [`SigningReview::prepare`] followed by [`ApprovedSignature::sign`].
+/// preflight checks as [`SigningReview::prepare`] followed by [`ApprovedSignature::sign`],
+/// without constructing an unused UI PDF preview.
 /// Interactive applications should use [`SigningReview::prepare`] directly so the
 /// user reviews the frozen document hash and options before approval.
 pub fn sign(
@@ -33,15 +34,60 @@ pub fn sign(
     algorithm: SignatureAlgorithm,
     format: impl Into<Format>,
 ) -> Result<Vec<u8>, ApprovalError> {
-    let review = SigningReview::prepare(
+    sign_at_with_pdf_password(
+        document_name,
+        document,
+        key,
+        algorithm,
+        format,
+        firmica_validation::current_time(),
+        None,
+    )
+}
+
+/// Borrowed-slice, deterministic-clock non-interactive signing helper.
+///
+/// Avoids generating an unused UI PDF preview and supports encrypted PDFs via
+/// `pdf_password`.
+pub fn sign_bytes(
+    document_name: impl Into<String>,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+) -> Result<Vec<u8>, ApprovalError> {
+    sign_at_with_pdf_password(
+        document_name,
+        document.to_vec(),
+        key,
+        algorithm,
+        format,
+        firmica_validation::current_time(),
+        None,
+    )
+}
+
+/// Deterministic-clock, password-aware variant of [`sign`].
+pub fn sign_at_with_pdf_password(
+    document_name: impl Into<String>,
+    document: Vec<u8>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    now: SystemTime,
+    pdf_password: Option<secrecy::SecretString>,
+) -> Result<Vec<u8>, ApprovalError> {
+    let review = SigningReview::prepare_headless_at(
         document_name.into(),
         document,
         key.identity(),
         key.capabilities(),
         algorithm,
         format,
+        now,
+        pdf_password,
     )?;
-    review.approve().sign(key)
+    review.approve().sign_at(key, now)
 }
 
 /// Programmatically sign `document` and attach a verified SHA-256 RFC 3161 (`-T`)
@@ -86,17 +132,20 @@ pub fn sign_with_timestamp_digest<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
-    let review = SigningReview::prepare(
+    let now = firmica_validation::current_time();
+    let review = SigningReview::prepare_headless_at(
         document_name.into(),
         document,
         key.identity(),
         key.capabilities(),
         algorithm,
         format,
+        now,
+        None,
     )?;
     review
         .approve()
-        .sign_with_timestamp_digest(key, tsa_digest, nonce, exchange_tsa)
+        .sign_at_with_timestamp(key, now, tsa_digest, nonce, exchange_tsa)
 }
 
 /// Approval for one execution attempt. Has no `Clone` or `Debug` implementation.
@@ -118,7 +167,7 @@ impl ApprovedSignature {
     /// Identity changes, lost capability, newly applicable restrictions and encoder/
     /// provider errors return no output. Preflight failures do not invoke the key.
     pub fn sign(self, key: &mut dyn SigningKey) -> Result<Vec<u8>, ApprovalError> {
-        self.sign_at(key, SystemTime::now())
+        self.sign_at(key, firmica_validation::current_time())
     }
 
     /// Recheck identity, capability, and certificate constraints, sign, and upgrade
@@ -161,10 +210,18 @@ impl ApprovedSignature {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
     {
-        self.sign_at_with_timestamp(key, SystemTime::now(), tsa_digest, nonce, exchange_tsa)
+        self.sign_at_with_timestamp(
+            key,
+            firmica_validation::current_time(),
+            tsa_digest,
+            nonce,
+            exchange_tsa,
+        )
     }
 
-    pub(super) fn sign_at(
+    /// Deterministic-clock variant of [`Self::sign`], using `now` for certificate
+    /// constraint checks and claimed signing time.
+    pub fn sign_at(
         self,
         key: &mut dyn SigningKey,
         now: SystemTime,
@@ -326,7 +383,8 @@ impl ApprovedSignature {
         })
     }
 
-    fn sign_at_with_timestamp<F>(
+    /// Deterministic-clock variant of [`Self::sign_with_timestamp_digest`].
+    pub fn sign_at_with_timestamp<F>(
         self,
         key: &mut dyn SigningKey,
         now: SystemTime,
@@ -730,7 +788,7 @@ where
         return Err(ApprovalError::UnsupportedFormat);
     }
     require_capability(key.capabilities(), algorithm)?;
-    let now = SystemTime::now();
+    let now = firmica_validation::current_time();
     let assessment = permitted_assessment(&key.identity().certificate_der, now)?;
     let mut sanitized_names = Vec::with_capacity(files.len());
     let mut seen = std::collections::HashSet::with_capacity(files.len());

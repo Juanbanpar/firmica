@@ -272,15 +272,9 @@ pub fn fetch_aia_certificates_blocking_with_proxy(
     endpoint: &Url,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<Vec<u8>>, RevocationError> {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(fetch_aia_certificates_with_proxy(endpoint, proxy))
-    } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| RevocationError::Connection)?;
-        runtime.block_on(fetch_aia_certificates_with_proxy(endpoint, proxy))
-    }
+    crate::blocking::block_on_safe(fetch_aia_certificates_with_proxy(endpoint, proxy), || {
+        RevocationError::Connection
+    })
 }
 
 /// Decode one or more X.509 DER certificates from an AIA `caIssuers` payload
@@ -377,17 +371,9 @@ fn extract_pkcs7_certificates(der_bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 fn run_blocking<F>(future: F) -> Result<Vec<u8>, RevocationError>
 where
-    F: std::future::Future<Output = Result<Vec<u8>, RevocationError>>,
+    F: std::future::Future<Output = Result<Vec<u8>, RevocationError>> + Send,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(future)
-    } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| RevocationError::Connection)?;
-        runtime.block_on(future)
-    }
+    crate::blocking::block_on_safe(future, || RevocationError::Connection)
 }
 
 async fn post_ocsp(

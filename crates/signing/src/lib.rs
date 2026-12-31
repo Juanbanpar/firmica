@@ -13,6 +13,8 @@
 pub mod agility;
 #[cfg(feature = "verification")]
 mod brainpool512;
+/// Pure-Rust ECDSA fixed-width (`r || s`) ↔ ASN.1 DER signature encoding conversions.
+pub mod ecdsa_encoding;
 pub mod format;
 pub mod limits;
 /// Pure-Rust RFC 7292 PKCS#12 (`.p12` / `.pfx`) container reader (WASM-compatible, no OpenSSL).

@@ -2661,8 +2661,10 @@ dependencies = [
  "bergshamra-c14n",
  "der 0.7.10",
  "firmica-eaa",
+ "firmica-engine",
  "firmica-signing",
  "firmica-validation",
+ "getrandom 0.4.4",
  "openssl",
  "reqwest",
  "roxmltree",
@@ -2676,6 +2678,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -2816,6 +2819,7 @@ dependencies = [
  "bergshamra-xml",
  "der 0.7.10",
  "firmica-signing",
+ "js-sys",
  "openssl",
  "roxmltree",
  "serde",

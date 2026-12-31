@@ -9,7 +9,6 @@ use crate::{
     time::format_iso8601_time,
 };
 use serde::Serialize;
-use std::time::SystemTime;
 
 /// Official EU DSS DetailedReport XML namespace URI.
 pub const DSS_DETAILED_REPORT_NS: &str = "http://dss.esig.europa.eu/validation/detailed-report";
@@ -344,7 +343,7 @@ fn build_detailed_model(
     let val_time = context
         .validation_time
         .or_else(|| signatures.first().map(|s| s.validation_time))
-        .unwrap_or_else(SystemTime::now);
+        .unwrap_or_else(crate::time::current_time);
 
     let mut det_sigs = Vec::new();
     let mut det_ts = Vec::new();

@@ -378,7 +378,7 @@ pub struct EtsiValidationPolicy {
 impl Default for EtsiValidationPolicy {
     fn default() -> Self {
         Self {
-            validation_time: SystemTime::now(),
+            validation_time: crate::time::current_time(),
             trust_anchors: Vec::new(),
             trusted_lists: Vec::new(),
             extra_certificates_der: Vec::new(),

@@ -39,8 +39,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod blocking;
 pub mod csc;
 pub mod lote;
+pub mod ltv;
 pub mod oid4vc;
 pub mod proxy;
 mod public_ip;
@@ -57,20 +59,26 @@ mod test_tls;
 
 pub use csc::{
     build_authorization_url, build_credential_rar, digest_algorithm_to_csc_oid, generate_pkce_pair,
-    signature_algorithm_to_csc_oid, validate_csc_base_url, CscAuthInfo, CscAuthorizeRequest,
-    CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
+    signature_algorithm_to_csc_oid, validate_csc_base_url, BlockingCscHashSigner, CscAuthInfo,
+    CscAuthorizeRequest, CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
     CscCredentialInfoResponse, CscCredentialsListRequest, CscCredentialsListResponse,
-    CscDocumentDigest, CscError, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
+    CscDocumentDigest, CscError, CscHashSigner, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
     CscOAuthTokenResponse, CscParResponse, CscPkceChallenge, CscRarAuthorizationDetail,
     CscSignDocItem, CscSignDocRequest, CscSignDocResponse, CscSignHashRequest, CscSignHashResponse,
-    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, MAX_CSC_RESPONSE_BYTES,
-    MAX_CSC_URL_LEN,
+    CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
+    MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
     validate_lote_url, LoTEDiskCache, LoTEFetchError, LoTEFetchOptions, LoTEJobItem,
     LoTEValidationJobConfig, LoTEValidationJobSummary, MAX_JOB_POINTERS, MAX_LOTE_DOWNLOAD_BYTES,
     MAX_LOTE_URL_LEN,
+};
+pub use ltv::{
+    check_document_trust_with_etsi, check_document_trust_with_policy,
+    check_document_trust_with_policy_and_er, fetch_aia_intermediates, fetch_chain_revocations,
+    load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv,
+    upgrade_document_ltv_with_pdf_password, OnlineLtvError,
 };
 pub use oid4vc::{
     fetch_credential_offer, fetch_issuer_metadata, fetch_vp_request_object, post_vp_response,

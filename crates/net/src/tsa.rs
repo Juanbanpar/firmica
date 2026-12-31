@@ -182,15 +182,10 @@ pub fn request_timestamp_blocking_with_proxy(
     request_der: &[u8],
     proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, TsaError> {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(request_timestamp_with_proxy(endpoint, request_der, proxy))
-    } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| TsaError::Connection)?;
-        runtime.block_on(request_timestamp_with_proxy(endpoint, request_der, proxy))
-    }
+    crate::blocking::block_on_safe(
+        request_timestamp_with_proxy(endpoint, request_der, proxy),
+        || TsaError::Connection,
+    )
 }
 
 fn build_client(host: &str, addresses: &[SocketAddr]) -> reqwest::ClientBuilder {

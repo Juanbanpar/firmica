@@ -111,6 +111,7 @@ pub use revocation::{
     verify_crl_detailed, verify_ocsp_response, verify_ocsp_response_detailed,
     RevocationCheckOptions, RevocationDetails, RevocationError, RevocationSource, RevocationStatus,
 };
+pub use time::current_time;
 pub use time::{format_iso8601_time, parse_iso8601_time};
 pub use tsl::{
     parse_trusted_list, CriteriaAssert, CriteriaList, KeyUsageCriterion, OtherTslPointer,

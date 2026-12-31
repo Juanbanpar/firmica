@@ -196,7 +196,7 @@ impl Default for TrustVerificationOptions {
             extra_certificates_der: Vec::new(),
             ocsp_responses_der: Vec::new(),
             crls_der: Vec::new(),
-            reference_time: SystemTime::now(),
+            reference_time: firmica_validation::current_time(),
         }
     }
 }
@@ -246,10 +246,15 @@ pub enum Verification {
     Unsupported,
 }
 
-/// Inspect the selected bytes by format. The original, when supplied, is used
-/// only for detached CMS. No files, network or platform certificate stores are accessed.
+/// Inspect the selected bytes by format using the current wall clock. The original,
+/// when supplied, is used only for detached CMS. No files, network or platform
+/// certificate stores are accessed.
 pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
-    let now = SystemTime::now();
+    verify_at(bytes, original, firmica_validation::current_time())
+}
+
+/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
+pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
     let _ = (now, original);
 
     #[cfg(feature = "pades")]
@@ -547,7 +552,7 @@ pub fn verify_with_trust(
     original: Option<&[u8]>,
     options: &TrustVerificationOptions,
 ) -> Verification {
-    let mut outcome = verify(bytes, original);
+    let mut outcome = verify_at(bytes, original, options.reference_time);
     if let Verification::Signatures(ref mut signatures) = outcome {
         for sig in signatures.iter_mut() {
             sig.trust = evaluate_signature_trust(sig, options);

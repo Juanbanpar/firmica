@@ -503,7 +503,7 @@ fn build_diagnostic_model(
     let val_time = context
         .validation_time
         .or_else(|| signatures.first().map(|s| s.validation_time))
-        .unwrap_or_else(SystemTime::now);
+        .unwrap_or_else(crate::time::current_time);
 
     let mut certs: BTreeMap<String, DiagCertificate> = BTreeMap::new();
     let mut revocations: Vec<DiagRevocation> = Vec::new();

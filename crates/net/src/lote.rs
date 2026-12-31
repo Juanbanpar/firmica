@@ -160,16 +160,10 @@ pub fn fetch_verified_lote_blocking(
     at_time: SystemTime,
     options: &LoTEFetchOptions,
 ) -> Result<LoTESummary, LoTEFetchError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| LoTEFetchError::Connection)?;
-    rt.block_on(fetch_verified_lote(
-        raw_url,
-        trusted_signers,
-        at_time,
-        options,
-    ))
+    crate::blocking::block_on_safe(
+        fetch_verified_lote(raw_url, trusted_signers, at_time, options),
+        || LoTEFetchError::Connection,
+    )
 }
 
 /// Private, `NextUpdate`-aware disk cache for signed ETSI TS 119 602 LoTE/LoLoTE documents.

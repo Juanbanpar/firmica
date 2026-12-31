@@ -13,8 +13,14 @@ mod review;
 pub use approval::sign_asic_e_multi_file;
 #[cfg(all(feature = "asic", feature = "cades"))]
 pub use approval::sign_asic_e_multi_file_with_timestamp;
-pub use approval::{sign, sign_with_timestamp, sign_with_timestamp_digest, ApprovedSignature};
+pub use approval::{
+    sign, sign_at_with_pdf_password, sign_bytes, sign_with_timestamp, sign_with_timestamp_digest,
+    ApprovedSignature,
+};
 #[cfg(feature = "pades")]
 pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
 pub use error::ApprovalError;
-pub use review::{template_fields_from_assessment, template_fields_from_der, SigningReview};
+pub use review::{
+    template_fields_from_assessment, template_fields_from_der, template_fields_from_der_at,
+    SigningReview,
+};

@@ -2,6 +2,27 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Return the current wall-clock [`SystemTime`] safely across native and `wasm32` targets.
+///
+/// On `wasm32-unknown-unknown`, `std::time::SystemTime::now()` panics at runtime; this
+/// helper reads `js_sys::Date::now()` instead. Callers requiring deterministic or trusted
+/// time should still pass an explicit [`SystemTime`] into `*_at` / policy parameters.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_time() -> SystemTime {
+    SystemTime::now()
+}
+
+/// Return the current wall-clock [`SystemTime`] via `Date.now()` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn current_time() -> SystemTime {
+    let millis = js_sys::Date::now();
+    if millis.is_finite() && millis >= 0.0 {
+        UNIX_EPOCH + Duration::from_millis(millis as u64)
+    } else {
+        UNIX_EPOCH
+    }
+}
+
 /// Parse an RFC 3339 / XML Schema `xs:dateTime` string into a [`SystemTime`].
 ///
 /// Accepts `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds (`.fff...`) and

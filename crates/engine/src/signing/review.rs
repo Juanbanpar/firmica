@@ -71,13 +71,14 @@ impl SigningReview {
             capabilities,
             algorithm,
             format,
-            SystemTime::now(),
+            firmica_validation::current_time(),
             pdf_password,
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn prepare_at(
+    /// Deterministic-clock variant of [`Self::prepare`] evaluating certificate
+    /// constraints and visible-signature templates at `now`.
+    pub fn prepare_at(
         name: String,
         document: Vec<u8>,
         identity: &CertificateIdentity,
@@ -98,8 +99,9 @@ impl SigningReview {
         )
     }
 
+    /// Deterministic-clock and password-aware variant of [`Self::prepare`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_at_with_pdf_password(
+    pub fn prepare_at_with_pdf_password(
         name: String,
         document: Vec<u8>,
         identity: &CertificateIdentity,
@@ -108,6 +110,59 @@ impl SigningReview {
         format: impl Into<Format>,
         now: SystemTime,
         pdf_password: Option<secrecy::SecretString>,
+    ) -> Result<Self, ApprovalError> {
+        Self::prepare_inner(
+            name,
+            document,
+            identity,
+            capabilities,
+            algorithm,
+            format,
+            now,
+            pdf_password,
+            true,
+        )
+    }
+
+    /// Non-interactive preparation path used by [`super::sign`] and
+    /// [`super::sign_with_timestamp_digest`]: enforces the exact same limits,
+    /// certificate checks, and format preflight without constructing a throwaway
+    /// unsigned PDF preview copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_headless_at(
+        name: String,
+        document: Vec<u8>,
+        identity: &CertificateIdentity,
+        capabilities: &[SigningCapability],
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        now: SystemTime,
+        pdf_password: Option<secrecy::SecretString>,
+    ) -> Result<Self, ApprovalError> {
+        Self::prepare_inner(
+            name,
+            document,
+            identity,
+            capabilities,
+            algorithm,
+            format,
+            now,
+            pdf_password,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(
+        name: String,
+        document: Vec<u8>,
+        identity: &CertificateIdentity,
+        capabilities: &[SigningCapability],
+        algorithm: SignatureAlgorithm,
+        format: impl Into<Format>,
+        now: SystemTime,
+        pdf_password: Option<secrecy::SecretString>,
+        generate_preview: bool,
     ) -> Result<Self, ApprovalError> {
         if name.len() > 4096 || name.trim().is_empty() {
             return Err(ApprovalError::InvalidDocumentName);
@@ -141,8 +196,12 @@ impl SigningReview {
                     options,
                     pdf_password.as_ref(),
                 )?;
-                firmica_pades::preview_with_password(&document, options, pdf_password.as_ref())?
-                    .map(Arc::from)
+                if generate_preview {
+                    firmica_pades::preview_with_password(&document, options, pdf_password.as_ref())?
+                        .map(Arc::from)
+                } else {
+                    None
+                }
             }
             #[cfg(feature = "xades")]
             Format::Xades(options) => {
@@ -294,7 +353,15 @@ pub fn template_fields_from_assessment(
 pub fn template_fields_from_der(
     certificate_der: &[u8],
 ) -> Option<firmica_signing::format::TemplateFields> {
-    let assessment = assess_document_signing(certificate_der, SystemTime::now()).ok()?;
+    template_fields_from_der_at(certificate_der, firmica_validation::current_time())
+}
+
+/// Deterministic-clock variant of [`template_fields_from_der`].
+pub fn template_fields_from_der_at(
+    certificate_der: &[u8],
+    now: SystemTime,
+) -> Option<firmica_signing::format::TemplateFields> {
+    let assessment = assess_document_signing(certificate_der, now).ok()?;
     Some(template_fields_from_assessment(&assessment))
 }
 

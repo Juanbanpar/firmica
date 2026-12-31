@@ -207,16 +207,10 @@ pub fn fetch_verified_trusted_list_blocking(
     at_time: SystemTime,
     options: &TslFetchOptions,
 ) -> Result<(TrustedListSummary, Vec<u8>), TslFetchError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| TslFetchError::Connection)?;
-    rt.block_on(fetch_verified_trusted_list(
-        endpoint,
-        trusted_signers,
-        at_time,
-        options,
-    ))
+    crate::blocking::block_on_safe(
+        fetch_verified_trusted_list(endpoint, trusted_signers, at_time, options),
+        || TslFetchError::Connection,
+    )
 }
 
 /// Private-permission, `NextUpdate`-aware disk cache for signed ETSI TS 119 612 Trusted Lists.

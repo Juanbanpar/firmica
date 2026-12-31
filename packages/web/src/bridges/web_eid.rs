@@ -527,101 +527,19 @@ pub(crate) fn normalize_web_eid_signature(
     raw: &[u8],
     algorithm: SignatureAlgorithm,
 ) -> Result<Vec<u8>, String> {
-    let Some(coord_len) = algorithm.ecdsa_coord_len() else {
-        if raw.is_empty() {
-            return Err("Empty signature returned by Web eID".to_owned());
-        }
-        return Ok(raw.to_vec());
-    };
-    if raw.len() == coord_len * 2 {
-        return ecdsa_raw_to_der(raw, coord_len);
-    }
-    // Some PKCS#11 drivers already return ASN.1 DER SEQUENCE { INTEGER r, INTEGER s }.
-    if is_der_ecdsa_seq(raw) {
-        return Ok(raw.to_vec());
-    }
-    Err("Unexpected ECDSA signature length returned by Web eID".to_owned())
+    firmica_signing::ecdsa_encoding::normalize_ecdsa_signature_to_der(algorithm, raw)
+        .map_err(|_| "Unexpected signature length returned by Web eID".to_owned())
 }
 
 /// Convert fixed-width `r || s` (`2 * coord_len` bytes) into DER `SEQUENCE { INTEGER r, INTEGER s }`.
 pub(crate) fn ecdsa_raw_to_der(raw: &[u8], coord_len: usize) -> Result<Vec<u8>, String> {
-    if raw.len() != coord_len * 2 || coord_len == 0 {
-        return Err("Invalid ECDSA r||s length".to_owned());
-    }
-    let r = encode_der_uint(&raw[..coord_len]);
-    let s = encode_der_uint(&raw[coord_len..]);
-    let mut body = Vec::with_capacity(r.len() + s.len());
-    body.extend_from_slice(&r);
-    body.extend_from_slice(&s);
-    Ok(encode_der_tlv(0x30, &body))
-}
-
-fn encode_der_uint(be: &[u8]) -> Vec<u8> {
-    let stripped = match be.iter().position(|&b| b != 0) {
-        Some(idx) => &be[idx..],
-        None => &[0x00],
-    };
-    let mut val = Vec::with_capacity(stripped.len() + 1);
-    if stripped[0] & 0x80 != 0 {
-        val.push(0x00);
-    }
-    val.extend_from_slice(stripped);
-    encode_der_tlv(0x02, &val)
-}
-
-fn is_der_ecdsa_seq(bytes: &[u8]) -> bool {
-    let Ok((tag, len, hdr)) = parse_der_header(bytes) else {
-        return false;
-    };
-    if tag != 0x30 || hdr + len != bytes.len() {
-        return false;
-    }
-    let body = &bytes[hdr..];
-    let Ok((t1, l1, h1)) = parse_der_header(body) else {
-        return false;
-    };
-    if t1 != 0x02 || h1 + l1 > body.len() {
-        return false;
-    }
-    let rest = &body[h1 + l1..];
-    let Ok((t2, l2, h2)) = parse_der_header(rest) else {
-        return false;
-    };
-    t2 == 0x02 && h2 + l2 == rest.len()
+    firmica_signing::ecdsa_encoding::ecdsa_fixed_to_der(raw, coord_len)
+        .map_err(|_| "Invalid ECDSA r||s length".to_owned())
 }
 
 fn der_ecdsa_to_fixed(der: &[u8], coord_len: usize) -> Result<Vec<u8>, String> {
-    let (tag, len, hdr) = parse_der_header(der).map_err(|()| "Invalid ECDSA DER".to_owned())?;
-    if tag != 0x30 || hdr + len != der.len() {
-        return Err("Invalid ECDSA DER sequence".to_owned());
-    }
-    let body = &der[hdr..];
-    let (t1, l1, h1) = parse_der_header(body).map_err(|()| "Invalid ECDSA r".to_owned())?;
-    if t1 != 0x02 || h1 + l1 > body.len() {
-        return Err("Invalid ECDSA r integer".to_owned());
-    }
-    let r_raw = &body[h1..h1 + l1];
-    let rest = &body[h1 + l1..];
-    let (t2, l2, h2) = parse_der_header(rest).map_err(|()| "Invalid ECDSA s".to_owned())?;
-    if t2 != 0x02 || h2 + l2 != rest.len() {
-        return Err("Invalid ECDSA s integer".to_owned());
-    }
-    let s_raw = &rest[h2..h2 + l2];
-
-    let mut out = vec![0u8; coord_len * 2];
-    copy_der_int_into(r_raw, &mut out[..coord_len])?;
-    copy_der_int_into(s_raw, &mut out[coord_len..])?;
-    Ok(out)
-}
-
-fn copy_der_int_into(int_bytes: &[u8], dst: &mut [u8]) -> Result<(), String> {
-    let trimmed = int_bytes.strip_prefix(&[0x00]).unwrap_or(int_bytes);
-    if trimmed.len() > dst.len() {
-        return Err("ECDSA integer exceeds curve coordinate width".to_owned());
-    }
-    let offset = dst.len() - trimmed.len();
-    dst[offset..].copy_from_slice(trimmed);
-    Ok(())
+    firmica_signing::ecdsa_encoding::ecdsa_der_to_fixed(der, coord_len)
+        .map_err(|_| "Invalid ECDSA DER signature".to_owned())
 }
 
 /// Prepare a reviewed document via [`SigningReview`] and capture the exact digest to be signed
@@ -1141,7 +1059,7 @@ mod tests {
         raw[33] = 0x7F;
         raw[63] = 0x02;
         let der = normalize_web_eid_signature(&raw, SignatureAlgorithm::EcdsaP256Sha256).unwrap();
-        assert!(is_der_ecdsa_seq(&der));
+        assert!(firmica_signing::ecdsa_encoding::is_ecdsa_der_sequence(&der));
         assert_eq!(der_ecdsa_to_fixed(&der, 32).unwrap(), raw);
         // Already-DER passthrough
         assert_eq!(

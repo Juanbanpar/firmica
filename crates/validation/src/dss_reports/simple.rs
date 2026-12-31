@@ -9,7 +9,6 @@ use crate::{
     validators::CertificateValidationReport,
 };
 use serde::Serialize;
-use std::time::SystemTime;
 
 /// Official EU DSS SimpleReport XML namespace URI.
 pub const DSS_SIMPLE_REPORT_NS: &str = "http://dss.esig.europa.eu/validation/simple-report";
@@ -449,7 +448,7 @@ fn build_simple_model(
     let val_time = context
         .validation_time
         .or_else(|| signatures.first().map(|s| s.validation_time))
-        .unwrap_or_else(SystemTime::now);
+        .unwrap_or_else(crate::time::current_time);
 
     let valid_count = signatures
         .iter()

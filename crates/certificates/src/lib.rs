@@ -14,8 +14,6 @@ pub use software::SoftwareKey;
 
 use firmica_signing::{DigestAlgorithm, SignatureAlgorithm, SigningError};
 use openssl::{
-    bn::BigNum,
-    ecdsa::EcdsaSig,
     md::{Md, MdRef},
     nid::Nid,
     pkey::{Id, PKeyRef, Public},
@@ -80,15 +78,12 @@ pub fn signature_algorithm(key: &PKeyRef<Public>) -> Result<SignatureAlgorithm, 
 
 /// Convert a raw fixed-width ECDSA `r || s` signature (`2 * coord_len` bytes) to ASN.1 DER.
 ///
+/// Delegates to [`firmica_signing::ecdsa_encoding::ecdsa_fixed_to_der`].
+///
 /// # Errors
 /// Returns [`SigningError::InvalidSignature`] if `bytes` has the wrong length or cannot be DER-encoded.
 pub fn ecdsa_fixed_to_der(bytes: &[u8], coord_len: usize) -> Result<Vec<u8>, SigningError> {
-    if bytes.len() != coord_len * 2 {
-        return Err(SigningError::InvalidSignature);
-    }
-    let (r, s) = bytes.split_at(coord_len);
-    (|| EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?.to_der())()
-        .map_err(|_| SigningError::InvalidSignature)
+    firmica_signing::ecdsa_encoding::ecdsa_fixed_to_der(bytes, coord_len)
 }
 
 pub(crate) fn openssl_md(digest: DigestAlgorithm) -> &'static MdRef {

@@ -12,6 +12,7 @@
 
 mod client;
 mod oauth;
+mod signer;
 mod types;
 
 pub use client::{validate_csc_base_url, CscClient, MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN};
@@ -20,6 +21,7 @@ pub use oauth::{
     CscOAuthConfig, CscOAuthTokenResponse, CscParResponse, CscPkceChallenge,
     CscRarAuthorizationDetail,
 };
+pub use signer::{BlockingCscHashSigner, CscHashSigner, RemoteCscSigningKey};
 pub use types::{
     digest_algorithm_to_csc_oid, signature_algorithm_to_csc_oid, CscAuthInfo, CscAuthorizeRequest,
     CscAuthorizeResponse, CscCertInfo, CscCredentialInfoRequest, CscCredentialInfoResponse,
