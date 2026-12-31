@@ -10,11 +10,17 @@ use crate::{
     CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
     SigningCapability, SigningError, SigningInput, SigningKey,
 };
+#[cfg(feature = "brainpool")]
 use bp256::r1::{ecdsa::DerSignature as Bp256DerSignature, BrainpoolP256r1};
+#[cfg(feature = "brainpool")]
 use bp384::r1::{ecdsa::DerSignature as Bp384DerSignature, BrainpoolP384r1};
+#[cfg(feature = "brainpool")]
 type Bp256Key = ecdsa::SigningKey<BrainpoolP256r1>;
+#[cfg(feature = "brainpool")]
 type Bp384Key = ecdsa::SigningKey<BrainpoolP384r1>;
-use der::{asn1::ObjectIdentifier, Decode, Encode};
+#[cfg(feature = "legacy-crypto")]
+use der::Encode;
+use der::{asn1::ObjectIdentifier, Decode};
 use ed25519_dalek::SigningKey as Ed25519Key;
 use p256::ecdsa::{DerSignature as P256DerSignature, SigningKey as P256Key};
 use p384::ecdsa::{DerSignature as P384DerSignature, SigningKey as P384Key};
@@ -61,15 +67,23 @@ pub enum SoftwareKeyError {
 
 #[allow(clippy::large_enum_variant)]
 enum KeyMaterial {
-    Rsa { key: RsaPrivateKey, pss_only: bool },
+    Rsa {
+        key: RsaPrivateKey,
+        pss_only: bool,
+    },
     P256(P256Key),
     P384(P384Key),
     P521(P521Key),
+    #[cfg(feature = "brainpool")]
     Bp256(Bp256Key),
+    #[cfg(feature = "brainpool")]
     Bp384(Bp384Key),
     Ed25519(Ed25519Key),
+    #[cfg(feature = "ed448")]
     Ed448(ed448_goldilocks_plus::SigningKey),
+    #[cfg(feature = "legacy-crypto")]
     Dsa(dsa::SigningKey),
+    #[cfg(feature = "pqc")]
     Pqc(crate::pqc::PqcKeyMaterial),
 }
 
@@ -277,35 +291,49 @@ impl SoftwareKey {
                 ));
                 (KeyMaterial::P521(ec_key), caps)
             } else if curve_oid == OID_BRAINPOOL_P256R1 {
-                let ec_key = Bp256Key::from_pkcs8_der(pkcs8_der)
-                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-                let derived = ec_key.verifying_key().to_sec1_point(false);
-                if derived.as_bytes() != cert_pubkey_bytes {
-                    return Err(SoftwareKeyError::KeyMismatch);
-                }
-                (
-                    KeyMaterial::Bp256(ec_key),
-                    cap_pair(
-                        SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256,
-                        InputKind::Sha256Digest,
+                #[cfg(feature = "brainpool")]
+                {
+                    let ec_key = Bp256Key::from_pkcs8_der(pkcs8_der)
+                        .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                    let derived = ec_key.verifying_key().to_sec1_point(false);
+                    if derived.as_bytes() != cert_pubkey_bytes {
+                        return Err(SoftwareKeyError::KeyMismatch);
+                    }
+                    (
+                        KeyMaterial::Bp256(ec_key),
+                        cap_pair(
+                            SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256,
+                            InputKind::Sha256Digest,
+                        )
+                        .to_vec(),
                     )
-                    .to_vec(),
-                )
+                }
+                #[cfg(not(feature = "brainpool"))]
+                {
+                    return Err(SoftwareKeyError::UnsupportedKey);
+                }
             } else if curve_oid == OID_BRAINPOOL_P384R1 {
-                let ec_key = Bp384Key::from_pkcs8_der(pkcs8_der)
-                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-                let derived = ec_key.verifying_key().to_sec1_point(false);
-                if derived.as_bytes() != cert_pubkey_bytes {
-                    return Err(SoftwareKeyError::KeyMismatch);
-                }
-                (
-                    KeyMaterial::Bp384(ec_key),
-                    cap_pair(
-                        SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384,
-                        InputKind::Sha384Digest,
+                #[cfg(feature = "brainpool")]
+                {
+                    let ec_key = Bp384Key::from_pkcs8_der(pkcs8_der)
+                        .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                    let derived = ec_key.verifying_key().to_sec1_point(false);
+                    if derived.as_bytes() != cert_pubkey_bytes {
+                        return Err(SoftwareKeyError::KeyMismatch);
+                    }
+                    (
+                        KeyMaterial::Bp384(ec_key),
+                        cap_pair(
+                            SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384,
+                            InputKind::Sha384Digest,
+                        )
+                        .to_vec(),
                     )
-                    .to_vec(),
-                )
+                }
+                #[cfg(not(feature = "brainpool"))]
+                {
+                    return Err(SoftwareKeyError::UnsupportedKey);
+                }
             } else {
                 return Err(SoftwareKeyError::UnsupportedKey);
             }
@@ -323,52 +351,74 @@ impl SoftwareKey {
                 vec![cap(SignatureAlgorithm::Ed25519)],
             )
         } else if key_oid == OID_ED448.to_string() {
-            if cert_spki_oid != OID_ED448 {
-                return Err(SoftwareKeyError::KeyMismatch);
+            #[cfg(feature = "ed448")]
+            {
+                if cert_spki_oid != OID_ED448 {
+                    return Err(SoftwareKeyError::KeyMismatch);
+                }
+                let ed_key = ed448_goldilocks_plus::SigningKey::from_pkcs8_der(pkcs8_der)
+                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                if ed_key.verifying_key().to_bytes().as_slice() != cert_pubkey_bytes {
+                    return Err(SoftwareKeyError::KeyMismatch);
+                }
+                (
+                    KeyMaterial::Ed448(ed_key),
+                    vec![cap(SignatureAlgorithm::Ed448)],
+                )
             }
-            let ed_key = ed448_goldilocks_plus::SigningKey::from_pkcs8_der(pkcs8_der)
-                .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-            if ed_key.verifying_key().to_bytes().as_slice() != cert_pubkey_bytes {
-                return Err(SoftwareKeyError::KeyMismatch);
-            }
-            (
-                KeyMaterial::Ed448(ed_key),
-                vec![cap(SignatureAlgorithm::Ed448)],
-            )
-        } else if key_oid == OID_DSA.to_string() {
-            if !allow_legacy {
+            #[cfg(not(feature = "ed448"))]
+            {
                 return Err(SoftwareKeyError::UnsupportedKey);
             }
-            if cert_spki_oid != OID_DSA {
-                return Err(SoftwareKeyError::KeyMismatch);
+        } else if key_oid == OID_DSA.to_string() {
+            #[cfg(feature = "legacy-crypto")]
+            {
+                if !allow_legacy {
+                    return Err(SoftwareKeyError::UnsupportedKey);
+                }
+                if cert_spki_oid != OID_DSA {
+                    return Err(SoftwareKeyError::KeyMismatch);
+                }
+                let dsa_key = dsa::SigningKey::from_pkcs8_der(pkcs8_der)
+                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                let derived_spki = dsa_key
+                    .verifying_key()
+                    .to_public_key_der()
+                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                let cert_spki_der = spki
+                    .to_der()
+                    .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
+                if derived_spki.as_bytes() != cert_spki_der.as_slice() {
+                    return Err(SoftwareKeyError::KeyMismatch);
+                }
+                let mut caps =
+                    cap_pair(SignatureAlgorithm::DsaSha256, InputKind::Sha256Digest).to_vec();
+                caps.extend(cap_pair(SignatureAlgorithm::DsaSha1, InputKind::Sha1Digest));
+                (KeyMaterial::Dsa(dsa_key), caps)
             }
-            let dsa_key = dsa::SigningKey::from_pkcs8_der(pkcs8_der)
-                .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-            let derived_spki = dsa_key
-                .verifying_key()
-                .to_public_key_der()
-                .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-            let cert_spki_der = spki
-                .to_der()
-                .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-            if derived_spki.as_bytes() != cert_spki_der.as_slice() {
-                return Err(SoftwareKeyError::KeyMismatch);
+            #[cfg(not(feature = "legacy-crypto"))]
+            {
+                return Err(SoftwareKeyError::UnsupportedKey);
             }
-            let mut caps =
-                cap_pair(SignatureAlgorithm::DsaSha256, InputKind::Sha256Digest).to_vec();
-            caps.extend(cap_pair(SignatureAlgorithm::DsaSha1, InputKind::Sha1Digest));
-            (KeyMaterial::Dsa(dsa_key), caps)
         } else if let Some(pqc_alg) = ObjectIdentifier::new(&key_oid)
             .ok()
             .and_then(crate::pqc::pqc_algorithm_from_oid)
         {
-            let pqc_key = crate::pqc::PqcKeyMaterial::from_pkcs8(
-                pqc_alg,
-                pkcs8_der,
-                cert_spki_oid,
-                cert_pubkey_bytes,
-            )?;
-            (KeyMaterial::Pqc(pqc_key), vec![cap(pqc_alg)])
+            #[cfg(feature = "pqc")]
+            {
+                let pqc_key = crate::pqc::PqcKeyMaterial::from_pkcs8(
+                    pqc_alg,
+                    pkcs8_der,
+                    cert_spki_oid,
+                    cert_pubkey_bytes,
+                )?;
+                (KeyMaterial::Pqc(pqc_key), vec![cap(pqc_alg)])
+            }
+            #[cfg(not(feature = "pqc"))]
+            {
+                let _ = pqc_alg;
+                return Err(SoftwareKeyError::UnsupportedKey);
+            }
         } else {
             return Err(SoftwareKeyError::UnsupportedKey);
         };
@@ -851,6 +901,7 @@ impl SigningKey for SoftwareKey {
                     .map_err(|_| SigningError::BackendFailure)?;
                 sig.as_bytes().to_vec()
             }
+            #[cfg(feature = "brainpool")]
             (
                 KeyMaterial::Bp256(key),
                 SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256,
@@ -859,6 +910,7 @@ impl SigningKey for SoftwareKey {
                 let sig: Bp256DerSignature = key.sign(message);
                 sig.as_bytes().to_vec()
             }
+            #[cfg(feature = "brainpool")]
             (
                 KeyMaterial::Bp256(key),
                 SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256,
@@ -869,6 +921,7 @@ impl SigningKey for SoftwareKey {
                     .map_err(|_| SigningError::BackendFailure)?;
                 sig.as_bytes().to_vec()
             }
+            #[cfg(feature = "brainpool")]
             (
                 KeyMaterial::Bp384(key),
                 SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384,
@@ -877,6 +930,7 @@ impl SigningKey for SoftwareKey {
                 let sig: Bp384DerSignature = key.sign(message);
                 sig.as_bytes().to_vec()
             }
+            #[cfg(feature = "brainpool")]
             (
                 KeyMaterial::Bp384(key),
                 SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384,
@@ -892,17 +946,20 @@ impl SigningKey for SoftwareKey {
                 SignatureAlgorithm::Ed25519,
                 SigningInput::Message(message),
             ) => key.sign(message).to_bytes().to_vec(),
+            #[cfg(feature = "ed448")]
             (
                 KeyMaterial::Ed448(key),
                 SignatureAlgorithm::Ed448,
                 SigningInput::Message(message),
             ) => key.sign_raw(message).to_bytes().to_vec(),
+            #[cfg(feature = "legacy-crypto")]
             (KeyMaterial::Dsa(key), SignatureAlgorithm::DsaSha256, SigningInput::Message(m)) => {
                 let digest = DigestAlgorithm::Sha256.digest(m);
                 key.sign_prehash(&digest)
                     .map_err(|_| SigningError::BackendFailure)?
                     .to_vec()
             }
+            #[cfg(feature = "legacy-crypto")]
             (
                 KeyMaterial::Dsa(key),
                 SignatureAlgorithm::DsaSha256,
@@ -911,17 +968,20 @@ impl SigningKey for SoftwareKey {
                 .sign_prehash(d)
                 .map_err(|_| SigningError::BackendFailure)?
                 .to_vec(),
+            #[cfg(feature = "legacy-crypto")]
             (KeyMaterial::Dsa(key), SignatureAlgorithm::DsaSha1, SigningInput::Message(m)) => {
                 let digest = DigestAlgorithm::Sha1.digest(m);
                 key.sign_prehash(&digest)
                     .map_err(|_| SigningError::BackendFailure)?
                     .to_vec()
             }
+            #[cfg(feature = "legacy-crypto")]
             (KeyMaterial::Dsa(key), SignatureAlgorithm::DsaSha1, SigningInput::Sha1Digest(d)) => {
                 key.sign_prehash(d)
                     .map_err(|_| SigningError::BackendFailure)?
                     .to_vec()
             }
+            #[cfg(feature = "pqc")]
             (KeyMaterial::Pqc(key), alg, SigningInput::Message(message))
                 if key.algorithm() == alg =>
             {

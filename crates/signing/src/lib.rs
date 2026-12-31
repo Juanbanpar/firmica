@@ -11,7 +11,7 @@
 
 /// Crypto-agility algorithm selection and policy enforcement.
 pub mod agility;
-#[cfg(feature = "verification")]
+#[cfg(all(feature = "verify-core", feature = "brainpool"))]
 mod brainpool512;
 /// Pure-Rust ECDSA fixed-width (`r || s`) ↔ ASN.1 DER signature encoding conversions.
 pub mod ecdsa_encoding;
@@ -21,13 +21,13 @@ pub mod limits;
 #[cfg(feature = "pkcs12")]
 pub mod pkcs12;
 /// NIST FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) OIDs and post-quantum primitives.
-#[cfg(any(feature = "verification", feature = "software-key"))]
+#[cfg(any(feature = "verify-core", feature = "software-key-core"))]
 pub mod pqc;
 /// Pure-Rust in-memory PKCS#8 software signing key (no OpenSSL required).
-#[cfg(feature = "software-key")]
+#[cfg(feature = "software-key-core")]
 pub mod software_key;
 /// Offline cryptographic signature checks shared by document formats.
-#[cfg(feature = "verification")]
+#[cfg(feature = "verify-core")]
 pub mod verification;
 
 pub use agility::{CryptoAgilityPolicy, RsaPaddingPreference};

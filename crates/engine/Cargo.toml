@@ -20,6 +20,7 @@ jades = ["dep:firmica-jades", "cades"]
 cbades = ["dep:firmica-cbades", "cades"]
 eaa = ["dep:firmica-eaa", "cbades"]
 software-key = ["firmica-signing/software-key"]
+pkcs12 = ["firmica-signing/pkcs12"]
 
 [dependencies]
 firmica-signing = { workspace = true, features = ["verification"] }

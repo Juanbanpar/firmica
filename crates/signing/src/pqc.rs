@@ -94,7 +94,7 @@ pub fn pqc_algorithm_from_oid(oid: ObjectIdentifier) -> Option<SignatureAlgorith
 
 /// Verify a pure ML-DSA (FIPS 204) or pure SLH-DSA (FIPS 205) signature directly over raw
 /// `message` bytes (empty context string per RFC 9881 / RFC 9882 / RFC 9909 / RFC 9964).
-#[cfg(feature = "verification")]
+#[cfg(all(feature = "verify-core", feature = "pqc"))]
 pub(crate) fn verify_pqc_raw(
     algorithm: SignatureAlgorithm,
     public_key_bytes: &[u8],
@@ -175,7 +175,7 @@ pub(crate) fn verify_pqc_raw(
 }
 
 /// Boxed post-quantum software signing key material for [`crate::software_key::SoftwareKey`].
-#[cfg(feature = "software-key")]
+#[cfg(all(feature = "software-key-core", feature = "pqc"))]
 pub(crate) enum PqcKeyMaterial {
     MlDsa44(Box<ml_dsa::SigningKey<ml_dsa::MlDsa44>>),
     MlDsa65(Box<ml_dsa::SigningKey<ml_dsa::MlDsa65>>),
@@ -194,7 +194,7 @@ pub(crate) enum PqcKeyMaterial {
     SlhDsaShake256f(Box<slh_dsa::SigningKey<slh_dsa::Shake256f>>),
 }
 
-#[cfg(feature = "software-key")]
+#[cfg(all(feature = "software-key-core", feature = "pqc"))]
 impl PqcKeyMaterial {
     /// Load a FIPS 204 ML-DSA or FIPS 205 SLH-DSA PKCS#8 private key and confirm it matches
     /// the leaf certificate's SPKI OID and raw public key bytes.

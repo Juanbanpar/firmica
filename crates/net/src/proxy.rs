@@ -177,6 +177,7 @@ impl ProxyConfig {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn to_reqwest_proxy(&self) -> Result<reqwest::Proxy, ProxyError> {
         let mut base = self.url.clone();
         let username = (!self.url.username().is_empty())

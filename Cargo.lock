@@ -2775,7 +2775,6 @@ dependencies = [
  "pem-rfc7468 1.0.0",
  "pkcs8",
  "rand_core 0.10.1",
- "ring",
  "ripemd",
  "rsa",
  "sha1 0.11.0",

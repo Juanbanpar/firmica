@@ -11,34 +11,32 @@ keywords = ["eidas", "etsi", "signature", "cryptography", "x509"]
 categories = ["cryptography", "authentication"]
 
 [features]
-verification = [
-    "dep:bp256",
-    "dep:bp384",
+# Core pure-Rust verification (RSA PKCS#1/PSS, NIST ECDSA P-256/P-384/P-521, Ed25519).
+verify-core = [
     "dep:crypto-bigint",
     "dep:der",
-    "dep:dsa",
     "dep:ecdsa",
-    "dep:ed448-goldilocks-plus",
-    "dep:ml-dsa",
+    "dep:ed25519-dalek",
     "dep:p256",
     "dep:p384",
     "dep:p521",
-    "dep:ring",
     "dep:rsa",
     "dep:signature",
-    "dep:slh-dsa",
     "dep:x509-cert",
 ]
-software-key = [
-    "dep:bp256",
-    "dep:bp384",
+# Optional pure-Rust crypto algorithm families.
+brainpool = ["dep:bp256", "dep:bp384", "dep:crypto-bigint", "dep:ecdsa"]
+ed448 = ["dep:ed448-goldilocks-plus"]
+pqc = ["dep:ml-dsa", "dep:slh-dsa"]
+legacy-crypto = ["dep:dsa"]
+# Full verification (default feature set used by format crates, validation, and engine).
+verification = ["verify-core", "brainpool", "ed448", "pqc", "legacy-crypto"]
+# Core pure-Rust PKCS#8 software key (RSA, NIST ECDSA, Ed25519).
+software-key-core = [
     "dep:der",
-    "dep:dsa",
     "dep:ecdsa",
     "dep:ed25519-dalek",
-    "dep:ed448-goldilocks-plus",
     "dep:getrandom",
-    "dep:ml-dsa",
     "dep:p256",
     "dep:p384",
     "dep:p521",
@@ -47,14 +45,15 @@ software-key = [
     "dep:rand_core",
     "dep:rsa",
     "dep:signature",
-    "dep:slh-dsa",
     "dep:x509-cert",
     "dep:zeroize",
     "p521/pkcs8",
     "p521/std",
 ]
+# Full pure-Rust PKCS#8 software key (including Brainpool, Ed448, PQC, and opt-in legacy DSA).
+software-key = ["software-key-core", "brainpool", "ed448", "pqc", "legacy-crypto"]
 pkcs12 = [
-    "software-key",
+    "software-key-core",
     "dep:aes",
     "dep:cbc",
     "dep:hmac",
@@ -87,7 +86,6 @@ p521 = { workspace = true, optional = true }
 pem-rfc7468 = { workspace = true, optional = true }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "std", "pem"], optional = true }
 rand_core = { version = "0.10.1", optional = true }
-ring = { version = "0.17", default-features = false, features = ["alloc", "wasm32_unknown_unknown_js"], optional = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"], optional = true }
 signature = { version = "3.0.0", optional = true }
 slh-dsa = { workspace = true, optional = true }
