@@ -15,8 +15,8 @@ authors = ["Firmica contributors"]
 repository = "https://github.com/Juanbanpar/firmica"
 
 [workspace.dependencies]
-dnie-sim-core = { path = "core" }
-dnie-sim-vpcd = { path = "vpcd" }
+dnie-sim-core = { version = "0.1.0", path = "core" }
+dnie-sim-vpcd = { version = "0.1.0", path = "vpcd" }
 
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

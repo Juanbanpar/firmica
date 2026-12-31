@@ -2513,6 +2513,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "firmica-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "firmica-engine",
+ "firmica-net",
+ "firmica-signing",
+ "firmica-validation",
+ "pem-rfc7468 1.0.0",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "firmica-core"
 version = "0.1.0"
 dependencies = [
@@ -2547,6 +2565,7 @@ dependencies = [
  "getrandom 0.4.4",
  "p256",
  "p384",
+ "pcsc",
  "rsa",
  "secrecy",
  "serde",
@@ -2747,7 +2766,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
- "tokio",
  "windows-sys 0.61.2",
  "x509-cert 0.2.5",
 ]

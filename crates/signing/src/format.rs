@@ -1515,6 +1515,33 @@ impl Format {
     }
 }
 
+/// Suggest a safe output filename derived from a source document name/path and
+/// signature format extension (sanitizing path separators, control characters,
+/// and Windows-reserved filename characters).
+pub fn signed_filename(document: &str, extension: &str) -> String {
+    let name = document.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .trim_matches(['.', ' ']);
+    let sanitized: String = stem
+        .chars()
+        .filter(|character| !character.is_control())
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .take(48)
+        .collect();
+    let stem = if sanitized.is_empty() {
+        "document"
+    } else {
+        &sanitized
+    };
+    format!("{stem}-signed.{extension}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

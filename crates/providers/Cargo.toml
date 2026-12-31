@@ -8,18 +8,24 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["os-store", "pkcs11", "dnie", "csc"]
+os-store = ["dep:openssl", "dep:windows-sys", "dep:core-foundation", "dep:security-framework", "dep:security-framework-sys"]
+pkcs11 = ["dep:pkcs11-client"]
+dnie = []
+csc = ["dep:firmica-net"]
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 der.workspace = true
 firmica-certificates.workspace = true
 firmica-key-worker.workspace = true
-firmica-net.workspace = true
+firmica-net = { workspace = true, optional = true }
 firmica-signing = { workspace = true, features = ["verification"] }
 secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 x509-cert.workspace = true
-pkcs11-client.workspace = true
+pkcs11-client = { workspace = true, optional = true }
 
 [dev-dependencies]
 firmica-cades.workspace = true
@@ -27,14 +33,14 @@ firmica-signing = { workspace = true, features = ["verification", "software-key"
 openssl.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-openssl.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+openssl = { workspace = true, optional = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation.workspace = true
-openssl.workspace = true
-security-framework.workspace = true
-security-framework-sys.workspace = true
+core-foundation = { workspace = true, optional = true }
+openssl = { workspace = true, optional = true }
+security-framework = { workspace = true, optional = true }
+security-framework-sys = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile.workspace = true

@@ -1,12 +1,13 @@
 [package]
 name = "dnie-sim-core"
 description = "Reusable pure-Rust Spanish DNIe 3.0/4.0 virtual smart-card core (synthetic PKI, card profiles, PIN/PUK state machine, fault injection, and control IPC)"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+keywords = ["dnie", "smartcard", "simulator", "pkcs15", "testing"]
+categories = ["development-tools::testing", "cryptography"]
 
 [dependencies]
 base64.workspace = true

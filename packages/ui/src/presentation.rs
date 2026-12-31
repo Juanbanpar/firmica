@@ -89,30 +89,7 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
-/// Suggest an output filename derived from the source basename and format extension.
-pub fn signed_filename(document: &str, extension: &str) -> String {
-    let name = document.rsplit(['/', '\\']).next().unwrap_or_default();
-    let stem = std::path::Path::new(name)
-        .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
-        .trim_matches(['.', ' ']);
-    let sanitized: String = stem
-        .chars()
-        .filter(|character| !character.is_control())
-        .map(|character| match character {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            other => other,
-        })
-        .take(48)
-        .collect();
-    let stem = if sanitized.is_empty() {
-        "document"
-    } else {
-        &sanitized
-    };
-    format!("{stem}-signed.{extension}")
-}
+pub use firmica_signing::format::signed_filename;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,31 @@
+[package]
+name = "firmica-cli"
+description = "Headless pure-Rust ETSI AdES, eIDAS 2.0, Evidence Record, and PDF/A electronic signature CLI (zero GUI or OpenSSL dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["eidas", "pades", "xades", "cades", "cli"]
+categories = ["command-line-utilities", "cryptography", "authentication"]
+
+[[bin]]
+name = "firmica-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+firmica-engine = { workspace = true, features = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa", "software-key", "pkcs12", "serde"] }
+firmica-net = { workspace = true, features = ["tsa", "revocation", "tsl", "lote", "qwac", "status-list", "ltv"] }
+firmica-signing = { workspace = true, features = ["verification", "software-key", "pkcs12", "serde"] }
+firmica-validation.workspace = true
+pem-rfc7468.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

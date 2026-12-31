@@ -1,16 +1,19 @@
 [package]
 name = "firmica-dnie"
 description = "Transport-agnostic Spanish DNIe 2.0/3.0/4.0, FNMT CERES 4.30+, and ISO/IEC 7816-4 PKCS#15 protocol engine (100% pure-Rust PACE NFC & CWA-14890 contact SM)"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["dnie", "smartcard", "pace", "pcsc", "eidas"]
+categories = ["cryptography", "authentication", "hardware-support"]
 
 [features]
 default = []
 cwa14890 = ["dep:crypto-bigint"]
+pcsc = ["dep:pcsc"]
 test-cwa-keyset = ["cwa14890", "dep:serde", "dep:serde_json"]
 fuzzing = []
 
@@ -26,6 +29,7 @@ flate2.workspace = true
 getrandom = { version = "0.4.3", default-features = false, features = ["sys_rng"] }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
+pcsc = { workspace = true, optional = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 secrecy.workspace = true
 sha1.workspace = true

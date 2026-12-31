@@ -14,7 +14,7 @@ test-cwa-keyset = ["firmica-dnie/test-cwa-keyset"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 firmica-certificates.workspace = true
-firmica-dnie = { workspace = true, features = ["cwa14890"] }
+firmica-dnie = { workspace = true, features = ["cwa14890", "pcsc"] }
 firmica-signing.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true

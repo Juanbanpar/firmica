@@ -22,12 +22,18 @@ mod provider;
 mod registry;
 mod session;
 
-#[cfg(target_os = "macos")]
+#[cfg(feature = "csc")]
+pub use backends::csc;
+#[cfg(all(feature = "os-store", target_os = "macos"))]
 pub use backends::macos;
+#[cfg(feature = "dnie")]
+pub use backends::pcsc_dnie;
+#[cfg(feature = "pkcs11")]
+pub use backends::pkcs11;
 pub use backends::public_file;
-#[cfg(windows)]
+#[cfg(all(feature = "os-store", windows))]
 pub use backends::windows;
-pub use backends::{csc, keystore, nss, pcsc_dnie, pkcs11, pkcs8};
+pub use backends::{keystore, nss, pkcs8};
 pub use candidate::{
     Authentication, Availability, CertificateCandidate, IdentityReference, ProviderId,
 };

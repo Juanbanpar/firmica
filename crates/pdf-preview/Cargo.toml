@@ -1,12 +1,14 @@
 [package]
 name = "firmica-pdf-preview"
-description = "Pure-Rust offline PDF page renderer and accessible text extractor for signature preview and placement"
-publish = false
+description = "Pure-Rust offline PDF page renderer, placement geometry, and accessible text extractor for signature preview and placement"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["pdf", "preview", "render", "signature", "accessibility"]
+categories = ["multimedia::images", "rendering"]
 
 [dependencies]
 firmica-signing.workspace = true

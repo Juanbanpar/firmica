@@ -1,12 +1,13 @@
 [package]
 name = "dnie-sim-pkcs11"
 description = "Reusable OASIS PKCS#11 v2.40 cdylib simulator for Spanish DNIe 3.0/4.0 and custom eID profiles"
-publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+keywords = ["dnie", "pkcs11", "smartcard", "simulator", "testing"]
+categories = ["development-tools::testing", "cryptography"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

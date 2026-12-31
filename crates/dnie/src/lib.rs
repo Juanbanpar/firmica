@@ -24,6 +24,8 @@ mod error;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 pub mod pace;
+#[cfg(feature = "pcsc")]
+pub mod pcsc_transport;
 pub mod pkcs15;
 pub mod session;
 pub mod transport;
@@ -34,6 +36,8 @@ pub use pace::{
     parse_ef_card_access_info, probe_card_access, probe_card_access_info, PaceCipher, PaceCurve,
     PaceInfo, PacePassword, PaceSecureChannel,
 };
+#[cfg(feature = "pcsc")]
+pub use pcsc_transport::PcscTransport;
 pub use pkcs15::{
     discover_pkcs15_certificates, maybe_decompress_dnie_cert, parse_cdf, parse_odf, parse_prkdf,
     ChannelOps, OdfPaths, ParsedCertRef, ParsedPrk, Pkcs15CertEntry,
@@ -47,3 +51,13 @@ pub use transport::{
     decode_pin_retry_sw, encode_apdu, probe_pin_retries_plain, transmit_apdu, transmit_single,
     ApduResponse, ApduTransport, MAX_CERTIFICATE_BYTES,
 };
+
+/// Validate a 6-digit Spanish DNIe Card Access Number (CAN) used for contactless
+/// BSI TR-03110 PACE authentication.
+pub fn validate_can(can: &str) -> Result<(), DnieError> {
+    if can.len() == 6 && can.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(DnieError::TokenCanIncorrect)
+    }
+}
