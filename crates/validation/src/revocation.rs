@@ -64,7 +64,9 @@ const SHA384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.10
 const SHA512_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
 
 /// Revocation evidence mechanism that produced a [`RevocationStatus`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RevocationSource {
     /// RFC 6960 Online Certificate Status Protocol (`BasicOCSPResponse`).
     Ocsp,
@@ -75,6 +77,7 @@ pub enum RevocationSource {
 /// Cryptographically verified revocation check result.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RevocationStatus {
     /// Certificate is not revoked according to a cryptographically verified response/CRL.
     Good {

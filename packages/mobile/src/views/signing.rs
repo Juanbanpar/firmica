@@ -55,7 +55,7 @@ impl SelectedIdentity {
     fn holder(&self) -> String {
         match self {
             Self::Android(k) => k.holder(),
-            Self::NfcDnie(n) => n.cert.holder_display(),
+            Self::NfcDnie(n) => mobile::nfc_dnie::holder_display(&n.cert),
         }
     }
 

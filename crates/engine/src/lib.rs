@@ -27,7 +27,7 @@
 //! ## Example
 //!
 //! ```
-//! # #[cfg(feature = "xades")]
+//! # #[cfg(all(feature = "xades", feature = "validation"))]
 //! # {
 //! use firmica_engine::{detect_format, verification::{verify, Verification}};
 //!
@@ -41,21 +41,27 @@
 #![deny(missing_docs)]
 
 pub mod detect;
+#[cfg(feature = "validation")]
 pub mod ers;
+#[cfg(feature = "validation")]
 pub mod etsi_validation;
+#[cfg(feature = "validation")]
 pub mod ltv;
-#[cfg(feature = "eaa")]
+#[cfg(all(feature = "eaa", feature = "validation"))]
 mod oid4vp_trust;
 pub mod signing;
+#[cfg(feature = "validation")]
 pub mod verification;
 
 pub use detect::detect_format;
+#[cfg(feature = "validation")]
 pub use ers::{
     verify_embedded_evidence_records, verify_evidence_record, ErsError, EvidenceRecordFormat,
     EvidenceRecordVerification,
 };
-#[cfg(feature = "cades")]
+#[cfg(all(feature = "cades", feature = "validation"))]
 pub use etsi_validation::validate_timestamp_token;
+#[cfg(feature = "validation")]
 pub use etsi_validation::{
     extract_embedded_certificates, validate_certificate, validate_document,
     validate_document_with_evidence_records, validate_evidence_record_standalone,
@@ -80,18 +86,20 @@ pub use firmica_pades::{
 pub use firmica_signing::pkcs12;
 #[cfg(any(feature = "software-key", feature = "pkcs12"))]
 pub use firmica_signing::software_key::{SoftwareKey, SoftwareKeyError};
+#[cfg(feature = "validation")]
+pub use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
 pub use firmica_signing::{
     agility::{CryptoAgilityPolicy, RsaPaddingPreference},
-    format, limits,
-    verification::{Integrity, SignatureCheck, TimestampCheck},
-    CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
+    format, limits, CertificateIdentity, DigestAlgorithm, InputKind, Signature, SignatureAlgorithm,
     SignatureEncoding, SigningCapability, SigningError, SigningInput, SigningKey,
 };
+#[cfg(feature = "validation")]
 pub use firmica_validation::eaa::{
     export_dss_eaa_report_json, export_dss_eaa_report_xml, validate_eaa_qualification,
     AttestationQualification, AttestationStatus, EaaFormat, EaaQualificationInput,
     EaaValidationReport, OID_QCT_PID, OID_QCT_WAL, SERVICE_TYPE_EAA_Q,
 };
+#[cfg(feature = "validation")]
 pub use firmica_validation::lote::{
     export_dss_lote_analysis_json, export_dss_lote_analysis_xml, match_trusted_entity_at_time,
     parse_lote, parse_lote_json, parse_lote_xml, parse_verified_lote,
@@ -107,14 +115,16 @@ pub use firmica_validation::lote::{
     LOTE_TYPE_EU_WALLET_PROVIDERS, LOTE_TYPE_EU_WRPAC_PROVIDERS, LOTE_TYPE_EU_WRPRC_PROVIDERS,
     MAX_LOTE_BYTES,
 };
+#[cfg(feature = "validation")]
 pub use firmica_validation::qwac::{
     dns_name_matches, export_dss_qwac_report_json, export_dss_qwac_report_xml, extract_hostname,
     validate_qwac, QwacBindingCheck, QwacProfile, QwacValidationInput, QwacValidationReport,
     OID_EKU_SERVER_AUTH, OID_EKU_TLS_BINDING, OID_POLICY_QCP_WEB, OID_POLICY_QNCP_WEB,
     OID_POLICY_QNCP_WEB_GEN, OID_QCT_WEB,
 };
+#[cfg(feature = "validation")]
 pub use firmica_validation::{
-    apply_mra_equivalence, assess_document_signing, build_ocsp_request, build_ocsp_request_sha1,
+    apply_mra_equivalence, build_ocsp_request, build_ocsp_request_sha1,
     build_ocsp_request_with_nonce, evaluate_certificate_qualification,
     evaluate_signature_qualification, evaluate_signature_qualification_with_ades,
     evaluate_timestamp_qualification, export_dss_detailed_report_json,
@@ -124,30 +134,30 @@ pub use firmica_validation::{
     export_dss_simple_report_xml, export_etsi_validation_report_json,
     export_etsi_validation_report_with_context_json,
     export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml,
-    format_iso8601_time, parse_crypto_suite_json, parse_crypto_suite_xml, parse_iso8601_time,
-    parse_trusted_list, parse_validation_policy_xml, parse_verified_trusted_list,
+    parse_crypto_suite_json, parse_crypto_suite_xml, parse_trusted_list,
+    parse_validation_policy_xml, parse_verified_trusted_list,
     parse_verified_trusted_list_with_policy, validate_certificate_etsi,
     validate_evidence_record_etsi, validate_signature_etsi, validate_timestamp_etsi,
     verify_certificate_chain, verify_certificate_chain_with_model, verify_crl, verify_crl_detailed,
-    verify_ocsp_response, verify_ocsp_response_detailed, AssessmentError, BuildingBlockResult,
-    CaCertificateConstraints, CertificateAssessment, CertificateQualification,
-    CertificateValidationInput, CertificateValidationReport, ChainStatus, ChainVerification,
-    ConstraintLevel, ContainerConstraints, CounterSignatureConstraints, CriteriaAssert,
-    CriteriaList, CryptoAlgorithmStatus, CryptoSuiteError, CryptoValidationPolicy,
-    CryptographicSuiteCatalog, CryptographicSuiteEntry, DssReportContext, EidasConstraints,
-    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordConstraints,
-    EvidenceRecordValidationInput, ExtendedPolicyConstraints, KeyUsageCriterion, KeyUsageFlags,
-    MultiValueConstraint, MutualRecognitionAgreement, OtherTslPointer, ParsedValidationPolicy,
-    PdfAConstraints, PoeKind, ProofOfExistence, QcType, QualificationElement, QualifierMapping,
-    ReportError, ReportExportOptions, Restriction, RevocationCheckOptions, RevocationConstraints,
-    RevocationDetails, RevocationError, RevocationSource, RevocationStatus, RsaKeySizeRule,
-    ServiceStatusInterval, ServiceStatusMapping, ServiceTypeMapping, SignaturePolicyConstraints,
-    SignatureQualification, SignatureValidationInput, SignedAttributesConstraints,
-    SigningCertificateConstraints, StandaloneEvidenceRecordInput, StandaloneEvidenceRecordReport,
+    verify_ocsp_response, verify_ocsp_response_detailed, BuildingBlockResult,
+    CaCertificateConstraints, CertificateQualification, CertificateValidationInput,
+    CertificateValidationReport, ChainStatus, ChainVerification, ConstraintLevel,
+    ContainerConstraints, CounterSignatureConstraints, CriteriaAssert, CriteriaList,
+    CryptoAlgorithmStatus, CryptoSuiteError, CryptoValidationPolicy, CryptographicSuiteCatalog,
+    CryptographicSuiteEntry, DssReportContext, EidasConstraints, EtsiSignatureValidation,
+    EtsiValidationPolicy, EvidenceRecordConstraints, EvidenceRecordValidationInput,
+    ExtendedPolicyConstraints, KeyUsageCriterion, MultiValueConstraint, MutualRecognitionAgreement,
+    OtherTslPointer, ParsedValidationPolicy, PdfAConstraints, PoeKind, ProofOfExistence,
+    QualificationElement, QualifierMapping, ReportError, ReportExportOptions,
+    RevocationCheckOptions, RevocationConstraints, RevocationDetails, RevocationError,
+    RevocationSource, RevocationStatus, RsaKeySizeRule, ServiceStatusInterval,
+    ServiceStatusMapping, ServiceTypeMapping, SignaturePolicyConstraints, SignatureQualification,
+    SignatureValidationInput, SignedAttributesConstraints, SigningCertificateConstraints,
+    StandaloneEvidenceRecordInput, StandaloneEvidenceRecordReport,
     StandaloneTimestampValidationInput, StandaloneTimestampValidationReport,
     SuitabilityRecommendation, TimestampConstraints, TimestampQualification,
     TimestampValidationInput, TimestampValidationResult, TrustAnchor, TrustService,
-    TrustServiceEquivalence, TrustedListSummary, TslError, TslVerificationPolicy, UncheckedCheck,
+    TrustServiceEquivalence, TrustedListSummary, TslError, TslVerificationPolicy,
     UnsignedAttributesConstraints, ValidationConstraintLevels, ValidationIndication,
     ValidationModel, ValidationPolicyXmlError, ValidationReportContext, ValidationSubIndication,
     ASI_FOR_ESEALS, ASI_FOR_ESIGNATURES, ASI_FOR_WSA, DSSC_XML_NS, DSS_DETAILED_REPORT_NS,
@@ -162,5 +172,9 @@ pub use firmica_validation::{
     SERVICE_STATUS_RECOGNISED, SERVICE_STATUS_WITHDRAWN, SERVICE_TYPE_CA_QC, SERVICE_TYPE_CRL_QC,
     SERVICE_TYPE_OCSP_QC, SERVICE_TYPE_QTST, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
-#[cfg(feature = "eaa")]
+pub use firmica_validation::{
+    assess_document_signing, format_iso8601_time, parse_iso8601_time, AssessmentError,
+    CertificateAssessment, KeyUsageFlags, QcType, Restriction, UncheckedCheck,
+};
+#[cfg(all(feature = "eaa", feature = "validation"))]
 pub use oid4vp_trust::{verify_vp_request_with_trust, VpVerifierTrustInput, VpVerifierTrustReport};

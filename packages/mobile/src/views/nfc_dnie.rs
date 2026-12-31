@@ -107,7 +107,7 @@ pub(crate) fn error_message(err: NfcDnieError, es: bool) -> String {
             "No signing certificates were found on the tapped DNIe.",
         )
         .to_owned(),
-        NfcDnieError::SigningFailed => tr(
+        NfcDnieError::SigningFailed | _ => tr(
             es,
             "No se pudo completar la operación con el DNIe NFC.",
             "Could not complete the operation with the contactless DNIe.",
@@ -308,7 +308,11 @@ pub(crate) fn NfcDnieSelector(
                                                 key: "nfc-cert-{idx}",
                                                 value: "{idx}",
                                                 selected: selected.as_ref().is_some_and(|s| s.cert.cert_sha256 == cert.cert_sha256),
-                                                "{cert.holder_display()} — {cert.summary_line(es)}"
+                                                {format!(
+                                                    "{} — {}",
+                                                    mobile::nfc_dnie::holder_display(cert),
+                                                    mobile::nfc_dnie::summary_line(cert, es),
+                                                )}
                                             }
                                         }
                                     }

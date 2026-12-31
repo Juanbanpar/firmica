@@ -74,3 +74,48 @@ async fn sign_rejects_missing_key_material_and_existing_output() {
         .expect_err("sign without key must fail closed");
     assert!(matches!(err, CliError::InvalidArguments(_)));
 }
+
+#[test]
+fn parses_eidas2_signing_subcommands_and_serializes_engine_reports() {
+    let qwac = Cli::try_parse_from([
+        "firmica-cli",
+        "create-qwac2-binding",
+        "--tls-cert",
+        "server.pem",
+        "-o",
+        "binding.jws",
+        "--pkcs12",
+        "qwac2.p12",
+        "--password-env",
+        "QWAC_PW",
+    ])
+    .expect("parse create-qwac2-binding");
+    assert!(matches!(
+        qwac.command,
+        firmica_cli::Command::CreateQwac2Binding(_)
+    ));
+
+    let cbades = Cli::try_parse_from([
+        "firmica-cli",
+        "sign-cbades",
+        "payload.bin",
+        "-o",
+        "payload.cose",
+        "--pkcs12",
+        "signer.p12",
+        "--empty-password",
+        "--detached",
+    ])
+    .expect("parse sign-cbades");
+    assert!(matches!(
+        cbades.command,
+        firmica_cli::Command::SignCbades(_)
+    ));
+
+    // Verify firmica-engine/firmica-validation serde serialization round-trip.
+    let unsigned = firmica_engine::verification::Verification::Unsigned;
+    let encoded = serde_json::to_string(&unsigned).expect("serialize Verification");
+    let decoded: firmica_engine::verification::Verification =
+        serde_json::from_str(&encoded).expect("deserialize Verification");
+    assert_eq!(decoded, unsigned);
+}

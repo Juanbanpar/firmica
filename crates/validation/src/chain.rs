@@ -98,7 +98,9 @@ const OID_QC_STATEMENTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.
 const OID_OCSP_NOCHECK: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.5");
 
 /// Certificate chain temporal validation model (ETSI EN 319 102-1 / EU DSS `Model`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ValidationModel {
     /// **Shell model** (default): every certificate in the path must be valid at `at_time`.
     #[default]
@@ -174,6 +176,7 @@ impl TrustAnchor {
 /// Outcome of RFC 5280 certificate path building and signature verification.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChainStatus {
     /// Verified cryptographic path to a provided [`TrustAnchor`] with valid CA constraints
     /// and validity windows at the reference time.

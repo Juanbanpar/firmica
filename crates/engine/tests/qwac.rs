@@ -2,7 +2,7 @@
 //! Compact JAdES `TLS-Certificate-Binding-v1` creation/verification, SAN wildcard matching,
 //! and EU DSS 6.5.2 `XmlValidationQWACProcess` reporting.
 
-#![cfg(feature = "jades")]
+#![cfg(all(feature = "jades", feature = "validation"))]
 
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
 use der::{asn1::ObjectIdentifier, Encode};

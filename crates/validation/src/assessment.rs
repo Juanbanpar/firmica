@@ -8,7 +8,9 @@ use std::time::SystemTime;
 use x509_cert::{spki::SubjectPublicKeyInfoOwned, Certificate};
 
 /// Checks deliberately outside the local assessment's scope.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UncheckedCheck {
     /// The issuer's signature over this certificate has not been verified.
     CertificateSignature,
@@ -21,7 +23,9 @@ pub enum UncheckedCheck {
 }
 
 /// Conditions that block local document signing without claiming a trust decision.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Restriction {
     /// The assessment time precedes the certificate's notBefore value.
     #[error("certificate is not yet valid")]
@@ -63,6 +67,7 @@ pub enum AssessmentError {
 
 /// Parsed X.509 `KeyUsage` extension bits reported by [`CertificateAssessment`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyUsageFlags {
     /// `digitalSignature` (bit 0).
     pub digital_signature: bool,
@@ -87,7 +92,9 @@ pub struct KeyUsageFlags {
 /// Declared ETSI EN 319 412-5 `id-etsi-qcs-QcType` (`0.4.0.1862.1.6`) claim.
 ///
 /// Unverified certificate statement; does not establish legal qualification or trust.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum QcType {
     /// Electronic signature (`id-etsi-qct-esign`, `0.4.0.1862.1.6.1`).
     Esign,

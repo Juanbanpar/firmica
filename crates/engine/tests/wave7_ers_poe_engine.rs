@@ -1,4 +1,4 @@
-#![cfg(feature = "cades")]
+#![cfg(all(feature = "cades", feature = "validation"))]
 
 use firmica_engine::{
     validate_document, validate_document_with_evidence_records, DigestAlgorithm,

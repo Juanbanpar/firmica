@@ -223,6 +223,7 @@ pub(super) fn format_revocation_status(
             let src = match source {
                 RevocationSource::Ocsp => "OCSP",
                 RevocationSource::Crl => "CRL",
+                _ => "Other",
             };
             match next_update.as_deref() {
                 Some(nu) if es => format!("No revocado ({src}, válida hasta {nu})"),
@@ -239,6 +240,7 @@ pub(super) fn format_revocation_status(
             let src = match source {
                 RevocationSource::Ocsp => "OCSP",
                 RevocationSource::Crl => "CRL",
+                _ => "Other",
             };
             match reason.as_deref() {
                 Some(r) if es => format!("REVOCADO ({src}, {revocation_time}, motivo: {r})"),

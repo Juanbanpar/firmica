@@ -57,6 +57,7 @@ impl Default for VpVerifierTrustInput<'_> {
 /// binding) from X.509 CA chain trust and OCSP/CRL revocation status so callers never
 /// misrepresent unperformed checks as trusted.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct VpVerifierTrustReport {
     /// Verified verifier `client_id` (matching `expected_client_id`).
     pub client_id: String,

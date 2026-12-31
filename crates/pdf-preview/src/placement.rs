@@ -37,6 +37,17 @@ impl NormalizedBox {
         self.y = self.y.clamp(0.0, 1.0 - self.height);
         self
     }
+
+    /// Return a cascaded default placement offset for the `index`-th signature box.
+    pub fn cascaded(index: usize) -> Self {
+        let step = ((index % 5) as f64) * 0.04;
+        Self {
+            x: (0.58 - step).max(0.06),
+            y: (0.83 - step * 1.4).max(0.06),
+            ..Self::default()
+        }
+        .fitted()
+    }
 }
 
 /// Project a normalized `[0, 1]` top-left box onto a PDF user-space rectangle
@@ -134,10 +145,13 @@ pub fn parse_page_spec(spec: &str, total_pages: u32, max_pages: usize) -> Option
     for part in trimmed.split(',') {
         let token = part.trim();
         if token.is_empty() {
-            continue;
+            return None;
         }
         if token.eq_ignore_ascii_case("last") || token == "-1" {
             if !pages.contains(&total_pages) {
+                if pages.len() >= max_pages {
+                    return None;
+                }
                 pages.push(total_pages);
             }
             continue;
@@ -153,10 +167,10 @@ pub fn parse_page_spec(spec: &str, total_pages: u32, max_pages: usize) -> Option
                 return None;
             }
             for p in start..=end {
-                if pages.len() >= max_pages {
-                    break;
-                }
                 if !pages.contains(&p) {
+                    if pages.len() >= max_pages {
+                        return None;
+                    }
                     pages.push(p);
                 }
             }
@@ -165,7 +179,10 @@ pub fn parse_page_spec(spec: &str, total_pages: u32, max_pages: usize) -> Option
             if p == 0 || p > total_pages {
                 return None;
             }
-            if pages.len() < max_pages && !pages.contains(&p) {
+            if !pages.contains(&p) {
+                if pages.len() >= max_pages {
+                    return None;
+                }
                 pages.push(p);
             }
         }

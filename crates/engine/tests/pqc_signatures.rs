@@ -7,7 +7,8 @@
     feature = "pades",
     feature = "xades",
     feature = "asic",
-    feature = "jades"
+    feature = "jades",
+    feature = "validation"
 ))]
 
 use der::{

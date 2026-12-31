@@ -9,12 +9,15 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use firmica_engine::{
-    audit_pdfa, audit_pdfa_against, detect_format,
+    audit_pdfa, audit_pdfa_against,
+    cbades::{sign_sign1, CbadesOptions},
+    detect_format,
     eaa::{verify_mdoc, verify_sd_jwt, verify_status_list, TokenStatusValue},
     export_dss_eaa_report_json, export_dss_lote_analysis_json, export_dss_qwac_report_json,
     export_dss_simple_certificate_report_json,
     ltv::load_trust_anchors,
     parse_lote, parse_trusted_list, parse_validation_policy_xml, parse_verified_lote_with_policy,
+    sign_tls_certificate_binding,
     signing::{sign_at_with_pdf_password, sign_with_timestamp_digest, ApprovalError},
     validate_certificate, validate_document_with_evidence_records,
     validate_evidence_record_standalone, validate_qwac, validate_timestamp_token,
@@ -90,6 +93,10 @@ pub enum Command {
     VerifyOid4vp(VerifyOid4vpArgs),
     /// Audit PDF/A-1/2/3/4 structural conformance.
     VerifyPdfa(VerifyPdfaArgs),
+    /// Create an ETSI TS 119 411-5 2-QWAC `TLS-Certificate-Binding-v1` Compact JAdES JWS.
+    CreateQwac2Binding(CreateQwac2BindingArgs),
+    /// Sign a payload as CB-AdES (`COSE_Sign1`) using a pure-Rust PKCS#12 or PKCS#8 key.
+    SignCbades(SignCbadesArgs),
 }
 
 /// Errors returned by `firmica-cli`.
@@ -353,6 +360,69 @@ pub struct VerifyPdfaArgs {
     pub flavor: Option<String>,
 }
 
+/// Arguments for `firmica-cli create-qwac2-binding`.
+#[derive(Args, Debug)]
+pub struct CreateQwac2BindingArgs {
+    /// Path to one or more PEM/DER TLS server certificates to bind (repeatable).
+    #[arg(long = "tls-cert", required = true)]
+    pub tls_certs: Vec<PathBuf>,
+    /// Output path for the Compact JAdES `TLS-Certificate-Binding-v1` JWS (refuses to overwrite).
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// PKCS#12 (`.p12`/`.pfx`) 2-QWAC signing keystore path.
+    #[arg(long)]
+    pub pkcs12: Option<PathBuf>,
+    /// Unencrypted PKCS#8 PEM/DER private key path (must pair with `--cert`).
+    #[arg(long)]
+    pub pkcs8: Option<PathBuf>,
+    /// PEM/DER certificate chain path (required with `--pkcs8`).
+    #[arg(long)]
+    pub cert: Option<PathBuf>,
+    /// Environment variable holding the PKCS#12 passphrase.
+    #[arg(long)]
+    pub password_env: Option<String>,
+    /// Read the PKCS#12 passphrase from stdin.
+    #[arg(long)]
+    pub password_stdin: bool,
+    /// Explicitly authorize an empty PKCS#12 passphrase.
+    #[arg(long)]
+    pub empty_password: bool,
+    /// Binding validity duration in seconds (default: 86400 = 24 hours).
+    #[arg(long, default_value_t = 86_400)]
+    pub ttl_secs: u64,
+}
+
+/// Arguments for `firmica-cli sign-cbades`.
+#[derive(Args, Debug)]
+pub struct SignCbadesArgs {
+    /// Input payload file to sign as CB-AdES (`COSE_Sign1`).
+    pub input: PathBuf,
+    /// Output path for the CB-AdES `.cbor` / `.cose` file (refuses to overwrite).
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// PKCS#12 (`.p12`/`.pfx`) signing keystore path.
+    #[arg(long)]
+    pub pkcs12: Option<PathBuf>,
+    /// Unencrypted PKCS#8 PEM/DER private key path (must pair with `--cert`).
+    #[arg(long)]
+    pub pkcs8: Option<PathBuf>,
+    /// PEM/DER certificate chain path (required with `--pkcs8`).
+    #[arg(long)]
+    pub cert: Option<PathBuf>,
+    /// Environment variable holding the PKCS#12 passphrase.
+    #[arg(long)]
+    pub password_env: Option<String>,
+    /// Read the PKCS#12 passphrase from stdin.
+    #[arg(long)]
+    pub password_stdin: bool,
+    /// Explicitly authorize an empty PKCS#12 passphrase.
+    #[arg(long)]
+    pub empty_password: bool,
+    /// Produce a detached CB-AdES signature (payload omitted from `COSE_Sign1`).
+    #[arg(long)]
+    pub detached: bool,
+}
+
 /// Execute a parsed [`Cli`] command and return the JSON/XML stdout payload plus
 /// process exit code (`0` for pass, `1` for validation failure).
 pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
@@ -368,32 +438,29 @@ pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
         Command::VerifyEaa(args) => run_verify_eaa(args),
         Command::VerifyOid4vp(args) => run_verify_oid4vp(args),
         Command::VerifyPdfa(args) => run_verify_pdfa(args),
+        Command::CreateQwac2Binding(args) => run_create_qwac2_binding(args),
+        Command::SignCbades(args) => run_sign_cbades(args),
     }
 }
 
-fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
-    let doc_bytes = read_bounded(&args.input, MAX_INPUT_BYTES)?;
-    let doc_name = args
-        .input
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document")
-        .to_owned();
-
-    let mut key: SoftwareKey = if let Some(ref p12_path) = args.pkcs12 {
+fn load_software_key(
+    pkcs12: Option<&Path>,
+    pkcs8: Option<&Path>,
+    cert: Option<&Path>,
+    password_env: Option<&str>,
+    password_stdin: bool,
+    empty_password: bool,
+) -> Result<SoftwareKey, CliError> {
+    if let Some(p12_path) = pkcs12 {
         let p12_bytes = read_bounded(p12_path, MAX_INPUT_BYTES)?;
-        let password = read_password(
-            args.password_env.as_deref(),
-            args.password_stdin,
-            args.empty_password,
-        )?;
+        let password = read_password(password_env, password_stdin, empty_password)?;
         parse_pkcs12(&p12_bytes, password.expose_secret())
             .map_err(|e| CliError::Operation(format!("PKCS#12 unlock failed: {e}")))?
             .into_iter()
             .next()
-            .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))?
-            .key
-    } else if let (Some(ref key_path), Some(ref cert_path)) = (&args.pkcs8, &args.cert) {
+            .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))
+            .map(|entry| entry.key)
+    } else if let (Some(key_path), Some(cert_path)) = (pkcs8, cert) {
         let key_raw = Zeroizing::new(read_bounded(key_path, 64 * 1024)?);
         let key_der = decode_pkcs8_pem_or_der(&key_raw)?;
         let cert_raw = read_bounded(cert_path, 512 * 1024)?;
@@ -408,13 +475,32 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             additional_certificates: iter.collect(),
         };
         SoftwareKey::from_pkcs8_der(&key_der, identity)
-            .map_err(|e| CliError::Operation(format!("PKCS#8 load failed: {e}")))?
+            .map_err(|e| CliError::Operation(format!("PKCS#8 load failed: {e}")))
     } else {
-        return Err(CliError::InvalidArguments(
+        Err(CliError::InvalidArguments(
             "specify either --pkcs12 <FILE> or both --pkcs8 <KEY.PEM> and --cert <CHAIN.PEM>"
                 .into(),
-        ));
-    };
+        ))
+    }
+}
+
+fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
+    let doc_bytes = read_bounded(&args.input, MAX_INPUT_BYTES)?;
+    let doc_name = args
+        .input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document")
+        .to_owned();
+
+    let mut key = load_software_key(
+        args.pkcs12.as_deref(),
+        args.pkcs8.as_deref(),
+        args.cert.as_deref(),
+        args.password_env.as_deref(),
+        args.password_stdin,
+        args.empty_password,
+    )?;
 
     let algorithm = if let Some(ref alg_str) = args.algorithm {
         SignatureAlgorithm::from_config_id(alg_str)
@@ -895,6 +981,90 @@ fn run_verify_pdfa(args: VerifyPdfaArgs) -> Result<(String, i32), CliError> {
     }))
     .unwrap_or_default();
     Ok((out, exit))
+}
+
+fn run_create_qwac2_binding(args: CreateQwac2BindingArgs) -> Result<(String, i32), CliError> {
+    let mut tls_ders = Vec::new();
+    for path in &args.tls_certs {
+        let raw = read_bounded(path, MAX_INPUT_BYTES)?;
+        let anchors = load_trust_anchors(&raw)
+            .map_err(|e| CliError::Operation(format!("invalid TLS certificate: {e}")))?;
+        tls_ders.extend(anchors.into_iter().map(|a| a.certificate_der));
+    }
+    if tls_ders.is_empty() {
+        return Err(CliError::Operation(
+            "no TLS certificates found in --tls-cert".into(),
+        ));
+    }
+    let mut key = load_software_key(
+        args.pkcs12.as_deref(),
+        args.pkcs8.as_deref(),
+        args.cert.as_deref(),
+        args.password_env.as_deref(),
+        args.password_stdin,
+        args.empty_password,
+    )?;
+    let alg = key
+        .default_algorithm()
+        .ok_or_else(|| CliError::Operation("key advertises no signing algorithms".into()))?;
+    let now = firmica_validation::current_time();
+    let tls_slices: Vec<&[u8]> = tls_ders.iter().map(Vec::as_slice).collect();
+    let jws = sign_tls_certificate_binding(
+        &mut key,
+        alg,
+        &tls_slices,
+        DigestAlgorithm::Sha256,
+        now,
+        now + std::time::Duration::from_secs(args.ttl_secs),
+        None,
+    )
+    .map_err(|e| CliError::Operation(format!("2-QWAC binding failed: {e:?}")))?;
+    write_private_new(&args.output, jws.as_bytes())?;
+    let out = serde_json::to_string_pretty(&json!({
+        "status": "created",
+        "output": args.output.display().to_string(),
+        "bytes": jws.len(),
+        "algorithm": alg.as_config_id(),
+    }))
+    .unwrap_or_default();
+    Ok((out, 0))
+}
+
+fn run_sign_cbades(args: SignCbadesArgs) -> Result<(String, i32), CliError> {
+    let payload = read_bounded(&args.input, MAX_INPUT_BYTES)?;
+    let mut key = load_software_key(
+        args.pkcs12.as_deref(),
+        args.pkcs8.as_deref(),
+        args.cert.as_deref(),
+        args.password_env.as_deref(),
+        args.password_stdin,
+        args.empty_password,
+    )?;
+    let alg = key
+        .default_algorithm()
+        .ok_or_else(|| CliError::Operation("key advertises no signing algorithms".into()))?;
+    let opts = CbadesOptions {
+        detached: args.detached,
+        ..CbadesOptions::default()
+    };
+    let signed = sign_sign1(
+        &mut key,
+        &payload,
+        alg,
+        &opts,
+        firmica_validation::current_time(),
+    )
+    .map_err(|e| CliError::Operation(format!("CB-AdES signing failed: {e}")))?;
+    write_private_new(&args.output, &signed)?;
+    let out = serde_json::to_string_pretty(&json!({
+        "status": "signed",
+        "format": if args.detached { "cbades-detached" } else { "cbades-attached" },
+        "output": args.output.display().to_string(),
+        "bytes": signed.len(),
+        "algorithm": alg.as_config_id(),
+    }))
+    .unwrap_or_default();
+    Ok((out, 0))
 }
 
 fn parse_pdfa_flavor(s: &str) -> Option<PdfAFlavor> {

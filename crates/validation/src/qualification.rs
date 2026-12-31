@@ -29,6 +29,7 @@ const EIDAS_EFFECTIVE_UNIX_SECS: u64 = 1_467_331_200;
 /// ETSI TS 119 172-4 / EU DSS certificate qualification level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CertificateQualification {
     /// Qualified certificate for electronic signatures backed by a QSCD (`QC for eSig with QSCD`).
     CertForEsigQualifiedWithQscd,
@@ -91,6 +92,7 @@ impl CertificateQualification {
 /// ETSI TS 119 172-4 / EU DSS electronic signature qualification level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignatureQualification {
     /// Qualified Electronic Signature (`QESig`).
     Qes,
@@ -164,6 +166,7 @@ impl SignatureQualification {
 /// eIDAS / EU DSS timestamp qualification level (`QTSA` vs `TSA`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimestampQualification {
     /// Qualified Electronic Time Stamp issued by a granted `TSA/QTST` trust service (`QTSA`).
     Qtsa,

@@ -7,6 +7,7 @@
 
 mod approval;
 mod error;
+#[cfg(feature = "validation")]
 pub mod external;
 mod review;
 
@@ -21,6 +22,7 @@ pub use approval::{
 #[cfg(feature = "pades")]
 pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
 pub use error::ApprovalError;
+#[cfg(feature = "validation")]
 pub use external::{ExternalSignError, PreparedExternalSignature};
 pub use review::{
     template_fields_from_assessment, template_fields_from_der, template_fields_from_der_at,

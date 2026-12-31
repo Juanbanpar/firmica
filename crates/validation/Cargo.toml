@@ -10,16 +10,29 @@ readme = "README.md"
 keywords = ["x509", "eidas", "ocsp", "crl", "tsl"]
 categories = ["cryptography", "authentication"]
 
+[features]
+default = ["full"]
+full = [
+    "dep:base64",
+    "dep:bergshamra-c14n",
+    "dep:bergshamra-xml",
+    "dep:roxmltree",
+    "dep:serde",
+    "dep:serde_json",
+    "firmica-signing/verification",
+]
+serde = ["dep:serde", "firmica-signing/serde"]
+
 [dependencies]
-base64.workspace = true
-bergshamra-c14n = "0.12"
-bergshamra-xml = "0.12"
+base64 = { workspace = true, optional = true }
+bergshamra-c14n = { version = "0.12", optional = true }
+bergshamra-xml = { version = "0.12", optional = true }
 der = { workspace = true, features = ["derive"] }
 x509-cert.workspace = true
-firmica-signing = { workspace = true, features = ["verification"] }
-roxmltree.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+firmica-signing.workspace = true
+roxmltree = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 sha1.workspace = true
 thiserror.workspace = true
 
