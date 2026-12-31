@@ -12,7 +12,7 @@ use std::{sync::Arc, time::SystemTime};
 /// Has no signing operation, `Clone` or `Debug`. Drop to cancel. Neither the
 /// document nor certificate identity can be replaced after construction.
 pub struct SigningReview {
-    name: String,
+    pub(super) name: String,
     pub(super) document: Vec<u8>,
     document_hash: [u8; 32],
     pub(super) identity: CertificateIdentity,
@@ -174,85 +174,14 @@ impl SigningReview {
         require_capability(capabilities, algorithm)?;
         let assessment = permitted_assessment(&identity.certificate_der, now)?;
         let mut format = format.into();
-        let pdf_preview: Option<Arc<[u8]>> = match &mut format {
-            #[cfg(feature = "pades")]
-            Format::Pades(options) => {
-                let reason = options.reason.clone();
-                let location = options.location.clone();
-                let contact_info = options.contact_info.clone();
-                if let Some(appearance) = &mut options.appearance {
-                    if let Some(template) = appearance.template.take() {
-                        appearance.text = render_template(
-                            &assessment,
-                            now,
-                            &template,
-                            reason,
-                            location,
-                            contact_info,
-                        )?;
-                    }
-                }
-                firmica_pades::resolve_pages_with_password(
-                    &document,
-                    options,
-                    pdf_password.as_ref(),
-                )?;
-                if generate_preview {
-                    firmica_pades::preview_with_password(&document, options, pdf_password.as_ref())?
-                        .map(Arc::from)
-                } else {
-                    None
-                }
-            }
-            #[cfg(feature = "xades")]
-            Format::Xades(options) => {
-                match options.operation {
-                    firmica_signing::format::SignOperation::Sign => {
-                        if options.facturae {
-                            firmica_xades::preflight_facturae(&document)?;
-                        } else {
-                            firmica_xades::preflight(&document, options.mode)?;
-                        }
-                    }
-                    firmica_signing::format::SignOperation::Cosign => {
-                        if options.facturae {
-                            return Err(firmica_xades::XadesError::InvalidXml.into());
-                        }
-                        firmica_xades::preflight_cosign(&document, options.mode)?;
-                    }
-                    firmica_signing::format::SignOperation::Countersign => {
-                        if options.facturae {
-                            return Err(firmica_xades::XadesError::InvalidXml.into());
-                        }
-                        firmica_xades::preflight_countersign(
-                            &document,
-                            options.countersign_target,
-                        )?;
-                    }
-                }
-                None
-            }
-            #[cfg(feature = "cades")]
-            Format::Cades(options) => {
-                match options.operation {
-                    firmica_signing::format::SignOperation::Sign => {}
-                    firmica_signing::format::SignOperation::Cosign => {
-                        firmica_cades::preflight_cosign(&document)?;
-                    }
-                    firmica_signing::format::SignOperation::Countersign => {
-                        firmica_cades::preflight_countersign(&document)?;
-                    }
-                }
-                None
-            }
-            #[cfg(feature = "asic")]
-            Format::Asic(_) => None,
-            #[cfg(feature = "jades")]
-            Format::Jades(_) => None,
-            #[cfg(feature = "cbades")]
-            Format::Cbades(_) => None,
-            _ => return Err(ApprovalError::UnsupportedFormat),
-        };
+        let pdf_preview = prepare_format_for_slice(
+            &document,
+            &assessment,
+            now,
+            &mut format,
+            pdf_password.as_ref(),
+            generate_preview,
+        )?;
         Ok(Self {
             name,
             document_hash: Sha256::digest(&document).into(),
@@ -391,6 +320,92 @@ fn render_template(
         second: at.seconds(),
     };
     Ok(render_signature_template(template, &fields, Some(date)))
+}
+
+pub(super) fn prepare_format_for_slice(
+    document: &[u8],
+    assessment: &CertificateAssessment,
+    now: SystemTime,
+    format: &mut Format,
+    pdf_password: Option<&secrecy::SecretString>,
+    generate_preview: bool,
+) -> Result<Option<Arc<[u8]>>, ApprovalError> {
+    #[cfg(not(feature = "pades"))]
+    let _ = (assessment, now, pdf_password, generate_preview);
+    #[cfg(not(any(feature = "pades", feature = "xades", feature = "cades")))]
+    let _ = document;
+    Ok(match format {
+        #[cfg(feature = "pades")]
+        Format::Pades(options) => {
+            let reason = options.reason.clone();
+            let location = options.location.clone();
+            let contact_info = options.contact_info.clone();
+            if let Some(appearance) = &mut options.appearance {
+                if let Some(template) = appearance.template.take() {
+                    appearance.text = render_template(
+                        assessment,
+                        now,
+                        &template,
+                        reason,
+                        location,
+                        contact_info,
+                    )?;
+                }
+            }
+            firmica_pades::resolve_pages_with_password(document, options, pdf_password)?;
+            if generate_preview {
+                firmica_pades::preview_with_password(document, options, pdf_password)?
+                    .map(Arc::from)
+            } else {
+                None
+            }
+        }
+        #[cfg(feature = "xades")]
+        Format::Xades(options) => {
+            match options.operation {
+                firmica_signing::format::SignOperation::Sign => {
+                    if options.facturae {
+                        firmica_xades::preflight_facturae(document)?;
+                    } else {
+                        firmica_xades::preflight(document, options.mode)?;
+                    }
+                }
+                firmica_signing::format::SignOperation::Cosign => {
+                    if options.facturae {
+                        return Err(firmica_xades::XadesError::InvalidXml.into());
+                    }
+                    firmica_xades::preflight_cosign(document, options.mode)?;
+                }
+                firmica_signing::format::SignOperation::Countersign => {
+                    if options.facturae {
+                        return Err(firmica_xades::XadesError::InvalidXml.into());
+                    }
+                    firmica_xades::preflight_countersign(document, options.countersign_target)?;
+                }
+            }
+            None
+        }
+        #[cfg(feature = "cades")]
+        Format::Cades(options) => {
+            match options.operation {
+                firmica_signing::format::SignOperation::Sign => {}
+                firmica_signing::format::SignOperation::Cosign => {
+                    firmica_cades::preflight_cosign(document)?;
+                }
+                firmica_signing::format::SignOperation::Countersign => {
+                    firmica_cades::preflight_countersign(document)?;
+                }
+            }
+            None
+        }
+        #[cfg(feature = "asic")]
+        Format::Asic(_) => None,
+        #[cfg(feature = "jades")]
+        Format::Jades(_) => None,
+        #[cfg(feature = "cbades")]
+        Format::Cbades(_) => None,
+        _ => return Err(ApprovalError::UnsupportedFormat),
+    })
 }
 
 pub(super) fn require_capability(

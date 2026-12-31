@@ -43,6 +43,7 @@
 mod blocking;
 #[cfg(feature = "csc")]
 pub mod csc;
+pub mod http;
 #[cfg(feature = "lote")]
 pub mod lote;
 #[cfg(feature = "ltv")]
@@ -81,6 +82,7 @@ pub use csc::{
     CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
     MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
+pub use http::NetClient;
 #[cfg(feature = "lote")]
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
