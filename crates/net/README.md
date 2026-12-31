@@ -1,15 +1,30 @@
 # `firmica-net`
 
-SSRF-hardened, explicit-consent HTTP/HTTPS transport companion for electronic signature timestamping, revocation evidence, AIA intermediates, and EU Trusted Lists:
+SSRF-hardened, explicit-consent HTTP/HTTPS transport and online orchestration companion for electronic signature timestamping, revocation evidence, AIA intermediates, EU Trusted Lists, LoTE, QWAC, Token Status Lists, CSC API v2 remote QES, OpenID4VC, and online B-LT/B-LTA upgrades.
 
-- **RFC 3161 TSA** (`tsa`): `POST application/timestamp-query` over public `https://` endpoints, with both async and blocking helpers.
-- **RFC 6960 OCSP & RFC 5280 CRL** (`revocation`): `POST application/ocsp-request`, RFC 6960 Appendix A.1 `GET` OCSP requests, and `GET` CRL downloads over validated public `http://` or `https://` endpoints, with async and blocking helpers.
-- **AIA `caIssuers` Loader** (`aia`): SSRF-hardened fetching and decoding of DER, PEM, and PKCS#7 certs-only intermediate CA certificates from Authority Information Access URLs.
-- **ETSI TS 119 612 EU LOTL / TSL Loader, Pivot Rotation & Cache** (`tsl`): SSRF-hardened downloading, mandatory enveloped XMLDSig verification against pinned Official Journal pivot / LOTL-endorsed signing certificates (`fetch_verified_trusted_list`, `resolve_lotl_pivot_chain`, `fetch_member_state_tsl_via_lotl`), multi-territory `TLValidationJob` synchronization, and `NextUpdate`-aware private disk caching (`TslDiskCache`).
-- **Explicit HTTP/HTTPS proxy** (`proxy`): validated `ProxyConfig` with `no_proxy` domain/CIDR/wildcard matching and credential redaction in `Debug`/display output. Ambient `HTTP_PROXY` / `HTTPS_PROXY` environment variables are always ignored.
-- **Public-IP SSRF guard** (`is_public_ip`): resolves DNS before connecting, rejects loopback, RFC 1918 private, link-local, CGNAT, documentation, ULA, and multicast addresses, pins connections to the validated IP addresses (preventing DNS rebinding), disables HTTP redirects and retries, and enforces strict request/response byte limits and timeouts.
+## Cargo features
 
-Designed as an optional networking companion to the sans-IO [`firmica-engine`](https://crates.io/crates/firmica-engine) crate, using pure-Rust TLS (`rustls` + `webpki-roots`) with zero OpenSSL or AutoFirma protocol dependencies.
+All protocol modules are enabled by default and can be trimmed individually via `default-features = false`:
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `tsa` | yes | RFC 3161 HTTPS TSA exchange (`request_timestamp*`, `validate_tsa_url`) — minimal dependency footprint |
+| `revocation` | yes | RFC 6960 OCSP POST/GET, RFC 5280 CRL, and AIA `caIssuers` fetching |
+| `tsl` | yes | ETSI TS 119 612 EU LOTL / Member State TSL downloading, OJ pivot discovery, `TLValidationJob`, and private disk cache |
+| `lote` | yes | ETSI TS 119 602 / 605 List of Trusted Entities (LoTE / LoLoTE) loader, job runner, and disk cache |
+| `qwac` | yes | ETSI TS 119 411-5 1-QWAC / 2-QWAC TLS + `Link: rel="tls-certificate-binding"` website prober |
+| `status-list` | yes | IETF JWT & CWT Token Status List fetcher |
+| `csc` | yes | CSC API v2.0.0.2 / ETSI TS 119 432 OAuth2 PKCE+PAR+RAR client + cross-platform `RemoteCscSigningKey` (`SigningKey`) |
+| `oid4vc` | yes | OpenID4VCI / OpenID4VP 1.0 SSRF-hardened `Oid4vcClient` |
+| `triphase` | yes | AutoFirma HTTPS remote JSON/XML triphase batch client (`TriphaseBatchClient`) |
+| `ltv` | yes | Shared async online trust (AIA + OCSP/CRL + TSA cert revocation) and B-LT/B-LTA upgrade orchestrator (`firmica_net::ltv`) |
+
+Select only what you need (for example, RFC 3161 TSA only):
+
+```toml
+[dependencies]
+firmica-net = { version = "0.1", default-features = false, features = ["tsa"] }
+```
 
 ## Quick Start
 
@@ -31,31 +46,44 @@ assert_eq!(ocsp_url.scheme(), "http");
 
 ### Pairing with `firmica-engine` for RFC 3161 `-T` timestamping
 
-```rust,ignore
-use firmica_engine::{signing::sign_with_timestamp, TimestampConfig};
-use firmica_net::{request_timestamp_blocking_with_proxy, validate_tsa_url};
+```rust,no_run
+use firmica_engine::{
+    signing::{sign_with_timestamp, ApprovalError},
+    Format, SignatureAlgorithm, SigningKey,
+};
+use firmica_net::{
+    ltv::random_tsa_nonce, request_timestamp_blocking_with_proxy, validate_tsa_url,
+};
 
-let endpoint = validate_tsa_url("https://tsa.example.org/tsr")?;
-let ts_cfg = TimestampConfig::default();
-
-let signed = sign_with_timestamp(
-    "document.pdf",
-    pdf_bytes,
-    &mut key,
-    algorithm,
-    format,
-    &ts_cfg,
-    |request_der| {
-        request_timestamp_blocking_with_proxy(&endpoint, request_der, None)
-            .map_err(|_| firmica_engine::TimestampError::Transport)
-    },
-)?;
+fn sign_pdf_with_tsa(
+    pdf_bytes: Vec<u8>,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: Format,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let endpoint = validate_tsa_url("https://tsa.example.org/tsr")?;
+    let nonce = random_tsa_nonce()?;
+    let signed = sign_with_timestamp(
+        "document.pdf",
+        pdf_bytes,
+        key,
+        algorithm,
+        format,
+        nonce,
+        |request_der| {
+            request_timestamp_blocking_with_proxy(&endpoint, request_der, None)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        },
+    )?;
+    Ok(signed)
+}
 ```
 
 ## Security Model
 
-- Callers are responsible for obtaining explicit user consent for remote endpoints before transmitting signature hashes or certificate identifiers, and for cryptographically verifying returned RFC 3161 tokens, OCSP responses, CRLs, AIA certificates, and TSLs (for example via `firmica-engine` / `firmica-validation`).
-- Error variants are static and never include document bytes, credentials, or server-controlled error text.
+- Callers are responsible for obtaining explicit user consent for remote endpoints before transmitting signature hashes or certificate identifiers, and for cryptographically verifying returned RFC 3161 tokens, OCSP responses, CRLs, AIA certificates, and TSLs.
+- Public-IP SSRF protection (`is_public_ip` + `PublicIpResolver`) rejects loopback, RFC 1918 private, link-local, CGNAT, documentation, ULA, and multicast addresses on every DNS resolution, disables redirects and ambient environment proxies, and enforces strict timeouts and byte limits.
+- Error variants never include document bytes, credentials, or server-controlled error text.
 
 ## License
 

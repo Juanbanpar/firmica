@@ -1,4 +1,5 @@
 /// Static failures with no PDF contents or native diagnostics.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PadesError {
     /// The PDF, output or a decompressed structural stream exceeds a limit.

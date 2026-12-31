@@ -1,6 +1,7 @@
 use firmica_signing::SigningError;
 
 /// Static failures without document bytes, identities or native diagnostics.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CadesError {
     /// Content, certificate count or certificate size exceeds the documented limits.

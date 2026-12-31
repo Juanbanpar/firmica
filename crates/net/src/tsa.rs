@@ -52,7 +52,10 @@ pub enum TsaError {
     /// TLS or TCP connection to the TSA failed.
     #[error("TSA connection failed")]
     Connection,
-    /// The TSA returned a non-200 status, redirect, empty body, or oversized response.
+    /// The TSA returned a non-200 HTTP status code.
+    #[error("TSA returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// The TSA returned a redirect, empty body, or oversized response.
     #[error("TSA returned an invalid or oversized response")]
     InvalidResponse,
 }
@@ -225,10 +228,12 @@ async fn post_query(
         .send()
         .await
         .map_err(map_reqwest_error)?;
-    if response.status() != StatusCode::OK
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_TSA_RESPONSE_BYTES as u64)
+    if response.status() != StatusCode::OK {
+        return Err(TsaError::HttpStatus(response.status().as_u16()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TSA_RESPONSE_BYTES as u64)
     {
         return Err(TsaError::InvalidResponse);
     }
@@ -397,11 +402,12 @@ mod tests {
             post_query(&client, &url, &query_bytes).await.unwrap(),
             reply_bytes
         );
-        for _ in 0..3 {
-            assert_eq!(
-                post_query(&client, &url, &query_bytes).await,
-                Err(TsaError::InvalidResponse)
-            );
+        for expected in [
+            TsaError::HttpStatus(302),
+            TsaError::HttpStatus(500),
+            TsaError::InvalidResponse,
+        ] {
+            assert_eq!(post_query(&client, &url, &query_bytes).await, Err(expected));
         }
         server.await.unwrap();
     }

@@ -59,6 +59,7 @@ pkcs12 = [
     "dep:hmac",
     "dep:subtle",
 ]
+serde = ["dep:serde"]
 
 [dependencies]
 aes = { version = "0.9", optional = true }
@@ -87,6 +88,7 @@ pem-rfc7468 = { workspace = true, optional = true }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "std", "pem"], optional = true }
 rand_core = { version = "0.10.1", optional = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"], optional = true }
+serde = { workspace = true, optional = true }
 signature = { version = "3.0.0", optional = true }
 slh-dsa = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }

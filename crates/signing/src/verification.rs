@@ -47,6 +47,7 @@ pub fn legacy_sha1_digest(data: &[u8]) -> [u8; 20] {
 /// matches the timestamped signature or document bytes. Does not verify TSA
 /// certificate-chain trust, revocation, or legal qualification.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimestampCheck {
     /// Cryptographic integrity of the token and its message-imprint binding.
     pub status: Integrity,
@@ -80,6 +81,7 @@ impl From<Integrity> for TimestampCheck {
 
 /// A cryptographic check of one signature, independent of certificate trust.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignatureCheck {
     /// Subject claimed by the certificate whose public key verified the signature.
     pub subject: Option<String>,
@@ -109,6 +111,7 @@ pub struct SignatureCheck {
 
 /// The outcome of checking a signature's cryptographic integrity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Integrity {
     /// The signed bytes and public-key signature match.
     Valid,

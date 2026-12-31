@@ -12,22 +12,13 @@
 //! explicit user review, and the finalized signed document is cryptographically
 //! self-verified before being published.
 
-use base64::{
-    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
-    Engine,
-};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use dioxus::prelude::*;
-use firmica_core::{
-    signing::SigningReview,
-    verification::{verify, Verification},
-};
+use firmica_core::signing::{ExternalSignError, PreparedExternalSignature};
 use firmica_signing::{
-    format::Format, verification::Integrity, CertificateIdentity, DigestAlgorithm, Signature,
-    SignatureAlgorithm, SigningCapability, SigningError, SigningInput, SigningKey,
+    format::Format, CertificateIdentity, DigestAlgorithm, SignatureAlgorithm, SigningCapability,
 };
-use firmica_validation::assess_document_signing;
 use serde::Deserialize;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OID_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 const OID_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
@@ -119,11 +110,7 @@ pub(crate) struct WebEidSignResult {
 pub(crate) struct WebEidPreparedDocument {
     pub algorithm: SignatureAlgorithm,
     pub digest: Vec<u8>,
-    certificate_der: Vec<u8>,
-    format: Format,
-    original_document: Vec<u8>,
-    template_bytes: Vec<u8>,
-    sentinel: Vec<u8>,
+    inner: PreparedExternalSignature,
 }
 
 /// Authenticate with a PKCS#11 eID token via the installed `Web eID` browser extension.
@@ -484,7 +471,9 @@ fn detect_ec_curve(cert_der: &[u8]) -> Option<EcCurve> {
 }
 
 fn infer_default_algorithm(cert_der: &[u8]) -> Option<SignatureAlgorithm> {
-    let assessment = assess_document_signing(cert_der, now_time()).ok()?;
+    let assessment =
+        firmica_validation::assess_document_signing(cert_der, firmica_validation::current_time())
+            .ok()?;
     if assessment.rsa_modulus_bits().is_some() {
         return Some(SignatureAlgorithm::RsaPkcs1v15Sha256);
     }
@@ -531,19 +520,14 @@ pub(crate) fn normalize_web_eid_signature(
         .map_err(|_| "Unexpected signature length returned by Web eID".to_owned())
 }
 
-/// Convert fixed-width `r || s` (`2 * coord_len` bytes) into DER `SEQUENCE { INTEGER r, INTEGER s }`.
-pub(crate) fn ecdsa_raw_to_der(raw: &[u8], coord_len: usize) -> Result<Vec<u8>, String> {
-    firmica_signing::ecdsa_encoding::ecdsa_fixed_to_der(raw, coord_len)
-        .map_err(|_| "Invalid ECDSA r||s length".to_owned())
-}
-
+#[cfg(test)]
 fn der_ecdsa_to_fixed(der: &[u8], coord_len: usize) -> Result<Vec<u8>, String> {
     firmica_signing::ecdsa_encoding::ecdsa_der_to_fixed(der, coord_len)
         .map_err(|_| "Invalid ECDSA DER signature".to_owned())
 }
 
-/// Prepare a reviewed document via [`SigningReview`] and capture the exact digest to be signed
-/// by `web-eid:sign`.
+/// Prepare a reviewed document via [`PreparedExternalSignature`] and capture the exact
+/// digest to be signed by `web-eid:sign`.
 ///
 /// Enforces all certificate restrictions, PDF appearance rendering, XML preflight, and format
 /// checks BEFORE the user is prompted for PIN2.
@@ -560,46 +544,27 @@ pub(crate) fn prepare_web_eid_document(
                 .to_owned(),
         );
     }
-    let sentinel = make_sentinel_signature(&cert.certificate_der, algorithm)?;
+    if !cert.capabilities.iter().any(|c| c.algorithm == algorithm) {
+        return Err("Selected algorithm is not supported by the Web eID certificate.".to_owned());
+    }
     let identity = CertificateIdentity {
         certificate_der: cert.certificate_der.clone(),
         additional_certificates: Vec::new(),
     };
-    let review = SigningReview::prepare(
-        doc_name,
-        doc_bytes.clone(),
-        &identity,
-        &cert.capabilities,
-        algorithm,
-        format.clone(),
-    )
-    .map_err(|_| {
-        "The certificate or document does not meet signing requirements (for example, expired certificate or encrypted PDF)."
-            .to_owned()
-    })?;
-
-    let mut key = PlaceholderCaptureKey {
-        identity,
-        capabilities: cert.capabilities.clone(),
-        sentinel: sentinel.clone(),
-        captured_digest: None,
-    };
-    let template_bytes = review
-        .approve()
-        .sign(&mut key)
-        .map_err(|_| "Could not prepare document structure for Web eID signing.".to_owned())?;
-    let digest = key
-        .captured_digest
-        .ok_or_else(|| "Internal signing pipeline did not emit a digest.".to_owned())?;
-
+    let prepared =
+        PreparedExternalSignature::prepare(doc_name, doc_bytes, &identity, algorithm, format)
+            .map_err(|err| match err {
+                ExternalSignError::Approval(_) => {
+                    "The certificate or document does not meet signing requirements (for example, expired certificate or encrypted PDF)."
+                        .to_owned()
+                }
+                _ => "Could not prepare document structure for Web eID signing.".to_owned(),
+            })?;
+    let digest = prepared.digest_bytes().to_vec();
     Ok(WebEidPreparedDocument {
         algorithm,
         digest,
-        certificate_der: cert.certificate_der.clone(),
-        format,
-        original_document: doc_bytes,
-        template_bytes,
-        sentinel,
+        inner: prepared,
     })
 }
 
@@ -617,390 +582,20 @@ pub(crate) fn finalize_web_eid_document(
             );
         }
     }
-
-    let assembled = match &prepared.format {
-        Format::Cades(_) => patch_der_octet_string(
-            &prepared.template_bytes,
-            &prepared.sentinel,
-            &sign_result.signature_bytes,
-        )?,
-        Format::Pades(_) => patch_pades_contents_signature(
-            &prepared.template_bytes,
-            &prepared.sentinel,
-            &sign_result.signature_bytes,
-        )?,
-        Format::Xades(_) => {
-            let old_val = format_xml_or_jws_sig(&prepared.sentinel, prepared.algorithm)?;
-            let new_val = format_xml_or_jws_sig(&sign_result.signature_bytes, prepared.algorithm)?;
-            replace_unique_bytes(
-                &prepared.template_bytes,
-                B64.encode(old_val).as_bytes(),
-                B64.encode(new_val).as_bytes(),
-            )?
-        }
-        Format::Jades(_) => {
-            let old_val = format_xml_or_jws_sig(&prepared.sentinel, prepared.algorithm)?;
-            let new_val = format_xml_or_jws_sig(&sign_result.signature_bytes, prepared.algorithm)?;
-            replace_unique_bytes(
-                &prepared.template_bytes,
-                B64URL.encode(old_val).as_bytes(),
-                B64URL.encode(new_val).as_bytes(),
-            )?
-        }
-        Format::Cbades(_) => {
-            let old_val = format_xml_or_jws_sig(&prepared.sentinel, prepared.algorithm)?;
-            let new_val = format_xml_or_jws_sig(&sign_result.signature_bytes, prepared.algorithm)?;
-            replace_unique_bytes(&prepared.template_bytes, &old_val, &new_val)?
-        }
-        _ => return Err("Unsupported signature format for Web eID finalization.".to_owned()),
-    };
-
-    // Mandatory cryptographic self-verification before publishing any signed output:
-    // every signature in the document must be valid, and at least one valid signature
-    // must match the exact selected certificate DER.
-    let detached_orig =
-        is_detached_format(&prepared.format).then_some(prepared.original_document.as_slice());
-    match verify(&assembled, detached_orig) {
-        Verification::Signatures(signatures)
-            if !signatures.is_empty()
-                && signatures.iter().all(|s| s.check.status == Integrity::Valid)
-                && signatures.iter().any(|s| {
-                    s.check.certificate_der.as_deref() == Some(prepared.certificate_der.as_slice())
-                }) =>
-        {
-            Ok(assembled)
-        }
-        _ => Err(
-            "The signature returned by Web eID failed cryptographic verification against the selected certificate."
-                .to_owned(),
-        ),
-    }
-}
-
-fn is_detached_format(format: &Format) -> bool {
-    match format {
-        Format::Cades(opts) => opts.mode == firmica_signing::format::ContentMode::Detached,
-        Format::Xades(opts) => opts.mode == firmica_signing::format::XmlMode::Detached,
-        Format::Cbades(opts) => opts.detached,
-        _ => false,
-    }
-}
-
-fn format_xml_or_jws_sig(sig: &[u8], algorithm: SignatureAlgorithm) -> Result<Vec<u8>, String> {
-    if let Some(coord_len) = algorithm.ecdsa_coord_len() {
-        der_ecdsa_to_fixed(sig, coord_len)
-    } else {
-        Ok(sig.to_vec())
-    }
-}
-
-fn make_sentinel_signature(
-    cert_der: &[u8],
-    algorithm: SignatureAlgorithm,
-) -> Result<Vec<u8>, String> {
-    if let Some(coord_len) = algorithm.ecdsa_coord_len() {
-        // Construct a valid DER ECDSA signature whose r and s have exact high-bit-zero
-        // `coord_len` bytes with a unique non-repeating marker pattern.
-        let mut r = vec![0x00u8; coord_len];
-        let mut s = vec![0x00u8; coord_len];
-        for (i, b) in r.iter_mut().enumerate() {
-            *b = (0x41u8).wrapping_add((i as u8).wrapping_mul(17));
-        }
-        r[0] = 0x5A; // positive without 0x00 prefix
-        for (i, b) in s.iter_mut().enumerate() {
-            *b = (0x23u8).wrapping_add((i as u8).wrapping_mul(29));
-        }
-        s[0] = 0x3C;
-        let mut raw = Vec::with_capacity(coord_len * 2);
-        raw.extend_from_slice(&r);
-        raw.extend_from_slice(&s);
-        return ecdsa_raw_to_der(&raw, coord_len);
-    }
-    let assessment = assess_document_signing(cert_der, now_time())
-        .map_err(|_| "Could not inspect certificate key size".to_owned())?;
-    let mod_bytes = (assessment
-        .rsa_modulus_bits()
-        .ok_or_else(|| "Certificate RSA modulus size unavailable".to_owned())?
-        / 8) as usize;
-    let mut out = vec![0u8; mod_bytes];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = (0xA5u8).wrapping_add((i as u8).wrapping_mul(31));
-    }
-    Ok(out)
-}
-
-struct PlaceholderCaptureKey {
-    identity: CertificateIdentity,
-    capabilities: Vec<SigningCapability>,
-    sentinel: Vec<u8>,
-    captured_digest: Option<Vec<u8>>,
-}
-
-impl SigningKey for PlaceholderCaptureKey {
-    fn identity(&self) -> &CertificateIdentity {
-        &self.identity
-    }
-
-    fn capabilities(&self) -> &[SigningCapability] {
-        &self.capabilities
-    }
-
-    fn sign(
-        &mut self,
-        algorithm: SignatureAlgorithm,
-        input: SigningInput<'_>,
-    ) -> Result<Signature, SigningError> {
-        if !self.capabilities.contains(&SigningCapability {
-            algorithm,
-            input: input.kind(),
-        }) {
-            return Err(SigningError::UnsupportedOperation);
-        }
-        if self.captured_digest.is_some() {
-            return Err(SigningError::UnsupportedOperation);
-        }
-        let digest = input.digest_for(algorithm)?;
-        self.captured_digest = Some(digest);
-        Ok(Signature {
-            algorithm,
-            value: self.sentinel.clone(),
+    prepared
+        .inner
+        .finalize(&sign_result.signature_bytes)
+        .map_err(|err| match err {
+            ExternalSignError::VerificationFailed => {
+                "The signature returned by Web eID failed cryptographic verification against the selected certificate."
+                    .to_owned()
+            }
+            _ => "Could not finalize Web eID signature into prepared document.".to_owned(),
         })
-    }
-}
-
-fn replace_unique_bytes(
-    haystack: &[u8],
-    needle: &[u8],
-    replacement: &[u8],
-) -> Result<Vec<u8>, String> {
-    if needle.is_empty() {
-        return Err("Empty signature placeholder".to_owned());
-    }
-    let mut matches = haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter_map(|(i, w)| (w == needle).then_some(i));
-    let Some(pos) = matches.next() else {
-        return Err("Signature placeholder not found in prepared document".to_owned());
-    };
-    if matches.next().is_some() {
-        return Err("Ambiguous signature placeholder in prepared document".to_owned());
-    }
-    let mut out = Vec::with_capacity(haystack.len() - needle.len() + replacement.len());
-    out.extend_from_slice(&haystack[..pos]);
-    out.extend_from_slice(replacement);
-    out.extend_from_slice(&haystack[pos + needle.len()..]);
-    Ok(out)
-}
-
-/// Locate the unique CMS DER `/Contents <HEX...>` block in a prepared PAdES PDF,
-/// replace the signature `OCTET STRING` inside that CMS DER (updating ancestor DER lengths),
-/// and zero-pad back to the exact original `/Contents` hex capacity so `/ByteRange` is untouched.
-fn patch_pades_contents_signature(
-    pdf: &[u8],
-    sentinel: &[u8],
-    real_sig: &[u8],
-) -> Result<Vec<u8>, String> {
-    let sentinel_upper = to_hex(sentinel, true);
-    let sentinel_lower = to_hex(sentinel, false);
-    let (pos, uppercase) = if let Some(p) = find_unique_subslice(pdf, sentinel_upper.as_bytes())? {
-        (p, true)
-    } else if let Some(p) = find_unique_subslice(pdf, sentinel_lower.as_bytes())? {
-        (p, false)
-    } else {
-        return Err("Signature placeholder not found in prepared PDF".to_owned());
-    };
-
-    // Fast path when lengths match (always true for RSA signatures).
-    if sentinel.len() == real_sig.len() {
-        let rep_hex = to_hex(real_sig, uppercase);
-        let mut out = pdf.to_vec();
-        out[pos..pos + rep_hex.len()].copy_from_slice(rep_hex.as_bytes());
-        return Ok(out);
-    }
-
-    // Variable-length path (ECDSA DER signatures where DER length differs by 1-2 bytes):
-    // Find enclosing `<...>` hex literal for `/Contents`, decode CMS DER, patch lengths,
-    // and re-pad with trailing `0` hex digits to preserve the exact `/ByteRange` offsets.
-    let open = pdf[..pos]
-        .iter()
-        .rposition(|&b| b == b'<')
-        .ok_or_else(|| "Malformed PDF /Contents opening delimiter".to_owned())?;
-    let close = pdf[pos..]
-        .iter()
-        .position(|&b| b == b'>')
-        .map(|off| pos + off)
-        .ok_or_else(|| "Malformed PDF /Contents closing delimiter".to_owned())?;
-    let hex_slice = &pdf[open + 1..close];
-    let cms_padded = decode_hex(hex_slice)?;
-    let (_, cms_len, cms_hdr) = parse_der_header(&cms_padded)
-        .map_err(|()| "Malformed CMS inside PDF /Contents".to_owned())?;
-    let cms_total = cms_hdr + cms_len;
-    if cms_total > cms_padded.len() {
-        return Err("Truncated CMS inside PDF /Contents".to_owned());
-    }
-    let patched_cms = patch_der_octet_string(&cms_padded[..cms_total], sentinel, real_sig)?;
-    let patched_hex = to_hex(&patched_cms, uppercase);
-    if patched_hex.len() > hex_slice.len() {
-        return Err("Patched signature exceeds PDF /Contents reservation".to_owned());
-    }
-    let mut out = pdf.to_vec();
-    out[open + 1..open + 1 + patched_hex.len()].copy_from_slice(patched_hex.as_bytes());
-    out[open + 1 + patched_hex.len()..close].fill(b'0');
-    Ok(out)
-}
-
-/// Replace the unique `OCTET STRING` (`0x04`) whose value equals `sentinel` inside a DER tree
-/// with `replacement`, re-encoding all enclosing TLV lengths cleanly.
-pub(crate) fn patch_der_octet_string(
-    der: &[u8],
-    sentinel: &[u8],
-    replacement: &[u8],
-) -> Result<Vec<u8>, String> {
-    let (out, count) = patch_der_node(der, sentinel, replacement)?;
-    match count {
-        1 => Ok(out),
-        0 => Err("Signature OCTET STRING placeholder not found in CMS DER".to_owned()),
-        _ => Err("Ambiguous signature placeholder in CMS DER".to_owned()),
-    }
-}
-
-fn patch_der_node(
-    node: &[u8],
-    sentinel: &[u8],
-    replacement: &[u8],
-) -> Result<(Vec<u8>, usize), String> {
-    let (tag, len, hdr) = parse_der_header(node).map_err(|()| "Malformed DER TLV".to_owned())?;
-    if hdr + len != node.len() {
-        return Err("Malformed DER TLV length".to_owned());
-    }
-    let val = &node[hdr..];
-    if tag == 0x04 && val == sentinel {
-        return Ok((encode_der_tlv(0x04, replacement), 1));
-    }
-    // Recurse into constructed ASN.1 elements (bit 5 = 0x20).
-    if tag & 0x20 == 0 {
-        return Ok((node.to_vec(), 0));
-    }
-    let mut new_children = Vec::with_capacity(val.len());
-    let mut cursor = 0usize;
-    let mut total_hits = 0usize;
-    while cursor < val.len() {
-        let (_, clen, chdr) =
-            parse_der_header(&val[cursor..]).map_err(|()| "Malformed nested DER TLV".to_owned())?;
-        let end = cursor + chdr + clen;
-        if end > val.len() {
-            return Err("Nested DER TLV exceeds parent length".to_owned());
-        }
-        let (patched_child, hits) = patch_der_node(&val[cursor..end], sentinel, replacement)?;
-        total_hits += hits;
-        new_children.extend_from_slice(&patched_child);
-        cursor = end;
-    }
-    if total_hits == 0 {
-        Ok((node.to_vec(), 0))
-    } else {
-        Ok((encode_der_tlv(tag, &new_children), total_hits))
-    }
-}
-
-fn encode_der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(val.len() + 5);
-    out.push(tag);
-    if val.len() < 0x80 {
-        out.push(val.len() as u8);
-    } else if val.len() <= 0xFF {
-        out.push(0x81);
-        out.push(val.len() as u8);
-    } else if val.len() <= 0xFFFF {
-        out.push(0x82);
-        out.extend_from_slice(&(val.len() as u16).to_be_bytes());
-    } else if val.len() <= 0xFF_FFFF {
-        out.push(0x83);
-        let b = (val.len() as u32).to_be_bytes();
-        out.extend_from_slice(&b[1..4]);
-    } else {
-        out.push(0x84);
-        out.extend_from_slice(&(val.len() as u32).to_be_bytes());
-    }
-    out.extend_from_slice(val);
-    out
-}
-
-fn parse_der_header(input: &[u8]) -> Result<(u8, usize, usize), ()> {
-    let tag = *input.first().ok_or(())?;
-    let first = *input.get(1).ok_or(())?;
-    if first < 0x80 {
-        Ok((tag, first as usize, 2))
-    } else {
-        let num_bytes = (first & 0x7F) as usize;
-        if num_bytes == 0 || num_bytes > 4 || input.len() < 2 + num_bytes {
-            return Err(());
-        }
-        let mut len = 0usize;
-        for &b in &input[2..2 + num_bytes] {
-            len = (len << 8) | (b as usize);
-        }
-        Ok((tag, len, 2 + num_bytes))
-    }
-}
-
-fn find_unique_subslice(haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, String> {
-    if needle.is_empty() {
-        return Ok(None);
-    }
-    let mut iter = haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter_map(|(i, w)| (w == needle).then_some(i));
-    let first = iter.next();
-    if iter.next().is_some() {
-        return Err("Ambiguous signature placeholder".to_owned());
-    }
-    Ok(first)
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn to_hex(bytes: &[u8], uppercase: bool) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        if uppercase {
-            out.push_str(&format!("{b:02X}"));
-        } else {
-            out.push_str(&format!("{b:02x}"));
-        }
-    }
-    out
-}
-
-fn decode_hex(hex: &[u8]) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) {
-        return Err("Odd hex length in PDF /Contents".to_owned());
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(chunk).map_err(|_| "Non-ASCII PDF /Contents".to_owned())?;
-        let byte = u8::from_str_radix(s, 16)
-            .map_err(|_| "Invalid hex byte in PDF /Contents".to_owned())?;
-        out.push(byte);
-    }
-    Ok(out)
-}
-
-fn now_time() -> SystemTime {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let ms = js_sys::Date::now().max(0.0) as u64;
-        UNIX_EPOCH + Duration::from_millis(ms)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (Duration::ZERO, UNIX_EPOCH);
-        SystemTime::now()
-    }
 }
 
 #[cfg(test)]
@@ -1009,6 +604,7 @@ mod tests {
     use firmica_signing::{
         format::{ContentMode, JadesSerialization, PdfOptions, XmlMode},
         pkcs12::parse_pkcs12,
+        SigningInput, SigningKey,
     };
 
     const RSA_P12: &[u8] = include_bytes!("../../../mobile/tests/fixtures/ios-rsa.p12");

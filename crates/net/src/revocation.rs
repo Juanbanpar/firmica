@@ -70,7 +70,10 @@ pub enum RevocationError {
     /// TCP/TLS connection failed.
     #[error("revocation connection failed")]
     Connection,
-    /// Non-200 status, redirect, empty body, or oversized response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("revocation endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or oversized response.
     #[error("revocation endpoint returned an invalid or oversized response")]
     InvalidResponse,
 }
@@ -483,7 +486,7 @@ async fn read_bounded_response(
     limit: usize,
 ) -> Result<Vec<u8>, RevocationError> {
     if response.status() != StatusCode::OK {
-        return Err(RevocationError::InvalidResponse);
+        return Err(RevocationError::HttpStatus(response.status().as_u16()));
     }
     if response
         .content_length()
@@ -660,7 +663,7 @@ mod tests {
         );
         assert_eq!(
             post_ocsp(&client, &ocsp_url, &ocsp_req).await,
-            Err(RevocationError::InvalidResponse)
+            Err(RevocationError::HttpStatus(302))
         );
         assert_eq!(get_crl(&client, &crl_url).await.unwrap(), crl_bytes);
         assert_eq!(

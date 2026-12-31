@@ -952,5 +952,6 @@ fn encode_jws_signature(algorithm: SignatureAlgorithm, raw: &[u8]) -> Result<Vec
             out[coord_len * 2 - s.len()..].copy_from_slice(s);
             Ok(out)
         }
+        _ => Err(JadesError::InvalidSignatureEncoding),
     }
 }

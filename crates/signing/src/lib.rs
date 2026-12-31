@@ -39,6 +39,7 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 
 /// Hash algorithm paired with a [`SignatureAlgorithm`] or digest reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DigestAlgorithm {
     /// Legacy SHA-1 (20 bytes; verification and explicit opt-in legacy creation only).
     Sha1,
@@ -213,6 +214,7 @@ impl DigestAlgorithm {
 
 /// Supported signature algorithms; no implicit hash or RSA padding selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignatureAlgorithm {
     /// Legacy RSASSA-PKCS1-v1_5 with SHA-1 (verification & explicit opt-in legacy creation only).
     RsaPkcs1v15Sha1,
@@ -301,7 +303,9 @@ pub enum SignatureAlgorithm {
 }
 
 /// Wire representation of the cryptographic signature, before a format embeds it.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignatureEncoding {
     /// Unsigned, big-endian RSA value, padded to the modulus length.
     RsaBigEndian,
@@ -866,7 +870,9 @@ impl SignatureAlgorithm {
 }
 
 /// Distinguishes hashing by the provider from signing an already computed hash.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum InputKind {
     /// Hash the supplied message exactly once with the algorithm's digest.
     Message,
@@ -1106,6 +1112,7 @@ impl SigningCapability {
 /// Additional certificates are an unordered, untrusted collection, not a validated
 /// chain. No private-key material or authentication secrets belong in this value.
 #[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CertificateIdentity {
     /// DER-encoded leaf X.509 certificate.
     pub certificate_der: Vec<u8>,
@@ -1165,6 +1172,43 @@ pub trait SigningKey {
 
     /// Supported algorithm/input pairs, without a promise of token availability.
     fn capabilities(&self) -> &[SigningCapability];
+
+    /// Choose a sensible default modern (non-legacy) [`SignatureAlgorithm`] from
+    /// [`Self::capabilities`], preferring SHA-256/384/512 and strong modern suites.
+    ///
+    /// Returns `None` if the key advertises no capabilities. Callers with strict
+    /// algorithm policy requirements should use [`CryptoAgilityPolicy`] instead.
+    fn default_algorithm(&self) -> Option<SignatureAlgorithm> {
+        const PREFERRED: &[SignatureAlgorithm] = &[
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::MlDsa87,
+            SignatureAlgorithm::MlDsa44,
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Ed448,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            SignatureAlgorithm::EcdsaP256Sha256,
+            SignatureAlgorithm::EcdsaP521Sha512,
+            SignatureAlgorithm::EcdsaBrainpoolP384r1Sha384,
+            SignatureAlgorithm::EcdsaBrainpoolP256r1Sha256,
+            SignatureAlgorithm::EcdsaBrainpoolP512r1Sha512,
+            SignatureAlgorithm::RsaPssSha256,
+            SignatureAlgorithm::RsaPkcs1v15Sha256,
+            SignatureAlgorithm::RsaPssSha384,
+            SignatureAlgorithm::RsaPkcs1v15Sha384,
+            SignatureAlgorithm::RsaPssSha512,
+            SignatureAlgorithm::RsaPkcs1v15Sha512,
+        ];
+        let caps = self.capabilities();
+        for &alg in PREFERRED {
+            if caps.iter().any(|c| c.algorithm == alg) {
+                return Some(alg);
+            }
+        }
+        caps.iter()
+            .map(|c| c.algorithm)
+            .find(|a| !a.is_legacy())
+            .or_else(|| caps.first().map(|c| c.algorithm))
+    }
 
     /// Perform exactly one operation, returning a verified cryptographic signature.
     ///

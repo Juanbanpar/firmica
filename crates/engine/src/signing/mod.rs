@@ -7,6 +7,7 @@
 
 mod approval;
 mod error;
+pub mod external;
 mod review;
 
 #[cfg(feature = "asic")]
@@ -20,6 +21,7 @@ pub use approval::{
 #[cfg(feature = "pades")]
 pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
 pub use error::ApprovalError;
+pub use external::{ExternalSignError, PreparedExternalSignature};
 pub use review::{
     template_fields_from_assessment, template_fields_from_der, template_fields_from_der_at,
     SigningReview,
