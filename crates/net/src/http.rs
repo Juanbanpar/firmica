@@ -20,7 +20,14 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-#[cfg(any(feature = "tsa", feature = "revocation", feature = "tsl"))]
+#[cfg(any(
+    feature = "tsa",
+    feature = "revocation",
+    feature = "tsl",
+    feature = "lote",
+    feature = "status-list",
+    feature = "qwac"
+))]
 use url::Url;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +40,7 @@ const DEFAULT_CRL_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_OCSP_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_AIA_TTL: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 256;
+const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 static DIRECT_HTTP_POOL: OnceLock<Client> = OnceLock::new();
 static DIRECT_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
@@ -116,14 +124,21 @@ struct RevocationCacheInner {
 /// AIA `caIssuers` certificates shared across cloned [`NetClient`] instances.
 ///
 /// Prevents multi-signature documents and high-throughput validation servers from
-/// re-downloading identical multi-MiB CRLs or intermediate CA certificates.
+/// re-downloading identical multi-MiB CRLs or intermediate CA certificates, while
+/// enforcing both per-bucket entry caps and an overall byte-size budget (default 64 MiB).
 #[derive(Clone, Debug)]
 pub struct RevocationCache {
     inner: Arc<RwLock<RevocationCacheInner>>,
+    #[allow(dead_code)]
     crl_ttl: Duration,
+    #[allow(dead_code)]
     ocsp_ttl: Duration,
+    #[allow(dead_code)]
     aia_ttl: Duration,
+    #[allow(dead_code)]
     max_entries: usize,
+    #[allow(dead_code)]
+    max_total_bytes: usize,
 }
 
 impl Default for RevocationCache {
@@ -133,7 +148,8 @@ impl Default for RevocationCache {
 }
 
 impl RevocationCache {
-    /// Construct a cache with default TTLs (CRL: 15m, OCSP: 5m, AIA: 60m, max 256 entries per bucket).
+    /// Construct a cache with default TTLs (CRL: 15m, OCSP: 5m, AIA: 60m, max 256 entries per
+    /// bucket, max 64 MiB total across all buckets).
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(RevocationCacheInner::default())),
@@ -141,6 +157,7 @@ impl RevocationCache {
             ocsp_ttl: DEFAULT_OCSP_TTL,
             aia_ttl: DEFAULT_AIA_TTL,
             max_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            max_total_bytes: DEFAULT_MAX_CACHE_BYTES,
         }
     }
 
@@ -165,6 +182,12 @@ impl RevocationCache {
     /// Override the maximum number of cached entries per category (clamped to `>= 1`).
     pub fn with_max_entries(mut self, max_entries: usize) -> Self {
         self.max_entries = max_entries.max(1);
+        self
+    }
+
+    /// Override the total byte budget across all CRL, OCSP, and AIA cache buckets (clamped to `>= 64 KiB`).
+    pub fn with_max_total_bytes(mut self, max_total_bytes: usize) -> Self {
+        self.max_total_bytes = max_total_bytes.max(64 * 1024);
         self
     }
 
@@ -206,15 +229,78 @@ impl RevocationCache {
     }
 
     #[cfg(feature = "revocation")]
+    fn total_bytes(guard: &RevocationCacheInner) -> usize {
+        let crl_bytes: usize = guard.crls.values().map(|(_, b)| b.len()).sum();
+        let ocsp_bytes: usize = guard.ocsps.values().map(|(_, b)| b.len()).sum();
+        let aia_bytes: usize = guard
+            .aia_certs
+            .values()
+            .map(|(_, cs)| cs.iter().map(Vec::len).sum::<usize>())
+            .sum();
+        crl_bytes
+            .saturating_add(ocsp_bytes)
+            .saturating_add(aia_bytes)
+    }
+
+    #[cfg(feature = "revocation")]
+    fn evict_until_within_budget(&self, guard: &mut RevocationCacheInner, incoming_bytes: usize) {
+        while Self::total_bytes(guard).saturating_add(incoming_bytes) > self.max_total_bytes {
+            enum Victim {
+                Crl(String, Instant),
+                Ocsp(OcspCacheKey, Instant),
+                Aia(String, Instant),
+            }
+            let oldest_crl = guard
+                .crls
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, (exp, _))| Victim::Crl(k.clone(), *exp));
+            let oldest_ocsp = guard
+                .ocsps
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, (exp, _))| Victim::Ocsp(k.clone(), *exp));
+            let oldest_aia = guard
+                .aia_certs
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, (exp, _))| Victim::Aia(k.clone(), *exp));
+            let chosen = [oldest_crl, oldest_ocsp, oldest_aia]
+                .into_iter()
+                .flatten()
+                .min_by_key(|v| match v {
+                    Victim::Crl(_, e) | Victim::Ocsp(_, e) | Victim::Aia(_, e) => *e,
+                });
+            match chosen {
+                Some(Victim::Crl(k, _)) => {
+                    guard.crls.remove(&k);
+                }
+                Some(Victim::Ocsp(k, _)) => {
+                    guard.ocsps.remove(&k);
+                }
+                Some(Victim::Aia(k, _)) => {
+                    guard.aia_certs.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    #[cfg(feature = "revocation")]
     fn put_crl(&self, url: String, bytes: Vec<u8>, next_update: Option<SystemTime>) {
+        if bytes.len() > self.max_total_bytes {
+            return;
+        }
         let Some(expires_at) = Self::compute_expiry(self.crl_ttl, next_update) else {
             return;
         };
+        let incoming_len = bytes.len();
         let arc: Arc<[u8]> = bytes.into();
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
             guard.crls.retain(|_, (exp, _)| now <= *exp);
-            if !guard.crls.contains_key(&url) && guard.crls.len() >= self.max_entries {
+            guard.crls.remove(&url);
+            if guard.crls.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .crls
                     .iter()
@@ -224,6 +310,7 @@ impl RevocationCache {
                     guard.crls.remove(&oldest);
                 }
             }
+            self.evict_until_within_budget(&mut guard, incoming_len);
             guard.crls.insert(url, (expires_at, arc));
         }
     }
@@ -245,15 +332,20 @@ impl RevocationCache {
         resp_der: Vec<u8>,
         next_update: Option<SystemTime>,
     ) {
+        if resp_der.len() > self.max_total_bytes {
+            return;
+        }
         let Some(expires_at) = Self::compute_expiry(self.ocsp_ttl, next_update) else {
             return;
         };
+        let incoming_len = resp_der.len();
         let arc: Arc<[u8]> = resp_der.into();
         let key = (url, req_der);
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
             guard.ocsps.retain(|_, (exp, _)| now <= *exp);
-            if !guard.ocsps.contains_key(&key) && guard.ocsps.len() >= self.max_entries {
+            guard.ocsps.remove(&key);
+            if guard.ocsps.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .ocsps
                     .iter()
@@ -263,6 +355,7 @@ impl RevocationCache {
                     guard.ocsps.remove(&oldest);
                 }
             }
+            self.evict_until_within_budget(&mut guard, incoming_len);
             guard.ocsps.insert(key, (expires_at, arc));
         }
     }
@@ -277,6 +370,10 @@ impl RevocationCache {
 
     #[cfg(feature = "revocation")]
     fn put_aia(&self, url: String, certs: Vec<Vec<u8>>) {
+        let incoming_len: usize = certs.iter().map(Vec::len).sum();
+        if incoming_len > self.max_total_bytes {
+            return;
+        }
         let Some(expires_at) = Self::compute_expiry(self.aia_ttl, None) else {
             return;
         };
@@ -284,7 +381,8 @@ impl RevocationCache {
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
             guard.aia_certs.retain(|_, (exp, _)| now <= *exp);
-            if !guard.aia_certs.contains_key(&url) && guard.aia_certs.len() >= self.max_entries {
+            guard.aia_certs.remove(&url);
+            if guard.aia_certs.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .aia_certs
                     .iter()
@@ -294,6 +392,7 @@ impl RevocationCache {
                     guard.aia_certs.remove(&oldest);
                 }
             }
+            self.evict_until_within_budget(&mut guard, incoming_len);
             guard.aia_certs.insert(url, (expires_at, arc));
         }
     }
@@ -461,6 +560,7 @@ impl NetClientBuilder {
             https_proxied,
             connect_timeout: self.connect_timeout,
             read_timeout: self.read_timeout,
+            timeout: self.timeout,
             extra_root_ders: Arc::new(self.extra_root_ders),
             revocation_cache: self.revocation_cache,
             #[cfg(feature = "test-loopback")]
@@ -490,6 +590,8 @@ pub struct NetClient {
     connect_timeout: Duration,
     #[allow(dead_code)]
     read_timeout: Duration,
+    #[allow(dead_code)]
+    timeout: Duration,
     #[allow(dead_code)]
     extra_root_ders: Arc<Vec<Vec<u8>>>,
     #[allow(dead_code)]
@@ -528,9 +630,16 @@ impl NetClient {
         self.revocation_cache.as_ref()
     }
 
+    /// Return a direct HTTPS client guaranteed to enforce [`PublicIpResolver`]
+    /// (even when `test-loopback` is enabled on this `NetClient`), so public-only
+    /// subclients (CSC, OID4VC, Triphase) never lose DNS-rebinding protection.
     #[allow(dead_code)]
-    pub(crate) fn https_direct_client(&self) -> &Client {
-        &self.https_direct
+    pub(crate) fn public_https_direct_client(&self) -> Result<Client, ()> {
+        #[cfg(feature = "test-loopback")]
+        if self.allow_loopback {
+            return pooled_direct_client(true).cloned();
+        }
+        Ok(self.https_direct.clone())
     }
 
     #[allow(dead_code)]
@@ -546,6 +655,16 @@ impl NetClient {
     #[cfg(feature = "qwac")]
     pub(crate) fn read_timeout(&self) -> Duration {
         self.read_timeout
+    }
+
+    #[cfg(feature = "qwac")]
+    pub(crate) fn total_timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    #[cfg(all(feature = "qwac", feature = "test-loopback"))]
+    pub(crate) fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 
     #[cfg(feature = "qwac")]
@@ -581,7 +700,7 @@ impl NetClient {
         endpoint: &Url,
     ) -> Result<Url, crate::tsa::TsaError> {
         #[cfg(feature = "test-loopback")]
-        if self.allow_loopback && endpoint.scheme() == "https" {
+        if self.allow_loopback && is_allowed_loopback_url(endpoint, false) {
             return Ok(endpoint.clone());
         }
         crate::tsa::validate_tsa_url(endpoint.as_str())
@@ -593,7 +712,7 @@ impl NetClient {
         endpoint: &Url,
     ) -> Result<Url, crate::revocation::RevocationError> {
         #[cfg(feature = "test-loopback")]
-        if self.allow_loopback && matches!(endpoint.scheme(), "http" | "https") {
+        if self.allow_loopback && is_allowed_loopback_url(endpoint, true) {
             return Ok(endpoint.clone());
         }
         crate::revocation::validate_revocation_url(endpoint.as_str())
@@ -796,9 +915,7 @@ impl NetClient {
         allow_http: bool,
     ) -> Result<Vec<u8>, crate::tsl::TslFetchError> {
         #[cfg(feature = "test-loopback")]
-        let endpoint = if self.allow_loopback
-            && (endpoint.scheme() == "https" || (allow_http && endpoint.scheme() == "http"))
-        {
+        let endpoint = if self.allow_loopback && is_allowed_loopback_url(endpoint, allow_http) {
             endpoint.clone()
         } else {
             crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)?
@@ -846,7 +963,7 @@ impl NetClient {
         let url = if self.allow_loopback {
             let parsed =
                 Url::parse(raw_url).map_err(|_| crate::lote::LoTEFetchError::InvalidUrl)?;
-            if parsed.scheme() == "https" {
+            if is_allowed_loopback_url(&parsed, false) {
                 parsed
             } else {
                 crate::lote::validate_lote_url(raw_url)?
@@ -891,7 +1008,7 @@ impl NetClient {
         let url = if self.allow_loopback {
             let parsed = Url::parse(raw_url)
                 .map_err(|_| crate::status_list::StatusListFetchError::InvalidUrl)?;
-            if parsed.scheme() == "https" {
+            if is_allowed_loopback_url(&parsed, false) {
                 parsed
             } else {
                 crate::status_list::validate_status_list_url(raw_url)?
@@ -998,21 +1115,66 @@ fn base_builder(
         .timeout(timeout)
 }
 
+#[cfg(all(
+    feature = "test-loopback",
+    any(
+        feature = "tsa",
+        feature = "revocation",
+        feature = "tsl",
+        feature = "lote",
+        feature = "status-list",
+        feature = "qwac"
+    )
+))]
+pub(crate) fn is_allowed_loopback_url(endpoint: &Url, allow_http: bool) -> bool {
+    let scheme_ok = endpoint.scheme() == "https" || (allow_http && endpoint.scheme() == "http");
+    if !scheme_ok
+        || endpoint.as_str().len() > 2048
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = endpoint.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn decode_first_pem_cert_der(pem: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(pem).ok()?;
-    let begin = text.find("-----BEGIN CERTIFICATE-----")?;
-    let rest = &text[begin + "-----BEGIN CERTIFICATE-----".len()..];
-    let end = rest.find("-----END CERTIFICATE-----")?;
-    let b64: String = rest[..end]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    decode_base64_std(&b64)
+    for (begin_marker, end_marker) in [
+        ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"),
+        (
+            "-----BEGIN TRUSTED CERTIFICATE-----",
+            "-----END TRUSTED CERTIFICATE-----",
+        ),
+    ] {
+        if let Some(begin) = text.find(begin_marker) {
+            let rest = &text[begin + begin_marker.len()..];
+            if let Some(end) = rest.find(end_marker) {
+                let b64: String = rest[..end]
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                return decode_base64_std(&b64);
+            }
+        }
+    }
+    None
 }
 
 fn decode_base64_std(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -1025,12 +1187,20 @@ fn decode_base64_std(s: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = val(chunk[0])? as u32;
         let b = val(chunk[1])? as u32;
         let pad1 = chunk[2] == b'=';
         let pad2 = chunk[3] == b'=';
+        if pad1 && !pad2 {
+            return None;
+        }
+        if (pad1 || pad2) && idx != last_idx {
+            return None;
+        }
         let c = if pad1 { 0 } else { val(chunk[2])? as u32 };
         let d = if pad2 { 0 } else { val(chunk[3])? as u32 };
         let triple = (a << 18) | (b << 12) | (c << 6) | d;
@@ -1108,18 +1278,23 @@ mod tests {
             hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut req = [0u8; 512];
             let _ = stream.read(&mut req).await;
-            // Minimal structurally valid DER CertificateList with far-future nextUpdate (2099).
+            // Minimal structurally valid RFC 5280 DER CertificateList with far-future nextUpdate (2099).
             // SEQUENCE {
-            //   SEQUENCE { SEQUENCE {}, SEQUENCE {}, UTCTime 250101000000Z, GeneralizedTime 20990101000000Z },
+            //   SEQUENCE {
+            //     SEQUENCE { OID 1.2.840.10045.4.3.2 },
+            //     SEQUENCE {},
+            //     UTCTime 250101000000Z,
+            //     GeneralizedTime 20990101000000Z
+            //   },
             //   SEQUENCE { OID 1.2.840.10045.4.3.2 },
-            //   BIT STRING { 0x00 }
+            //   BIT STRING { 0x00, 0x01, 0x02 }
             // }
             let body: &[u8] = &[
-                0x30, 0x39, 0x30, 0x24, 0x30, 0x00, 0x30, 0x00, 0x17, 0x0d, b'2', b'5', b'0', b'1',
-                b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x18, 0x0f, b'2', b'0', b'9',
-                b'9', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x30, 0x0c,
-                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x05, 0x00, 0x03, 0x03,
-                0x00, 0x01, 0x02,
+                0x30, 0x43, 0x30, 0x2e, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+                0x03, 0x02, 0x30, 0x00, 0x17, 0x0d, b'2', b'5', b'0', b'1', b'0', b'1', b'0', b'0',
+                b'0', b'0', b'0', b'0', b'Z', 0x18, 0x0f, b'2', b'0', b'9', b'9', b'0', b'1', b'0',
+                b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86,
+                0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x05, 0x00, 0x03, 0x03, 0x00, 0x01, 0x02,
             ];
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1141,5 +1316,76 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.await.unwrap();
+    }
+
+    #[cfg(feature = "revocation")]
+    #[test]
+    fn revocation_cache_enforces_byte_budget_and_expiry() {
+        let cache = RevocationCache::new()
+            .with_crl_ttl(Duration::from_secs(60))
+            .with_max_total_bytes(64 * 1024);
+        let far_future = SystemTime::now() + Duration::from_secs(3600);
+        let past = SystemTime::now() - Duration::from_secs(60);
+
+        // Expired nextUpdate must never be cached.
+        cache.put_crl("http://ex/expired.crl".into(), vec![1; 1024], Some(past));
+        assert!(cache.get_crl("http://ex/expired.crl").is_none());
+
+        // Single entry exceeding max_total_bytes must not be cached.
+        cache.put_crl(
+            "http://ex/huge.crl".into(),
+            vec![2; 70 * 1024],
+            Some(far_future),
+        );
+        assert!(cache.get_crl("http://ex/huge.crl").is_none());
+
+        // Inserting two 40 KiB entries into a 64 KiB budget evicts the earlier-expiring one.
+        let soon = SystemTime::now() + Duration::from_secs(120);
+        cache.put_crl("http://ex/a.crl".into(), vec![3; 40 * 1024], Some(soon));
+        cache.put_crl(
+            "http://ex/b.crl".into(),
+            vec![4; 40 * 1024],
+            Some(far_future),
+        );
+        assert!(cache.get_crl("http://ex/a.crl").is_none());
+        assert!(cache.get_crl("http://ex/b.crl").is_some());
+    }
+
+    #[test]
+    fn base64_and_pem_decoding_rejects_malformed_padding_and_accepts_trusted_cert() {
+        assert_eq!(decode_base64_std("AQID"), Some(vec![1, 2, 3]));
+        assert_eq!(decode_base64_std("AQI="), Some(vec![1, 2]));
+        assert_eq!(decode_base64_std("AQ=="), Some(vec![1]));
+        assert!(decode_base64_std("AQ=A").is_none());
+        assert!(decode_base64_std("AQ==AQID").is_none());
+        assert!(decode_base64_std("").is_none());
+
+        let pem = b"-----BEGIN TRUSTED CERTIFICATE-----\nAQID\n-----END TRUSTED CERTIFICATE-----\n";
+        assert_eq!(decode_first_pem_cert_der(pem), Some(vec![1, 2, 3]));
+    }
+
+    #[cfg(all(feature = "test-loopback", feature = "revocation"))]
+    #[test]
+    fn loopback_allowlist_never_permits_metadata_or_private_ips() {
+        assert!(is_allowed_loopback_url(
+            &Url::parse("http://127.0.0.1:8080/crl").unwrap(),
+            true
+        ));
+        assert!(is_allowed_loopback_url(
+            &Url::parse("https://[::1]:8443/tsa").unwrap(),
+            false
+        ));
+        assert!(!is_allowed_loopback_url(
+            &Url::parse("http://169.254.169.254/latest/meta-data").unwrap(),
+            true
+        ));
+        assert!(!is_allowed_loopback_url(
+            &Url::parse("http://10.0.0.1/crl").unwrap(),
+            true
+        ));
+        assert!(!is_allowed_loopback_url(
+            &Url::parse("https://user:pass@localhost/tsa").unwrap(),
+            false
+        ));
     }
 }

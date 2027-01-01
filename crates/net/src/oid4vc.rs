@@ -143,7 +143,7 @@ impl Oid4vcClient {
     pub fn with_net_client(net_client: &crate::http::NetClient) -> Self {
         Self {
             proxy: net_client.proxy().cloned(),
-            direct_client: Some(net_client.https_direct_client().clone()),
+            direct_client: net_client.public_https_direct_client().ok(),
             proxied_client: net_client.https_proxied_client().cloned(),
             #[cfg(test)]
             test_client: None,

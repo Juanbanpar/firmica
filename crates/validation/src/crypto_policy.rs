@@ -8,7 +8,7 @@
 use crate::time::parse_iso8601_time;
 use der::{
     asn1::{ObjectIdentifier, UintRef},
-    AnyRef, Decode, Reader, Sequence, SliceReader, Tag, Tagged,
+    Decode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{DigestAlgorithm, SignatureAlgorithm};
 use std::time::SystemTime;
@@ -627,36 +627,7 @@ impl CryptoValidationPolicy {
 }
 
 fn extract_crl_signature_algorithm(crl_der: &[u8]) -> Option<AlgorithmIdentifierOwned> {
-    let mut outer = SliceReader::new(crl_der).ok()?;
-    let alg = outer
-        .sequence(|seq| {
-            // Skip `tbsCertList` (SEQUENCE) without parsing `revokedCertificates`.
-            let tbs = AnyRef::decode(seq)?;
-            if tbs.tag() != Tag::Sequence {
-                return Err(der::Error::new(
-                    der::ErrorKind::TagUnexpected {
-                        expected: Some(Tag::Sequence),
-                        actual: tbs.tag(),
-                    },
-                    seq.position(),
-                ));
-            }
-            let sig_alg = AlgorithmIdentifierOwned::decode(seq)?;
-            // Confirm a trailing BIT STRING `signatureValue` is present.
-            let sig_val = AnyRef::decode(seq)?;
-            if sig_val.tag() != Tag::BitString || !seq.is_finished() {
-                return Err(der::Error::new(
-                    der::ErrorKind::TagUnexpected {
-                        expected: Some(Tag::BitString),
-                        actual: sig_val.tag(),
-                    },
-                    seq.position(),
-                ));
-            }
-            Ok(sig_alg)
-        })
-        .ok()?;
-    outer.is_finished().then_some(alg)
+    crate::revocation::peek_crl_outer_header(crl_der).map(|(alg, _)| alg)
 }
 
 fn ecdsa_curve_bits(alg: SignatureAlgorithm) -> Option<u32> {

@@ -1035,3 +1035,222 @@ fn wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(body);
     out
 }
+
+#[test]
+fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
+    use firmica_validation::{
+        peek_crl_cache_next_update, peek_ocsp_cache_next_update, verify_crl_detailed,
+        verify_ocsp_response_detailed, CryptoAlgorithmStatus, CryptoValidationPolicy,
+        RevocationCheckOptions, TrustAnchorPool,
+    };
+    use std::sync::Arc;
+
+    let ca_key = rsa_key();
+    let pinned_ocsp_key = rsa_key();
+    let indirect_crl_key = rsa_key();
+    let leaf_key = rsa_key();
+
+    let (ca_x509, ca_der) = build_cert("Pool Revocation CA", 1, &ca_key, None, true, None, false);
+    // Standalone pinned OCSP/QC anchor (self-signed, no OCSP EKU, NOT embedded in OCSP response).
+    let (_, pinned_ocsp_der) = build_cert(
+        "Pinned TSL OCSP/QC Responder",
+        10,
+        &pinned_ocsp_key,
+        None,
+        false,
+        None,
+        false,
+    );
+    // Standalone indirect CRL/QC issuer (has cRLSign via is_ca=true).
+    let (_, indirect_crl_der) = build_cert(
+        "Indirect TSL CRL/QC Issuer",
+        11,
+        &indirect_crl_key,
+        None,
+        true,
+        None,
+        false,
+    );
+    let (_, leaf_der) = build_cert(
+        "Pool Revocation Leaf",
+        77,
+        &leaf_key,
+        Some((&ca_x509, &ca_key)),
+        false,
+        None,
+        false,
+    );
+
+    let now = SystemTime::now() + Duration::from_secs(60);
+    let pool = Arc::new(TrustAnchorPool::from(vec![
+        TrustAnchor::from_der(pinned_ocsp_der.clone()).unwrap(),
+        TrustAnchor::from_der(indirect_crl_der.clone()).unwrap(),
+    ]));
+    // Mirror `etsi_engine::build_revocation_options_with_pool`: `trust_anchors` is empty,
+    // all anchors live solely in `trust_anchor_pool`.
+    let opts = RevocationCheckOptions {
+        trust_anchors: Vec::new(),
+        trust_anchor_pool: Some(pool),
+        ..RevocationCheckOptions::default()
+    };
+
+    // 1. Pinned OCSP responder with embed_cert = false must verify Good via trust_anchor_pool.
+    let ca_cert = Certificate::from_der(&ca_der).unwrap();
+    let issuer_name_der = ca_cert.tbs_certificate.subject.to_der().unwrap();
+    let issuer_key_bytes = ca_cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_bytes()
+        .unwrap();
+    let ocsp_signer_cert = Certificate::from_der(&pinned_ocsp_der).unwrap();
+
+    #[derive(Sequence)]
+    struct TestCertId {
+        hash_alg: AlgorithmIdentifierOwned,
+        name_hash: OctetString,
+        key_hash: OctetString,
+        serial: SerialNumber,
+    }
+    let build_ocsp_with_status = |cert_status_bytes: &[u8]| -> Vec<u8> {
+        let produced_at = GeneralizedTime::from_system_time(now)
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let this_update = GeneralizedTime::from_system_time(now - Duration::from_secs(10))
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let cid = TestCertId {
+            hash_alg: AlgorithmIdentifierOwned {
+                oid: ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+                parameters: Some(Any::null()),
+            },
+            name_hash: OctetString::new(DigestAlgorithm::Sha256.digest(&issuer_name_der)).unwrap(),
+            key_hash: OctetString::new(DigestAlgorithm::Sha256.digest(issuer_key_bytes)).unwrap(),
+            serial: SerialNumber::from(77u32),
+        }
+        .to_der()
+        .unwrap();
+        let mut sr_body = Vec::new();
+        sr_body.extend_from_slice(&cid);
+        sr_body.extend_from_slice(cert_status_bytes);
+        sr_body.extend_from_slice(&this_update);
+        let responses = wrap_tlv(0x30, &wrap_tlv(0x30, &sr_body));
+        let responder_id = wrap_tlv(
+            0xA1,
+            &ocsp_signer_cert.tbs_certificate.subject.to_der().unwrap(),
+        );
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&responder_id);
+        tbs_body.extend_from_slice(&produced_at);
+        tbs_body.extend_from_slice(&responses);
+        let tbs = wrap_tlv(0x30, &tbs_body);
+        let mut s = Signer::new(MessageDigest::sha256(), &pinned_ocsp_key).unwrap();
+        s.update(&tbs).unwrap();
+        let sig = s.sign_to_vec().unwrap();
+        let sha256_rsa = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
+            parameters: Some(Any::null()),
+        }
+        .to_der()
+        .unwrap();
+        let sig_bits = BitString::from_bytes(&sig).unwrap().to_der().unwrap();
+        let mut basic_body = Vec::new();
+        basic_body.extend_from_slice(&tbs);
+        basic_body.extend_from_slice(&sha256_rsa);
+        basic_body.extend_from_slice(&sig_bits);
+        let basic = wrap_tlv(0x30, &basic_body);
+        let oid = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1")
+            .to_der()
+            .unwrap();
+        let oct = OctetString::new(basic).unwrap().to_der().unwrap();
+        let mut rb_body = Vec::new();
+        rb_body.extend_from_slice(&oid);
+        rb_body.extend_from_slice(&oct);
+        let mut resp_body = vec![0x0A, 0x01, 0x00];
+        resp_body.extend_from_slice(&wrap_tlv(0xA0, &wrap_tlv(0x30, &rb_body)));
+        wrap_tlv(0x30, &resp_body)
+    };
+
+    let good_ocsp = build_ocsp_with_status(&[0x80, 0x00]);
+    let ocsp_det = verify_ocsp_response_detailed(&good_ocsp, &leaf_der, &ca_der, now, &opts);
+    assert!(
+        matches!(ocsp_det.status, RevocationStatus::Good { .. }),
+        "pinned OCSP/QC anchor in trust_anchor_pool must verify Good, got {:?}",
+        ocsp_det.status
+    );
+    assert!(peek_ocsp_cache_next_update(&good_ocsp).is_some());
+
+    // Transient OCSP `Unknown` ([0x82, 0x00]) must be rejected by pre-cache peek.
+    let unknown_ocsp = build_ocsp_with_status(&[0x82, 0x00]);
+    assert!(peek_ocsp_cache_next_update(&unknown_ocsp).is_none());
+
+    // 2. Indirect CRL issuer located solely in `trust_anchor_pool` must verify Good.
+    let indirect_cert = Certificate::from_der(&indirect_crl_der).unwrap();
+    let idp_val = wrap_tlv(0x30, &[0x84, 0x01, 0xFF]); // indirectCRL [4] BOOLEAN TRUE
+    let idp_ext = Extension {
+        extn_id: ObjectIdentifier::new_unwrap("2.5.29.28"),
+        critical: true,
+        extn_value: OctetString::new(idp_val).unwrap(),
+    };
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
+        parameters: Some(Any::null()),
+    };
+    let tbs_crl = TbsCertList {
+        version: Version::V2,
+        signature: sig_alg.clone(),
+        issuer: indirect_cert.tbs_certificate.subject,
+        this_update: Time::try_from(now - Duration::from_secs(120)).unwrap(),
+        next_update: Some(Time::try_from(now + Duration::from_secs(3600)).unwrap()),
+        revoked_certificates: None,
+        crl_extensions: Some(vec![idp_ext]),
+    };
+    let tbs_crl_der = tbs_crl.to_der().unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &indirect_crl_key).unwrap();
+    signer.update(&tbs_crl_der).unwrap();
+    let crl_sig = signer.sign_to_vec().unwrap();
+    let indirect_crl = CertificateList {
+        tbs_cert_list: tbs_crl,
+        signature_algorithm: sig_alg,
+        signature: BitString::from_bytes(&crl_sig).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+
+    let crl_det = verify_crl_detailed(&indirect_crl, &leaf_der, &ca_der, now, &opts);
+    assert!(
+        matches!(crl_det.status, RevocationStatus::Good { .. }),
+        "indirect CRL/QC issuer in trust_anchor_pool must verify Good, got {:?}",
+        crl_det.status
+    );
+
+    // 3. O(1) `check_crl_crypto` and `peek_crl_cache_next_update` accept valid CRL
+    //    and reject X.509 certificates or malformed BIT STRINGs.
+    let policy = CryptoValidationPolicy::default();
+    assert_eq!(
+        policy.check_crl_crypto(&indirect_crl, now),
+        CryptoAlgorithmStatus::Accepted
+    );
+    assert!(peek_crl_cache_next_update(&indirect_crl).is_some());
+
+    // Passing an X.509 certificate as a CRL must be rejected.
+    assert!(matches!(
+        policy.check_crl_crypto(&ca_der, now),
+        CryptoAlgorithmStatus::Rejected(_)
+    ));
+    assert!(peek_crl_cache_next_update(&ca_der).is_none());
+
+    // Malformed BIT STRING (empty 03 00) must be rejected.
+    let bad_bitstring = &[
+        0x30, 0x2f, 0x30, 0x1d, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+        0x02, 0x30, 0x00, 0x17, 0x0d, b'2', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0',
+        b'0', b'0', b'Z', 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+        0x03, 0x00,
+    ];
+    assert!(matches!(
+        policy.check_crl_crypto(bad_bitstring, now),
+        CryptoAlgorithmStatus::Rejected(_)
+    ));
+}

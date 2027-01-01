@@ -783,18 +783,26 @@ fn verify_ocsp_inner(
                     }
                 }
             }
+            if let Some(pool) = options.trust_anchor_pool.as_deref() {
+                for anchor in pool.iter() {
+                    if let Ok(c) = Certificate::from_der(&anchor.certificate_der) {
+                        if !candidate_certs
+                            .iter()
+                            .any(|(d, _)| d == &anchor.certificate_der)
+                        {
+                            candidate_certs.push((anchor.certificate_der.clone(), c));
+                        }
+                    }
+                }
+            }
 
             let mut all_intermediates: Vec<Vec<u8>> =
                 candidate_certs.iter().map(|(d, _)| d.clone()).collect();
             all_intermediates.push(issuer_der.to_vec());
 
-            let mut responder_pool = match options.trust_anchor_pool.as_deref() {
-                Some(pool) => pool.clone(),
-                None => TrustAnchorPool::from_anchors(&options.trust_anchors),
-            };
-            if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
-                responder_pool.extend(std::iter::once(iss_anchor));
-            }
+            // Lazily build/merge the delegated responder anchor pool only if direct link
+            // verification against `issuer` fails.
+            let mut responder_pool: Option<TrustAnchorPool> = None;
 
             let found = candidate_certs.into_iter().find_map(|(raw, cand)| {
                 if !responder_matches_cert(&resp_data.responder_id, &cand) {
@@ -806,23 +814,39 @@ fn verify_ocsp_inner(
                 // Direct TSL OCSP/QC pinned anchor may omit EKU in rare legacy profiles,
                 // otherwise delegated responders must carry id-kp-OCSPSigning.
                 let is_pinned_anchor = options
-                    .trust_anchors
-                    .iter()
-                    .any(|a| a.certificate_der == raw)
+                    .trust_anchor_pool
+                    .as_deref()
+                    .is_some_and(|pool| pool.contains_cert_der(&raw))
                     || options
-                        .trust_anchor_pool
-                        .as_deref()
-                        .is_some_and(|pool| pool.iter().any(|a| a.certificate_der == raw));
+                        .trust_anchors
+                        .iter()
+                        .any(|a| a.certificate_der == raw);
                 if !is_pinned_anchor && !has_ocsp_signing_eku(&cand) {
                     return None;
                 }
                 if verify_cert_link(&cand, &issuer).is_ok() {
                     return Some((cand, raw, true, Some(issuer_der.to_vec())));
                 }
+                let pool = responder_pool.get_or_insert_with(|| {
+                    let mut p = match options.trust_anchor_pool.as_deref() {
+                        Some(existing) => {
+                            let mut cloned = existing.clone();
+                            if !options.trust_anchors.is_empty() {
+                                cloned.extend(options.trust_anchors.iter().cloned());
+                            }
+                            cloned
+                        }
+                        None => TrustAnchorPool::from_anchors(&options.trust_anchors),
+                    };
+                    if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
+                        p.extend(std::iter::once(iss_anchor));
+                    }
+                    p
+                });
                 let chain = verify_certificate_chain_with_pool(
                     &raw,
                     &all_intermediates,
-                    &responder_pool,
+                    pool,
                     responder_check_time,
                     ValidationModel::Shell,
                 );
@@ -1091,6 +1115,13 @@ fn find_indirect_crl_signer(
     for a in &options.trust_anchors {
         if !candidates.contains(&a.certificate_der) {
             candidates.push(a.certificate_der.clone());
+        }
+    }
+    if let Some(pool) = options.trust_anchor_pool.as_deref() {
+        for a in pool.iter() {
+            if !candidates.contains(&a.certificate_der) {
+                candidates.push(a.certificate_der.clone());
+            }
         }
     }
     for raw in candidates {
@@ -1584,9 +1615,9 @@ fn cert_id_matches(
 /// Lightweight pre-cache inspection of a DER RFC 6960 `OCSPResponse`.
 ///
 /// Returns `Some(earliest_next_update)` **only** when the outer `responseStatus` is
-/// `successful (0)` and a well-formed `BasicOCSPResponse` with at least one
+/// `successful (0)` and a well-formed `BasicOCSPResponse` with at least one non-`Unknown`
 /// `SingleResponse` is present (rejecting `tryLater`, `internalError`, `malformedRequest`,
-/// or garbage HTTP 200 payloads so they never poison a revocation cache).
+/// transient `unknown` replies, or garbage HTTP 200 payloads so they never poison a cache).
 pub fn peek_ocsp_cache_next_update(ocsp_der: &[u8]) -> Option<Option<SystemTime>> {
     if ocsp_der.is_empty() || ocsp_der.len() > MAX_OCSP_BYTES {
         return None;
@@ -1599,6 +1630,9 @@ pub fn peek_ocsp_cache_next_update(ocsp_der: &[u8]) -> Option<Option<SystemTime>
     }
     let mut earliest: Option<SystemTime> = None;
     for sr in &resp_data.single_responses {
+        if matches!(sr.status, ParsedOcspCertStatus::Unknown) {
+            return None;
+        }
         if let Some(nu) = sr.next_update {
             earliest = Some(match earliest {
                 Some(prev) => prev.min(nu),
@@ -1615,11 +1649,24 @@ pub fn peek_ocsp_cache_next_update(ocsp_der: &[u8]) -> Option<Option<SystemTime>
 /// without decoding the `revokedCertificates` list. Returns `Some(next_update)` on
 /// structurally valid CRL DER, or `None` on malformed/garbage payloads.
 pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> {
+    peek_crl_outer_header(crl_der).map(|(_, next_update)| next_update)
+}
+
+/// Strict O(1) RFC 5280 `CertificateList` outer & `TBSCertList` header parser shared by
+/// [`peek_crl_cache_next_update`] and `crypto_policy::check_crl_crypto`.
+///
+/// Validates `MAX_CRL_BYTES`, strict `BIT STRING` encoding for `signatureValue`,
+/// `signature` `AlgorithmIdentifier`, `issuer` `Name`, and `thisUpdate` `Time` (rejecting
+/// X.509 certificates, empty `tbsCertList`, and malformed `BIT STRING`s) without decoding
+/// `revokedCertificates`.
+pub(crate) fn peek_crl_outer_header(
+    crl_der: &[u8],
+) -> Option<(AlgorithmIdentifierOwned, Option<SystemTime>)> {
     if crl_der.is_empty() || crl_der.len() > MAX_CRL_BYTES {
         return None;
     }
     let mut outer = SliceReader::new(crl_der).ok()?;
-    let next_update = outer
+    let parsed = outer
         .sequence(|seq| {
             let tbs = AnyRef::decode(seq)?;
             if tbs.tag() != Tag::Sequence {
@@ -1631,13 +1678,13 @@ pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> 
                     seq.position(),
                 ));
             }
-            let _sig_alg = AlgorithmIdentifierOwned::decode(seq)?;
-            let sig_val = AnyRef::decode(seq)?;
-            if sig_val.tag() != Tag::BitString || !seq.is_finished() {
+            let sig_alg = AlgorithmIdentifierOwned::decode(seq)?;
+            let _sig_val = der::asn1::BitStringRef::decode(seq)?;
+            if !seq.is_finished() {
                 return Err(der::Error::new(
-                    der::ErrorKind::TagUnexpected {
-                        expected: Some(Tag::BitString),
-                        actual: sig_val.tag(),
+                    der::ErrorKind::TrailingData {
+                        decoded: seq.position(),
+                        remaining: seq.remaining_len(),
                     },
                     seq.position(),
                 ));
@@ -1645,17 +1692,19 @@ pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> 
             let mut tr = SliceReader::new(tbs.value())?;
             let first = AnyRef::decode(&mut tr)?;
             if first.tag() == Tag::Integer {
-                let sig = AnyRef::decode(&mut tr)?;
-                if sig.tag() != Tag::Sequence {
+                // RFC 5280 §5.1.2.1: optional version must be v2(1).
+                if first.value() != [1] {
                     return Err(der::Error::new(
-                        der::ErrorKind::TagUnexpected {
-                            expected: Some(Tag::Sequence),
-                            actual: sig.tag(),
-                        },
+                        der::ErrorKind::Value { tag: Tag::Integer },
                         tr.position(),
                     ));
                 }
-            } else if first.tag() != Tag::Sequence {
+                let _tbs_sig = AlgorithmIdentifierOwned::decode(&mut tr)?;
+            } else if first.tag() == Tag::Sequence {
+                // v1 CRL: `first` itself must be a valid `AlgorithmIdentifier`.
+                let mut alg_r = SliceReader::new(first.value())?;
+                let _oid = der::asn1::ObjectIdentifier::decode(&mut alg_r)?;
+            } else {
                 return Err(der::Error::new(
                     der::ErrorKind::TagUnexpected {
                         expected: Some(Tag::Sequence),
@@ -1684,10 +1733,10 @@ pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> 
             } else {
                 None
             };
-            Ok(nu)
+            Ok((sig_alg, nu))
         })
         .ok()?;
-    outer.is_finished().then_some(next_update)
+    outer.is_finished().then_some(parsed)
 }
 
 fn parse_crl_reason(der_bytes: &[u8]) -> Option<String> {

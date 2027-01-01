@@ -172,6 +172,7 @@ pub async fn probe_website_qwac(
             tls_cfg.clone(),
             CONNECT_TIMEOUT,
             READ_TIMEOUT,
+            TOTAL_TIMEOUT,
         )
         .await?
     } else {
@@ -223,7 +224,19 @@ pub(crate) async fn probe_website_qwac_with_client(
     net_client: &crate::http::NetClient,
     raw_url: &str,
 ) -> Result<QwacWebsiteProbe, QwacFetchError> {
-    let url = validate_qwac_url(raw_url)?;
+    #[cfg(feature = "test-loopback")]
+    let (url, loopback_mode) = if net_client.allow_loopback() {
+        let parsed = Url::parse(raw_url).map_err(|_| QwacFetchError::InvalidUrl)?;
+        if crate::http::is_allowed_loopback_url(&parsed, false) {
+            (parsed, true)
+        } else {
+            (validate_qwac_url(raw_url)?, false)
+        }
+    } else {
+        (validate_qwac_url(raw_url)?, false)
+    };
+    #[cfg(not(feature = "test-loopback"))]
+    let (url, loopback_mode) = (validate_qwac_url(raw_url)?, false);
     let host = url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
     let port = url
         .port_or_known_default()
@@ -245,8 +258,20 @@ pub(crate) async fn probe_website_qwac_with_client(
             tls_cfg,
             net_client.connect_timeout(),
             net_client.read_timeout(),
+            net_client.total_timeout(),
         )
         .await?
+    } else if loopback_mode {
+        let bare = strip_ipv6_brackets(host);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+            .await
+            .map_err(|_| QwacFetchError::Connection)?
+            .take(MAX_ADDRESSES)
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !a.ip().is_loopback()) {
+            return Err(QwacFetchError::NonPublicAddress);
+        }
+        capture_peer_tls_chain(host, &addrs, tls_cfg, net_client.connect_timeout()).await?
     } else {
         let addrs = resolve_public_addrs(host, port).await?;
         capture_peer_tls_chain(host, &addrs, tls_cfg, net_client.connect_timeout()).await?
@@ -329,7 +354,9 @@ fn build_tls_config_with_extra_roots(
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for der in extra_root_ders {
-        let _ = roots.add(CertificateDer::from(der.clone()));
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|_| QwacFetchError::Connection)?;
     }
     #[allow(deprecated)]
     let config = ClientConfig::builder_with_provider(Arc::new(
@@ -342,8 +369,15 @@ fn build_tls_config_with_extra_roots(
     Ok(Arc::new(config))
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, QwacFetchError> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let bare = strip_ipv6_brackets(host);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
         .await
         .map_err(|_| QwacFetchError::Connection)?
         .take(MAX_ADDRESSES + 1)
@@ -377,6 +411,7 @@ async fn capture_peer_tls_chain_via_proxy(
     tls_cfg: Arc<ClientConfig>,
     connect_timeout: Duration,
     read_timeout: Duration,
+    total_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
     let proxy_url = proxy.url();
     let is_https_proxy = match proxy_url.scheme() {
@@ -384,7 +419,8 @@ async fn capture_peer_tls_chain_via_proxy(
         "https" => true,
         _ => return Err(QwacFetchError::Connection),
     };
-    let proxy_host = proxy_url.host_str().ok_or(QwacFetchError::Connection)?;
+    let proxy_host_raw = proxy_url.host_str().ok_or(QwacFetchError::Connection)?;
+    let proxy_host = strip_ipv6_brackets(proxy_host_raw);
     let proxy_port = proxy_url
         .port_or_known_default()
         .ok_or(QwacFetchError::Connection)?;
@@ -419,13 +455,20 @@ async fn capture_peer_tls_chain_via_proxy(
                 .await
                 .map_err(|_| QwacFetchError::Timeout)?
                 .map_err(|_| QwacFetchError::Connection)?;
-        let tunneled =
-            perform_connect_handshake(proxy_tls, req.as_bytes(), connect_timeout, read_timeout)
-                .await?;
+        let tunneled = tokio::time::timeout(
+            total_timeout,
+            perform_connect_handshake(proxy_tls, req.as_bytes(), connect_timeout, read_timeout),
+        )
+        .await
+        .map_err(|_| QwacFetchError::Timeout)??;
         tls_handshake_extract_certs(host, tunneled, tls_cfg, connect_timeout).await
     } else {
-        let tunneled =
-            perform_connect_handshake(tcp, req.as_bytes(), connect_timeout, read_timeout).await?;
+        let tunneled = tokio::time::timeout(
+            total_timeout,
+            perform_connect_handshake(tcp, req.as_bytes(), connect_timeout, read_timeout),
+        )
+        .await
+        .map_err(|_| QwacFetchError::Timeout)??;
         tls_handshake_extract_certs(host, tunneled, tls_cfg, connect_timeout).await
     }
 }
@@ -449,7 +492,11 @@ async fn perform_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let mut header_count = 0usize;
     loop {
         let line = read_bounded_line(&mut reader, read_timeout).await?;
-        if line.is_empty() || line == "\r\n" || line == "\n" {
+        if line.is_empty() {
+            // Premature EOF before the terminating blank line of the CONNECT response.
+            return Err(QwacFetchError::Connection);
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
         header_count += 1;
@@ -511,8 +558,9 @@ async fn tls_handshake_extract_certs<S: AsyncRead + AsyncWrite + Unpin>(
     connect_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
     let connector = TlsConnector::from(tls_cfg);
+    let bare = strip_ipv6_brackets(host);
     let server_name =
-        ServerName::try_from(host.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;
+        ServerName::try_from(bare.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;
     let tls_stream = tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
@@ -622,5 +670,49 @@ fn map_reqwest_err(err: reqwest::Error) -> QwacFetchError {
         QwacFetchError::Timeout
     } else {
         QwacFetchError::Connection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_status_line_and_ipv6_bracket_helpers() {
+        assert!(is_http_200_status_line(
+            "HTTP/1.1 200 Connection Established\r\n"
+        ));
+        assert!(is_http_200_status_line("HTTP/1.0 200 OK\n"));
+        assert!(!is_http_200_status_line(
+            "HTTP/1.1 407 Proxy 200 Required\r\n"
+        ));
+        assert!(!is_http_200_status_line("HTTP/2 200 OK\r\n"));
+        assert_eq!(strip_ipv6_brackets("[fd00::1]"), "fd00::1");
+        assert_eq!(strip_ipv6_brackets("proxy.example"), "proxy.example");
+    }
+
+    #[tokio::test]
+    async fn connect_handshake_rejects_premature_eof() {
+        let (mut client_side, mut server_side) = tokio::io::duplex(256);
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 256];
+            let _ = server_side.read(&mut buf).await;
+            // Send 200 status + one header, then close WITHOUT terminating blank line.
+            let _ = server_side
+                .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n")
+                .await;
+            drop(server_side);
+        });
+        let err = perform_connect_handshake(
+            &mut client_side,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, QwacFetchError::Connection);
+        srv.await.unwrap();
     }
 }

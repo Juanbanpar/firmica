@@ -28,13 +28,13 @@ use firmica_engine::{
 use firmica_signing::DigestAlgorithm;
 use firmica_validation::{
     assess_document_signing, build_ocsp_request, build_ocsp_request_sha1, current_time,
-    parse_trusted_list, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
-    RevocationStatus, ValidationModel,
+    parse_iso8601_time, parse_trusted_list, verify_certificate_chain_with_pool, verify_crl,
+    verify_ocsp_response, RevocationStatus, ValidationModel,
 };
 use secrecy::SecretString;
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::SystemTime,
 };
@@ -45,13 +45,22 @@ pub use firmica_engine::ltv::{collect_revocation_urls, load_trust_anchors};
 const MAX_AIA_CONCURRENCY: usize = 4;
 const MAX_REVOCATION_CONCURRENCY: usize = 4;
 
+const DEFAULT_LTV_CACHE_ENTRIES: usize = 64;
+const DEFAULT_LTV_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 static DEFAULT_LTV_CLIENT: OnceLock<NetClient> = OnceLock::new();
+
+fn default_ltv_revocation_cache() -> RevocationCache {
+    RevocationCache::new()
+        .with_max_entries(DEFAULT_LTV_CACHE_ENTRIES)
+        .with_max_total_bytes(DEFAULT_LTV_CACHE_MAX_BYTES)
+}
 
 fn resolve_client(proxy: Option<&ProxyConfig>) -> Result<NetClient, OnlineLtvError> {
     if let Some(cfg) = proxy {
         return NetClient::builder()
             .proxy(Some(cfg.clone()))
-            .revocation_cache(RevocationCache::new())
+            .revocation_cache(default_ltv_revocation_cache())
             .build()
             .map_err(|_| OnlineLtvError::NetworkFailed);
     }
@@ -59,7 +68,7 @@ fn resolve_client(proxy: Option<&ProxyConfig>) -> Result<NetClient, OnlineLtvErr
         return Ok(client.clone());
     }
     let built = NetClient::builder()
-        .revocation_cache(RevocationCache::new())
+        .revocation_cache(default_ltv_revocation_cache())
         .build()
         .map_err(|_| OnlineLtvError::NetworkFailed)?;
     Ok(DEFAULT_LTV_CLIENT.get_or_init(|| built).clone())
@@ -221,18 +230,18 @@ pub(crate) async fn fetch_aia_intermediates_with_client(
         if urls_this_hop.is_empty() {
             break;
         }
-        let mut handles = Vec::with_capacity(urls_this_hop.len());
+        let mut join_set = tokio::task::JoinSet::new();
         for url in urls_this_hop {
             let c = client.clone();
             let s = sem.clone();
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = s.acquire_owned().await;
                 c.fetch_aia_certificates(&url).await.ok()
-            }));
+            });
         }
         let mut next_queue = Vec::new();
-        for handle in handles {
-            if let Ok(Some(certs)) = handle.await {
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(certs)) = res {
                 for cert in certs {
                     if known_certs.insert(cert.clone()) {
                         fetched.push(cert.clone());
@@ -285,35 +294,12 @@ pub(crate) async fn fetch_chain_revocations_with_client(
         .windows(2)
         .map(|pair| (pair[0].clone(), pair[1].clone()))
         .collect();
-    if pairs.is_empty() {
-        return;
-    }
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_REVOCATION_CONCURRENCY));
-    let mut handles = Vec::with_capacity(pairs.len());
-    for (subject_der, issuer_der) in pairs {
-        let c = client.clone();
-        let s = sem.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = s.acquire_owned().await;
-            fetch_single_cert_revocation(&c, &subject_der, &issuer_der, now, require_good_only)
-                .await
-        }));
-    }
-    for handle in handles {
-        if let Ok((ocsp_opt, crl_opt)) = handle.await {
-            if let Some(resp) = ocsp_opt {
-                if !ocsp_out.contains(&resp) {
-                    ocsp_out.push(resp);
-                }
-            }
-            if let Some(crl) = crl_opt {
-                if !crl_out.contains(&crl) {
-                    crl_out.push(crl);
-                }
-            }
-        }
-    }
+    fetch_pairs_revocations_concurrent(client, pairs, now, ocsp_out, crl_out, require_good_only)
+        .await;
 }
+
+type CrlInFlightMap =
+    Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<Arc<[u8]>>>>>>>;
 
 async fn fetch_single_cert_revocation(
     client: &NetClient,
@@ -321,6 +307,7 @@ async fn fetch_single_cert_revocation(
     issuer_der: &[u8],
     now: SystemTime,
     require_good_only: bool,
+    crl_in_flight: &CrlInFlightMap,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let Ok(assessment) = assess_document_signing(subject_der, now) else {
         return (None, None);
@@ -362,8 +349,23 @@ async fn fetch_single_cert_revocation(
         let Ok(parsed_url) = client.validate_revocation_for_client(&raw_url) else {
             continue;
         };
-        if let Ok(crl) = client.fetch_crl(&parsed_url).await {
-            let status = verify_crl(&crl, subject_der, issuer_der, now);
+        let cell = {
+            let mut map = crl_in_flight.lock().await;
+            map.entry(parsed_url.as_str().to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let crl_opt = cell
+            .get_or_init(|| async {
+                client
+                    .fetch_crl(&parsed_url)
+                    .await
+                    .ok()
+                    .map(Arc::<[u8]>::from)
+            })
+            .await;
+        if let Some(crl) = crl_opt.as_deref() {
+            let status = verify_crl(crl, subject_der, issuer_der, now);
             let accept = if require_good_only {
                 matches!(status, RevocationStatus::Good { .. })
             } else {
@@ -373,7 +375,7 @@ async fn fetch_single_cert_revocation(
                 )
             };
             if accept {
-                return (None, Some(crl));
+                return (None, Some(crl.to_vec()));
             }
         }
     }
@@ -499,18 +501,28 @@ async fn fetch_pairs_revocations_concurrent(
         return;
     }
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_REVOCATION_CONCURRENCY));
-    let mut handles = Vec::with_capacity(pairs.len());
+    let crl_in_flight: CrlInFlightMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // `JoinSet` automatically aborts all in-flight tasks if the caller drops/cancels this future.
+    let mut join_set = tokio::task::JoinSet::new();
     for (subject_der, issuer_der) in pairs {
         let c = client.clone();
         let s = sem.clone();
-        handles.push(tokio::spawn(async move {
+        let inflight = crl_in_flight.clone();
+        join_set.spawn(async move {
             let _permit = s.acquire_owned().await;
-            fetch_single_cert_revocation(&c, &subject_der, &issuer_der, now, require_good_only)
-                .await
-        }));
+            fetch_single_cert_revocation(
+                &c,
+                &subject_der,
+                &issuer_der,
+                now,
+                require_good_only,
+                &inflight,
+            )
+            .await
+        });
     }
-    for handle in handles {
-        if let Ok((ocsp_opt, crl_opt)) = handle.await {
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((ocsp_opt, crl_opt)) = res {
             if let Some(resp) = ocsp_opt {
                 if !ocsp_out.contains(&resp) {
                     ocsp_out.push(resp);
@@ -523,6 +535,34 @@ async fn fetch_pairs_revocations_concurrent(
             }
         }
     }
+}
+
+fn resolve_chain_for_revocation(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+    anchor_pool: &TrustAnchorPool,
+    primary_time: SystemTime,
+    fallback_time: Option<SystemTime>,
+    model: ValidationModel,
+) -> Vec<Vec<u8>> {
+    let chain = verify_certificate_chain_with_pool(
+        leaf_der,
+        intermediates,
+        anchor_pool,
+        primary_time,
+        model,
+    );
+    if !chain.verified_chain_der.is_empty() {
+        return chain.verified_chain_der;
+    }
+    if let Some(fb) = fallback_time.filter(|&t| t != primary_time) {
+        let chain_fb =
+            verify_certificate_chain_with_pool(leaf_der, intermediates, anchor_pool, fb, model);
+        if !chain_fb.verified_chain_der.is_empty() {
+            return chain_fb.verified_chain_der;
+        }
+    }
+    Vec::new()
 }
 
 pub(crate) async fn check_document_trust_with_client(
@@ -595,15 +635,23 @@ pub(crate) async fn check_document_trust_with_client(
             if sig.check.status != Integrity::Valid {
                 continue;
             }
+            let gen_time = sig
+                .check
+                .timestamp
+                .as_ref()
+                .and_then(|ts| ts.gen_time.as_deref())
+                .and_then(parse_iso8601_time);
+            let model = options.etsi_policy.validation_model;
             if let Some(leaf_der) = sig.check.certificate_der.as_deref() {
-                let chain = verify_certificate_chain_with_pool(
+                let chain = resolve_chain_for_revocation(
                     leaf_der,
                     &all_intermediates,
                     &anchor_pool,
                     now,
-                    ValidationModel::Shell,
+                    gen_time,
+                    model,
                 );
-                for pair in chain.verified_chain_der.windows(2) {
+                for pair in chain.windows(2) {
                     let key = (pair[0].clone(), pair[1].clone());
                     if pair_seen.insert(key.clone()) {
                         pairs_to_fetch.push(key);
@@ -616,14 +664,15 @@ pub(crate) async fn check_document_trust_with_client(
                 .as_ref()
                 .and_then(|ts| ts.certificate_der.as_deref())
             {
-                let tsa_chain = verify_certificate_chain_with_pool(
+                let tsa_chain = resolve_chain_for_revocation(
                     tsa_der,
                     &all_intermediates,
                     &anchor_pool,
-                    now,
-                    ValidationModel::Shell,
+                    gen_time.unwrap_or(now),
+                    Some(now),
+                    model,
                 );
-                for pair in tsa_chain.verified_chain_der.windows(2) {
+                for pair in tsa_chain.windows(2) {
                     let key = (pair[0].clone(), pair[1].clone());
                     if pair_seen.insert(key.clone()) {
                         pairs_to_fetch.push(key);
@@ -743,24 +792,31 @@ pub(crate) async fn upgrade_document_ltv_with_client(
     let mut pair_seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
     let mut pairs_to_fetch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for sig in &valid_sigs {
+        let gen_time = sig
+            .check
+            .timestamp
+            .as_ref()
+            .and_then(|ts| ts.gen_time.as_deref())
+            .and_then(parse_iso8601_time);
         if let Some(leaf_der) = sig.check.certificate_der.as_deref() {
             if !certificates.iter().any(|c| c.as_slice() == leaf_der) {
                 certificates.push(leaf_der.to_vec());
             }
-            let chain = verify_certificate_chain_with_pool(
+            let chain = resolve_chain_for_revocation(
                 leaf_der,
                 &embedded_certs,
                 &anchor_pool,
                 now,
+                gen_time,
                 ValidationModel::Shell,
             );
-            for cert in &chain.verified_chain_der {
+            for cert in &chain {
                 if !certificates.contains(cert) {
                     certificates.push(cert.clone());
                 }
             }
             if options.fetch_online_revocation {
-                for pair in chain.verified_chain_der.windows(2) {
+                for pair in chain.windows(2) {
                     let key = (pair[0].clone(), pair[1].clone());
                     if pair_seen.insert(key.clone()) {
                         pairs_to_fetch.push(key);
@@ -779,20 +835,21 @@ pub(crate) async fn upgrade_document_ltv_with_client(
             if !certificates.iter().any(|c| c.as_slice() == tsa_der) {
                 certificates.push(tsa_der.to_vec());
             }
-            let tsa_chain = verify_certificate_chain_with_pool(
+            let tsa_chain = resolve_chain_for_revocation(
                 tsa_der,
                 &embedded_certs,
                 &anchor_pool,
-                now,
+                gen_time.unwrap_or(now),
+                Some(now),
                 ValidationModel::Shell,
             );
-            for cert in &tsa_chain.verified_chain_der {
+            for cert in &tsa_chain {
                 if !certificates.contains(cert) {
                     certificates.push(cert.clone());
                 }
             }
             if options.fetch_online_revocation {
-                for pair in tsa_chain.verified_chain_der.windows(2) {
+                for pair in tsa_chain.windows(2) {
                     let key = (pair[0].clone(), pair[1].clone());
                     if pair_seen.insert(key.clone()) {
                         pairs_to_fetch.push(key);

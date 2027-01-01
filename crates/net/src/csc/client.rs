@@ -105,7 +105,9 @@ impl CscClient {
         Ok(Self {
             base_url: parsed,
             proxy: net_client.proxy().cloned(),
-            direct_client: net_client.https_direct_client().clone(),
+            direct_client: net_client
+                .public_https_direct_client()
+                .map_err(|()| CscError::Connection)?,
             proxied_client: net_client.https_proxied_client().cloned(),
             #[cfg(test)]
             test_client: None,

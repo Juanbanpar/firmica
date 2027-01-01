@@ -2308,14 +2308,31 @@ pub(crate) fn collect_anchors_at_time(
     at_time: SystemTime,
     validation_time: SystemTime,
 ) -> Vec<TrustAnchor> {
-    let mut anchors = policy.trust_anchors.clone();
-    let mut seen: std::collections::HashSet<Vec<u8>> =
-        anchors.iter().map(|a| a.certificate_der.clone()).collect();
+    let mut anchors: Vec<TrustAnchor> = Vec::new();
+    let mut index_by_der: std::collections::HashMap<Vec<u8>, usize> =
+        std::collections::HashMap::new();
+    let mut push_or_upgrade = |anchor: TrustAnchor| {
+        if let Some(&idx) = index_by_der.get(&anchor.certificate_der) {
+            if anchors[idx].qualified_service_type.is_none()
+                && anchor.qualified_service_type.is_some()
+            {
+                anchors[idx].qualified_service_type = anchor.qualified_service_type;
+                if anchor.label.is_some() {
+                    anchors[idx].label = anchor.label;
+                }
+            }
+        } else {
+            let idx = anchors.len();
+            index_by_der.insert(anchor.certificate_der.clone(), idx);
+            anchors.push(anchor);
+        }
+    };
+    for anchor in &policy.trust_anchors {
+        push_or_upgrade(anchor.clone());
+    }
     if let Some(pool) = &policy.trust_anchor_pool {
         for anchor in pool.iter() {
-            if seen.insert(anchor.certificate_der.clone()) {
-                anchors.push(anchor.clone());
-            }
+            push_or_upgrade(anchor.clone());
         }
     }
     for tsl in &policy.trusted_lists {
@@ -2323,9 +2340,7 @@ pub(crate) fn collect_anchors_at_time(
             continue;
         }
         for anchor in tsl.anchors_at(at_time) {
-            if seen.insert(anchor.certificate_der.clone()) {
-                anchors.push(anchor);
-            }
+            push_or_upgrade(anchor);
         }
     }
     anchors
