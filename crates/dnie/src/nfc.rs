@@ -21,7 +21,6 @@ const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1
 const EC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
-const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 
 /// One publicly visible certificate discovered on a contactless Spanish DNIe over NFC.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,9 +186,6 @@ fn cert_capabilities(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<Signing
             SignatureAlgorithm::RsaPkcs1v15Sha256,
             SignatureAlgorithm::RsaPkcs1v15Sha384,
             SignatureAlgorithm::RsaPkcs1v15Sha512,
-            SignatureAlgorithm::RsaPssSha256,
-            SignatureAlgorithm::RsaPssSha384,
-            SignatureAlgorithm::RsaPssSha512,
         ];
         return Some((
             SignatureAlgorithm::RsaPkcs1v15Sha256,
@@ -209,8 +205,6 @@ fn cert_capabilities(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<Signing
             SignatureAlgorithm::EcdsaP256Sha256
         } else if curve == P384_OID {
             SignatureAlgorithm::EcdsaP384Sha384
-        } else if curve == P521_OID {
-            SignatureAlgorithm::EcdsaP521Sha512
         } else {
             return None;
         };

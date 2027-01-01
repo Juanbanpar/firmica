@@ -76,7 +76,10 @@ pub enum TslFetchError {
     /// TCP or TLS connection failed.
     #[error("TSL connection failed")]
     Connection,
-    /// Non-200 status, redirect, empty body, or response exceeding [`MAX_TSL_DOWNLOAD_BYTES`].
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("TSL endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or response exceeding [`MAX_TSL_DOWNLOAD_BYTES`].
     #[error("TSL endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// XML parsing, XMLDSig verification, signer trust, or `NextUpdate` check failed.
@@ -865,7 +868,7 @@ async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetc
         .await
         .map_err(classify_error)?;
     if response.status() != StatusCode::OK {
-        return Err(TslFetchError::InvalidResponse);
+        return Err(TslFetchError::HttpStatus(response.status().as_u16()));
     }
     if response
         .content_length()
@@ -1120,10 +1123,10 @@ mod tests {
         let fetched = get_tsl_xml(&client, &url).await.unwrap();
         assert_eq!(fetched, signed_tsl);
 
-        // Redirect fails closed.
+        // Redirect fails closed with structured HTTP status.
         assert_eq!(
             get_tsl_xml(&client, &url).await,
-            Err(TslFetchError::InvalidResponse)
+            Err(TslFetchError::HttpStatus(302))
         );
         server.await.unwrap();
 

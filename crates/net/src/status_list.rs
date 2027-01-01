@@ -42,7 +42,10 @@ pub enum StatusListFetchError {
     /// TCP/TLS connection failed.
     #[error("Token Status List connection failed")]
     Connection,
-    /// Non-200 HTTP status, redirect, empty body, or oversized response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("Token Status List endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or oversized response.
     #[error("Token Status List endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// Signature, structure, or zip-bomb verification failed.
@@ -146,7 +149,7 @@ pub async fn fetch_status_list_bytes(
         })?;
 
     if resp.status() != StatusCode::OK {
-        return Err(StatusListFetchError::InvalidResponse);
+        return Err(StatusListFetchError::HttpStatus(resp.status().as_u16()));
     }
     if resp
         .content_length()

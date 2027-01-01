@@ -67,7 +67,10 @@ pub enum LoTEFetchError {
     /// TCP or TLS connection failed.
     #[error("LoTE connection failed")]
     Connection,
-    /// Non-200 HTTP status, redirect, empty body, or oversized response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("LoTE endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or oversized response.
     #[error("LoTE endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// Parsing, JAdES/XAdES signature verification, signer trust, or `NextUpdate` check failed.
@@ -466,7 +469,7 @@ async fn fetch_with_client(client: &Client, url: Url) -> Result<Vec<u8>, LoTEFet
             }
         })?;
     if response.status() != StatusCode::OK {
-        return Err(LoTEFetchError::InvalidResponse);
+        return Err(LoTEFetchError::HttpStatus(response.status().as_u16()));
     }
     if response
         .content_length()

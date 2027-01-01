@@ -19,8 +19,8 @@ use firmica_engine::{
     ltv::{self as engine_ltv, ValidationMaterial},
     validate_document_with_evidence_records,
     verification::{
-        verify_at, verify_with_trust, DocumentSignature, SignatureFormat, TrustVerificationOptions,
-        Verification,
+        verify_at, verify_at_with_password, verify_with_trust, DocumentSignature, SignatureFormat,
+        TrustVerificationOptions, Verification,
     },
     DocumentValidationReport, EtsiValidationPolicy, Integrity, TrustAnchor, TrustedListSummary,
 };
@@ -54,6 +54,12 @@ pub enum OnlineLtvError {
     /// Embedding LTV validation data or generating a cryptographic nonce failed.
     #[error("failed to embed LTV validation data")]
     EncodingFailed,
+    /// Input document or validation material exceeded supported size limits.
+    #[error("document or LTV material exceeds size limits")]
+    InputTooLarge,
+    /// Document profile cannot be upgraded (e.g. encrypted PDF without password or DocMDP `/P 1`).
+    #[error("document profile does not permit LTV upgrade")]
+    UnsupportedProfile,
 }
 
 /// Generate a cryptographically random non-zero 64-bit RFC 3161 TSA nonce using
@@ -232,8 +238,27 @@ pub async fn check_document_trust_with_policy_and_er(
 ) -> (Verification, DocumentValidationReport) {
     let now = current_time();
     let base = verify_at(document_bytes, original_bytes, now);
-    etsi_policy.validation_time = now;
-    etsi_policy.trust_anchors = trust_anchors.clone();
+    // Merge caller-supplied trust anchors without clobbering anchors already in `etsi_policy`.
+    for anchor in &trust_anchors {
+        if !etsi_policy
+            .trust_anchors
+            .iter()
+            .any(|existing| existing.certificate_der == anchor.certificate_der)
+        {
+            etsi_policy.trust_anchors.push(anchor.clone());
+        }
+    }
+    let mut effective_anchors = etsi_policy.trust_anchors.clone();
+    for tsl in &etsi_policy.trusted_lists {
+        for anchor in tsl.anchors_at(now) {
+            if !effective_anchors
+                .iter()
+                .any(|existing| existing.certificate_der == anchor.certificate_der)
+            {
+                effective_anchors.push(anchor);
+            }
+        }
+    }
 
     let mut all_intermediates = extract_embedded_certificates(document_bytes, original_bytes);
     for extra in &etsi_policy.extra_certificates_der {
@@ -273,7 +298,8 @@ pub async fn check_document_trust_with_policy_and_er(
             let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
                 continue;
             };
-            let chain = verify_certificate_chain(leaf_der, &all_intermediates, &trust_anchors, now);
+            let chain =
+                verify_certificate_chain(leaf_der, &all_intermediates, &effective_anchors, now);
             fetch_chain_revocations(
                 &chain.verified_chain_der,
                 now,
@@ -290,7 +316,7 @@ pub async fn check_document_trust_with_policy_and_er(
                 .and_then(|ts| ts.certificate_der.as_deref())
             {
                 let tsa_chain =
-                    verify_certificate_chain(tsa_der, &all_intermediates, &trust_anchors, now);
+                    verify_certificate_chain(tsa_der, &all_intermediates, &effective_anchors, now);
                 fetch_chain_revocations(
                     &tsa_chain.verified_chain_der,
                     now,
@@ -314,7 +340,7 @@ pub async fn check_document_trust_with_policy_and_er(
     );
 
     let opts = TrustVerificationOptions {
-        trust_anchors,
+        trust_anchors: effective_anchors,
         extra_certificates_der: all_intermediates,
         ocsp_responses_der,
         crls_der,
@@ -416,7 +442,7 @@ pub async fn upgrade_document_ltv_with_pdf_password(
     pdf_password: Option<SecretString>,
 ) -> Result<Vec<u8>, OnlineLtvError> {
     let now = current_time();
-    let base = verify_at(document_bytes, original_bytes, now);
+    let base = verify_at_with_password(document_bytes, original_bytes, now, pdf_password.as_ref());
     let Verification::Signatures(sigs) = base else {
         return Err(OnlineLtvError::NoEligibleSignature);
     };
@@ -526,6 +552,8 @@ fn map_engine_ltv_error(error: engine_ltv::LtvError) -> OnlineLtvError {
         engine_ltv::LtvError::InvalidAnchors => OnlineLtvError::InvalidAnchors,
         engine_ltv::LtvError::NoEligibleSignature => OnlineLtvError::NoEligibleSignature,
         engine_ltv::LtvError::UnsupportedFormat => OnlineLtvError::UnsupportedFormat,
+        engine_ltv::LtvError::InputTooLarge => OnlineLtvError::InputTooLarge,
+        engine_ltv::LtvError::UnsupportedProfile => OnlineLtvError::UnsupportedProfile,
         engine_ltv::LtvError::TimestampFailed => OnlineLtvError::NetworkFailed,
         engine_ltv::LtvError::EncodingFailed | _ => OnlineLtvError::EncodingFailed,
     }

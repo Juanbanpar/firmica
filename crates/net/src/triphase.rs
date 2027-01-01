@@ -536,7 +536,7 @@ impl TriphaseBatchClient {
             .build()
             .ok();
         let proxied_client = proxy.as_ref().and_then(|cfg| {
-            let reqwest_proxy = reqwest::Proxy::all(cfg.url().as_str()).ok()?;
+            let reqwest_proxy = cfg.to_reqwest_proxy().ok()?;
             Client::builder()
                 .redirect(Policy::none())
                 .no_proxy()

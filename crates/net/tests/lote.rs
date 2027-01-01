@@ -70,7 +70,7 @@ fn lote_disk_cache_verifies_on_store_and_rejects_tampered_cache_file() {
     let anchor = TrustAnchor::from_der(cert_der.clone()).unwrap();
 
     let payload = format!(
-        r#"{{"ListAndSchemeInformation":{{"LoTEVersionIdentifier":"1","LoTESequenceNumber":5,"LoTEType":"{LOTE_TYPE_EU_PID_PROVIDERS}","SchemeTerritory":"EU","ListIssueDateTime":"2026-01-01T00:00:00Z","NextUpdate":"2027-01-01T00:00:00Z"}}}}"#
+        r#"{{"ListAndSchemeInformation":{{"LoTEVersionIdentifier":"1","LoTESequenceNumber":5,"LoTEType":"{LOTE_TYPE_EU_PID_PROVIDERS}","SchemeTerritory":"EU","ListIssueDateTime":"2026-01-01T00:00:00Z","NextUpdate":"2099-01-01T00:00:00Z"}}}}"#
     );
     let header = format!(
         r#"{{"alg":"RS256","x5c":["{}"]}}"#,

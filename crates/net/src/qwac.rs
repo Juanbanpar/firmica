@@ -2,14 +2,21 @@
 //! website authentication: captures the peer TLS certificate chain and discovers/fetches
 //! HTTP `Link: <url>; rel="tls-certificate-binding"` (RFC 8288) 2-QWAC JAdES bindings.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::is_public,
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+};
 use reqwest::{header::LINK, redirect::Policy, Client, StatusCode};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
 use tokio_rustls::{
     rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
     TlsConnector,
@@ -43,7 +50,10 @@ pub enum QwacFetchError {
     /// TCP or TLS connection failed.
     #[error("QWAC TLS/HTTP connection failed")]
     Connection,
-    /// Endpoint returned an unexpected status or oversized binding response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("QWAC endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Endpoint returned an unexpected or oversized binding response.
     #[error("QWAC endpoint returned an invalid or oversized response")]
     InvalidResponse,
 }
@@ -146,19 +156,24 @@ pub async fn probe_website_qwac(
         .port_or_known_default()
         .ok_or(QwacFetchError::InvalidUrl)?;
 
-    // Resolve and pin public IP addresses up front.
-    let addrs = resolve_public_addrs(host, port).await?;
+    let active_proxy = proxy.filter(|p| !p.bypasses_host(host));
 
-    // 1. Capture the peer TLS certificate chain via rustls with standard WebPKI roots.
-    let tls_cert_chain_der = capture_peer_tls_chain(host, &addrs).await?;
+    // 1. Capture the peer TLS certificate chain via rustls (through HTTP CONNECT tunnel when proxied).
+    let tls_cert_chain_der = if let Some(proxy_cfg) = active_proxy {
+        capture_peer_tls_chain_via_proxy(host, port, proxy_cfg).await?
+    } else {
+        let addrs = resolve_public_addrs(host, port).await?;
+        capture_peer_tls_chain(host, &addrs).await?
+    };
 
-    // 2. Inspect HTTP Link headers for a 2-QWAC TLS Certificate Binding URL.
-    let client = build_http_client(host, &addrs, proxy)?;
-    let resp = client
-        .head(url.clone())
-        .send()
-        .await
-        .map_err(map_reqwest_err)?;
+    // 2. Inspect HTTP Link headers for a 2-QWAC TLS Certificate Binding URL
+    //    (HEAD first, falling back to GET on 405 Method Not Allowed / 501 Not Implemented).
+    let resp = if let Some(proxy_cfg) = active_proxy {
+        let client = build_proxied_http_client(proxy_cfg)?;
+        send_head_or_get(&client, &url).await?
+    } else {
+        send_head_or_get(pooled_direct_http_client()?, &url).await?
+    };
 
     let mut binding_url: Option<Url> = None;
     for val in resp.headers().get_all(LINK) {
@@ -172,12 +187,12 @@ pub async fn probe_website_qwac(
 
     let tls_binding_jws = if let Some(ref b_url) = binding_url {
         let b_host = b_url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
-        let b_port = b_url
-            .port_or_known_default()
-            .ok_or(QwacFetchError::InvalidUrl)?;
-        let b_addrs = resolve_public_addrs(b_host, b_port).await?;
-        let b_client = build_http_client(b_host, &b_addrs, proxy)?;
-        let bytes = fetch_bounded_bytes(&b_client, b_url.clone()).await?;
+        let bytes = if let Some(proxy_cfg) = proxy.filter(|p| !p.bypasses_host(b_host)) {
+            let b_client = build_proxied_http_client(proxy_cfg)?;
+            fetch_bounded_bytes(&b_client, b_url.clone()).await?
+        } else {
+            fetch_bounded_bytes(pooled_direct_http_client()?, b_url.clone()).await?
+        };
         Some(String::from_utf8(bytes).map_err(|_| QwacFetchError::InvalidResponse)?)
     } else {
         None
@@ -189,6 +204,68 @@ pub async fn probe_website_qwac(
         tls_binding_url: binding_url.map(|u| u.to_string()),
         tls_binding_jws,
     })
+}
+
+async fn send_head_or_get(client: &Client, url: &Url) -> Result<reqwest::Response, QwacFetchError> {
+    let resp = client
+        .head(url.clone())
+        .send()
+        .await
+        .map_err(map_reqwest_err)?;
+    if matches!(
+        resp.status(),
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(map_reqwest_err)
+    } else {
+        Ok(resp)
+    }
+}
+
+static SHARED_TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, ()>> = OnceLock::new();
+
+fn shared_tls_config() -> Result<Arc<ClientConfig>, QwacFetchError> {
+    SHARED_TLS_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[allow(deprecated)]
+            let config = ClientConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .as_ref()
+        .cloned()
+        .map_err(|_| QwacFetchError::Connection)
+}
+
+static POOLED_DIRECT_HTTP: OnceLock<Result<Client, ()>> = OnceLock::new();
+
+fn pooled_direct_http_client() -> Result<&'static Client, QwacFetchError> {
+    POOLED_DIRECT_HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .redirect(Policy::none())
+                .no_proxy()
+                .https_only(true)
+                .dns_resolver(Arc::new(PublicIpResolver))
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| QwacFetchError::Connection)
 }
 
 async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, QwacFetchError> {
@@ -210,24 +287,88 @@ async fn capture_peer_tls_chain(
     host: &str,
     addrs: &[SocketAddr],
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| QwacFetchError::Connection)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name =
-        ServerName::try_from(host.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;
-
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
         .map_err(|_| QwacFetchError::Connection)?;
+    tls_handshake_extract_certs(host, stream).await
+}
+
+async fn capture_peer_tls_chain_via_proxy(
+    host: &str,
+    port: u16,
+    proxy: &ProxyConfig,
+) -> Result<Vec<Vec<u8>>, QwacFetchError> {
+    let proxy_url = proxy.url();
+    if proxy_url.scheme() != "http" {
+        return Err(QwacFetchError::Connection);
+    }
+    let proxy_host = proxy_url.host_str().ok_or(QwacFetchError::Connection)?;
+    let proxy_port = proxy_url
+        .port_or_known_default()
+        .ok_or(QwacFetchError::Connection)?;
+    let mut stream = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((proxy_host, proxy_port)),
+    )
+    .await
+    .map_err(|_| QwacFetchError::Timeout)?
+    .map_err(|_| QwacFetchError::Connection)?;
+
+    let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let user = percent_decode_simple(proxy_url.username());
+        let pass = proxy_url
+            .password()
+            .map(percent_decode_simple)
+            .unwrap_or_default();
+        let raw = format!("{user}:{pass}");
+        req.push_str("Proxy-Authorization: Basic ");
+        req.push_str(&encode_base64_std(raw.as_bytes()));
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(CONNECT_TIMEOUT, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| QwacFetchError::Timeout)?
+        .map_err(|_| QwacFetchError::Connection)?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut status_line))
+        .await
+        .map_err(|_| QwacFetchError::Timeout)?
+        .map_err(|_| QwacFetchError::Connection)?;
+    if n == 0 || !status_line.contains(" 200") {
+        return Err(QwacFetchError::Connection);
+    }
+    let mut header_count = 0usize;
+    loop {
+        let mut line = String::new();
+        let read = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .map_err(|_| QwacFetchError::Timeout)?
+            .map_err(|_| QwacFetchError::Connection)?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > 64 {
+            return Err(QwacFetchError::InvalidResponse);
+        }
+    }
+    let stream = reader.into_inner();
+    tls_handshake_extract_certs(host, stream).await
+}
+
+async fn tls_handshake_extract_certs(
+    host: &str,
+    stream: TcpStream,
+) -> Result<Vec<Vec<u8>>, QwacFetchError> {
+    let connector = TlsConnector::from(shared_tls_config()?);
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;
     let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
@@ -244,32 +385,71 @@ async fn capture_peer_tls_chain(
     Ok(certs)
 }
 
-fn build_http_client(
-    host: &str,
-    addrs: &[SocketAddr],
-    proxy: Option<&ProxyConfig>,
-) -> Result<Client, QwacFetchError> {
-    let mut builder = Client::builder()
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_base64_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn build_proxied_http_client(proxy_cfg: &ProxyConfig) -> Result<Client, QwacFetchError> {
+    let reqwest_proxy = proxy_cfg
+        .to_reqwest_proxy()
+        .map_err(|_| QwacFetchError::Connection)?;
+    Client::builder()
         .redirect(Policy::none())
         .no_proxy()
+        .https_only(true)
+        .proxy(reqwest_proxy)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT);
-    if let Some(proxy_cfg) = proxy.filter(|p| !p.bypasses_host(host)) {
-        let reqwest_proxy = proxy_cfg
-            .to_reqwest_proxy()
-            .map_err(|_| QwacFetchError::Connection)?;
-        builder = builder.proxy(reqwest_proxy);
-    } else {
-        builder = builder.resolve_to_addrs(host, addrs);
-    }
-    builder.build().map_err(|_| QwacFetchError::Connection)
+        .timeout(TOTAL_TIMEOUT)
+        .build()
+        .map_err(|_| QwacFetchError::Connection)
 }
 
 async fn fetch_bounded_bytes(client: &Client, url: Url) -> Result<Vec<u8>, QwacFetchError> {
     let mut resp = client.get(url).send().await.map_err(map_reqwest_err)?;
     if resp.status() != StatusCode::OK {
-        return Err(QwacFetchError::InvalidResponse);
+        return Err(QwacFetchError::HttpStatus(resp.status().as_u16()));
     }
     if resp
         .content_length()
@@ -291,7 +471,9 @@ async fn fetch_bounded_bytes(client: &Client, url: Url) -> Result<Vec<u8>, QwacF
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> QwacFetchError {
-    if err.is_timeout() {
+    if is_non_public_ip_error(&err) {
+        QwacFetchError::NonPublicAddress
+    } else if err.is_timeout() {
         QwacFetchError::Timeout
     } else {
         QwacFetchError::Connection
