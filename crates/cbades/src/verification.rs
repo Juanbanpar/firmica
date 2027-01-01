@@ -114,9 +114,9 @@ pub fn inspect_ltv(
             .iter()
             .filter(|t| t.status == Integrity::Valid)
             .count();
-        summary.cert_count += d.validation_data.certificates_der.len();
-        summary.crl_count += d.validation_data.crls_der.len();
-        summary.ocsp_count += d.validation_data.ocsps_der.len();
+        summary.cert_count += d.validation_data.certificates.len();
+        summary.crl_count += d.validation_data.crls.len();
+        summary.ocsp_count += d.validation_data.ocsps.len();
     }
     summary.has_validation_data =
         summary.cert_count > 0 || summary.crl_count > 0 || summary.ocsp_count > 0;
@@ -132,23 +132,23 @@ pub fn extract_validation_data(
     let mut merged = CbadesValidationData::default();
     for d in details {
         for c in d.certificate_chain_der {
-            if !merged.certificates_der.contains(&c) {
-                merged.certificates_der.push(c);
+            if !merged.certificates.contains(&c) {
+                merged.certificates.push(c);
             }
         }
-        for c in d.validation_data.certificates_der {
-            if !merged.certificates_der.contains(&c) {
-                merged.certificates_der.push(c);
+        for c in d.validation_data.certificates {
+            if !merged.certificates.contains(&c) {
+                merged.certificates.push(c);
             }
         }
-        for crl in d.validation_data.crls_der {
-            if !merged.crls_der.contains(&crl) {
-                merged.crls_der.push(crl);
+        for crl in d.validation_data.crls {
+            if !merged.crls.contains(&crl) {
+                merged.crls.push(crl);
             }
         }
-        for ocsp in d.validation_data.ocsps_der {
-            if !merged.ocsps_der.contains(&ocsp) {
-                merged.ocsps_der.push(ocsp);
+        for ocsp in d.validation_data.ocsps {
+            if !merged.ocsps.contains(&ocsp) {
+                merged.ocsps.push(ocsp);
             }
         }
     }
@@ -518,7 +518,7 @@ fn collect_val_data(val: &Value, out: &mut CbadesValidationData) {
     {
         for item in x_vals {
             if let Some(b) = extract_pki_ob_bytes(item, true) {
-                out.certificates_der.push(b);
+                out.certificates.push(b);
             }
         }
     }
@@ -532,7 +532,7 @@ fn collect_val_data(val: &Value, out: &mut CbadesValidationData) {
         {
             for item in crls {
                 if let Some(b) = extract_pki_ob_bytes(item, false) {
-                    out.crls_der.push(b);
+                    out.crls.push(b);
                 }
             }
         }
@@ -542,7 +542,7 @@ fn collect_val_data(val: &Value, out: &mut CbadesValidationData) {
         {
             for item in ocsps {
                 if let Some(b) = extract_pki_ob_bytes(item, false) {
-                    out.ocsps_der.push(b);
+                    out.ocsps.push(b);
                 }
             }
         }

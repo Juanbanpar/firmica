@@ -53,21 +53,20 @@ pub struct CbadesOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CbadesValidationData {
     /// DER-encoded X.509 certificates (`xVals`).
-    pub certificates_der: Vec<Vec<u8>>,
+    pub certificates: Vec<Vec<u8>>,
     /// DER-encoded RFC 5280 CRLs (`rVals.crlVals`).
-    pub crls_der: Vec<Vec<u8>>,
+    pub crls: Vec<Vec<u8>>,
     /// DER-encoded RFC 6960 OCSP responses (`rVals.ocspVals`).
-    pub ocsps_der: Vec<Vec<u8>>,
+    pub ocsps: Vec<Vec<u8>>,
 }
 
 impl CbadesValidationData {
-    /// Construct validation data from DER-encoded certificates, CRLs, and OCSP responses,
-    /// matching the field convention of other Firmica format crates.
+    /// Construct validation data from DER-encoded certificates, CRLs, and OCSP responses.
     pub fn new(certificates: Vec<Vec<u8>>, crls: Vec<Vec<u8>>, ocsps: Vec<Vec<u8>>) -> Self {
         Self {
-            certificates_der: certificates,
-            crls_der: crls,
-            ocsps_der: ocsps,
+            certificates,
+            crls,
+            ocsps,
         }
     }
 }
@@ -80,35 +79,19 @@ pub fn sign_sign1(
     options: &CbadesOptions,
     signing_time: SystemTime,
 ) -> Result<Vec<u8>, CbadesError> {
-    if payload.len() > MAX_CONTENT_BYTES {
-        return Err(CbadesError::InputTooLarge);
-    }
-    let (leaf_der, chain_der) = validate_key_certs(key)?;
-    let (protected_bytes, unprotected_map) =
-        build_cbades_headers(algorithm, &leaf_der, &chain_der, options, signing_time)?;
-    let sig_structure = build_sig_structure_sign1(&protected_bytes, &[], payload)?;
-    let sig_bytes = sign_cose_input(key, algorithm, &sig_structure)?;
-
-    let payload_val = if options.detached {
-        Value::Null
-    } else {
-        Value::Bytes(payload.to_vec())
-    };
-    let cose = Value::Tag(
-        TAG_COSE_SIGN1,
-        Box::new(Value::Array(vec![
-            Value::Bytes(protected_bytes),
-            Value::Map(unprotected_map),
-            payload_val,
-            Value::Bytes(sig_bytes),
-        ])),
-    );
-    encode_cbor(&cose)
+    sign_sign1_inner(
+        key,
+        payload,
+        algorithm,
+        options,
+        signing_time,
+        None::<fn(&[u8]) -> Result<Vec<u8>, CbadesError>>,
+    )
 }
 
 /// Sign `payload` as an ETSI TS 119 152-1 **CB-AdES-B-T** `COSE_Sign1` by calling
 /// `timestamp_fn` with the exact COSE signature bytes and embedding the verified RFC 3161
-/// `TimeStampToken` inside `uHeaders[sigTst]`.
+/// `TimeStampToken` inside `uHeaders[sigTst]` in a single CBOR encode pass.
 pub fn sign_sign1_with_timestamp<F>(
     key: &mut dyn SigningKey,
     payload: &[u8],
@@ -120,10 +103,61 @@ pub fn sign_sign1_with_timestamp<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, CbadesError>,
 {
-    let base = sign_sign1(key, payload, algorithm, options, signing_time)?;
-    let (_, _, _, sig_bytes) = decode_sign1_parts(&base)?;
-    let token_der = timestamp_fn(&sig_bytes)?;
-    add_signature_timestamp(&base, &token_der)
+    sign_sign1_inner(
+        key,
+        payload,
+        algorithm,
+        options,
+        signing_time,
+        Some(timestamp_fn),
+    )
+}
+
+fn sign_sign1_inner<F>(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &CbadesOptions,
+    signing_time: SystemTime,
+    timestamp_fn: Option<F>,
+) -> Result<Vec<u8>, CbadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, CbadesError>,
+{
+    if payload.len() > MAX_CONTENT_BYTES {
+        return Err(CbadesError::InputTooLarge);
+    }
+    let (leaf_der, chain_der) = validate_key_certs(key)?;
+    let (protected_bytes, mut unprotected_map) =
+        build_cbades_headers(algorithm, &leaf_der, &chain_der, options, signing_time)?;
+    let sig_structure = build_sig_structure_sign1(&protected_bytes, &[], payload)?;
+    let sig_bytes = sign_cose_input(key, algorithm, &sig_structure)?;
+
+    if let Some(ts_fn) = timestamp_fn {
+        let token_der = ts_fn(&sig_bytes)?;
+        if token_der.is_empty() || token_der.len() > MAX_TIMESTAMP_TOKEN_BYTES {
+            return Err(CbadesError::InvalidTimestamp);
+        }
+        let check = firmica_cades::verify_timestamp_token(&token_der, &[&sig_bytes]);
+        if check.status != Integrity::Valid {
+            return Err(CbadesError::InvalidTimestamp);
+        }
+        let tst_container = Value::Map(vec![(
+            cbor_int(TST_CONTAINER_TST_TOKENS),
+            Value::Array(vec![Value::Map(vec![(
+                cbor_int(TST_TOKEN_VAL),
+                Value::Bytes(token_der),
+            )])]),
+        )]);
+        append_u_header(&mut unprotected_map, UHDR_SIG_TST, tst_container)?;
+    }
+
+    let payload_val = if options.detached {
+        Value::Null
+    } else {
+        Value::Bytes(payload.to_vec())
+    };
+    encode_sign1_parts(protected_bytes, unprotected_map, payload_val, sig_bytes)
 }
 
 /// Upgrade a CB-AdES-B-B `COSE_Sign1` to **CB-AdES-B-T** by verifying and appending an RFC 3161
@@ -158,10 +192,10 @@ pub fn add_validation_data(
     cbades_bytes: &[u8],
     data: &CbadesValidationData,
 ) -> Result<Vec<u8>, CbadesError> {
-    if data.certificates_der.is_empty() && data.crls_der.is_empty() && data.ocsps_der.is_empty() {
+    if data.certificates.is_empty() && data.crls.is_empty() && data.ocsps.is_empty() {
         return Err(CbadesError::InvalidOptions);
     }
-    for c in &data.certificates_der {
+    for c in &data.certificates {
         if c.is_empty() || c.len() > MAX_CERTIFICATE_BYTES {
             return Err(CbadesError::InvalidCertificate);
         }
@@ -171,11 +205,11 @@ pub fn add_validation_data(
         decode_sign1_parts(cbades_bytes)?;
 
     let mut val_map = Vec::new();
-    if !data.certificates_der.is_empty() {
+    if !data.certificates.is_empty() {
         val_map.push((
             cbor_int(VAL_DATA_X_VALS),
             Value::Array(
-                data.certificates_der
+                data.certificates
                     .iter()
                     .map(|c| {
                         Value::Map(vec![(
@@ -187,24 +221,24 @@ pub fn add_validation_data(
             ),
         ));
     }
-    if !data.crls_der.is_empty() || !data.ocsps_der.is_empty() {
+    if !data.crls.is_empty() || !data.ocsps.is_empty() {
         let mut r_map = Vec::new();
-        if !data.crls_der.is_empty() {
+        if !data.crls.is_empty() {
             r_map.push((
                 cbor_int(R_VALS_CRL_VALS),
                 Value::Array(
-                    data.crls_der
+                    data.crls
                         .iter()
                         .map(|c| Value::Map(vec![(cbor_int(PKI_OB_VAL), Value::Bytes(c.clone()))]))
                         .collect(),
                 ),
             ));
         }
-        if !data.ocsps_der.is_empty() {
+        if !data.ocsps.is_empty() {
             r_map.push((
                 cbor_int(R_VALS_OCSP_VALS),
                 Value::Array(
-                    data.ocsps_der
+                    data.ocsps
                         .iter()
                         .map(|o| Value::Map(vec![(cbor_int(PKI_OB_VAL), Value::Bytes(o.clone()))]))
                         .collect(),

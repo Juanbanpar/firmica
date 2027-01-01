@@ -342,9 +342,9 @@ fn cbades_b_t_lt_lta_multi_lta_detached_cosign_and_countersign() {
     let b_lt = add_validation_data(
         &b_t,
         &CbadesValidationData {
-            certificates_der: vec![tsa_cert, cert1],
-            crls_der: Vec::new(),
-            ocsps_der: Vec::new(),
+            certificates: vec![tsa_cert, cert1],
+            crls: Vec::new(),
+            ocsps: Vec::new(),
         },
     )
     .unwrap();
@@ -353,7 +353,7 @@ fn cbades_b_t_lt_lta_multi_lta_detached_cosign_and_countersign() {
     assert_eq!(lt_summary.cert_count, 2);
     assert!(!extract_validation_data(&b_lt, None)
         .unwrap()
-        .certificates_der
+        .certificates
         .is_empty());
 
     // 4. Upgrade B-LT -> B-LTA + 2nd archive timestamp renewal!

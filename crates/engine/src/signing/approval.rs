@@ -192,6 +192,70 @@ pub fn sign_detached_cades_reader_at<R: std::io::Read>(
     )?)
 }
 
+/// Stream-sign an arbitrarily large detached document from `reader` in 64 KiB chunks
+/// into a detached **CAdES-T** CMS `SignedData` container (O(1) RAM) by calling
+/// `exchange_tsa` with the DER-encoded RFC 3161 `TimeStampReq` over the CMS signature
+/// value and embedding the cryptographically verified `TimeStampToken`.
+#[cfg(feature = "cades")]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_cades_reader_with_timestamp<R, F>(
+    reader: &mut R,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::CadesOptions,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    max_bytes: Option<u64>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    R: std::io::Read,
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    sign_detached_cades_reader_at_with_timestamp(
+        reader,
+        key,
+        algorithm,
+        options,
+        firmica_validation::current_time(),
+        tsa_digest,
+        nonce,
+        max_bytes,
+        exchange_tsa,
+    )
+}
+
+/// Deterministic-clock variant of [`sign_detached_cades_reader_with_timestamp`].
+#[cfg(feature = "cades")]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_cades_reader_at_with_timestamp<R, F>(
+    reader: &mut R,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::CadesOptions,
+    now: SystemTime,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    max_bytes: Option<u64>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    R: std::io::Read,
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    if nonce == 0 {
+        return Err(ApprovalError::TimestampFailed);
+    }
+    let cms = sign_detached_cades_reader_at(reader, key, algorithm, options, now, max_bytes)?;
+    let sig_value = firmica_cades::latest_signature_value(&cms)?;
+    let req_der = firmica_cades::build_timestamp_request(tsa_digest, &sig_value, nonce)
+        .map_err(|_| ApprovalError::TimestampFailed)?;
+    let resp_der = exchange_tsa(&req_der)?;
+    let token_der = firmica_cades::extract_verified_timestamp_token(&resp_der, &sig_value, nonce)
+        .map_err(|_| ApprovalError::TimestampFailed)?;
+    firmica_cades::add_timestamp_token(&cms, &token_der).map_err(Into::into)
+}
+
 /// Programmatically sign `document` and attach a verified SHA-256 RFC 3161 (`-T`)
 /// timestamp via `exchange_tsa`.
 pub fn sign_with_timestamp<F>(

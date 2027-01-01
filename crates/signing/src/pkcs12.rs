@@ -10,7 +10,7 @@
 
 use crate::{
     limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES},
-    software_key::SoftwareKey,
+    software_key::{SoftwareKey, SoftwareKeyError},
     CertificateIdentity,
 };
 use aes::{
@@ -20,8 +20,9 @@ use aes::{
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha384, Sha512};
+use std::borrow::Cow;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum accepted `.p12` / `.pfx` container size (8 MiB).
 pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
@@ -82,6 +83,10 @@ pub enum Pkcs12Error {
     /// Container uses an unsupported cipher, KDF, or key algorithm.
     #[error("unsupported PKCS#12 encryption algorithm or key type")]
     UnsupportedAlgorithm,
+    /// A matched private key uses an unsupported or disabled legacy algorithm/key size
+    /// (for example RSA < 2048 bits or DSA without [`parse_pkcs12_with_legacy`]).
+    #[error("matched private key uses an unsupported or disabled legacy algorithm")]
+    UnsupportedKey,
     /// No supported private key paired with a matching X.509 certificate was found.
     #[error("no usable signing certificate and private key found in PKCS#12 container")]
     NoSigningIdentity,
@@ -97,7 +102,27 @@ pub struct Pkcs12Entry {
 
 /// Unlock a PKCS#12 (`.p12` / `.pfx`) container strictly in memory and return all
 /// usable signing entries paired with their certificates and CA chain.
+///
+/// Rejects legacy keys (RSA `< 2048` bits, DSA); use [`parse_pkcs12_with_legacy`]
+/// when explicit legacy opt-in is required.
 pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pkcs12Error> {
+    parse_pkcs12_inner(bytes, password, false)
+}
+
+/// Explicit opt-in variant of [`parse_pkcs12`] enabling legacy key sizes
+/// (`RSA >= 1024` bits), FIPS 186-4 `DSA`, and legacy `SHA-1` capabilities.
+pub fn parse_pkcs12_with_legacy(
+    bytes: &[u8],
+    password: &str,
+) -> Result<Vec<Pkcs12Entry>, Pkcs12Error> {
+    parse_pkcs12_inner(bytes, password, true)
+}
+
+fn parse_pkcs12_inner(
+    bytes: &[u8],
+    password: &str,
+    allow_legacy: bool,
+) -> Result<Vec<Pkcs12Entry>, Pkcs12Error> {
     if bytes.is_empty() || bytes.len() > MAX_PKCS12_BYTES {
         return Err(Pkcs12Error::InvalidContainer);
     }
@@ -106,7 +131,7 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
     if !rest.is_empty() || pfx.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let pfx_items = read_ber_children(&pfx.value, 1)?;
+    let pfx_items = read_ber_children(pfx.value, 1)?;
     if pfx_items.len() < 2 {
         return Err(Pkcs12Error::InvalidContainer);
     }
@@ -131,7 +156,7 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
     if auth_seq.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let content_infos = read_ber_children(&auth_seq.value, 1)?;
+    let content_infos = read_ber_children(auth_seq.value, 1)?;
     if content_infos.len() > MAX_BAGS {
         return Err(Pkcs12Error::InvalidContainer);
     }
@@ -147,7 +172,7 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
             return Err(Pkcs12Error::InvalidContainer);
         }
         collect_safe_bags(
-            &safe_seq.value,
+            safe_seq.value,
             password,
             empty_password_mode,
             0,
@@ -162,6 +187,7 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
     }
 
     let mut entries = Vec::new();
+    let mut saw_unsupported_key = false;
     for key_bag in raw_keys {
         // Prefer certificates sharing localKeyId, then try all certificates until public key matches.
         let mut ordered_indices: Vec<usize> = (0..raw_certs.len()).collect();
@@ -183,13 +209,24 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
                 certificate_der: leaf_der,
                 additional_certificates: chain,
             };
-            if let Ok(key) = SoftwareKey::from_pkcs8_der(&key_bag.pkcs8_der, identity) {
-                let alias = key_bag
-                    .alias
-                    .clone()
-                    .or_else(|| raw_certs[idx].alias.clone());
-                matched = Some(Pkcs12Entry { alias, key });
-                break;
+            let loaded = if allow_legacy {
+                SoftwareKey::from_pkcs8_der_with_legacy(&key_bag.pkcs8_der, identity)
+            } else {
+                SoftwareKey::from_pkcs8_der(&key_bag.pkcs8_der, identity)
+            };
+            match loaded {
+                Ok(key) => {
+                    let alias = key_bag
+                        .alias
+                        .clone()
+                        .or_else(|| raw_certs[idx].alias.clone());
+                    matched = Some(Pkcs12Entry { alias, key });
+                    break;
+                }
+                Err(SoftwareKeyError::UnsupportedKey) => {
+                    saw_unsupported_key = true;
+                }
+                Err(_) => {}
             }
         }
         if let Some(entry) = matched {
@@ -198,7 +235,11 @@ pub fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pk
     }
 
     if entries.is_empty() {
-        return Err(Pkcs12Error::NoSigningIdentity);
+        return Err(if saw_unsupported_key {
+            Pkcs12Error::UnsupportedKey
+        } else {
+            Pkcs12Error::NoSigningIdentity
+        });
     }
     Ok(entries)
 }
@@ -221,12 +262,17 @@ struct RawCertBag {
     local_key_id: Option<Vec<u8>>,
 }
 
-struct BerTlv {
+struct BerTlv<'a> {
     tag: u8,
-    value: Vec<u8>,
+    value: &'a [u8],
 }
 
-fn read_ber_tlv(input: &[u8], depth: usize) -> Result<(BerTlv, &[u8]), Pkcs12Error> {
+fn skip_ber_tlv(input: &[u8], depth: usize) -> Result<&[u8], Pkcs12Error> {
+    let (_, rest) = read_ber_tlv(input, depth)?;
+    Ok(rest)
+}
+
+fn read_ber_tlv<'a>(input: &'a [u8], depth: usize) -> Result<(BerTlv<'a>, &'a [u8]), Pkcs12Error> {
     if depth > MAX_DEPTH || input.len() < 2 {
         return Err(Pkcs12Error::InvalidContainer);
     }
@@ -241,20 +287,23 @@ fn read_ber_tlv(input: &[u8], depth: usize) -> Result<(BerTlv, &[u8]), Pkcs12Err
         if !constructed {
             return Err(Pkcs12Error::InvalidContainer);
         }
-        // Indefinite length: collect child TLVs until EOC (0x00, 0x00).
-        let mut cursor = &input[2..];
-        let mut body = Vec::new();
+        // Indefinite length: scan child TLVs in O(N) without cloning until EOC (0x00, 0x00).
+        let body_start = &input[2..];
+        let mut cursor = body_start;
         while !(cursor.len() >= 2 && cursor[0] == 0x00 && cursor[1] == 0x00) {
             if cursor.is_empty() {
                 return Err(Pkcs12Error::InvalidContainer);
             }
-            let start_len = cursor.len();
-            let (_child, next) = read_ber_tlv(cursor, depth + 1)?;
-            let consumed = start_len - next.len();
-            body.extend_from_slice(&cursor[..consumed]);
-            cursor = next;
+            cursor = skip_ber_tlv(cursor, depth + 1)?;
         }
-        return Ok((BerTlv { tag, value: body }, &cursor[2..]));
+        let body_len = body_start.len() - cursor.len();
+        return Ok((
+            BerTlv {
+                tag,
+                value: &body_start[..body_len],
+            },
+            &cursor[2..],
+        ));
     }
     let (len, header_len) = if (len_byte & 0x80) == 0 {
         (usize::from(len_byte), 2usize)
@@ -278,13 +327,16 @@ fn read_ber_tlv(input: &[u8], depth: usize) -> Result<(BerTlv, &[u8]), Pkcs12Err
     Ok((
         BerTlv {
             tag,
-            value: input[header_len..end].to_vec(),
+            value: &input[header_len..end],
         },
         &input[end..],
     ))
 }
 
-fn read_ber_children(mut input: &[u8], depth: usize) -> Result<Vec<BerTlv>, Pkcs12Error> {
+fn read_ber_children<'a>(
+    mut input: &'a [u8],
+    depth: usize,
+) -> Result<Vec<BerTlv<'a>>, Pkcs12Error> {
     let mut items = Vec::new();
     while !input.is_empty() {
         let (tlv, rest) = read_ber_tlv(input, depth)?;
@@ -294,23 +346,41 @@ fn read_ber_children(mut input: &[u8], depth: usize) -> Result<Vec<BerTlv>, Pkcs
     Ok(items)
 }
 
-/// Flatten primitive or BER-constructed OCTET STRING into contiguous bytes.
-fn flatten_octet_string(tlv: &BerTlv, depth: usize) -> Result<Vec<u8>, Pkcs12Error> {
+/// Flatten primitive or BER-constructed OCTET STRING into contiguous bytes,
+/// borrowing directly without allocation in the common primitive DER case.
+fn flatten_octet_string<'a>(tlv: &BerTlv<'a>, depth: usize) -> Result<Cow<'a, [u8]>, Pkcs12Error> {
     if depth > MAX_DEPTH {
         return Err(Pkcs12Error::InvalidContainer);
     }
     match tlv.tag {
-        0x04 => Ok(tlv.value.clone()),
+        0x04 => Ok(Cow::Borrowed(tlv.value)),
         0x24 => {
-            let children = read_ber_children(&tlv.value, depth + 1)?;
             let mut out = Vec::new();
-            for child in &children {
-                out.extend_from_slice(&flatten_octet_string(child, depth + 1)?);
-            }
-            Ok(out)
+            flatten_constructed_octets_into(tlv.value, depth + 1, &mut out)?;
+            Ok(Cow::Owned(out))
         }
         _ => Err(Pkcs12Error::InvalidContainer),
     }
+}
+
+fn flatten_constructed_octets_into(
+    mut input: &[u8],
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Pkcs12Error> {
+    if depth > MAX_DEPTH {
+        return Err(Pkcs12Error::InvalidContainer);
+    }
+    while !input.is_empty() {
+        let (child, rest) = read_ber_tlv(input, depth)?;
+        match child.tag {
+            0x04 => out.extend_from_slice(child.value),
+            0x24 => flatten_constructed_octets_into(child.value, depth + 1, out)?,
+            _ => return Err(Pkcs12Error::InvalidContainer),
+        }
+        input = rest;
+    }
+    Ok(())
 }
 
 fn parse_uint_be(bytes: &[u8]) -> Result<u32, Pkcs12Error> {
@@ -324,58 +394,57 @@ fn parse_uint_be(bytes: &[u8]) -> Result<u32, Pkcs12Error> {
     u32::try_from(val).map_err(|_| Pkcs12Error::InvalidContainer)
 }
 
-fn extract_content_info_data(ci: &BerTlv) -> Result<Vec<u8>, Pkcs12Error> {
+fn extract_content_info_data<'a>(ci: &BerTlv<'a>) -> Result<Cow<'a, [u8]>, Pkcs12Error> {
     if ci.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let items = read_ber_children(&ci.value, 1)?;
+    let items = read_ber_children(ci.value, 1)?;
     if items.len() < 2 || items[0].tag != 0x06 || items[0].value != OID_DATA || items[1].tag != 0xA0
     {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let (inner, _) = read_ber_tlv(&items[1].value, 1)?;
+    let (inner, _) = read_ber_tlv(items[1].value, 1)?;
     flatten_octet_string(&inner, 1)
 }
 
 fn extract_safe_contents_bytes(
-    ci: &BerTlv,
+    ci: &BerTlv<'_>,
     password: &str,
     empty_mode: EmptyPasswordMode,
 ) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     if ci.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let items = read_ber_children(&ci.value, 1)?;
+    let items = read_ber_children(ci.value, 1)?;
     if items.len() < 2 || items[0].tag != 0x06 || items[1].tag != 0xA0 {
         return Err(Pkcs12Error::InvalidContainer);
     }
     if items[0].value == OID_DATA {
-        let (inner, _) = read_ber_tlv(&items[1].value, 1)?;
-        return Ok(Zeroizing::new(flatten_octet_string(&inner, 1)?));
+        let (inner, _) = read_ber_tlv(items[1].value, 1)?;
+        return Ok(Zeroizing::new(
+            flatten_octet_string(&inner, 1)?.into_owned(),
+        ));
     }
     if items[0].value == OID_ENCRYPTED_DATA {
-        let (enc_data, _) = read_ber_tlv(&items[1].value, 1)?;
+        let (enc_data, _) = read_ber_tlv(items[1].value, 1)?;
         if enc_data.tag != 0x30 {
             return Err(Pkcs12Error::InvalidContainer);
         }
-        let ed_items = read_ber_children(&enc_data.value, 2)?;
+        let ed_items = read_ber_children(enc_data.value, 2)?;
         if ed_items.len() < 2 || ed_items[1].tag != 0x30 {
             return Err(Pkcs12Error::InvalidContainer);
         }
         // EncryptedContentInfo ::= SEQUENCE { contentType, contentEncryptionAlgorithm, [0] encryptedContent }
-        let eci = read_ber_children(&ed_items[1].value, 3)?;
+        let eci = read_ber_children(ed_items[1].value, 3)?;
         if eci.len() < 3 {
             return Err(Pkcs12Error::InvalidContainer);
         }
-        let ciphertext = match eci[2].tag {
-            0x80 => eci[2].value.clone(),
+        let ciphertext: Cow<'_, [u8]> = match eci[2].tag {
+            0x80 => Cow::Borrowed(eci[2].value),
             0xA0 => {
-                let parts = read_ber_children(&eci[2].value, 4)?;
                 let mut out = Vec::new();
-                for p in &parts {
-                    out.extend_from_slice(&flatten_octet_string(p, 4)?);
-                }
-                out
+                flatten_constructed_octets_into(eci[2].value, 4, &mut out)?;
+                Cow::Owned(out)
             }
             _ => return Err(Pkcs12Error::InvalidContainer),
         };
@@ -402,7 +471,7 @@ fn collect_safe_bags(
         if *bag_count > MAX_BAGS || bag.tag != 0x30 {
             return Err(Pkcs12Error::InvalidContainer);
         }
-        let fields = read_ber_children(&bag.value, 2)?;
+        let fields = read_ber_children(bag.value, 2)?;
         if fields.len() < 2 || fields[0].tag != 0x06 || fields[1].tag != 0xA0 {
             return Err(Pkcs12Error::InvalidContainer);
         }
@@ -411,19 +480,19 @@ fn collect_safe_bags(
         } else {
             (None, None)
         };
-        let oid = fields[0].value.as_slice();
+        let oid = fields[0].value;
         if oid == OID_KEY_BAG {
             raw_keys.push(RawKeyBag {
-                pkcs8_der: Zeroizing::new(fields[1].value.clone()),
+                pkcs8_der: Zeroizing::new(fields[1].value.to_vec()),
                 alias,
                 local_key_id,
             });
         } else if oid == OID_SHROUDED_KEY_BAG {
-            let (epki, _) = read_ber_tlv(&fields[1].value, 2)?;
+            let (epki, _) = read_ber_tlv(fields[1].value, 2)?;
             if epki.tag != 0x30 {
                 return Err(Pkcs12Error::InvalidContainer);
             }
-            let epki_items = read_ber_children(&epki.value, 3)?;
+            let epki_items = read_ber_children(epki.value, 3)?;
             if epki_items.len() < 2 {
                 return Err(Pkcs12Error::InvalidContainer);
             }
@@ -435,18 +504,18 @@ fn collect_safe_bags(
                 local_key_id,
             });
         } else if oid == OID_CERT_BAG {
-            let (cbag, _) = read_ber_tlv(&fields[1].value, 2)?;
+            let (cbag, _) = read_ber_tlv(fields[1].value, 2)?;
             if cbag.tag != 0x30 {
                 return Err(Pkcs12Error::InvalidContainer);
             }
-            let cfields = read_ber_children(&cbag.value, 3)?;
+            let cfields = read_ber_children(cbag.value, 3)?;
             if cfields.len() >= 2
                 && cfields[0].tag == 0x06
                 && cfields[0].value == OID_X509_CERT
                 && cfields[1].tag == 0xA0
             {
-                let (oct, _) = read_ber_tlv(&cfields[1].value, 4)?;
-                let cert_der = flatten_octet_string(&oct, 4)?;
+                let (oct, _) = read_ber_tlv(cfields[1].value, 4)?;
+                let cert_der = flatten_octet_string(&oct, 4)?.into_owned();
                 if !cert_der.is_empty() && cert_der.len() <= MAX_CERTIFICATE_BYTES {
                     raw_certs.push(RawCertBag {
                         cert_der,
@@ -456,10 +525,10 @@ fn collect_safe_bags(
                 }
             }
         } else if oid == OID_SAFE_CONTENTS_BAG {
-            let (nested, _) = read_ber_tlv(&fields[1].value, 2)?;
+            let (nested, _) = read_ber_tlv(fields[1].value, 2)?;
             if nested.tag == 0x30 {
                 collect_safe_bags(
-                    &nested.value,
+                    nested.value,
                     password,
                     empty_mode,
                     depth + 1,
@@ -474,27 +543,27 @@ fn collect_safe_bags(
 }
 
 fn parse_bag_attributes(
-    attrs_set: &BerTlv,
+    attrs_set: &BerTlv<'_>,
 ) -> Result<(Option<String>, Option<Vec<u8>>), Pkcs12Error> {
     if attrs_set.tag != 0x31 {
         return Ok((None, None));
     }
     let mut alias = None;
     let mut local_key_id = None;
-    for attr in &read_ber_children(&attrs_set.value, 2)? {
+    for attr in &read_ber_children(attrs_set.value, 2)? {
         if attr.tag != 0x30 {
             continue;
         }
-        let parts = read_ber_children(&attr.value, 3)?;
+        let parts = read_ber_children(attr.value, 3)?;
         if parts.len() < 2 || parts[0].tag != 0x06 || parts[1].tag != 0x31 {
             continue;
         }
-        let values = read_ber_children(&parts[1].value, 4)?;
+        let values = read_ber_children(parts[1].value, 4)?;
         let Some(first) = values.first() else {
             continue;
         };
         if parts[0].value == OID_LOCAL_KEY_ID && first.tag == 0x04 && !first.value.is_empty() {
-            local_key_id = Some(first.value.clone());
+            local_key_id = Some(first.value.to_vec());
         } else if parts[0].value == OID_FRIENDLY_NAME {
             let text = match first.tag {
                 0x1E if first.value.len().is_multiple_of(2) => {
@@ -507,7 +576,7 @@ fn parse_bag_attributes(
                         .collect();
                     String::from_utf16(&units).ok()
                 }
-                0x0C => String::from_utf8(first.value.clone()).ok(),
+                0x0C => std::str::from_utf8(first.value).ok().map(str::to_owned),
                 _ => None,
             };
             if let Some(s) = text.filter(|s| !s.trim().is_empty()) {
@@ -524,6 +593,48 @@ enum HashKind {
     Sha256,
     Sha384,
     Sha512,
+}
+
+macro_rules! run_hash_iter {
+    ($hash:ty, $d:expr, $i_buf:expr, $iterations:expr, $out:expr) => {{
+        let mut h = <$hash>::new();
+        h.update($d);
+        h.update($i_buf);
+        let first = h.finalize();
+        let len = first.len();
+        $out[..len].copy_from_slice(&first);
+        for _ in 1..$iterations {
+            let next = <$hash>::digest(&$out[..len]);
+            $out[..len].copy_from_slice(&next);
+        }
+        len
+    }};
+}
+
+macro_rules! run_pbkdf2_block {
+    ($hash:ty, $password:expr, $salt:expr, $block_idx:expr, $iterations:expr, $out:expr) => {{
+        // Pre-hash key pads once; cloning the small HMAC state avoids key setup & heap allocs per iteration.
+        let base = <Hmac<$hash> as KeyInit>::new_from_slice($password).expect("hmac key");
+        let mut mac = base.clone();
+        mac.update($salt);
+        mac.update(&$block_idx.to_be_bytes());
+        let first = mac.finalize().into_bytes();
+        let len = first.len();
+        let mut u = [0u8; 64];
+        u[..len].copy_from_slice(&first);
+        $out[..len].copy_from_slice(&first);
+        for _ in 1..$iterations {
+            let mut iter_mac = base.clone();
+            iter_mac.update(&u[..len]);
+            let next = iter_mac.finalize().into_bytes();
+            u[..len].copy_from_slice(&next);
+            for i in 0..len {
+                $out[i] ^= u[i];
+            }
+        }
+        u.zeroize();
+        len
+    }};
 }
 
 impl HashKind {
@@ -557,12 +668,28 @@ impl HashKind {
         }
     }
 
-    fn hash(self, data: &[u8]) -> Vec<u8> {
+    fn hash_iter_into(self, d: &[u8], i_buf: &[u8], iterations: u32, out: &mut [u8; 64]) -> usize {
         match self {
-            Self::Sha1 => Sha1::digest(data).to_vec(),
-            Self::Sha256 => Sha256::digest(data).to_vec(),
-            Self::Sha384 => Sha384::digest(data).to_vec(),
-            Self::Sha512 => Sha512::digest(data).to_vec(),
+            Self::Sha1 => run_hash_iter!(Sha1, d, i_buf, iterations, out),
+            Self::Sha256 => run_hash_iter!(Sha256, d, i_buf, iterations, out),
+            Self::Sha384 => run_hash_iter!(Sha384, d, i_buf, iterations, out),
+            Self::Sha512 => run_hash_iter!(Sha512, d, i_buf, iterations, out),
+        }
+    }
+
+    fn pbkdf2_block_into(
+        self,
+        password: &[u8],
+        salt: &[u8],
+        block_idx: u32,
+        iterations: u32,
+        out: &mut [u8; 64],
+    ) -> usize {
+        match self {
+            Self::Sha1 => run_pbkdf2_block!(Sha1, password, salt, block_idx, iterations, out),
+            Self::Sha256 => run_pbkdf2_block!(Sha256, password, salt, block_idx, iterations, out),
+            Self::Sha384 => run_pbkdf2_block!(Sha384, password, salt, block_idx, iterations, out),
+            Self::Sha512 => run_pbkdf2_block!(Sha512, password, salt, block_idx, iterations, out),
         }
     }
 
@@ -593,31 +720,31 @@ impl HashKind {
 }
 
 fn verify_mac_data(
-    mac_tlv: &BerTlv,
+    mac_tlv: &BerTlv<'_>,
     auth_safe_bytes: &[u8],
     password: &str,
 ) -> Result<EmptyPasswordMode, Pkcs12Error> {
-    let items = read_ber_children(&mac_tlv.value, 2)?;
+    let items = read_ber_children(mac_tlv.value, 2)?;
     if items.len() < 2 || items[0].tag != 0x30 || items[1].tag != 0x04 {
         return Err(Pkcs12Error::InvalidContainer);
     }
     // DigestInfo ::= SEQUENCE { digestAlgorithm, digest }
-    let di = read_ber_children(&items[0].value, 3)?;
+    let di = read_ber_children(items[0].value, 3)?;
     if di.len() < 2 || di[0].tag != 0x30 || di[1].tag != 0x04 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let alg = read_ber_children(&di[0].value, 4)?;
+    let alg = read_ber_children(di[0].value, 4)?;
     if alg.is_empty() || alg[0].tag != 0x06 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let hash_kind = HashKind::from_oid(&alg[0].value).ok_or(Pkcs12Error::UnsupportedAlgorithm)?;
-    let expected_mac = &di[1].value;
-    let salt = &items[1].value;
+    let hash_kind = HashKind::from_oid(alg[0].value).ok_or(Pkcs12Error::UnsupportedAlgorithm)?;
+    let expected_mac = di[1].value;
+    let salt = items[1].value;
     let iterations = if let Some(it) = items.get(2) {
         if it.tag != 0x02 {
             return Err(Pkcs12Error::InvalidContainer);
         }
-        parse_uint_be(&it.value)?
+        parse_uint_be(it.value)?
     } else {
         1
     };
@@ -648,7 +775,7 @@ fn verify_mac_data(
     Err(Pkcs12Error::IncorrectPassword)
 }
 
-/// RFC 7292 Appendix B PKCS#12 key/IV/MAC derivation function.
+/// RFC 7292 Appendix B PKCS#12 key/IV/MAC derivation function (zero heap allocations per iteration).
 fn pkcs12_kdf(
     hash: HashKind,
     id: u8,
@@ -673,47 +800,46 @@ fn pkcs12_kdf(
             Zeroizing::new(buf)
         };
 
-    let d = vec![id; v];
-    let repeat_to_multiple = |src: &[u8]| -> Vec<u8> {
-        if src.is_empty() {
-            return Vec::new();
-        }
-        let target = src.len().div_ceil(v) * v;
-        let mut out = Vec::with_capacity(target);
-        for i in 0..target {
-            out.push(src[i % src.len()]);
-        }
-        out
+    let d_arr = [id; 128];
+    let d = &d_arr[..v];
+    let s_len = if salt.is_empty() {
+        0
+    } else {
+        salt.len().div_ceil(v) * v
     };
-    let s = repeat_to_multiple(salt);
-    let p = repeat_to_multiple(&bmp_pass);
-    let mut i_buf = Vec::with_capacity(s.len() + p.len());
-    i_buf.extend_from_slice(&s);
-    i_buf.extend_from_slice(&p);
+    let p_len = if bmp_pass.is_empty() {
+        0
+    } else {
+        bmp_pass.len().div_ceil(v) * v
+    };
+    let mut i_buf = Zeroizing::new(Vec::with_capacity(s_len + p_len));
+    for i in 0..s_len {
+        i_buf.push(salt[i % salt.len()]);
+    }
+    for i in 0..p_len {
+        i_buf.push(bmp_pass[i % bmp_pass.len()]);
+    }
 
     let c = out_len.div_ceil(u);
     let mut derived = Zeroizing::new(Vec::with_capacity(c * u));
+    let mut a = [0u8; 64];
+    let mut b_arr = [0u8; 128];
 
     for block_idx in 0..c {
-        let mut input = Vec::with_capacity(d.len() + i_buf.len());
-        input.extend_from_slice(&d);
-        input.extend_from_slice(&i_buf);
-        let mut a = hash.hash(&input);
-        for _ in 1..iterations {
-            a = hash.hash(&a);
-        }
-        derived.extend_from_slice(&a);
+        let len = hash.hash_iter_into(d, &i_buf, iterations, &mut a);
+        derived.extend_from_slice(&a[..len]);
 
         if block_idx + 1 < c && !i_buf.is_empty() {
-            let mut b = Vec::with_capacity(v);
-            for j in 0..v {
-                b.push(a[j % u]);
+            for (j, slot) in b_arr[..v].iter_mut().enumerate() {
+                *slot = a[j % u];
             }
             for chunk in i_buf.chunks_exact_mut(v) {
-                add_be_plus_one(chunk, &b);
+                add_be_plus_one(chunk, &b_arr[..v]);
             }
         }
     }
+    a.zeroize();
+    b_arr.zeroize();
     derived.truncate(out_len);
     derived
 }
@@ -727,7 +853,7 @@ fn add_be_plus_one(dst: &mut [u8], rhs: &[u8]) {
     }
 }
 
-/// RFC 8018 §5.2 PBKDF2-HMAC.
+/// RFC 8018 §5.2 PBKDF2-HMAC (pre-initialized HMAC state, zero heap allocations per iteration).
 fn pbkdf2(
     hash: HashKind,
     password: &[u8],
@@ -738,26 +864,18 @@ fn pbkdf2(
     let hlen = hash.out_len();
     let blocks = out_len.div_ceil(hlen);
     let mut out = Zeroizing::new(Vec::with_capacity(blocks * hlen));
+    let mut block_out = [0u8; 64];
     for block in 1..=blocks {
-        let mut s_i = Vec::with_capacity(salt.len() + 4);
-        s_i.extend_from_slice(salt);
-        s_i.extend_from_slice(&(block as u32).to_be_bytes());
-        let mut u = hash.hmac(password, &s_i);
-        let mut t = u.clone();
-        for _ in 1..iterations {
-            u = hash.hmac(password, &u);
-            for (tb, &ub) in t.iter_mut().zip(u.iter()) {
-                *tb ^= ub;
-            }
-        }
-        out.extend_from_slice(&t);
+        let len = hash.pbkdf2_block_into(password, salt, block as u32, iterations, &mut block_out);
+        out.extend_from_slice(&block_out[..len]);
     }
+    block_out.zeroize();
     out.truncate(out_len);
     out
 }
 
 fn decrypt_with_alg_id(
-    alg_id: &BerTlv,
+    alg_id: &BerTlv<'_>,
     ciphertext: &[u8],
     password: &str,
     empty_mode: EmptyPasswordMode,
@@ -765,23 +883,23 @@ fn decrypt_with_alg_id(
     if alg_id.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let items = read_ber_children(&alg_id.value, 3)?;
+    let items = read_ber_children(alg_id.value, 3)?;
     if items.len() < 2 || items[0].tag != 0x06 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let oid = items[0].value.as_slice();
+    let oid = items[0].value;
     if oid == OID_PBES2 {
         decrypt_pbes2(&items[1], ciphertext, password)
     } else if oid == OID_PBE_SHA1_3DES_CBC {
         let (salt, iter) = parse_pbe_params(&items[1])?;
-        let key = pkcs12_kdf(HashKind::Sha1, 1, password, empty_mode, &salt, iter, 24);
-        let iv = pkcs12_kdf(HashKind::Sha1, 2, password, empty_mode, &salt, iter, 8);
+        let key = pkcs12_kdf(HashKind::Sha1, 1, password, empty_mode, salt, iter, 24);
+        let iv = pkcs12_kdf(HashKind::Sha1, 2, password, empty_mode, salt, iter, 8);
         let plain = decrypt_3des_cbc(&key, &iv, ciphertext)?;
         unpad_pkcs7(plain)
     } else if oid == OID_PBE_SHA1_RC2_40_CBC {
         let (salt, iter) = parse_pbe_params(&items[1])?;
-        let key = pkcs12_kdf(HashKind::Sha1, 1, password, empty_mode, &salt, iter, 5);
-        let iv = pkcs12_kdf(HashKind::Sha1, 2, password, empty_mode, &salt, iter, 8);
+        let key = pkcs12_kdf(HashKind::Sha1, 1, password, empty_mode, salt, iter, 5);
+        let iv = pkcs12_kdf(HashKind::Sha1, 2, password, empty_mode, salt, iter, 8);
         let plain = decrypt_rc2_cbc(&key, 40, &iv, ciphertext)?;
         unpad_pkcs7(plain)
     } else {
@@ -789,44 +907,44 @@ fn decrypt_with_alg_id(
     }
 }
 
-fn parse_pbe_params(params: &BerTlv) -> Result<(Vec<u8>, u32), Pkcs12Error> {
+fn parse_pbe_params<'a>(params: &BerTlv<'a>) -> Result<(&'a [u8], u32), Pkcs12Error> {
     if params.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let items = read_ber_children(&params.value, 4)?;
+    let items = read_ber_children(params.value, 4)?;
     if items.len() < 2 || items[0].tag != 0x04 || items[1].tag != 0x02 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let iter = parse_uint_be(&items[1].value)?;
+    let iter = parse_uint_be(items[1].value)?;
     if iter == 0 || iter > MAX_ITERATIONS {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    Ok((items[0].value.clone(), iter))
+    Ok((items[0].value, iter))
 }
 
 fn decrypt_pbes2(
-    params: &BerTlv,
+    params: &BerTlv<'_>,
     ciphertext: &[u8],
     password: &str,
 ) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     if params.tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let seq = read_ber_children(&params.value, 4)?;
+    let seq = read_ber_children(params.value, 4)?;
     if seq.len() < 2 || seq[0].tag != 0x30 || seq[1].tag != 0x30 {
         return Err(Pkcs12Error::InvalidContainer);
     }
     // keyDerivationFunc (PBKDF2)
-    let kdf = read_ber_children(&seq[0].value, 5)?;
+    let kdf = read_ber_children(seq[0].value, 5)?;
     if kdf.len() < 2 || kdf[0].tag != 0x06 || kdf[0].value != OID_PBKDF2 || kdf[1].tag != 0x30 {
         return Err(Pkcs12Error::UnsupportedAlgorithm);
     }
-    let kdf_params = read_ber_children(&kdf[1].value, 6)?;
+    let kdf_params = read_ber_children(kdf[1].value, 6)?;
     if kdf_params.len() < 2 || kdf_params[0].tag != 0x04 || kdf_params[1].tag != 0x02 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let salt = &kdf_params[0].value;
-    let iter = parse_uint_be(&kdf_params[1].value)?;
+    let salt = kdf_params[0].value;
+    let iter = parse_uint_be(kdf_params[1].value)?;
     if iter == 0 || iter > MAX_ITERATIONS {
         return Err(Pkcs12Error::InvalidContainer);
     }
@@ -834,22 +952,22 @@ fn decrypt_pbes2(
     let mut explicit_key_len: Option<usize> = None;
     for extra in &kdf_params[2..] {
         if extra.tag == 0x02 {
-            explicit_key_len = Some(parse_uint_be(&extra.value)? as usize);
+            explicit_key_len = Some(parse_uint_be(extra.value)? as usize);
         } else if extra.tag == 0x30 {
-            let prf_items = read_ber_children(&extra.value, 7)?;
+            let prf_items = read_ber_children(extra.value, 7)?;
             if let Some(oid) = prf_items.first().filter(|t| t.tag == 0x06) {
-                prf = HashKind::from_oid(&oid.value).ok_or(Pkcs12Error::UnsupportedAlgorithm)?;
+                prf = HashKind::from_oid(oid.value).ok_or(Pkcs12Error::UnsupportedAlgorithm)?;
             }
         }
     }
 
     // encryptionScheme
-    let enc = read_ber_children(&seq[1].value, 5)?;
+    let enc = read_ber_children(seq[1].value, 5)?;
     if enc.len() < 2 || enc[0].tag != 0x06 || enc[1].tag != 0x04 {
         return Err(Pkcs12Error::InvalidContainer);
     }
-    let enc_oid = enc[0].value.as_slice();
-    let iv = &enc[1].value;
+    let enc_oid = enc[0].value;
+    let iv = enc[1].value;
 
     let key_len = match enc_oid {
         o if o == OID_AES128_CBC => 16,
@@ -1279,5 +1397,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sig.value.len(), 256);
+    }
+
+    #[test]
+    fn high_iteration_pbkdf2_and_legacy_rsa1024_return_unsupported_key_unless_opted_in() {
+        ensure_openssl_providers();
+        // Verify RFC 6070 PBKDF2-HMAC-SHA1 test vector (4096 iterations) with zero-alloc loop.
+        let dk = pbkdf2(HashKind::Sha1, b"password", b"salt", 4096, 20);
+        assert_eq!(
+            dk.as_slice(),
+            &[
+                0x4b, 0x00, 0x79, 0x01, 0xb7, 0x65, 0x48, 0x9a, 0xbe, 0xad, 0x49, 0xd9, 0x26, 0xf7,
+                0x21, 0xd0, 0x65, 0xa4, 0x29, 0xc1
+            ]
+        );
+
+        // RSA-1024 PKCS#12 yields UnsupportedKey by default and succeeds via parse_pkcs12_with_legacy.
+        let rsa = Rsa::generate(1024).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut b = X509Builder::new().unwrap();
+        b.set_version(2).unwrap();
+        let sn = BigNum::from_u32(9).unwrap().to_asn1_integer().unwrap();
+        b.set_serial_number(&sn).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "Legacy 1024").unwrap();
+        let subj = name.build();
+        b.set_subject_name(&subj).unwrap();
+        b.set_issuer_name(&subj).unwrap();
+        b.set_pubkey(&pkey).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        b.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = b.build();
+
+        let p12 = Pkcs12::builder()
+            .name("Legacy1024")
+            .pkey(&pkey)
+            .cert(&cert)
+            .key_iter(2048)
+            .mac_iter(2048)
+            .build2("pass")
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        assert_eq!(
+            parse_pkcs12(&p12, "pass").err(),
+            Some(Pkcs12Error::UnsupportedKey)
+        );
+        let entries = parse_pkcs12_with_legacy(&p12, "pass").unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn reads_nested_indefinite_length_ber_tlv_without_quadratic_rescan() {
+        // SEQUENCE (indefinite) { OCTET STRING (constructed, indefinite) { OCTET STRING "ab", OCTET STRING "cd" EOC } EOC }
+        let ber = [
+            0x30, 0x80, 0x24, 0x80, 0x04, 0x02, b'a', b'b', 0x04, 0x02, b'c', b'd', 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let (seq, rest) = read_ber_tlv(&ber, 0).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(seq.tag, 0x30);
+        let children = read_ber_children(seq.value, 1).unwrap();
+        assert_eq!(children.len(), 1);
+        let flat = flatten_octet_string(&children[0], 1).unwrap();
+        assert_eq!(flat.as_ref(), b"abcd");
     }
 }

@@ -60,8 +60,9 @@ mod verification;
 use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
-    cosign, cosign_detached, cosign_detached_with_signature_value, cosign_with_signature_value,
-    countersign, countersign_signer, countersign_with_signature_values, countersign_with_target,
+    cosign, cosign_detached, cosign_detached_digest, cosign_detached_reader,
+    cosign_detached_with_signature_value, cosign_with_signature_value, countersign,
+    countersign_signer, countersign_with_signature_values, countersign_with_target,
     preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_detached_reader,
     sign_pdf_digest, sign_pdf_digest_extended, sign_pdf_digest_with_options,
     sign_with_extended_options, sign_with_location, CadesExtendedOptions, SigningOptions,

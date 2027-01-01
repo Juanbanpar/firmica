@@ -26,11 +26,8 @@ use p256::ecdsa::{DerSignature as P256DerSignature, SigningKey as P256Key};
 use p384::ecdsa::{DerSignature as P384DerSignature, SigningKey as P384Key};
 use p521::ecdsa::{DerSignature as P521DerSignature, SigningKey as P521Key};
 use pkcs8::{DecodePrivateKey, EncodePublicKey, PrivateKeyInfoRef};
-use rsa::{pkcs1v15, pss, traits::PublicKeyParts, PrivateKey as RsaPrivateKey};
-use signature::{
-    hazmat::{PrehashSigner, RandomizedPrehashSigner},
-    RandomizedSigner, SignatureEncoding, Signer,
-};
+use rsa::{traits::PublicKeyParts, Pkcs1v15Sign, PrivateKey as RsaPrivateKey, Pss};
+use signature::{hazmat::PrehashSigner, SignatureEncoding, Signer};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
@@ -142,12 +139,11 @@ impl SoftwareKey {
 
         let pki = PrivateKeyInfoRef::try_from(pkcs8_der)
             .map_err(|_| SoftwareKeyError::InvalidEncoding)?;
-        let key_oid = pki.algorithm.oid.to_string();
+        let key_oid = ObjectIdentifier::from_bytes(pki.algorithm.oid.as_bytes())
+            .map_err(|_| SoftwareKeyError::UnsupportedKey)?;
 
-        let (key, capabilities) = if key_oid == OID_RSA_ENCRYPTION.to_string()
-            || key_oid == OID_RSASSA_PSS.to_string()
-        {
-            let pss_only = key_oid == OID_RSASSA_PSS.to_string() || cert_spki_oid == OID_RSASSA_PSS;
+        let (key, capabilities) = if key_oid == OID_RSA_ENCRYPTION || key_oid == OID_RSASSA_PSS {
+            let pss_only = key_oid == OID_RSASSA_PSS || cert_spki_oid == OID_RSASSA_PSS;
             if cert_spki_oid != OID_RSA_ENCRYPTION && cert_spki_oid != OID_RSASSA_PSS {
                 return Err(SoftwareKeyError::KeyMismatch);
             }
@@ -232,7 +228,7 @@ impl SoftwareKey {
                 },
                 caps,
             )
-        } else if key_oid == OID_EC_PUBLIC_KEY.to_string() {
+        } else if key_oid == OID_EC_PUBLIC_KEY {
             if cert_spki_oid != OID_EC_PUBLIC_KEY {
                 return Err(SoftwareKeyError::KeyMismatch);
             }
@@ -337,7 +333,7 @@ impl SoftwareKey {
             } else {
                 return Err(SoftwareKeyError::UnsupportedKey);
             }
-        } else if key_oid == OID_ED25519.to_string() {
+        } else if key_oid == OID_ED25519 {
             if cert_spki_oid != OID_ED25519 {
                 return Err(SoftwareKeyError::KeyMismatch);
             }
@@ -350,7 +346,7 @@ impl SoftwareKey {
                 KeyMaterial::Ed25519(ed_key),
                 vec![cap(SignatureAlgorithm::Ed25519)],
             )
-        } else if key_oid == OID_ED448.to_string() {
+        } else if key_oid == OID_ED448 {
             #[cfg(feature = "ed448")]
             {
                 if cert_spki_oid != OID_ED448 {
@@ -370,7 +366,7 @@ impl SoftwareKey {
             {
                 return Err(SoftwareKeyError::UnsupportedKey);
             }
-        } else if key_oid == OID_DSA.to_string() {
+        } else if key_oid == OID_DSA {
             #[cfg(feature = "legacy-crypto")]
             {
                 if !allow_legacy {
@@ -400,10 +396,7 @@ impl SoftwareKey {
             {
                 return Err(SoftwareKeyError::UnsupportedKey);
             }
-        } else if let Some(pqc_alg) = ObjectIdentifier::new(&key_oid)
-            .ok()
-            .and_then(crate::pqc::pqc_algorithm_from_oid)
-        {
+        } else if let Some(pqc_alg) = crate::pqc::pqc_algorithm_from_oid(key_oid) {
             #[cfg(feature = "pqc")]
             {
                 let pqc_key = crate::pqc::PqcKeyMaterial::from_pkcs8(
@@ -443,6 +436,34 @@ impl SoftwareKey {
         cert_chain_pem: &str,
     ) -> Result<Self, SoftwareKeyError> {
         Self::load_pem_inner(pkcs8_pem, cert_chain_pem, true)
+    }
+
+    /// Unlock a PKCS#12 (`.p12` / `.pfx`) container strictly in memory and return its
+    /// first usable [`SoftwareKey`] with its matched leaf certificate and CA chain.
+    ///
+    /// For containers holding multiple signing identities or to inspect bag aliases,
+    /// call [`crate::pkcs12::parse_pkcs12`] directly.
+    #[cfg(feature = "pkcs12")]
+    pub fn from_pkcs12(bytes: &[u8], password: &str) -> Result<Self, crate::pkcs12::Pkcs12Error> {
+        crate::pkcs12::parse_pkcs12(bytes, password)?
+            .into_iter()
+            .next()
+            .map(|entry| entry.key)
+            .ok_or(crate::pkcs12::Pkcs12Error::NoSigningIdentity)
+    }
+
+    /// Explicit opt-in PKCS#12 constructor enabling legacy key sizes (`RSA >= 1024`),
+    /// DSA, and SHA-1 capabilities.
+    #[cfg(feature = "pkcs12")]
+    pub fn from_pkcs12_with_legacy(
+        bytes: &[u8],
+        password: &str,
+    ) -> Result<Self, crate::pkcs12::Pkcs12Error> {
+        crate::pkcs12::parse_pkcs12_with_legacy(bytes, password)?
+            .into_iter()
+            .next()
+            .map(|entry| entry.key)
+            .ok_or(crate::pkcs12::Pkcs12Error::NoSigningIdentity)
     }
 
     fn load_pem_inner(
@@ -501,10 +522,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha1,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha1::Sha1>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha1.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha1::Sha1>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -512,11 +534,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha1,
                 SigningInput::Sha1Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha1::Sha1>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha1::Sha1>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -524,10 +544,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha256.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha2::Sha256>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -535,11 +556,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha256,
                 SigningInput::Sha256Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha2::Sha256>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -547,10 +566,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha384,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha384.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha2::Sha384>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -558,11 +578,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha384,
                 SigningInput::Sha384Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha2::Sha384>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -570,10 +588,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha512,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha512.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha2::Sha512>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -581,11 +600,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha512,
                 SigningInput::Sha512Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha2::Sha512>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -593,10 +610,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_256,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_256>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_256.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha3::Sha3_256>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -604,11 +622,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_256,
                 SigningInput::Sha3_256Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_256>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha3::Sha3_256>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -616,10 +632,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_384,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_384>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_384.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha3::Sha3_384>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -627,11 +644,9 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_384,
                 SigningInput::Sha3_384Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_384>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha3::Sha3_384>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa {
                     key,
@@ -639,10 +654,11 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_512,
                 SigningInput::Message(message),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_512>::new(key.clone())
-                .sign(message)
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_512.digest(message);
+                key.sign(Pkcs1v15Sign::new::<sha3::Sha3_512>(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa {
                     key,
@@ -650,119 +666,105 @@ impl SigningKey for SoftwareKey {
                 },
                 SignatureAlgorithm::RsaPkcs1v15Sha3_512,
                 SigningInput::Sha3_512Digest(digest),
-            ) => pkcs1v15::SigningKey::<sha3::Sha3_512>::new(key.clone())
-                .sign_prehash(digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign(Pkcs1v15Sign::new::<sha3::Sha3_512>(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha256,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2::Sha256>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha256.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha256>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha256,
                 SigningInput::Sha256Digest(digest),
-            ) => pss::SigningKey::<sha2::Sha256>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha256>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha384,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2::Sha384>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha384.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha384>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha384,
                 SigningInput::Sha384Digest(digest),
-            ) => pss::SigningKey::<sha2::Sha384>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha384>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha512,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha2::Sha512>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha512.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha512>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha512,
                 SigningInput::Sha512Digest(digest),
-            ) => pss::SigningKey::<sha2::Sha512>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha2::Sha512>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_256,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha3::Sha3_256>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_256.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_256>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_256,
                 SigningInput::Sha3_256Digest(digest),
-            ) => pss::SigningKey::<sha3::Sha3_256>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_256>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_384,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha3::Sha3_384>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_384.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_384>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_384,
                 SigningInput::Sha3_384Digest(digest),
-            ) => pss::SigningKey::<sha3::Sha3_384>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_384>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_512,
                 SigningInput::Message(message),
-            ) => pss::SigningKey::<sha3::Sha3_512>::new(key.clone())
-                .try_sign_with_rng(&mut SysRngAdapter, message)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => {
+                let digest = DigestAlgorithm::Sha3_512.digest(message);
+                key.sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_512>::new(), &digest)
+                    .map_err(|_| SigningError::BackendFailure)?
+            }
             (
                 KeyMaterial::Rsa { key, .. },
                 SignatureAlgorithm::RsaPssSha3_512,
                 SigningInput::Sha3_512Digest(digest),
-            ) => pss::SigningKey::<sha3::Sha3_512>::new(key.clone())
-                .sign_prehash_with_rng(&mut SysRngAdapter, digest)
-                .map_err(|_| SigningError::BackendFailure)?
-                .to_bytes()
-                .to_vec(),
+            ) => key
+                .sign_with_rng(&mut SysRngAdapter, Pss::<sha3::Sha3_512>::new(), digest)
+                .map_err(|_| SigningError::BackendFailure)?,
             (
                 KeyMaterial::P256(key),
                 SignatureAlgorithm::EcdsaP256Sha256,

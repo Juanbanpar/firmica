@@ -178,9 +178,9 @@ pub fn embed_validation_data_with_pdf_password(
         SignatureFormat::Cbades => firmica_cbades::add_validation_data(
             document_bytes,
             &firmica_cbades::CbadesValidationData {
-                certificates_der: material.certificates.clone(),
-                crls_der: material.crls.clone(),
-                ocsps_der: material.ocsps.clone(),
+                certificates: material.certificates.clone(),
+                crls: material.crls.clone(),
+                ocsps: material.ocsps.clone(),
             },
         )
         .map_err(|_| LtvError::EncodingFailed),

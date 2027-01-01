@@ -66,12 +66,13 @@ pub fn prepare_external_sign_with_password(
     signing_time: SystemTime,
     password: Option<&SecretString>,
 ) -> Result<PreparedPdfSignature, PadesError> {
-    let reserve = resolve_reserved_bytes(
-        options.reserved_contents_bytes,
+    let (mut output, sig_obj_num, reserve) = prepare_signature_revision(
+        pdf,
+        options,
+        signing_time,
         DEFAULT_EXTERNAL_RESERVE_BYTES,
+        password,
     )?;
-    let (mut output, sig_obj_num) =
-        prepare_signature_revision(pdf, options, signing_time, reserve, password)?;
     let (start, end) = locate_and_fill_byte_range(&mut output, pdf.len(), sig_obj_num, reserve)?;
     let tail_len = output.len().saturating_sub(end);
     let digest = digest_algorithm.digest_slices(&[&output[..start], &output[end..]]);

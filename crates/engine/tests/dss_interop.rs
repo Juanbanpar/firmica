@@ -3685,9 +3685,9 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
     let cb_lt = add_validation_data(
         &cb_t,
         &CbadesValidationData {
-            certificates_der: vec![pki.ca_cert_der.clone(), pem_to_der(&pki.tsa_cert_pem)],
-            crls_der: vec![pki.crl_der.clone()],
-            ocsps_der: Vec::new(),
+            certificates: vec![pki.ca_cert_der.clone(), pem_to_der(&pki.tsa_cert_pem)],
+            crls: vec![pki.crl_der.clone()],
+            ocsps: Vec::new(),
         },
     )
     .unwrap();

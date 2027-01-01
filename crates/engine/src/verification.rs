@@ -632,28 +632,38 @@ pub fn verify_at_with_password(
     Verification::Unsupported
 }
 
-/// Inspect `bytes` offline and additionally evaluate certificate chains, optional
-/// OCSP/CRL evidence, and optional ETSI TS 119 612 Trusted List anchors from `options`.
-///
-/// Performs no network I/O or OS trust-store access; callers must supply any trust
-/// anchors or revocation responses explicitly in `options`.
-/// Inspect `bytes` and evaluate certificate-chain trust, optional OCSP/CRL revocation,
+/// Inspect `bytes` offline and evaluate certificate-chain trust, optional OCSP/CRL revocation,
 /// and eIDAS Trusted List qualification against `options`.
 ///
-/// Automatically extracts embedded intermediate certificates from the signed document
+/// Parses and verifies the document **once**, then merges embedded intermediate certificates
 /// (e.g. PDF `/DSS`, CMS `SignedData.certificates`, XAdES `CertificateValues`, JAdES
-/// `x5c`/`xVals`, CB-AdES `x5chain`/`valData`) and merges them with
-/// `options.extra_certificates_der`. For full ETSI EN 319 102-1 policy validation
-/// (including `constraint.xml`, timestamps, POE, and standardized reports), prefer
-/// [`crate::validate_document`].
+/// `x5c`/`xVals`, CB-AdES `x5chain`/`valData`) with `options.extra_certificates_der`.
+/// For full ETSI EN 319 102-1 policy validation (including `constraint.xml`, timestamps,
+/// POE, and standardized reports), prefer [`crate::validate_document`].
 pub fn verify_with_trust(
     bytes: &[u8],
     original: Option<&[u8]>,
     options: &TrustVerificationOptions,
 ) -> Verification {
-    let mut outcome = verify_at(bytes, original, options.reference_time);
+    verify_with_trust_and_password(bytes, original, options, None)
+}
+
+/// Password-aware variant of [`verify_with_trust`] supporting user-password-encrypted PDFs.
+pub fn verify_with_trust_and_password(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    options: &TrustVerificationOptions,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Verification {
+    let mut outcome =
+        verify_at_with_password(bytes, original, options.reference_time, pdf_password);
     if let Verification::Signatures(ref mut signatures) = outcome {
-        let embedded = crate::etsi_validation::extract_embedded_certificates(bytes, original);
+        let embedded = crate::etsi_validation::extract_embedded_certificates_for_verified(
+            signatures,
+            bytes,
+            original,
+            pdf_password,
+        );
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
                 sig.trust = evaluate_signature_trust(sig, options);

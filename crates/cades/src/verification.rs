@@ -77,16 +77,11 @@ pub enum VerificationError {
 /// No certificate trust is inferred.
 pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, VerificationError> {
     let data = decode(encoded, false)?;
-    let attached;
-    let content = match &data.encap_content_info.econtent {
-        Some(content) => {
-            attached = content
-                .decode_as::<der::asn1::OctetStringRef<'_>>()
-                .map_err(|_| VerificationError::Invalid)?
-                .as_bytes()
-                .to_vec();
-            attached.as_slice()
-        }
+    let content: &[u8] = match &data.encap_content_info.econtent {
+        Some(content) => content
+            .decode_as::<der::asn1::OctetStringRef<'_>>()
+            .map_err(|_| VerificationError::Invalid)?
+            .as_bytes(),
         None => {
             let Some(original) = original else {
                 return Ok(Verification::NeedsOriginal);
