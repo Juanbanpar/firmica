@@ -1140,12 +1140,10 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         JSON_DOC.to_vec(),
         &mut signer,
         alg,
-        Format::Jades(JadesFormatOptions {
-            serialization: JadesSerialization::Compact,
-            content_type: Some("application/json".into()),
-            policy: None,
-            production_place: None,
-        }),
+        Format::Jades(
+            JadesFormatOptions::new(JadesSerialization::Compact)
+                .with_content_type("application/json"),
+        ),
     )
     .unwrap();
     record(
@@ -1163,12 +1161,10 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         JSON_DOC.to_vec(),
         &mut signer,
         alg,
-        Format::Jades(JadesFormatOptions {
-            serialization: JadesSerialization::FlattenedJson,
-            content_type: Some("application/json".into()),
-            policy: None,
-            production_place: None,
-        }),
+        Format::Jades(
+            JadesFormatOptions::new(JadesSerialization::FlattenedJson)
+                .with_content_type("application/json"),
+        ),
     )
     .unwrap();
     record(
@@ -1186,12 +1182,10 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         JSON_DOC.to_vec(),
         &mut signer,
         alg,
-        Format::Jades(JadesFormatOptions {
-            serialization: JadesSerialization::FlattenedJson,
-            content_type: Some("application/json".into()),
-            policy: None,
-            production_place: None,
-        }),
+        Format::Jades(
+            JadesFormatOptions::new(JadesSerialization::FlattenedJson)
+                .with_content_type("application/json"),
+        ),
         400,
         |req| {
             pki.issue_rfc3161_reply(req)

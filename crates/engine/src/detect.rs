@@ -58,7 +58,11 @@ pub fn detect_format(bytes: &[u8]) -> Option<Format> {
 
 #[cfg(feature = "xades")]
 fn is_facturae_xml(xml: &str) -> bool {
-    let prefix = &xml[..xml.len().min(4096)];
+    let mut end = xml.len().min(4096);
+    while end > 0 && !xml.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &xml[..end];
     prefix.contains("http://www.facturae.es/Facturae/")
         || prefix.contains("http://www.facturae.gob.es/formato/Versiones/Facturae")
 }
@@ -86,6 +90,14 @@ mod tests {
             assert!(matches!(
                 detect_format(b"<document/>"),
                 Some(Format::Xades(opts)) if !opts.facturae && opts.mode == XmlMode::Enveloped
+            ));
+            // Multi-byte UTF-8 character straddling byte offset 4096 must never panic.
+            let mut multibyte_xml = String::from("<doc>");
+            multibyte_xml.push_str(&"a".repeat(4090));
+            multibyte_xml.push_str("óñ€</doc>");
+            assert!(matches!(
+                detect_format(multibyte_xml.as_bytes()),
+                Some(Format::Xades(_))
             ));
         }
 

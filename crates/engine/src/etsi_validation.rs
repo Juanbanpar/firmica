@@ -77,6 +77,7 @@ impl DocumentValidationReport {
             document_name,
             document_sha256,
             policy_identifier,
+            validation_time: Some(self.validation_time),
             crls_der: self.evidence.crls_der.clone(),
             ocsps_der: self.evidence.ocsps_der.clone(),
             ..ValidationReportContext::default()
@@ -248,17 +249,47 @@ pub fn extract_embedded_certificates(bytes: &[u8], original: Option<&[u8]>) -> V
 }
 
 /// Extract all embedded DER X.509 certificates reusing an already-computed
-/// [`DocumentSignature`] slice without re-parsing or re-verifying the container.
+/// [`DocumentSignature`] slice without re-verifying timestamps or Evidence Records.
 pub fn extract_embedded_certificates_for_verified(
     sigs: &[DocumentSignature],
     bytes: &[u8],
     original: Option<&[u8]>,
     pdf_password: Option<&secrecy::SecretString>,
 ) -> Vec<Vec<u8>> {
+    let _ = (bytes, original, pdf_password);
     let Some(format) = sigs.first().map(|s| s.format) else {
         return Vec::new();
     };
-    let mut certs = extract_container_evidence(format, bytes, original, pdf_password).certificates;
+    let mut certs = match format {
+        #[cfg(feature = "cades")]
+        SignatureFormat::Cades => {
+            firmica_cades::extract_embedded_certificates(bytes).unwrap_or_default()
+        }
+        #[cfg(feature = "pades")]
+        SignatureFormat::Pades => firmica_pades::extract_dss_with_password(bytes, pdf_password)
+            .map(|dss| dss.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "xades")]
+        SignatureFormat::Xades => firmica_xades::extract_validation_data(bytes)
+            .map(|(data, _)| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "jades")]
+        SignatureFormat::Jades => firmica_jades::extract_validation_data(bytes)
+            .map(|(data, _)| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "cbades")]
+        SignatureFormat::Cbades => firmica_cbades::extract_validation_data(bytes, original)
+            .map(|data| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "asic")]
+        SignatureFormat::AsicS | SignatureFormat::AsicE => {
+            firmica_asic::extract_validation_data(bytes)
+                .map(|(data, _)| data.certificates)
+                .unwrap_or_default()
+        }
+        #[allow(unreachable_patterns)]
+        _ => Vec::new(),
+    };
     for sig in sigs {
         if let Some(cert_der) = &sig.check.certificate_der {
             if !certs.contains(cert_der) {

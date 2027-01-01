@@ -1455,6 +1455,8 @@ pub enum JadesSerialization {
 pub struct JadesFormatOptions {
     /// Compact JWS or Flattened JSON JWS serialization.
     pub serialization: JadesSerialization,
+    /// When `true`, produce a detached JAdES signature (payload omitted per RFC 7515 Appendix F).
+    pub detached: bool,
     /// Optional JWS `cty` content type (e.g. `"application/json"`).
     pub content_type: Option<String>,
     /// Optional explicit signature policy (`sigPId`).
@@ -1468,10 +1470,17 @@ impl JadesFormatOptions {
     pub const fn new(serialization: JadesSerialization) -> Self {
         Self {
             serialization,
+            detached: false,
             content_type: None,
             policy: None,
             production_place: None,
         }
+    }
+
+    /// Enable or disable detached payload mode (RFC 7515 Appendix F).
+    pub const fn with_detached(mut self, detached: bool) -> Self {
+        self.detached = detached;
+        self
     }
 
     /// Set the JWS `cty` content type header.
@@ -1635,6 +1644,11 @@ impl Format {
     /// Construct a JAdES signature format.
     pub const fn jades(serialization: JadesSerialization) -> Self {
         Self::Jades(JadesFormatOptions::new(serialization))
+    }
+
+    /// Construct a detached JAdES signature format (RFC 7515 Appendix F).
+    pub const fn jades_detached(serialization: JadesSerialization) -> Self {
+        Self::Jades(JadesFormatOptions::new(serialization).with_detached(true))
     }
 
     /// Construct a CB-AdES (COSE/CBOR) signature format.

@@ -135,11 +135,16 @@ pub(crate) fn write_hex_contents(
     if payload.len() > reserve {
         return Err(PadesError::Encoding);
     }
+    let hex_len = payload.len().checked_mul(2).ok_or(PadesError::Encoding)?;
+    if end <= start + 2 || end > output.len() || output[start] != b'<' || output[end - 1] != b'>' {
+        return Err(PadesError::Encoding);
+    }
+    let slot = &mut output[start + 1..end - 1];
+    if slot.len() < hex_len || !slot.len().is_multiple_of(2) {
+        return Err(PadesError::Encoding);
+    }
     const HEX: &[u8] = b"0123456789ABCDEF";
-    for (byte, pair) in payload
-        .iter()
-        .zip(output[start + 1..end - 1].as_chunks_mut::<2>().0)
-    {
+    for (byte, pair) in payload.iter().zip(slot.as_chunks_mut::<2>().0) {
         pair[0] = HEX[(byte >> 4) as usize];
         pair[1] = HEX[(byte & 15) as usize];
     }

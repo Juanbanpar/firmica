@@ -102,6 +102,21 @@ struct CrlOcspRef {
 
 /// Extract validation data (`certValues`, `revocationValues`) and verify legacy
 /// CAdES-C / CAdES-X / CAdES-XL / CAdES-A v2 attributes on one `SignerInfo`.
+/// Extract only legacy `id-aa-ets-certValues` certificates from a `SignerInfo`
+/// without verifying any timestamps.
+pub(crate) fn extract_legacy_cert_values(signer: &SignerInfo, out_certs: &mut Vec<Vec<u8>>) {
+    let Some(unsigned) = &signer.unsigned_attrs else {
+        return;
+    };
+    for attr in unsigned.iter() {
+        if attr.oid == ID_AA_ETS_CERT_VALUES {
+            for val in attr.values.iter() {
+                extract_cert_values(val, out_certs);
+            }
+        }
+    }
+}
+
 pub(crate) fn inspect_legacy_signer_attributes(
     sd: &SignedData,
     signer: &SignerInfo,

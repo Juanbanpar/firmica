@@ -5,9 +5,10 @@ use firmica_signing::{
     verification::{Integrity, SignatureCheck},
 };
 use firmica_validation::{
-    assess_document_signing, verify_certificate_chain, verify_crl, verify_ocsp_response,
-    Restriction,
+    assess_document_signing, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
+    Restriction, TrustAnchorPool,
 };
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub use firmica_validation::{
@@ -184,6 +185,11 @@ pub struct TrustEvaluation {
 pub struct TrustVerificationOptions {
     /// Explicit trust anchors (from PEM/DER bundles or [`parse_trusted_list`]).
     pub trust_anchors: Vec<TrustAnchor>,
+    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] shared across requests.
+    ///
+    /// When `Some`, chain verification reuses this pool directly instead of re-parsing
+    /// `trust_anchors` on every call.
+    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
     /// Optional additional intermediate CA DER certificates.
     pub extra_certificates_der: Vec<Vec<u8>>,
     /// Optional DER-encoded RFC 6960 `OCSPResponse` blobs to verify against the chain.
@@ -198,6 +204,7 @@ impl Default for TrustVerificationOptions {
     fn default() -> Self {
         Self {
             trust_anchors: Vec::new(),
+            trust_anchor_pool: None,
             extra_certificates_der: Vec::new(),
             ocsp_responses_der: Vec::new(),
             crls_der: Vec::new(),
@@ -664,19 +671,33 @@ pub fn verify_with_trust_and_password(
             original,
             pdf_password,
         );
+        // Build the TrustAnchorPool once for all signatures without cloning `options`.
+        let owned_pool;
+        let pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
+            Some(p) => p,
+            None => {
+                owned_pool = TrustAnchorPool::from_anchors(&options.trust_anchors);
+                &owned_pool
+            }
+        };
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust(sig, options);
+                sig.trust = evaluate_signature_trust_inner(
+                    sig,
+                    options,
+                    pool,
+                    &options.extra_certificates_der,
+                );
             }
         } else {
-            let mut merged = options.clone();
+            let mut extra_certs = options.extra_certificates_der.clone();
             for cert in embedded {
-                if !merged.extra_certificates_der.contains(&cert) {
-                    merged.extra_certificates_der.push(cert);
+                if !extra_certs.contains(&cert) {
+                    extra_certs.push(cert);
                 }
             }
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust(sig, &merged);
+                sig.trust = evaluate_signature_trust_inner(sig, options, pool, &extra_certs);
             }
         }
     }
@@ -689,6 +710,23 @@ pub fn evaluate_signature_trust(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
 ) -> TrustEvaluation {
+    let owned_pool;
+    let pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
+        Some(p) => p,
+        None => {
+            owned_pool = TrustAnchorPool::from_anchors(&options.trust_anchors);
+            &owned_pool
+        }
+    };
+    evaluate_signature_trust_inner(signature, options, pool, &options.extra_certificates_der)
+}
+
+fn evaluate_signature_trust_inner(
+    signature: &DocumentSignature,
+    options: &TrustVerificationOptions,
+    pool: &TrustAnchorPool,
+    extra_certificates_der: &[Vec<u8>],
+) -> TrustEvaluation {
     if signature.check.status != Integrity::Valid {
         return TrustEvaluation::default();
     }
@@ -696,16 +734,18 @@ pub fn evaluate_signature_trust(
         return TrustEvaluation::default();
     };
 
-    let has_tsl_anchors = options
-        .trust_anchors
-        .iter()
-        .any(|a| a.qualified_service_type.is_some());
+    let has_tsl_anchors = pool.has_qualified_anchors()
+        || options
+            .trust_anchors
+            .iter()
+            .any(|a| a.qualified_service_type.is_some());
 
-    let chain_res = verify_certificate_chain(
+    let chain_res = verify_certificate_chain_with_pool(
         leaf_der,
-        &options.extra_certificates_der,
-        &options.trust_anchors,
+        extra_certificates_der,
+        pool,
         options.reference_time,
+        firmica_validation::ValidationModel::Shell,
     );
 
     let qualified_trust = if let Some(anchor) = &chain_res.matched_anchor {

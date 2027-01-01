@@ -943,6 +943,29 @@ pub(crate) fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError>
     Ok(sd)
 }
 
+/// Lightweight certificate-only extraction from a CAdES `SignedData` container
+/// (`SignedData.certificates` plus any legacy CAdES-XL `certValues`), skipping
+/// timestamp and Evidence Record verification.
+pub fn extract_embedded_certificates(cades_der: &[u8]) -> Result<Vec<Vec<u8>>, VerificationError> {
+    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Unsupported)?;
+    let mut certs = Vec::new();
+    if let Some(cert_set) = &sd.certificates {
+        for choice in cert_set.0.iter() {
+            if let CertificateChoices::Certificate(cert) = choice {
+                if let Ok(der) = cert.to_der() {
+                    if !certs.contains(&der) {
+                        certs.push(der);
+                    }
+                }
+            }
+        }
+    }
+    for signer in sd.signer_infos.0.iter() {
+        crate::legacy::extract_legacy_cert_values(signer, &mut certs);
+    }
+    Ok(certs)
+}
+
 fn validate_der_sequence(bytes: &[u8]) -> Result<(), CadesError> {
     let mut reader = SliceReader::new(bytes).map_err(|_| CadesError::InvalidCertificate)?;
     let any = Any::decode(&mut reader).map_err(|_| CadesError::InvalidCertificate)?;

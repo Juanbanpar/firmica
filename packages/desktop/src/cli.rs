@@ -805,10 +805,8 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         let verification = if !anchors.is_empty() {
             let opts = TrustVerificationOptions {
                 trust_anchors: anchors,
-                extra_certificates_der: Vec::new(),
-                ocsp_responses_der: Vec::new(),
-                crls_der: Vec::new(),
                 reference_time: now,
+                ..TrustVerificationOptions::default()
             };
             verification::verify_with_trust(&doc_bytes, original_bytes.as_deref(), &opts)
         } else {

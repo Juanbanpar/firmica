@@ -329,7 +329,7 @@ impl PreparedExternalSignature {
                 .map_err(|_| ExternalSignError::TimestampFailed)?
             }
             #[cfg(feature = "xades")]
-            Format::Xades(_) => {
+            Format::Xades(opts) => {
                 let assembled = assemble_external_signature(
                     &self.format,
                     &self.template_bytes,
@@ -337,10 +337,24 @@ impl PreparedExternalSignature {
                     &normalized_sig,
                     self.algorithm,
                 )?;
-                let target = firmica_xades::latest_signature_value_c14n(&assembled)
-                    .map_err(|_| ExternalSignError::TimestampFailed)?;
+                let target_id =
+                    if opts.operation == firmica_signing::format::SignOperation::Countersign {
+                        Some(
+                            find_xades_signature_id_for_sentinel(
+                                &self.template_bytes,
+                                &self.sentinel,
+                                self.algorithm,
+                            )
+                            .ok_or(ExternalSignError::TimestampFailed)?,
+                        )
+                    } else {
+                        None
+                    };
+                let target =
+                    firmica_xades::signature_value_c14n_for_id(&assembled, target_id.as_deref())
+                        .map_err(|_| ExternalSignError::TimestampFailed)?;
                 let token = fetch_token(&target, exchange_tsa)?;
-                firmica_xades::add_timestamp_token(&assembled, &token)
+                firmica_xades::add_timestamp_token_for_id(&assembled, target_id.as_deref(), &token)
                     .map_err(|_| ExternalSignError::TimestampFailed)?
             }
             #[cfg(feature = "jades")]
@@ -622,7 +636,9 @@ fn patch_pades_contents_signature(
     let cms_padded = decode_hex(hex_slice)?;
     let (_, cms_len, cms_hdr) =
         parse_der_header(&cms_padded).map_err(|()| ExternalSignError::PatchFailed)?;
-    let cms_total = cms_hdr + cms_len;
+    let cms_total = cms_hdr
+        .checked_add(cms_len)
+        .ok_or(ExternalSignError::PatchFailed)?;
     if cms_total > cms_padded.len() {
         return Err(ExternalSignError::PatchFailed);
     }
@@ -657,7 +673,7 @@ fn patch_der_node(
     replacement: &[u8],
 ) -> Result<(Vec<u8>, usize), ExternalSignError> {
     let (tag, len, hdr) = parse_der_header(node).map_err(|()| ExternalSignError::PatchFailed)?;
-    if hdr + len != node.len() {
+    if hdr.checked_add(len) != Some(node.len()) {
         return Err(ExternalSignError::PatchFailed);
     }
     let val = &node[hdr..];
@@ -673,7 +689,10 @@ fn patch_der_node(
     while cursor < val.len() {
         let (_, clen, chdr) =
             parse_der_header(&val[cursor..]).map_err(|()| ExternalSignError::PatchFailed)?;
-        let end = cursor + chdr + clen;
+        let end = cursor
+            .checked_add(chdr)
+            .and_then(|v| v.checked_add(clen))
+            .ok_or(ExternalSignError::PatchFailed)?;
         if end > val.len() {
             return Err(ExternalSignError::PatchFailed);
         }
@@ -780,7 +799,9 @@ where
     let cms_padded = decode_hex(hex_slice)?;
     let (_, cms_len, cms_hdr) =
         parse_der_header(&cms_padded).map_err(|()| ExternalSignError::PatchFailed)?;
-    let cms_total = cms_hdr + cms_len;
+    let cms_total = cms_hdr
+        .checked_add(cms_len)
+        .ok_or(ExternalSignError::PatchFailed)?;
     if cms_total > cms_padded.len() {
         return Err(ExternalSignError::PatchFailed);
     }
@@ -796,6 +817,35 @@ where
     out[open + 1..open + 1 + ts_hex.len()].copy_from_slice(ts_hex.as_bytes());
     out[open + 1 + ts_hex.len()..close].fill(b'0');
     Ok(out)
+}
+
+#[cfg(feature = "xades")]
+fn find_xades_signature_id_for_sentinel(
+    template_xml: &[u8],
+    sentinel: &[u8],
+    algorithm: SignatureAlgorithm,
+) -> Option<String> {
+    let xml = std::str::from_utf8(template_xml).ok()?;
+    let sentinel_sig = format_xml_or_jws_sig(sentinel, algorithm).ok()?;
+    let sentinel_b64 = B64.encode(sentinel_sig);
+    let pos = xml.find(&sentinel_b64)?;
+    let prefix = &xml[..pos];
+    let sig_open = prefix
+        .rfind("<ds:Signature")
+        .into_iter()
+        .chain(prefix.rfind("<Signature"))
+        .max()?;
+    let tag_end = prefix[sig_open..].find('>')?;
+    let open_tag = &prefix[sig_open..sig_open + tag_end];
+    for attr in ["Id=\"", "ID=\"", "id=\""] {
+        if let Some(start) = open_tag.find(attr) {
+            let rest = &open_tag[start + attr.len()..];
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn to_hex(bytes: &[u8], uppercase: bool) -> String {

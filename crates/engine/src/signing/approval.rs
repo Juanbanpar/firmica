@@ -296,13 +296,15 @@ pub fn sign_bytes_with_timestamp_and_password<F>(
     format: impl Into<Format>,
     tsa_digest: DigestAlgorithm,
     nonce: u64,
-    pdf_password: Option<secrecy::SecretString>,
+    pdf_password: Option<&secrecy::SecretString>,
     exchange_tsa: F,
 ) -> Result<Vec<u8>, ApprovalError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
     let now = firmica_validation::current_time();
+    let cloned_pw = pdf_password
+        .map(|pw| secrecy::SecretString::from(secrecy::ExposeSecret::expose_secret(pw).to_owned()));
     let review = SigningReview::prepare_headless_at(
         document_name.into(),
         document.to_vec(),
@@ -311,7 +313,7 @@ where
         algorithm,
         format,
         now,
-        pdf_password,
+        cloned_pw,
     )?;
     review
         .approve()
@@ -506,6 +508,10 @@ impl ApprovedSignature {
                     policy: options.policy,
                     claimed_roles: options.claimed_roles,
                 };
+                let ext = firmica_cades::CadesExtendedOptions {
+                    production_place: options.production_place.clone(),
+                    ..Default::default()
+                };
                 let (cms, sig_bytes) = match options.operation {
                     SignOperation::Sign => {
                         let cms = firmica_cades::sign_with_location(
@@ -518,17 +524,19 @@ impl ApprovedSignature {
                             .map_err(|_| ApprovalError::TimestampFailed)?;
                         (cms, sig)
                     }
-                    SignOperation::Cosign => firmica_cades::cosign_with_signature_value(
+                    SignOperation::Cosign => firmica_cades::cosign_with_ext(
                         key,
                         &review.document,
                         signing_options,
+                        &ext,
                     )?,
                     SignOperation::Countersign => {
-                        let (cms, sigs) = firmica_cades::countersign_with_signature_values(
+                        let (cms, sigs) = firmica_cades::countersign_with_ext(
                             key,
                             &review.document,
                             signing_options,
                             options.countersign_target,
+                            &ext,
                         )?;
                         let [only_sig]: [Vec<u8>; 1] = sigs
                             .try_into()
@@ -768,6 +776,10 @@ fn execute_format_sign(
                 policy: options.policy,
                 claimed_roles: options.claimed_roles,
             };
+            let ext = firmica_cades::CadesExtendedOptions {
+                production_place: options.production_place.clone(),
+                ..Default::default()
+            };
             match options.operation {
                 SignOperation::Sign => firmica_cades::sign_with_location(
                     key,
@@ -775,13 +787,19 @@ fn execute_format_sign(
                     signing_options,
                     options.production_place.as_ref(),
                 )?,
-                SignOperation::Cosign => firmica_cades::cosign(key, document, signing_options)?,
-                SignOperation::Countersign => firmica_cades::countersign_with_target(
-                    key,
-                    document,
-                    signing_options,
-                    options.countersign_target,
-                )?,
+                SignOperation::Cosign => {
+                    firmica_cades::cosign_with_ext(key, document, signing_options, &ext)?.0
+                }
+                SignOperation::Countersign => {
+                    firmica_cades::countersign_with_ext(
+                        key,
+                        document,
+                        signing_options,
+                        options.countersign_target,
+                        &ext,
+                    )?
+                    .0
+                }
             }
         }
         #[cfg(feature = "pades")]
@@ -841,28 +859,50 @@ fn execute_format_sign(
                 policy: options.policy,
                 production_place: options.production_place,
             };
-            let encoded = match options.serialization {
-                JadesSerialization::Compact => firmica_jades::sign_compact(
+            let encoded = if options.detached {
+                let kind = match options.serialization {
+                    JadesSerialization::Compact => firmica_jades::JadesSerializationKind::Compact,
+                    JadesSerialization::FlattenedJson => {
+                        firmica_jades::JadesSerializationKind::FlattenedJson
+                    }
+                    JadesSerialization::GeneralJson => {
+                        firmica_jades::JadesSerializationKind::GeneralJson
+                    }
+                };
+                firmica_jades::sign_detached_rfc7515(
                     key,
                     document,
                     algorithm,
                     &jades_opts,
+                    &firmica_jades::JadesExtendedOptions::default(),
                     assessment.assessed_at(),
-                )?,
-                JadesSerialization::FlattenedJson => firmica_jades::sign_json(
-                    key,
-                    document,
-                    algorithm,
-                    &jades_opts,
-                    assessment.assessed_at(),
-                )?,
-                JadesSerialization::GeneralJson => firmica_jades::sign_general_json(
-                    key,
-                    document,
-                    algorithm,
-                    &jades_opts,
-                    assessment.assessed_at(),
-                )?,
+                    true,
+                    kind,
+                )?
+            } else {
+                match options.serialization {
+                    JadesSerialization::Compact => firmica_jades::sign_compact(
+                        key,
+                        document,
+                        algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
+                    JadesSerialization::FlattenedJson => firmica_jades::sign_json(
+                        key,
+                        document,
+                        algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
+                    JadesSerialization::GeneralJson => firmica_jades::sign_general_json(
+                        key,
+                        document,
+                        algorithm,
+                        &jades_opts,
+                        assessment.assessed_at(),
+                    )?,
+                }
             };
             encoded.into_bytes()
         }
@@ -942,19 +982,38 @@ pub fn timestamp_pdf_with_digest<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
+    timestamp_pdf_with_digest_and_password(pdf, tsa_digest, nonce, None, exchange_tsa)
+}
+
+/// Password-aware variant of [`timestamp_pdf_with_digest`] supporting user-password-encrypted PDFs.
+#[cfg(feature = "pades")]
+pub fn timestamp_pdf_with_digest_and_password<F>(
+    pdf: &[u8],
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    pdf_password: Option<&secrecy::SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
     if nonce == 0 {
         return Err(ApprovalError::TimestampFailed);
     }
     let mut tsa_error: Option<ApprovalError> = None;
-    let result = firmica_pades::timestamp_pdf_with_digest(pdf, tsa_digest, nonce, |request_der| {
-        match exchange_tsa(request_der) {
+    let result = firmica_pades::timestamp_pdf_with_digest_and_password(
+        pdf,
+        tsa_digest,
+        nonce,
+        pdf_password,
+        |request_der| match exchange_tsa(request_der) {
             Ok(resp) => Ok(resp),
             Err(error) => {
                 tsa_error = Some(error);
                 Err(PadesError::Encoding)
             }
-        }
-    });
+        },
+    );
     if let Some(error) = tsa_error {
         return Err(error);
     }

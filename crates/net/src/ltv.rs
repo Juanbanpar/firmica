@@ -534,6 +534,7 @@ pub(crate) async fn check_document_trust_with_client(
 
     let trust_opts = TrustVerificationOptions {
         trust_anchors: effective_anchors,
+        trust_anchor_pool: None,
         extra_certificates_der: all_intermediates,
         ocsp_responses_der,
         crls_der,

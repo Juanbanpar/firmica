@@ -31,11 +31,25 @@ impl Default for NormalizedBox {
 
 impl NormalizedBox {
     /// Clamp dimensions and position so the box always stays inside `[0.0, 1.0]`.
+    ///
+    /// Non-finite (`NaN` / `±∞`) coordinates fall back to [`Self::default`] values
+    /// so deserialized or user-supplied boxes never panic.
     pub fn fitted(mut self) -> Self {
-        self.width = self.width.clamp(0.06, 1.0);
-        self.height = self.height.clamp(0.04, 1.0);
-        self.x = self.x.clamp(0.0, 1.0 - self.width);
-        self.y = self.y.clamp(0.0, 1.0 - self.height);
+        let d = Self::default();
+        self.width = if self.width.is_finite() {
+            self.width
+        } else {
+            d.width
+        }
+        .clamp(0.06, 1.0);
+        self.height = if self.height.is_finite() {
+            self.height
+        } else {
+            d.height
+        }
+        .clamp(0.04, 1.0);
+        self.x = if self.x.is_finite() { self.x } else { d.x }.clamp(0.0, 1.0 - self.width);
+        self.y = if self.y.is_finite() { self.y } else { d.y }.clamp(0.0, 1.0 - self.height);
         self
     }
 
@@ -214,5 +228,15 @@ mod tests {
             parse_page_spec("1, 3-4, last", 6, 16),
             Some(vec![1, 3, 4, 6])
         );
+
+        let nan_box = NormalizedBox {
+            x: f64::NAN,
+            y: f64::INFINITY,
+            width: f64::NAN,
+            height: f64::NEG_INFINITY,
+        }
+        .fitted();
+        assert!(nan_box.x.is_finite() && nan_box.y.is_finite());
+        assert!(nan_box.width >= 0.06 && nan_box.height >= 0.04);
     }
 }

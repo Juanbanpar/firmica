@@ -26,7 +26,9 @@ pub use approval::{
     sign_detached_cades_reader_at_with_timestamp, sign_detached_cades_reader_with_timestamp,
 };
 #[cfg(feature = "pades")]
-pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
+pub use approval::{
+    timestamp_pdf, timestamp_pdf_with_digest, timestamp_pdf_with_digest_and_password,
+};
 pub use error::ApprovalError;
 #[cfg(feature = "validation")]
 pub use external::{ExternalSignError, PreparedExternalSignature};

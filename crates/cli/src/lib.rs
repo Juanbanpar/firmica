@@ -646,7 +646,7 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             format,
             DigestAlgorithm::Sha256,
             nonce,
-            pdf_password,
+            pdf_password.as_ref(),
             |req_der| {
                 request_timestamp_blocking_with_proxy(&endpoint, req_der, proxy.as_ref())
                     .map_err(|_| ApprovalError::TimestampFailed)

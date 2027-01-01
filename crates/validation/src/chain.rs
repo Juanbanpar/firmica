@@ -279,6 +279,64 @@ impl TrustAnchorPool {
         }
     }
 
+    /// Build a pool from all granted anchors across one or more Trusted Lists at `at_time`.
+    pub fn from_trusted_lists(
+        trusted_lists: &[crate::TrustedListSummary],
+        at_time: SystemTime,
+    ) -> Self {
+        let mut pool = Self::default();
+        for tsl in trusted_lists {
+            pool.extend(tsl.anchors_at(at_time));
+        }
+        pool
+    }
+
+    /// Parse and insert additional [`TrustAnchor`]s, skipping duplicates and invalid DER.
+    pub fn extend<I>(&mut self, anchors: I)
+    where
+        I: IntoIterator<Item = TrustAnchor>,
+    {
+        for anchor in anchors {
+            if anchor.certificate_der.is_empty()
+                || anchor.certificate_der.len() > MAX_CERTIFICATE_BYTES
+            {
+                continue;
+            }
+            if self.by_cert_der.contains_key(&anchor.certificate_der) {
+                continue;
+            }
+            let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
+                continue;
+            };
+            let idx = self.entries.len();
+            if let Ok(subj_der) = cert.tbs_certificate.subject.to_der() {
+                self.by_subject_der.entry(subj_der).or_default().push(idx);
+            }
+            self.by_cert_der.insert(anchor.certificate_der.clone(), idx);
+            self.entries.push((anchor, cert));
+        }
+    }
+
+    /// Iterate over all indexed [`TrustAnchor`] entries in this pool.
+    pub fn iter(&self) -> impl Iterator<Item = &TrustAnchor> {
+        self.entries.iter().map(|(anchor, _)| anchor)
+    }
+
+    /// Collect all indexed [`TrustAnchor`] entries into a `Vec`.
+    pub fn anchors(&self) -> Vec<TrustAnchor> {
+        self.entries
+            .iter()
+            .map(|(anchor, _)| anchor.clone())
+            .collect()
+    }
+
+    /// Returns `true` if any anchor in the pool carries an ETSI TS 119 612 `qualified_service_type`.
+    pub fn has_qualified_anchors(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(anchor, _)| anchor.qualified_service_type.is_some())
+    }
+
     /// Number of indexed valid trust anchors.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -289,6 +347,20 @@ impl TrustAnchorPool {
         self.entries.is_empty()
     }
 }
+
+impl From<&[TrustAnchor]> for TrustAnchorPool {
+    fn from(anchors: &[TrustAnchor]) -> Self {
+        Self::from_anchors(anchors)
+    }
+}
+
+impl From<Vec<TrustAnchor>> for TrustAnchorPool {
+    fn from(anchors: Vec<TrustAnchor>) -> Self {
+        Self::from_anchors(&anchors)
+    }
+}
+
+impl TrustAnchorPool {}
 
 /// Verify an X.509 certificate chain under an explicit [`ValidationModel`] (`Shell`, `Chain`,
 /// or `Hybrid`) using backtracking path building and full RFC 5280 path validation.
