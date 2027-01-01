@@ -149,9 +149,10 @@ pub use report::{
 };
 #[cfg(feature = "full")]
 pub use revocation::{
-    build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce, verify_crl,
-    verify_crl_detailed, verify_ocsp_response, verify_ocsp_response_detailed,
-    RevocationCheckOptions, RevocationDetails, RevocationError, RevocationSource, RevocationStatus,
+    build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce,
+    peek_crl_cache_next_update, peek_ocsp_cache_next_update, verify_crl, verify_crl_detailed,
+    verify_ocsp_response, verify_ocsp_response_detailed, RevocationCheckOptions, RevocationDetails,
+    RevocationError, RevocationSource, RevocationStatus,
 };
 pub use time::current_time;
 pub use time::{format_iso8601_time, parse_iso8601_time};
@@ -173,7 +174,8 @@ pub use tsl_sig::{
 };
 #[cfg(feature = "full")]
 pub use validators::{
-    validate_certificate_etsi, validate_evidence_record_etsi, validate_timestamp_etsi,
+    validate_certificate_etsi, validate_certificate_etsi_at, validate_evidence_record_etsi,
+    validate_evidence_record_etsi_at, validate_timestamp_etsi, validate_timestamp_etsi_at,
     CertificateValidationInput, CertificateValidationReport, StandaloneEvidenceRecordInput,
     StandaloneEvidenceRecordReport, StandaloneTimestampValidationInput,
     StandaloneTimestampValidationReport,

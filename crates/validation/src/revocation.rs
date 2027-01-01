@@ -11,18 +11,22 @@
 
 use crate::{
     chain::{
-        extract_ski_key_id, is_valid_at, oid_to_digest, verify_cert_link, verify_certificate_chain,
-        verify_x509_signature, ChainStatus, TrustAnchor,
+        extract_ski_key_id, is_valid_at, oid_to_digest, verify_cert_link,
+        verify_certificate_chain_with_pool, verify_x509_signature, ChainStatus, TrustAnchor,
+        TrustAnchorPool, ValidationModel,
     },
     time::format_iso8601_time,
 };
 use der::{
     asn1::{BitString, GeneralizedTime, ObjectIdentifier, OctetString},
-    Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
+    Any, AnyRef, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{limits::MAX_CERTIFICATE_BYTES, DigestAlgorithm};
 use sha1::{Digest as _, Sha1};
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use x509_cert::{
     crl::CertificateList,
     ext::pkix::{AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages},
@@ -117,6 +121,8 @@ pub struct RevocationCheckOptions {
     pub extra_certs_der: Vec<Vec<u8>>,
     /// Trusted anchors (including TSL `OCSP/QC` or `CRL/QC` anchors) for responder/indirect CRL trust.
     pub trust_anchors: Vec<TrustAnchor>,
+    /// Optional pre-parsed [`TrustAnchorPool`] reused for delegated OCSP responder chains.
+    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
     /// Expected RFC 6960 `id-pkix-ocsp-nonce` bytes; mismatch invalidates the OCSP response.
     pub expected_nonce: Option<Vec<u8>>,
     /// When `true`, require Common PKI `id-isismtt-at-certHash` (`1.3.36.8.3.13`) to be present
@@ -782,14 +788,12 @@ fn verify_ocsp_inner(
                 candidate_certs.iter().map(|(d, _)| d.clone()).collect();
             all_intermediates.push(issuer_der.to_vec());
 
-            let mut responder_anchors = options.trust_anchors.clone();
+            let mut responder_pool = match options.trust_anchor_pool.as_deref() {
+                Some(pool) => pool.clone(),
+                None => TrustAnchorPool::from_anchors(&options.trust_anchors),
+            };
             if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
-                if !responder_anchors
-                    .iter()
-                    .any(|a| a.certificate_der == iss_anchor.certificate_der)
-                {
-                    responder_anchors.push(iss_anchor);
-                }
+                responder_pool.extend(std::iter::once(iss_anchor));
             }
 
             let found = candidate_certs.into_iter().find_map(|(raw, cand)| {
@@ -804,18 +808,23 @@ fn verify_ocsp_inner(
                 let is_pinned_anchor = options
                     .trust_anchors
                     .iter()
-                    .any(|a| a.certificate_der == raw);
+                    .any(|a| a.certificate_der == raw)
+                    || options
+                        .trust_anchor_pool
+                        .as_deref()
+                        .is_some_and(|pool| pool.iter().any(|a| a.certificate_der == raw));
                 if !is_pinned_anchor && !has_ocsp_signing_eku(&cand) {
                     return None;
                 }
                 if verify_cert_link(&cand, &issuer).is_ok() {
                     return Some((cand, raw, true, Some(issuer_der.to_vec())));
                 }
-                let chain = verify_certificate_chain(
+                let chain = verify_certificate_chain_with_pool(
                     &raw,
                     &all_intermediates,
-                    &responder_anchors,
+                    &responder_pool,
                     responder_check_time,
+                    ValidationModel::Shell,
                 );
                 if matches!(chain.status, ChainStatus::Trusted { .. }) {
                     return Some((cand, raw, true, chain.issuer_der));
@@ -1570,6 +1579,115 @@ fn cert_id_matches(
     let expected_key_hash = alg.digest(issuer_key_bytes);
     cert_id.issuer_name_hash.as_bytes() == expected_name_hash.as_slice()
         && cert_id.issuer_key_hash.as_bytes() == expected_key_hash.as_slice()
+}
+
+/// Lightweight pre-cache inspection of a DER RFC 6960 `OCSPResponse`.
+///
+/// Returns `Some(earliest_next_update)` **only** when the outer `responseStatus` is
+/// `successful (0)` and a well-formed `BasicOCSPResponse` with at least one
+/// `SingleResponse` is present (rejecting `tryLater`, `internalError`, `malformedRequest`,
+/// or garbage HTTP 200 payloads so they never poison a revocation cache).
+pub fn peek_ocsp_cache_next_update(ocsp_der: &[u8]) -> Option<Option<SystemTime>> {
+    if ocsp_der.is_empty() || ocsp_der.len() > MAX_OCSP_BYTES {
+        return None;
+    }
+    let basic_der = extract_basic_ocsp_bytes(ocsp_der).ok()?;
+    let basic = parse_basic_ocsp(&basic_der).ok()?;
+    let resp_data = parse_response_data(&basic.tbs_raw).ok()?;
+    if resp_data.single_responses.is_empty() {
+        return None;
+    }
+    let mut earliest: Option<SystemTime> = None;
+    for sr in &resp_data.single_responses {
+        if let Some(nu) = sr.next_update {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(nu),
+                None => nu,
+            });
+        }
+    }
+    Some(earliest)
+}
+
+/// Lightweight O(1) pre-cache inspection of a DER RFC 5280 `CertificateList` (CRL).
+///
+/// Validates outer `CertificateList` framing and extracts `tbsCertList.nextUpdate`
+/// without decoding the `revokedCertificates` list. Returns `Some(next_update)` on
+/// structurally valid CRL DER, or `None` on malformed/garbage payloads.
+pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> {
+    if crl_der.is_empty() || crl_der.len() > MAX_CRL_BYTES {
+        return None;
+    }
+    let mut outer = SliceReader::new(crl_der).ok()?;
+    let next_update = outer
+        .sequence(|seq| {
+            let tbs = AnyRef::decode(seq)?;
+            if tbs.tag() != Tag::Sequence {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::Sequence),
+                        actual: tbs.tag(),
+                    },
+                    seq.position(),
+                ));
+            }
+            let _sig_alg = AlgorithmIdentifierOwned::decode(seq)?;
+            let sig_val = AnyRef::decode(seq)?;
+            if sig_val.tag() != Tag::BitString || !seq.is_finished() {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::BitString),
+                        actual: sig_val.tag(),
+                    },
+                    seq.position(),
+                ));
+            }
+            let mut tr = SliceReader::new(tbs.value())?;
+            let first = AnyRef::decode(&mut tr)?;
+            if first.tag() == Tag::Integer {
+                let sig = AnyRef::decode(&mut tr)?;
+                if sig.tag() != Tag::Sequence {
+                    return Err(der::Error::new(
+                        der::ErrorKind::TagUnexpected {
+                            expected: Some(Tag::Sequence),
+                            actual: sig.tag(),
+                        },
+                        tr.position(),
+                    ));
+                }
+            } else if first.tag() != Tag::Sequence {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::Sequence),
+                        actual: first.tag(),
+                    },
+                    tr.position(),
+                ));
+            }
+            let issuer = AnyRef::decode(&mut tr)?;
+            if issuer.tag() != Tag::Sequence {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::Sequence),
+                        actual: issuer.tag(),
+                    },
+                    tr.position(),
+                ));
+            }
+            let _this_update = x509_cert::time::Time::decode(&mut tr)?;
+            let nu = if let Ok(tag) = tr.peek_tag() {
+                if tag == Tag::UtcTime || tag == Tag::GeneralizedTime {
+                    Some(x509_cert::time::Time::decode(&mut tr)?.to_system_time())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(nu)
+        })
+        .ok()?;
+    outer.is_finished().then_some(next_update)
 }
 
 fn parse_crl_reason(der_bytes: &[u8]) -> Option<String> {

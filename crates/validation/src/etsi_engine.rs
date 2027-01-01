@@ -12,7 +12,10 @@
 
 use crate::{
     assessment::{assess_document_signing, QcType, Restriction},
-    chain::{verify_certificate_chain_with_model, ChainStatus, TrustAnchor, ValidationModel},
+    chain::{
+        verify_certificate_chain_with_pool, ChainStatus, TrustAnchor, TrustAnchorPool,
+        ValidationModel,
+    },
     crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy},
     policy_xml::{ExtendedPolicyConstraints, MultiValueConstraint},
     qualification::{
@@ -29,7 +32,10 @@ use crate::{
 };
 use der::Decode as _;
 use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use x509_cert::Certificate;
 
 /// ETSI EN 319 102-1 §5.1.2 main validation indication.
@@ -341,6 +347,9 @@ pub struct EtsiValidationPolicy {
     pub validation_time: SystemTime,
     /// Explicit X.509 trust anchors (CAs and/or TSAs).
     pub trust_anchors: Vec<TrustAnchor>,
+    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] reused across requests
+    /// without re-parsing explicit trust anchors on every signature or timestamp.
+    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
     /// Optional parsed ETSI TS 119 612 Trusted Lists supplying temporal `ServiceHistory` trust
     /// anchors and ETSI TS 119 172-4 qualification metadata.
     pub trusted_lists: Vec<TrustedListSummary>,
@@ -388,6 +397,7 @@ impl Default for EtsiValidationPolicy {
         Self {
             validation_time: crate::time::current_time(),
             trust_anchors: Vec::new(),
+            trust_anchor_pool: None,
             trusted_lists: Vec::new(),
             extra_certificates_der: Vec::new(),
             extra_crls_der: Vec::new(),
@@ -443,6 +453,33 @@ impl EtsiValidationPolicy {
             require_revocation_check: false,
             ..Self::default()
         }
+    }
+
+    /// Attach a pre-parsed [`TrustAnchorPool`] to reuse across validation calls.
+    pub fn with_trust_anchor_pool(mut self, pool: Arc<TrustAnchorPool>) -> Self {
+        self.trust_anchor_pool = Some(pool);
+        self
+    }
+
+    /// Collect all policy-accepted trust anchors (explicit `trust_anchors`, optional
+    /// `trust_anchor_pool`, plus granted anchors from acceptable `trusted_lists` honoring
+    /// `require_trusted_list_signature` and `extended.eidas` freshness/expiry/version rules).
+    pub fn effective_anchors_at(
+        &self,
+        at_time: SystemTime,
+        validation_time: SystemTime,
+    ) -> Vec<TrustAnchor> {
+        collect_anchors_at_time(self, at_time, validation_time)
+    }
+
+    /// Build or reuse a pre-parsed [`TrustAnchorPool`] containing all policy-accepted
+    /// anchors at `at_time` (evaluated against TSL acceptability rules at `validation_time`).
+    pub fn effective_anchor_pool_at(
+        &self,
+        at_time: SystemTime,
+        validation_time: SystemTime,
+    ) -> Arc<TrustAnchorPool> {
+        build_anchor_pool_at_time(self, at_time, validation_time)
     }
 }
 
@@ -1093,11 +1130,11 @@ pub fn validate_signature_etsi_at(
     }
 
     // 5. X.509 Certificate Validation (XCV) at Best Signature Time
-    let anchors_at_bst = collect_anchors_at_time(policy, best_signature_time, validation_time);
-    let chain = verify_certificate_chain_with_model(
+    let pool_at_bst = build_anchor_pool_at_time(policy, best_signature_time, validation_time);
+    let chain = verify_certificate_chain_with_pool(
         leaf_der,
         &all_certs,
-        &anchors_at_bst,
+        &pool_at_bst,
         best_signature_time,
         policy.validation_model,
     );
@@ -1113,11 +1150,11 @@ pub fn validate_signature_etsi_at(
     }
 
     let enforce_rev_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
-    let rev_opts = build_revocation_options_with_policy(
+    let rev_opts = build_revocation_options_with_pool(
         &all_certs,
         &all_ocsps,
         &all_crls,
-        &anchors_at_bst,
+        Arc::clone(&pool_at_bst),
         policy,
     );
 
@@ -1225,11 +1262,11 @@ pub fn validate_signature_etsi_at(
         ChainStatus::ExpiredOrNotYetValid => {
             // Probe chain at leaf `notBefore` to distinguish untrusted chain from out-of-bounds.
             let probe_time = leaf_at_bst.not_before();
-            let probe_anchors = collect_anchors_at(policy, probe_time);
-            let probe_chain = verify_certificate_chain_with_model(
+            let probe_pool = build_anchor_pool_at_time(policy, probe_time, validation_time);
+            let probe_chain = verify_certificate_chain_with_pool(
                 leaf_der,
                 &all_certs,
-                &probe_anchors,
+                &probe_pool,
                 probe_time,
                 policy.validation_model,
             );
@@ -1257,8 +1294,9 @@ pub fn validate_signature_etsi_at(
                 // otherwise -> OUT_OF_BOUNDS_NO_POE.
                 let mut expired_probe_times = rev_probe_times.clone();
                 expired_probe_times.push(leaf_at_bst.not_after());
-                let probe_rev_opts =
-                    build_revocation_options(&all_certs, &all_ocsps, &all_crls, &probe_anchors);
+                let probe_rev_opts = build_revocation_options_with_pool(
+                    &all_certs, &all_ocsps, &all_crls, probe_pool, policy,
+                );
                 let leaf_rev = probe_chain.issuer_der.as_deref().and_then(|issuer_der| {
                     evaluate_cert_revocation(
                         leaf_der,
@@ -1274,11 +1312,12 @@ pub fn validate_signature_etsi_at(
                     .0
                 });
                 let has_ecri_continuity = probe_matched.as_ref().is_some_and(|anchor| {
-                    find_tsl_service(policy, &anchor.certificate_der).is_some_and(|svc| {
-                        svc.interval_at(leaf_at_bst.not_after())
-                            .and_then(|iv| iv.expired_certs_revocation_info)
-                            .is_some_and(|ecri| ecri <= leaf_at_bst.not_after())
-                    })
+                    find_tsl_service_at(policy, &anchor.certificate_der, validation_time)
+                        .is_some_and(|svc| {
+                            svc.interval_at(leaf_at_bst.not_after())
+                                .and_then(|iv| iv.expired_certs_revocation_info)
+                                .is_some_and(|ecri| ecri <= leaf_at_bst.not_after())
+                        })
                 });
                 result.leaf_revocation = leaf_rev.clone();
                 match leaf_rev {
@@ -1463,7 +1502,7 @@ pub fn validate_signature_etsi_at(
     // 7. ETSI TS 119 172-4 Certificate & Signature Qualification (with optional Annex B isAdES gating)
     let matched_service = matched_anchor
         .as_ref()
-        .and_then(|anchor| find_tsl_service(policy, &anchor.certificate_der));
+        .and_then(|anchor| find_tsl_service_at(policy, &anchor.certificate_der, validation_time));
     let cert_qual =
         evaluate_certificate_qualification(&leaf_at_bst, matched_service, leaf_at_bst.not_before());
 
@@ -1573,25 +1612,6 @@ fn validate_timestamp_at(
     )
 }
 
-pub(crate) fn validate_timestamp_with_poe(
-    ts: &TimestampValidationInput,
-    all_certs: &[Vec<u8>],
-    all_crls: &[Vec<u8>],
-    all_ocsps: &[Vec<u8>],
-    policy: &EtsiValidationPolicy,
-    covering_poe: Option<SystemTime>,
-) -> TimestampValidationResult {
-    validate_timestamp_with_poe_at(
-        ts,
-        all_certs,
-        all_crls,
-        all_ocsps,
-        policy,
-        policy.validation_time,
-        covering_poe,
-    )
-}
-
 pub(crate) fn validate_timestamp_with_poe_at(
     ts: &TimestampValidationInput,
     all_certs: &[Vec<u8>],
@@ -1679,11 +1699,11 @@ pub(crate) fn validate_timestamp_with_poe_at(
         }
     }
 
-    let anchors_at_gen = collect_anchors_at_time(policy, gen_t, validation_time);
-    let tsa_chain = verify_certificate_chain_with_model(
+    let pool_at_gen = build_anchor_pool_at_time(policy, gen_t, validation_time);
+    let tsa_chain = verify_certificate_chain_with_pool(
         tsa_cert_der,
         all_certs,
-        &anchors_at_gen,
+        &pool_at_gen,
         gen_t,
         policy.validation_model,
     );
@@ -1711,7 +1731,7 @@ pub(crate) fn validate_timestamp_with_poe_at(
         let enforce_rev_crypto =
             policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
         let tsa_rev_opts =
-            build_revocation_options(all_certs, all_ocsps, all_crls, &anchors_at_gen);
+            build_revocation_options_with_pool(all_certs, all_ocsps, all_crls, pool_at_gen, policy);
         let (tsa_rev, _) = evaluate_cert_revocation(
             tsa_cert_der,
             issuer_der,
@@ -1765,8 +1785,13 @@ pub(crate) fn validate_timestamp_with_poe_at(
     }
 
     let matched_tsl_svc = tsa_chain.matched_anchor.as_ref().and_then(|anchor| {
-        find_tsl_service_of_type(policy, &anchor.certificate_der, SERVICE_TYPE_QTST)
-            .or_else(|| find_tsl_service(policy, &anchor.certificate_der))
+        find_tsl_service_of_type_at(
+            policy,
+            &anchor.certificate_der,
+            SERVICE_TYPE_QTST,
+            validation_time,
+        )
+        .or_else(|| find_tsl_service_at(policy, &anchor.certificate_der, validation_time))
     });
     let mut timestamp_qualification = evaluate_timestamp_qualification(matched_tsl_svc, gen_t);
     if timestamp_qualification == TimestampQualification::NotApplicable
@@ -1845,37 +1870,53 @@ pub(crate) fn check_all_crypto_constraints_split(
     Ok(())
 }
 
-pub(crate) fn build_revocation_options(
+pub(crate) fn build_revocation_options_with_pool(
     all_certs: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     all_crls: &[Vec<u8>],
-    trust_anchors: &[TrustAnchor],
+    pool: Arc<TrustAnchorPool>,
+    policy: &EtsiValidationPolicy,
 ) -> RevocationCheckOptions {
-    RevocationCheckOptions {
+    let mut opts = RevocationCheckOptions {
         extra_certs_der: all_certs.to_vec(),
-        trust_anchors: trust_anchors.to_vec(),
+        trust_anchors: Vec::new(),
+        trust_anchor_pool: Some(pool),
         responder_ocsps_der: all_ocsps.to_vec(),
         responder_crls_der: all_crls.to_vec(),
         delta_crls_der: all_crls.to_vec(),
         trusted_crl_issuers_der: all_certs.to_vec(),
         ..RevocationCheckOptions::default()
-    }
-}
-
-pub(crate) fn build_revocation_options_with_policy(
-    all_certs: &[Vec<u8>],
-    all_ocsps: &[Vec<u8>],
-    all_crls: &[Vec<u8>],
-    trust_anchors: &[TrustAnchor],
-    policy: &EtsiValidationPolicy,
-) -> RevocationCheckOptions {
-    let mut opts = build_revocation_options(all_certs, all_ocsps, all_crls, trust_anchors);
+    };
     if policy.extended.revocation.ocsp_cert_hash_present == ConstraintLevel::Fail
         || policy.extended.revocation.ocsp_cert_hash_match == ConstraintLevel::Fail
     {
         opts.require_cert_hash = true;
     }
     opts
+}
+
+pub(crate) fn build_anchor_pool_at_time(
+    policy: &EtsiValidationPolicy,
+    at_time: SystemTime,
+    validation_time: SystemTime,
+) -> Arc<TrustAnchorPool> {
+    if let Some(base) = &policy.trust_anchor_pool {
+        if policy.trust_anchors.is_empty() && policy.trusted_lists.is_empty() {
+            return Arc::clone(base);
+        }
+        let mut pool = (**base).clone();
+        if !policy.trust_anchors.is_empty() {
+            pool.extend(policy.trust_anchors.iter().cloned());
+        }
+        for tsl in &policy.trusted_lists {
+            if is_tsl_acceptable(tsl, policy, validation_time) {
+                pool.extend(tsl.anchors_at(at_time));
+            }
+        }
+        return Arc::new(pool);
+    }
+    let anchors = collect_anchors_at_time(policy, at_time, validation_time);
+    Arc::new(TrustAnchorPool::from_anchors(&anchors))
 }
 
 /// Smart revocation selector (ETSI EN 319 102-1 §5.2.5.4): evaluates OCSP & CRL artifacts,
@@ -2254,6 +2295,7 @@ fn is_tsl_acceptable(
     true
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_anchors_at(
     policy: &EtsiValidationPolicy,
     at_time: SystemTime,
@@ -2269,6 +2311,13 @@ pub(crate) fn collect_anchors_at_time(
     let mut anchors = policy.trust_anchors.clone();
     let mut seen: std::collections::HashSet<Vec<u8>> =
         anchors.iter().map(|a| a.certificate_der.clone()).collect();
+    if let Some(pool) = &policy.trust_anchor_pool {
+        for anchor in pool.iter() {
+            if seen.insert(anchor.certificate_der.clone()) {
+                anchors.push(anchor.clone());
+            }
+        }
+    }
     for tsl in &policy.trusted_lists {
         if !is_tsl_acceptable(tsl, policy, validation_time) {
             continue;
@@ -2282,12 +2331,13 @@ pub(crate) fn collect_anchors_at_time(
     anchors
 }
 
-pub(crate) fn find_tsl_service<'a>(
+pub(crate) fn find_tsl_service_at<'a>(
     policy: &'a EtsiValidationPolicy,
     anchor_der: &[u8],
+    validation_time: SystemTime,
 ) -> Option<&'a TrustService> {
     for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy, policy.validation_time) {
+        if !is_tsl_acceptable(tsl, policy, validation_time) {
             continue;
         }
         if let Some(svc) = tsl.find_service_for_anchor(anchor_der) {
@@ -2297,13 +2347,14 @@ pub(crate) fn find_tsl_service<'a>(
     None
 }
 
-pub(crate) fn find_tsl_service_of_type<'a>(
+pub(crate) fn find_tsl_service_of_type_at<'a>(
     policy: &'a EtsiValidationPolicy,
     anchor_der: &[u8],
     service_type: &str,
+    validation_time: SystemTime,
 ) -> Option<&'a TrustService> {
     for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy, policy.validation_time) {
+        if !is_tsl_acceptable(tsl, policy, validation_time) {
             continue;
         }
         if let Some(svc) = tsl.services.iter().find(|s| {
@@ -2315,6 +2366,23 @@ pub(crate) fn find_tsl_service_of_type<'a>(
         }
     }
     None
+}
+
+#[allow(dead_code)]
+pub(crate) fn find_tsl_service<'a>(
+    policy: &'a EtsiValidationPolicy,
+    anchor_der: &[u8],
+) -> Option<&'a TrustService> {
+    find_tsl_service_at(policy, anchor_der, policy.validation_time)
+}
+
+#[allow(dead_code)]
+pub(crate) fn find_tsl_service_of_type<'a>(
+    policy: &'a EtsiValidationPolicy,
+    anchor_der: &[u8],
+    service_type: &str,
+) -> Option<&'a TrustService> {
+    find_tsl_service_of_type_at(policy, anchor_der, service_type, policy.validation_time)
 }
 
 fn normalize_format_token(raw: &str) -> String {

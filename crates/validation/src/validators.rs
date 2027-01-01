@@ -8,13 +8,13 @@
 
 use crate::{
     assessment::assess_document_signing,
-    chain::{verify_certificate_chain_with_model, ChainStatus},
+    chain::{verify_certificate_chain_with_pool, ChainStatus},
     crypto_policy::CryptoAlgorithmStatus,
     etsi_engine::{
-        build_revocation_options_with_policy, check_intermediate_revocation, collect_anchors_at,
-        evaluate_cert_revocation, evaluate_revocation_outcome, find_tsl_service,
-        validate_timestamp_with_poe, BuildingBlockResult, ConstraintLevel, EtsiValidationPolicy,
-        EvidenceRecordValidationInput, PoeKind, TimestampValidationInput,
+        build_anchor_pool_at_time, build_revocation_options_with_pool,
+        check_intermediate_revocation, evaluate_cert_revocation, evaluate_revocation_outcome,
+        find_tsl_service_at, validate_timestamp_with_poe_at, BuildingBlockResult, ConstraintLevel,
+        EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, TimestampValidationInput,
         TimestampValidationResult, ValidationIndication, ValidationSubIndication,
     },
     qualification::{
@@ -24,7 +24,7 @@ use crate::{
     time::parse_iso8601_time,
 };
 use firmica_signing::{verification::TimestampCheck, DigestAlgorithm};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 /// Input for standalone X.509 certificate validation ([`validate_certificate_etsi`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,11 +89,21 @@ pub fn validate_certificate_etsi(
     input: &CertificateValidationInput,
     policy: &EtsiValidationPolicy,
 ) -> CertificateValidationReport {
+    validate_certificate_etsi_at(input, policy, policy.validation_time)
+}
+
+/// Explicit-clock variant of [`validate_certificate_etsi`] that reuses a shared
+/// [`EtsiValidationPolicy`] without cloning.
+pub fn validate_certificate_etsi_at(
+    input: &CertificateValidationInput,
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
+) -> CertificateValidationReport {
     let mut blocks = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
 
-    let assessment = match assess_document_signing(&input.certificate_der, policy.validation_time) {
+    let assessment = match assess_document_signing(&input.certificate_der, validation_time) {
         Ok(a) => a,
         Err(_) => {
             let msg = "target X.509 certificate DER is malformed";
@@ -105,7 +115,7 @@ pub fn validate_certificate_etsi(
             });
             errors.push(msg.into());
             return CertificateValidationReport {
-                validation_time: policy.validation_time,
+                validation_time,
                 indication: ValidationIndication::TotalFailed,
                 sub_indication: Some(ValidationSubIndication::FormatFailure),
                 subject: None,
@@ -167,19 +177,24 @@ pub fn validate_certificate_etsi(
     let all_crls = merge_vecs(&input.crls_der, &policy.extra_crls_der);
     let all_ocsps = merge_vecs(&input.ocsps_der, &policy.extra_ocsps_der);
 
-    let anchors = collect_anchors_at(policy, policy.validation_time);
-    let chain = verify_certificate_chain_with_model(
+    let pool = build_anchor_pool_at_time(policy, validation_time, validation_time);
+    let chain = verify_certificate_chain_with_pool(
         &input.certificate_der,
         &all_certs,
-        &anchors,
-        policy.validation_time,
+        &pool,
+        validation_time,
         policy.validation_model,
     );
 
     let enforce_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
-    let rev_opts =
-        build_revocation_options_with_policy(&all_certs, &all_ocsps, &all_crls, &anchors, policy);
-    let probe_times = [policy.validation_time];
+    let rev_opts = build_revocation_options_with_pool(
+        &all_certs,
+        &all_ocsps,
+        &all_crls,
+        Arc::clone(&pool),
+        policy,
+    );
+    let probe_times = [validation_time];
 
     let mut revocation_status = None;
     let (mut indication, mut sub_indication, matched_anchor) = match &chain.status {
@@ -196,7 +211,7 @@ pub fn validate_certificate_etsi(
                         &probe_times,
                         &rev_opts,
                         policy,
-                        policy.validation_time,
+                        validation_time,
                         enforce_crypto,
                     )
                 })
@@ -211,7 +226,7 @@ pub fn validate_certificate_etsi(
             let outcome = evaluate_revocation_outcome(
                 rev.as_ref(),
                 rev_crypto_fail.as_ref(),
-                policy.validation_time,
+                validation_time,
                 false,
                 effective_rev_level,
                 false,
@@ -227,7 +242,7 @@ pub fn validate_certificate_etsi(
                     &rev_opts,
                     policy,
                     enforce_crypto,
-                    policy.validation_time,
+                    validation_time,
                     false,
                     &mut warnings,
                     &mut errors,
@@ -244,7 +259,7 @@ pub fn validate_certificate_etsi(
             (outcome.0, outcome.1, chain.matched_anchor.clone())
         }
         ChainStatus::ExpiredOrNotYetValid => {
-            let sub = if policy.validation_time < assessment.not_before() {
+            let sub = if validation_time < assessment.not_before() {
                 ValidationSubIndication::NotYetValid
             } else {
                 ValidationSubIndication::Expired
@@ -319,7 +334,7 @@ pub fn validate_certificate_etsi(
         let mut crypto_err = None;
         match policy
             .crypto_policy
-            .check_certificate_crypto(&input.certificate_der, policy.validation_time)
+            .check_certificate_crypto(&input.certificate_der, validation_time)
         {
             CryptoAlgorithmStatus::Accepted => {}
             CryptoAlgorithmStatus::Rejected(reason) => {
@@ -341,7 +356,7 @@ pub fn validate_certificate_etsi(
             for inter in &chain.verified_chain_der[1..chain.verified_chain_der.len() - 1] {
                 match policy
                     .crypto_policy
-                    .check_certificate_crypto(inter, policy.validation_time)
+                    .check_certificate_crypto(inter, validation_time)
                 {
                     CryptoAlgorithmStatus::Accepted => {}
                     CryptoAlgorithmStatus::Rejected(reason) => {
@@ -390,14 +405,14 @@ pub fn validate_certificate_etsi(
 
     let matched_svc = matched_anchor
         .as_ref()
-        .and_then(|a| find_tsl_service(policy, &a.certificate_der));
+        .and_then(|a| find_tsl_service_at(policy, &a.certificate_der, validation_time));
     let qualification_at_issuance =
         evaluate_certificate_qualification(&assessment, matched_svc, assessment.not_before());
     let qualification_at_validation =
-        evaluate_certificate_qualification(&assessment, matched_svc, policy.validation_time);
+        evaluate_certificate_qualification(&assessment, matched_svc, validation_time);
 
     CertificateValidationReport {
-        validation_time: policy.validation_time,
+        validation_time,
         indication,
         sub_indication,
         subject: Some(assessment.subject().to_owned()),
@@ -474,6 +489,16 @@ pub fn validate_timestamp_etsi(
     input: &StandaloneTimestampValidationInput,
     policy: &EtsiValidationPolicy,
 ) -> StandaloneTimestampValidationReport {
+    validate_timestamp_etsi_at(input, policy, policy.validation_time)
+}
+
+/// Explicit-clock variant of [`validate_timestamp_etsi`] that reuses a shared
+/// [`EtsiValidationPolicy`] without cloning.
+pub fn validate_timestamp_etsi_at(
+    input: &StandaloneTimestampValidationInput,
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
+) -> StandaloneTimestampValidationReport {
     let all_certs = merge_vecs(
         &input.extra_certificates_der,
         &policy.extra_certificates_der,
@@ -485,19 +510,26 @@ pub fn validate_timestamp_etsi(
         kind: input.kind,
         check: input.check.clone(),
     };
-    let ts_res =
-        validate_timestamp_with_poe(&ts_in, &all_certs, &all_crls, &all_ocsps, policy, None);
+    let ts_res = validate_timestamp_with_poe_at(
+        &ts_in,
+        &all_certs,
+        &all_crls,
+        &all_ocsps,
+        policy,
+        validation_time,
+        None,
+    );
 
     let mut verified_chain_der = Vec::new();
     if let (Some(tsa_cert_der), Some(gen_t)) = (
         input.check.certificate_der.as_deref(),
         input.check.gen_time.as_deref().and_then(parse_iso8601_time),
     ) {
-        let anchors = collect_anchors_at(policy, gen_t);
-        let chain = verify_certificate_chain_with_model(
+        let pool = build_anchor_pool_at_time(policy, gen_t, validation_time);
+        let chain = verify_certificate_chain_with_pool(
             tsa_cert_der,
             &all_certs,
-            &anchors,
+            &pool,
             gen_t,
             policy.validation_model,
         );
@@ -521,7 +553,7 @@ pub fn validate_timestamp_etsi(
     });
 
     StandaloneTimestampValidationReport {
-        validation_time: policy.validation_time,
+        validation_time,
         gen_time: ts_res.gen_time,
         indication: ts_res.indication,
         sub_indication: ts_res.sub_indication,
@@ -583,6 +615,16 @@ pub fn validate_evidence_record_etsi(
     input: &StandaloneEvidenceRecordInput,
     policy: &EtsiValidationPolicy,
 ) -> StandaloneEvidenceRecordReport {
+    validate_evidence_record_etsi_at(input, policy, policy.validation_time)
+}
+
+/// Explicit-clock variant of [`validate_evidence_record_etsi`] that reuses a shared
+/// [`EtsiValidationPolicy`] without cloning.
+pub fn validate_evidence_record_etsi_at(
+    input: &StandaloneEvidenceRecordInput,
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
+) -> StandaloneEvidenceRecordReport {
     let mut blocks = Vec::new();
     let warnings = Vec::new();
     let mut errors = Vec::new();
@@ -598,7 +640,7 @@ pub fn validate_evidence_record_etsi(
         });
         return StandaloneEvidenceRecordReport {
             format_label: input.evidence_record.format_label.clone(),
-            validation_time: policy.validation_time,
+            validation_time,
             indication: ValidationIndication::TotalFailed,
             sub_indication: Some(ValidationSubIndication::HashFailure),
             lowest_poe: None,
@@ -620,7 +662,7 @@ pub fn validate_evidence_record_etsi(
         });
         return StandaloneEvidenceRecordReport {
             format_label: input.evidence_record.format_label.clone(),
-            validation_time: policy.validation_time,
+            validation_time,
             indication: ValidationIndication::TotalFailed,
             sub_indication: Some(ValidationSubIndication::FormatFailure),
             lowest_poe: None,
@@ -648,12 +690,13 @@ pub fn validate_evidence_record_etsi(
             kind: PoeKind::EvidenceRecord,
             check: ts_check.clone(),
         };
-        let ts_res = validate_timestamp_with_poe(
+        let ts_res = validate_timestamp_with_poe_at(
             &ts_in,
             &all_certs,
             &all_crls,
             &all_ocsps,
             policy,
+            validation_time,
             covering_poe,
         );
         if ts_res.indication == ValidationIndication::TotalPassed {
@@ -691,7 +734,7 @@ pub fn validate_evidence_record_etsi(
 
     StandaloneEvidenceRecordReport {
         format_label: input.evidence_record.format_label.clone(),
-        validation_time: policy.validation_time,
+        validation_time,
         indication,
         sub_indication,
         lowest_poe: covering_poe,
