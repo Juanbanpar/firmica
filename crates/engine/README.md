@@ -19,15 +19,16 @@ Supports **CAdES** (`-B`/`-EPES`/`-T`/`-LT`/`-LTA` + opt-in legacy `-C`/`-X`/`-X
 | `jades` | yes | ETSI JAdES-B/T/LT/LTA JSON signatures, `sigD`, `cSig`, 2-QWAC binding, and embedded ERS (implies `cades`) |
 | `cbades` | yes | ETSI TS 119 152-1 CB-AdES COSE/CBOR B-B/T/LT/LTA signatures and LTV upgrades (implies `cades`) |
 | `eaa` | yes | eIDAS 2.0 SD-JWT VC, ISO/IEC 18013-5 mdoc, Token Status Lists, OpenID4VCI/OpenID4VP + `verify_vp_request_with_trust` (implies `cbades`) |
+| `validation` | yes | Unified verification (`verification::verify*`), ETSI EN 319 102-1 validation, LTV upgrades, and Evidence Records |
 | `software-key` | no | Pure-Rust PKCS#8 PEM/DER `SoftwareKey` (RSA, ECDSA NIST/Brainpool, Ed25519/Ed448, ML-DSA/SLH-DSA, opt-in legacy SHA-1/DSA) |
 | `pkcs12` | no | Pure-Rust RFC 7292 `.p12`/`.pfx` reader (`firmica_engine::pkcs12::parse_pkcs12`, PBES2 + legacy FNMT PBES1) |
-| `serde` | no | Optional `serde::Serialize` / `Deserialize` derives on core format and verification summary types |
+| `serde` | no | Optional `serde::Serialize` / `Deserialize` derives on core format, `PreparedExternalSignature`, and verification summary types |
 
 Select only the formats you need:
 
 ```toml
 [dependencies]
-firmica-engine = { version = "0.1", default-features = false, features = ["pades", "pkcs12"] }
+firmica-engine = { version = "0.1", default-features = false, features = ["pades", "validation", "pkcs12"] }
 ```
 
 ## Quick Start

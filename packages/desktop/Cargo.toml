@@ -31,7 +31,7 @@ firmica-core = { workspace = true, features = ["signing"] }
 firmica-cli.workspace = true
 firmica-engine.workspace = true
 firmica-local-tls = { workspace = true, features = ["cli"] }
-firmica-net.workspace = true
+firmica-net = { workspace = true, features = ["tsa", "revocation", "tsl", "lote", "qwac", "status-list", "csc", "oid4vc", "triphase", "ltv"] }
 firmica-providers.workspace = true
 firmica-signing.workspace = true
 firmica-validation.workspace = true

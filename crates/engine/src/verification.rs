@@ -772,7 +772,7 @@ fn evaluate_signature_trust_inner(
             for ocsp in &options.ocsp_responses_der {
                 let st = verify_ocsp_response(ocsp, leaf_der, issuer_der, options.reference_time);
                 match &st {
-                    RevocationStatus::Revoked { .. } => {
+                    RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                         best = Some(st);
                         break;
                     }
@@ -788,12 +788,16 @@ fn evaluate_signature_trust_inner(
             }
             if !matches!(
                 best,
-                Some(RevocationStatus::Revoked { .. } | RevocationStatus::Good { .. })
+                Some(
+                    RevocationStatus::Revoked { .. }
+                        | RevocationStatus::OnHold { .. }
+                        | RevocationStatus::Good { .. }
+                )
             ) {
                 for crl in &options.crls_der {
                     let st = verify_crl(crl, leaf_der, issuer_der, options.reference_time);
                     match &st {
-                        RevocationStatus::Revoked { .. } => {
+                        RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                             best = Some(st);
                             break;
                         }

@@ -145,7 +145,7 @@ pub fn pdf_rectangle_to_normalized(transform: [f64; 6], rect: [f32; 4]) -> Optio
 /// Parse a human-friendly 1-based page specification such as `"1, 3-5, last"` or `"all"`
 /// against `total_pages`, deduplicating and preserving ascending order.
 pub fn parse_page_spec(spec: &str, total_pages: u32, max_pages: usize) -> Option<Vec<u32>> {
-    if total_pages == 0 {
+    if total_pages == 0 || max_pages == 0 {
         return None;
     }
     let trimmed = spec.trim();

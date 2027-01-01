@@ -29,7 +29,7 @@ mobile = [
     "dep:reqwest",
     "dep:tokio-util",
 ]
-tsa = ["dep:firmica-net"]
+tsa = ["dep:firmica-net", "firmica-net/tsa", "firmica-net/revocation", "firmica-net/tsl"]
 fuzzing = ["desktop"]
 
 [[example]]

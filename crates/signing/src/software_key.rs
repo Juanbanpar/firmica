@@ -27,7 +27,9 @@ use p384::ecdsa::{DerSignature as P384DerSignature, SigningKey as P384Key};
 use p521::ecdsa::{DerSignature as P521DerSignature, SigningKey as P521Key};
 use pkcs8::{DecodePrivateKey, EncodePublicKey, PrivateKeyInfoRef};
 use rsa::{traits::PublicKeyParts, Pkcs1v15Sign, PrivateKey as RsaPrivateKey, Pss};
-use signature::{hazmat::PrehashSigner, SignatureEncoding, Signer};
+#[cfg(any(feature = "ed448", feature = "pqc", feature = "legacy-crypto"))]
+use signature::SignatureEncoding;
+use signature::{hazmat::PrehashSigner, Signer};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 

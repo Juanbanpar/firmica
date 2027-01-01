@@ -281,12 +281,16 @@ impl LoTEDiskCache {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp).map_err(|_| LoTEFetchError::CacheIo)?;
-        file.write_all(raw_bytes)
+        if file
+            .write_all(raw_bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|_| {
-                let _ = fs::remove_file(&tmp);
-                LoTEFetchError::CacheIo
-            })?;
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(LoTEFetchError::CacheIo);
+        }
+        drop(file);
         fs::rename(&tmp, &target).map_err(|_| {
             let _ = fs::remove_file(&tmp);
             LoTEFetchError::CacheIo
@@ -369,7 +373,7 @@ pub async fn run_lote_validation_job(
     let mut children = Vec::new();
     if let Some(ref root_summary) = root.summary {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(DEFAULT_JOB_CONCURRENCY));
-        let mut handles = Vec::new();
+        let mut join_set = tokio::task::JoinSet::new();
         for ptr in root_summary.other_pointers.iter().take(MAX_JOB_POINTERS) {
             if let Some(ref filter) = config.territories {
                 let matches_territory = ptr
@@ -385,7 +389,7 @@ pub async fn run_lote_validation_job(
             let cache = config.cache.clone();
             let options = config.fetch_options.clone();
             let sem = semaphore.clone();
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 if signers.is_empty() {
                     LoTEJobItem {
@@ -398,11 +402,11 @@ pub async fn run_lote_validation_job(
                     fetch_one_with_cache(&location, &signers, at_time, cache.as_ref(), &options)
                         .await
                 }
-            }));
+            });
         }
-        children.reserve(handles.len());
-        for handle in handles {
-            if let Ok(item) = handle.await {
+        children.reserve(join_set.len());
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(item) = res {
                 children.push(item);
             }
         }

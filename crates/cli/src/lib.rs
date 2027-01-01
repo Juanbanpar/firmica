@@ -918,12 +918,17 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             .iter()
             .all(|s| s.indication == ValidationIndication::TotalPassed);
     let crypto_valid = matches!(&verification, Verification::Signatures(s) if !s.is_empty() && s.iter().all(|sig| sig.check.status == firmica_engine::Integrity::Valid));
-    let exit_code =
-        if all_passed || (args.trust_anchor.is_empty() && args.policy.is_none() && crypto_valid) {
-            0
-        } else {
-            1
-        };
+    let exit_code = if all_passed
+        || (args.trust_anchor.is_empty()
+            && args.policy.is_none()
+            && !args.check_revocation
+            && args.evidence_record.is_empty()
+            && crypto_valid)
+    {
+        0
+    } else {
+        1
+    };
 
     let opts = ReportExportOptions::default();
     let ctx = DssReportContext::default();
@@ -987,6 +992,7 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
             tsa_url: args.tsa_url.as_deref(),
             tsa_digest: DigestAlgorithm::Sha256,
             pdf_password,
+            ..Default::default()
         },
         proxy.as_ref(),
     )
@@ -1711,6 +1717,13 @@ fn read_password(
     from_stdin: bool,
     allow_empty: bool,
 ) -> Result<SecretString, CliError> {
+    let selected =
+        usize::from(env_var.is_some()) + usize::from(from_stdin) + usize::from(allow_empty);
+    if selected > 1 {
+        return Err(CliError::InvalidArguments(
+            "specify at most one of --password-env, --password-stdin, or --empty-password".into(),
+        ));
+    }
     if let Some(var) = env_var {
         return read_env_secret(var);
     }

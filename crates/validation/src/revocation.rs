@@ -1718,6 +1718,7 @@ pub(crate) fn peek_crl_outer_header(
                 ));
             }
             let mut tr = SliceReader::new(tbs.value())?;
+            let mut is_v2 = false;
             if tr.peek_tag()? == Tag::Integer {
                 // RFC 5280 §5.1.2.1: optional version must be v2(1).
                 let ver = AnyRef::decode(&mut tr)?;
@@ -1727,6 +1728,7 @@ pub(crate) fn peek_crl_outer_header(
                         tr.position(),
                     ));
                 }
+                is_v2 = true;
             }
             // Both v1 and v2 CRLs carry a full RFC 5280 `AlgorithmIdentifier` here.
             let _tbs_sig = AlgorithmIdentifierOwned::decode(&mut tr)?;
@@ -1750,6 +1752,29 @@ pub(crate) fn peek_crl_outer_header(
             } else {
                 None
             };
+            // O(1) structural tail check: skip optional `revokedCertificates` (SEQUENCE)
+            // and v2-only `crlExtensions` ([0] EXPLICIT) without descending, then require EOF.
+            if let Ok(Tag::Sequence) = tr.peek_tag() {
+                let _revoked = AnyRef::decode(&mut tr)?;
+            }
+            if is_v2 {
+                if let Ok(Tag::ContextSpecific {
+                    number: der::TagNumber::N0,
+                    constructed: true,
+                }) = tr.peek_tag()
+                {
+                    let _exts = AnyRef::decode(&mut tr)?;
+                }
+            }
+            if !tr.is_finished() {
+                return Err(der::Error::new(
+                    der::ErrorKind::TrailingData {
+                        decoded: tr.position(),
+                        remaining: tr.remaining_len(),
+                    },
+                    tr.position(),
+                ));
+            }
             Ok((sig_alg, nu))
         })
         .ok()?;

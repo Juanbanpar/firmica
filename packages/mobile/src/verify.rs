@@ -86,6 +86,7 @@ pub async fn upgrade_document_ltv(
             tsa_url: tsa_url.as_deref(),
             tsa_digest,
             pdf_password: None,
+            ..Default::default()
         },
         proxy.as_ref(),
     )

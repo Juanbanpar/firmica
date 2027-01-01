@@ -95,35 +95,9 @@ pub async fn check_document_trust_with_etsi(
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
     let etsi_policy = EtsiValidationPolicy {
-        trust_anchors: trust_anchors.clone(),
         trusted_lists,
         ..EtsiValidationPolicy::default()
     };
-    net_ltv::check_document_trust(
-        &document_bytes,
-        net_ltv::TrustCheckOptions {
-            original_bytes: original_bytes.as_deref(),
-            trust_anchors,
-            etsi_policy: std::borrow::Cow::Owned(etsi_policy),
-            fetch_online_revocation,
-            ..Default::default()
-        },
-        proxy.as_ref(),
-    )
-    .await
-}
-
-/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
-/// qualification, and optional consent-gated online OCSP/CRL revocation checks
-/// on `document_bytes` under an explicit [`EtsiValidationPolicy`].
-pub async fn check_document_trust_with_policy(
-    document_bytes: Vec<u8>,
-    original_bytes: Option<Vec<u8>>,
-    trust_anchors: Vec<TrustAnchor>,
-    etsi_policy: EtsiValidationPolicy,
-    fetch_online_revocation: bool,
-    proxy: Option<ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
     net_ltv::check_document_trust(
         &document_bytes,
         net_ltv::TrustCheckOptions {
@@ -161,6 +135,7 @@ pub async fn upgrade_document_ltv(
             tsa_url: tsa_url.as_deref(),
             tsa_digest,
             pdf_password: None,
+            ..Default::default()
         },
         proxy.as_ref(),
     )

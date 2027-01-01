@@ -3,11 +3,11 @@
 //! Re-exported from [`firmica_engine`].
 
 pub use firmica_engine::verification::{
-    evaluate_signature_trust, parse_trusted_list, verify, verify_with_trust, CertificateSummary,
-    ChainStatus, DocumentSignature, PdfLaterRevisionKind, QualifiedTrustStatus, RevocationSource,
-    RevocationStatus, SignatureFormat, TrustAnchor, TrustEvaluation, TrustVerificationOptions,
-    TrustedListSummary, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
-    SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+    evaluate_signature_trust, parse_trusted_list, verify, verify_with_password, verify_with_trust,
+    CertificateSummary, ChainStatus, DocumentSignature, PdfLaterRevisionKind, QualifiedTrustStatus,
+    RevocationSource, RevocationStatus, SignatureFormat, TrustAnchor, TrustEvaluation,
+    TrustVerificationOptions, TrustedListSummary, Verification, MAX_ORIGINAL_BYTES,
+    MAX_SIGNED_DOCUMENT_BYTES, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
 };
 pub use firmica_engine::{
     audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, cbades, eaa,
@@ -24,14 +24,15 @@ pub use firmica_engine::{
     parse_verified_trusted_list, sign_tls_certificate_binding, validate_certificate,
     validate_document, validate_document_with_evidence_records, validate_eaa_qualification,
     validate_evidence_record_standalone, validate_qwac, validate_timestamp_token,
-    verify_tls_certificate_binding, verify_vp_request_with_trust, AttestationQualification,
-    AttestationStatus, CertificateValidationReport, DocumentValidationReport, DssReportContext,
-    EaaFormat, EaaQualificationInput, EaaValidationReport, EtsiSignatureValidation,
-    EtsiValidationPolicy, LoTEAnalysisRecord, LoTEFormat, LoTESummary, LoTEType,
-    LoTEVerificationPolicy, ParsedValidationPolicy, PdfAAuditReport, PdfACategory, PdfAConformance,
-    PdfAConstraints, PdfAFinding, PdfAFlavor, PdfAProfile, PdfASeverity, QwacProfile,
-    QwacValidationInput, QwacValidationReport, ReportExportOptions, SignatureQualification,
-    StandaloneEvidenceRecordReport, StandaloneTimestampValidationReport, TimestampQualification,
-    TslVerificationPolicy, ValidationIndication, ValidationModel, ValidationPolicyXmlError,
-    ValidationReportContext, ValidationSubIndication, VpVerifierTrustInput, VpVerifierTrustReport,
+    validate_verified_document, verify_tls_certificate_binding, verify_vp_request_with_trust,
+    AttestationQualification, AttestationStatus, CertificateValidationReport,
+    DocumentValidationReport, DssReportContext, EaaFormat, EaaQualificationInput,
+    EaaValidationReport, EtsiSignatureValidation, EtsiValidationPolicy, LoTEAnalysisRecord,
+    LoTEFormat, LoTESummary, LoTEType, LoTEVerificationPolicy, ParsedValidationPolicy,
+    PdfAAuditReport, PdfACategory, PdfAConformance, PdfAConstraints, PdfAFinding, PdfAFlavor,
+    PdfAProfile, PdfASeverity, QwacProfile, QwacValidationInput, QwacValidationReport,
+    ReportExportOptions, SignatureQualification, StandaloneEvidenceRecordReport,
+    StandaloneTimestampValidationReport, TimestampQualification, TslVerificationPolicy,
+    ValidationIndication, ValidationModel, ValidationPolicyXmlError, ValidationReportContext,
+    ValidationSubIndication, VpVerifierTrustInput, VpVerifierTrustReport,
 };

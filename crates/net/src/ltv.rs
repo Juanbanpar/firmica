@@ -132,6 +132,8 @@ pub struct LtvUpgradeOptions<'a> {
     pub original_bytes: Option<&'a [u8]>,
     /// Trust anchors used to build full signer chains for embedding.
     pub trust_anchors: &'a [TrustAnchor],
+    /// Optional pre-parsed [`TrustAnchorPool`] reused across calls without re-parsing DER.
+    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
     /// When `true`, fetch AIA intermediates and `Good` OCSP/CRL revocation responses before embedding.
     pub fetch_online_revocation: bool,
     /// Optional authorized HTTPS RFC 3161 TSA endpoint to upgrade further to **B-LTA**.
@@ -147,6 +149,7 @@ impl Default for LtvUpgradeOptions<'_> {
         Self {
             original_bytes: None,
             trust_anchors: &[],
+            trust_anchor_pool: None,
             fetch_online_revocation: false,
             tsa_url: None,
             tsa_digest: DigestAlgorithm::Sha256,
@@ -333,7 +336,9 @@ async fn fetch_single_cert_revocation(
                 } else {
                     matches!(
                         status,
-                        RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
+                        RevocationStatus::Good { .. }
+                            | RevocationStatus::Revoked { .. }
+                            | RevocationStatus::OnHold { .. }
                     )
                 };
                 if accept {
@@ -482,6 +487,8 @@ fn merge_caller_anchors_and_pool(options: &mut TrustCheckOptions<'_>) {
                     if anchor.label.is_some() {
                         policy.trust_anchors[idx].label = anchor.label;
                     }
+                } else if policy.trust_anchors[idx].label.is_none() && anchor.label.is_some() {
+                    policy.trust_anchors[idx].label = anchor.label;
                 }
             } else {
                 let idx = policy.trust_anchors.len();
@@ -800,7 +807,16 @@ pub(crate) async fn upgrade_document_ltv_with_client(
     let mut certificates: Vec<Vec<u8>> = embedded_certs.clone();
     let mut ocsps: Vec<Vec<u8>> = Vec::new();
     let mut crls: Vec<Vec<u8>> = Vec::new();
-    let anchor_pool = TrustAnchorPool::from_anchors(options.trust_anchors);
+    let mut owned_pool = None;
+    let anchor_pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
+        Some(p) if options.trust_anchors.is_empty() => p,
+        Some(p) => {
+            let mut merged = p.clone();
+            merged.extend(options.trust_anchors.iter().cloned());
+            owned_pool.insert(merged)
+        }
+        None => owned_pool.insert(TrustAnchorPool::from_anchors(options.trust_anchors)),
+    };
 
     let mut pair_seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
     let mut pairs_to_fetch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -818,7 +834,7 @@ pub(crate) async fn upgrade_document_ltv_with_client(
             let chain = resolve_chain_for_revocation(
                 leaf_der,
                 &embedded_certs,
-                &anchor_pool,
+                anchor_pool,
                 now,
                 gen_time,
                 ValidationModel::Shell,
@@ -851,7 +867,7 @@ pub(crate) async fn upgrade_document_ltv_with_client(
             let tsa_chain = resolve_chain_for_revocation(
                 tsa_der,
                 &embedded_certs,
-                &anchor_pool,
+                anchor_pool,
                 gen_time.unwrap_or(now),
                 Some(now),
                 ValidationModel::Shell,

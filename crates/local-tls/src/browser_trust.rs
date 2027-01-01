@@ -7,7 +7,7 @@
 
 use crate::local_tls::AppIdentity;
 use der::{asn1::ObjectIdentifier, Decode};
-use openssl::{hash::MessageDigest, x509::X509};
+use openssl::{hash::MessageDigest, nid::Nid, x509::X509};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -162,12 +162,41 @@ fn verify_strict_loopback_name_constraints(cert_der: &[u8]) -> Result<(), Error>
 }
 
 fn verify_ca_certificate(ca_pem: &Path, expected_fingerprint: &str) -> Result<VerifiedCa, Error> {
+    verify_ca_certificate_inner(ca_pem, expected_fingerprint, None)
+}
+
+fn verify_ca_certificate_for_identity(
+    ca_pem: &Path,
+    expected_fingerprint: &str,
+    identity: &AppIdentity,
+) -> Result<VerifiedCa, Error> {
+    verify_ca_certificate_inner(
+        ca_pem,
+        expected_fingerprint,
+        Some(identity.ca_common_name()),
+    )
+}
+
+fn verify_ca_certificate_inner(
+    ca_pem: &Path,
+    expected_fingerprint: &str,
+    expected_cn: Option<&str>,
+) -> Result<VerifiedCa, Error> {
     let pem = fs::read(ca_pem).map_err(|_| Error::InvalidCa)?;
     let mut certs = X509::stack_from_pem(&pem).map_err(|_| Error::InvalidCa)?;
     if certs.len() != 1 {
         return Err(Error::InvalidCa);
     }
     let cert = certs.remove(0);
+    if let Some(cn) = expected_cn {
+        let mut cns = cert.subject_name().entries_by_nid(Nid::COMMONNAME);
+        let first = cns
+            .next()
+            .and_then(|e| std::str::from_utf8(e.data().as_slice()).ok());
+        if first != Some(cn) || cns.next().is_some() {
+            return Err(Error::InvalidCa);
+        }
+    }
     let digest = cert
         .digest(MessageDigest::sha256())
         .map_err(|_| Error::InvalidCa)?;
@@ -209,7 +238,7 @@ pub fn inspect_with_identity(
     expected_fingerprint: &str,
     identity: &AppIdentity,
 ) -> Result<TrustReport, Error> {
-    let ca = verify_ca_certificate(ca_pem, expected_fingerprint)?;
+    let ca = verify_ca_certificate_for_identity(ca_pem, expected_fingerprint, identity)?;
     #[cfg(target_os = "linux")]
     {
         Ok(linux::inspect(&ca, identity))
@@ -238,7 +267,7 @@ pub fn install_all_with_identity(
     expected_fingerprint: &str,
     identity: &AppIdentity,
 ) -> Result<TrustReport, Error> {
-    let ca = verify_ca_certificate(ca_pem, expected_fingerprint)?;
+    let ca = verify_ca_certificate_for_identity(ca_pem, expected_fingerprint, identity)?;
     #[cfg(target_os = "linux")]
     {
         linux::install_all(ca_pem, &ca, identity)
@@ -264,7 +293,7 @@ pub fn remove_all_with_identity(
     expected_fingerprint: &str,
     identity: &AppIdentity,
 ) -> Result<TrustReport, Error> {
-    let ca = verify_ca_certificate(ca_pem, expected_fingerprint)?;
+    let ca = verify_ca_certificate_for_identity(ca_pem, expected_fingerprint, identity)?;
     #[cfg(target_os = "linux")]
     {
         linux::remove_all(&ca, identity)

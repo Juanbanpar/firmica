@@ -66,12 +66,14 @@ pub enum ExternalSignError {
 /// Prepared document with a unique sentinel signature awaiting an external signature.
 ///
 /// Consumed by [`Self::finalize`], [`Self::finalize_with_password`], or
-/// [`Self::finalize_with_timestamp_and_password`]. Cannot be cloned or reused.
+/// `Self::finalize_with_timestamp_and_password` (when the `cades` feature is enabled).
+/// Cannot be cloned or reused.
 ///
 /// When the `serde` feature is enabled, `PreparedExternalSignature` can be serialized
 /// across stateless HTTP requests (e.g. Redis / database storage between CSC `/signHash`
 /// or Web eID steps). Any PDF open password is never serialized (`#[serde(skip)]`);
 /// pass it again to [`Self::finalize_with_password`] after deserialization.
+#[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PreparedExternalSignature {
     algorithm: SignatureAlgorithm,
@@ -827,7 +829,7 @@ where
     Ok(out)
 }
 
-#[cfg(feature = "xades")]
+#[cfg(all(feature = "xades", feature = "cades"))]
 fn find_xades_signature_id_for_sentinel(
     template_xml: &[u8],
     sentinel: &[u8],

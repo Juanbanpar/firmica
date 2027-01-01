@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 firmica-engine = { workspace = true, features = ["cades", "pades", "xades", "asic", "jades", "cbades", "eaa", "software-key", "pkcs12", "serde"] }
-firmica-net = { workspace = true, features = ["tsa", "revocation", "tsl", "lote", "qwac", "status-list", "ltv"] }
+firmica-net = { workspace = true, features = ["ltv", "qwac"] }
 firmica-signing = { workspace = true, features = ["verification", "software-key", "pkcs12", "serde"] }
 firmica-validation.workspace = true
 pem-rfc7468.workspace = true

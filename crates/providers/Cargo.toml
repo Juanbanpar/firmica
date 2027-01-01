@@ -19,7 +19,7 @@ csc = ["dep:firmica-net"]
 der.workspace = true
 firmica-certificates.workspace = true
 firmica-key-worker.workspace = true
-firmica-net = { workspace = true, optional = true }
+firmica-net = { workspace = true, features = ["csc"], optional = true }
 firmica-signing = { workspace = true, features = ["verification"] }
 secrecy.workspace = true
 sha2.workspace = true

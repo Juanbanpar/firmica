@@ -125,15 +125,46 @@ impl AppIdentity {
         let leaf_common_name = leaf_common_name.into();
         let nss_nickname = nss_nickname.into();
 
+        let upper_stem = config_dir_name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let reserved_windows_name = matches!(
+            upper_stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
         if config_dir_name.is_empty()
             || config_dir_name.len() > 128
             || config_dir_name == "."
             || config_dir_name == ".."
             || config_dir_name.ends_with('.')
             || config_dir_name.ends_with(' ')
-            || config_dir_name
-                .chars()
-                .any(|c| c.is_control() || c == '/' || c == '\\' || c == ':')
+            || reserved_windows_name
+            || config_dir_name.chars().any(|c| {
+                c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
         {
             return Err(Error::Directory);
         }

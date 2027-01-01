@@ -24,8 +24,8 @@ use clap::{Args, ValueEnum};
 use firmica_core::verification::{
     self, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
     format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
-    parse_verified_trusted_list, validate_certificate, validate_document_with_evidence_records,
-    validate_evidence_record_standalone, validate_timestamp_token, ChainStatus, DocumentSignature,
+    parse_verified_trusted_list, validate_certificate, validate_evidence_record_standalone,
+    validate_timestamp_token, validate_verified_document, ChainStatus, DocumentSignature,
     DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
     PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
     TrustVerificationOptions, ValidationIndication, ValidationModel, ValidationReportContext,
@@ -796,12 +796,6 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
     } else {
         let now = SystemTime::now();
         base_etsi_policy.validation_time = now;
-        let etsi = validate_document_with_evidence_records(
-            &doc_bytes,
-            original_bytes.as_deref(),
-            &external_er_slices,
-            &base_etsi_policy,
-        );
         let verification = if !anchors.is_empty() {
             let opts = TrustVerificationOptions {
                 trust_anchors: anchors,
@@ -812,6 +806,15 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         } else {
             verification::verify(&doc_bytes, original_bytes.as_deref())
         };
+        let etsi = validate_verified_document(
+            verification.clone(),
+            &doc_bytes,
+            original_bytes.as_deref(),
+            &external_er_slices,
+            &base_etsi_policy,
+            now,
+            None,
+        );
         (verification, etsi)
     };
 

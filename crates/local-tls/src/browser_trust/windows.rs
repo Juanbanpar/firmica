@@ -48,9 +48,9 @@ pub(super) fn install_all(
     identity: &AppIdentity,
 ) -> Result<TrustReport, Error> {
     let certutil = certutil_path().ok_or(Error::ToolUnavailable)?;
-    // Remove any stale prior CA for this identity before installing the current one.
+    // Remove this exact CA fingerprint if already present before installing.
     let _ = Command::new(&certutil)
-        .args(["-user", "-delstore", "ROOT", identity.ca_common_name()])
+        .args(["-user", "-delstore", "ROOT", &ca.sha1_hex])
         .output();
     // Triggers Windows' own native per-user confirmation dialog (no admin required).
     let status = Command::new(&certutil)
@@ -69,8 +69,10 @@ pub(super) fn install_all(
 
 pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<TrustReport, Error> {
     let certutil = certutil_path().ok_or(Error::ToolUnavailable)?;
+    // Delete strictly by SHA-1 thumbprint rather than CN substring so unrelated roots
+    // in CurrentUser\ROOT can never be matched by a short custom AppIdentity CN.
     let _ = Command::new(&certutil)
-        .args(["-user", "-delstore", "ROOT", identity.ca_common_name()])
+        .args(["-user", "-delstore", "ROOT", &ca.sha1_hex])
         .output();
     Ok(inspect(ca, identity))
 }

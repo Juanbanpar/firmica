@@ -270,6 +270,7 @@ impl Preview {
         let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
         let mut results = Vec::with_capacity(pages.len());
         let mut cache_hits: Vec<(u32, u32)> = Vec::new();
+        let mut text_cache_hits: Vec<u32> = Vec::new();
         let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
         let mut batch_text_order: Vec<u32> = Vec::new();
         let mut batch_rendered: HashMap<(u32, u32), RenderedPage> = HashMap::new();
@@ -296,10 +297,14 @@ impl Preview {
                 let page = all_pages
                     .get(index)
                     .ok_or(Error::InvalidPage(page_number))?;
-                let cached = batch_text
-                    .get(&page_number)
-                    .or_else(|| self.text_cache.get(&page_number))
-                    .cloned();
+                let cached = if let Some(t) = batch_text.get(&page_number) {
+                    Some(t.clone())
+                } else if let Some(t) = self.text_cache.get(&page_number) {
+                    text_cache_hits.push(page_number);
+                    Some(t.clone())
+                } else {
+                    None
+                };
                 let (pixmap, transform, text, was_new) = render_one_page(
                     page,
                     clamped_dim,
@@ -328,6 +333,9 @@ impl Preview {
         for key in cache_hits {
             self.touch(key);
         }
+        for page_number in text_cache_hits {
+            self.touch_text(page_number);
+        }
         for page_number in batch_text_order {
             if let Some(extracted) = batch_text.remove(&page_number) {
                 self.insert_text(page_number, extracted);
@@ -351,24 +359,34 @@ impl Preview {
     ) -> Result<Vec<RenderedRgbaPage>, Error> {
         let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
         let mut results = Vec::with_capacity(pages.len());
+        let mut text_cache_hits: Vec<u32> = Vec::new();
         let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
         let mut batch_text_order: Vec<u32> = Vec::new();
+        let mut batch_rendered: HashMap<u32, RenderedRgbaPage> = HashMap::new();
         {
             let all_pages = self.pdf.pages();
             let render_cache = RenderCache::new();
             let interpreter_cache = InterpreterCache::new();
             let interpreter_settings = InterpreterSettings::default();
             for &page_number in pages {
+                if let Some(hit) = batch_rendered.get(&page_number).cloned() {
+                    results.push(hit);
+                    continue;
+                }
                 let index =
                     usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
                         .map_err(|_| Error::InvalidPage(page_number))?;
                 let page = all_pages
                     .get(index)
                     .ok_or(Error::InvalidPage(page_number))?;
-                let cached = batch_text
-                    .get(&page_number)
-                    .or_else(|| self.text_cache.get(&page_number))
-                    .cloned();
+                let cached = if let Some(t) = batch_text.get(&page_number) {
+                    Some(t.clone())
+                } else if let Some(t) = self.text_cache.get(&page_number) {
+                    text_cache_hits.push(page_number);
+                    Some(t.clone())
+                } else {
+                    None
+                };
                 let (pixmap, transform, text, was_new) = render_one_page(
                     page,
                     clamped_dim,
@@ -380,14 +398,14 @@ impl Preview {
                 if was_new && batch_text.insert(page_number, text.clone()).is_none() {
                     batch_text_order.push(page_number);
                 }
-                results.push(pixmap_to_rgba_page(
-                    page_number,
-                    self.pages,
-                    &pixmap,
-                    transform,
-                    text,
-                ));
+                let rendered =
+                    pixmap_to_rgba_page(page_number, self.pages, &pixmap, transform, text);
+                batch_rendered.insert(page_number, rendered.clone());
+                results.push(rendered);
             }
+        }
+        for page_number in text_cache_hits {
+            self.touch_text(page_number);
         }
         for page_number in batch_text_order {
             if let Some(extracted) = batch_text.remove(&page_number) {
@@ -640,6 +658,6 @@ mod tests {
             .render_pages_rgba(&[1, 1], 512)
             .expect("batch RGBA render succeeds");
         assert_eq!(batch_rgba.len(), 2);
-        assert_eq!(batch_rgba[0].rgba.len(), batch_rgba[1].rgba.len());
+        assert!(Arc::ptr_eq(&batch_rgba[0].rgba, &batch_rgba[1].rgba));
     }
 }

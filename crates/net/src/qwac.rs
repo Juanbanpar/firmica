@@ -123,8 +123,12 @@ pub fn validate_qwac_url(raw: &str) -> Result<Url, QwacFetchError> {
 pub fn parse_tls_binding_link_header(header_value: &str, base_url: &Url) -> Option<Url> {
     for entry in header_value.split(',') {
         let entry = entry.trim();
-        let rest = entry.strip_prefix('<')?;
-        let (target_raw, params) = rest.split_once('>')?;
+        let Some(rest) = entry.strip_prefix('<') else {
+            continue;
+        };
+        let Some((target_raw, params)) = rest.split_once('>') else {
+            continue;
+        };
         let has_rel = params.split(';').skip(1).any(|param| {
             let Some((k, v)) = param.split_once('=') else {
                 return false;
@@ -138,8 +142,12 @@ pub fn parse_tls_binding_link_header(header_value: &str, base_url: &Url) -> Opti
                 .any(|tok| tok.eq_ignore_ascii_case("tls-certificate-binding"))
         });
         if has_rel {
-            let resolved = base_url.join(target_raw.trim()).ok()?;
-            return validate_qwac_url(resolved.as_str()).ok();
+            let Ok(resolved) = base_url.join(target_raw.trim()) else {
+                continue;
+            };
+            if let Ok(validated) = validate_qwac_url(resolved.as_str()) {
+                return Some(validated);
+            }
         }
     }
     None

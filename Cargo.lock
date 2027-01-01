@@ -2670,7 +2670,6 @@ dependencies = [
  "libloading 0.8.9",
  "openssl",
  "openssl-sys",
- "pcsc",
  "pem-rfc7468 1.0.0",
  "pkcs11-client",
  "rustix",

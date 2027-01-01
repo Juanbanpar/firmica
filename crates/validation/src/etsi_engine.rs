@@ -2320,6 +2320,8 @@ pub(crate) fn collect_anchors_at_time(
                 if anchor.label.is_some() {
                     anchors[idx].label = anchor.label;
                 }
+            } else if anchors[idx].label.is_none() && anchor.label.is_some() {
+                anchors[idx].label = anchor.label;
             }
         } else {
             let idx = anchors.len();

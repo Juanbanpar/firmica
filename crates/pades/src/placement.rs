@@ -29,6 +29,7 @@ pub enum PlacementBuild {
 /// Reusable normalized PDF visible-signature layout that maps cleanly onto other
 /// PDFs with different page sizes, rotations, or page counts.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PdfPlacementBlueprint {
     /// When `true`, place [`Self::all_boxes`] on every page of the target PDF.
     pub all_pages: bool,

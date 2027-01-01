@@ -5,18 +5,22 @@
 //! This crate is an optional pure-Rust (`rustls` + `webpki-roots`) networking
 //! companion to the sans-IO `firmica-engine` and `firmica-validation` crates:
 //!
-//! - [`tsa`]: bounded `https://` RFC 3161 `TimeStampReq` / `TimeStampResp` exchange.
-//! - [`revocation`]: bounded `http://` / `https://` RFC 6960 OCSP and RFC 5280 CRL fetching.
-//! - [`tsl`]: bounded, XMLDSig-verified ETSI TS 119 612 EU LOTL / Member State TSL downloading
+//! - `tsa` (feature `tsa`): bounded `https://` RFC 3161 `TimeStampReq` / `TimeStampResp` exchange.
+//! - `revocation` (feature `revocation`): bounded `http://` / `https://` RFC 6960 OCSP and RFC 5280 CRL fetching.
+//! - `tsl` (feature `tsl`): bounded, XMLDSig-verified ETSI TS 119 612 EU LOTL / Member State TSL downloading
 //!   and `NextUpdate`-aware private disk caching.
 //! - [`proxy`]: validated explicit HTTP/HTTPS proxy configuration with `no_proxy` bypass
 //!   matching and redacted `Debug` output; ambient environment proxies are never consulted.
+//! - [`http`]: reusable pooled [`NetClient`] / [`NetClientBuilder`] and optional bounded
+//!   in-memory TTL [`RevocationCache`].
 //! - [`is_public_ip`]: globally-routable unicast IP predicate used to block SSRF against
 //!   loopback, private, link-local, CGNAT, ULA, documentation, and multicast addresses.
 //!
 //! # Examples
 //!
 //! ```
+//! # #[cfg(all(feature = "tsa", feature = "revocation"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use firmica_net::{is_public_ip, validate_revocation_url, validate_tsa_url, ProxyConfig};
 //!
 //! let tsa_url = validate_tsa_url("https://tsa.example.org/tsr")?;
@@ -33,7 +37,10 @@
 //! assert!(proxy.bypasses_host("localhost"));
 //! assert!(is_public_ip("1.1.1.1".parse().unwrap()));
 //! assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "tsa", feature = "revocation")))]
+//! # fn main() {}
 //! ```
 
 #![forbid(unsafe_code)]

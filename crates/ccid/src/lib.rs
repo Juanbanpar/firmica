@@ -113,6 +113,7 @@ impl CcidClassDescriptor {
     pub fn parse(raw: &[u8]) -> Result<Self, CcidError> {
         if raw.len() < CCID_CLASS_DESCRIPTOR_LEN
             || raw[0] < CCID_CLASS_DESCRIPTOR_LEN as u8
+            || (raw[0] as usize) > raw.len()
             || raw[1] != CCID_CLASS_DESCRIPTOR_TYPE
         {
             return Err(CcidError::InvalidDescriptor);
@@ -301,7 +302,8 @@ pub struct CcidResponse {
     pub cmd_status: CcidCommandStatus,
     /// CCID `bError` code (meaningful when `cmd_status == CcidCommandStatus::Failed`).
     pub error: u8,
-    /// `bChainParameter` (for `DataBlock`) or `bClockStatus` (for `SlotStatus`).
+    /// `bChainParameter` (for `DataBlock`), `bClockStatus` (for `SlotStatus`), or
+    /// `bProtocolNum` (for `Parameters`).
     pub chain_or_clock: u8,
     /// Payload bytes (`abData`) for `RDR_to_PC_DataBlock`, or empty for `RDR_to_PC_SlotStatus`.
     pub data: Vec<u8>,
@@ -522,7 +524,11 @@ impl CcidFramer {
         apdu: &[u8],
         max_chunk: usize,
     ) -> Result<Vec<(u8, Vec<u8>)>, CcidError> {
-        if apdu.is_empty() || apdu.len() > MAX_CCID_PAYLOAD_LEN || max_chunk == 0 {
+        if self.exchange_level == CcidExchangeLevel::Character
+            || apdu.is_empty()
+            || apdu.len() > MAX_CCID_PAYLOAD_LEN
+            || max_chunk == 0
+        {
             return Err(CcidError::ApduTooLarge);
         }
         if self.exchange_level == CcidExchangeLevel::ShortApdu

@@ -296,6 +296,8 @@ impl TrustAnchorPool {
                     if anchor.label.is_some() {
                         self.entries[idx].0.label = anchor.label;
                     }
+                } else if self.entries[idx].0.label.is_none() && anchor.label.is_some() {
+                    self.entries[idx].0.label = anchor.label;
                 }
                 continue;
             }
@@ -375,7 +377,12 @@ impl From<&[TrustAnchor]> for TrustAnchorPool {
 
 impl From<Vec<TrustAnchor>> for TrustAnchorPool {
     fn from(anchors: Vec<TrustAnchor>) -> Self {
-        let mut pool = Self::default();
+        let cap = anchors.len();
+        let mut pool = Self {
+            entries: Vec::with_capacity(cap),
+            by_subject_der: HashMap::with_capacity(cap),
+            by_cert_der: HashMap::with_capacity(cap),
+        };
         pool.extend(anchors);
         pool
     }

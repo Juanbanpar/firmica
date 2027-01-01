@@ -2,19 +2,26 @@
 //!
 //! `firmica-engine` provides a unified, sans-IO API for signing, verifying, and
 //! upgrading electronic signatures across **CAdES**, **PAdES**, **XAdES** (including
-//! Spanish FacturaE 3.0–3.2.2), **ASiC-S/E**, and **JAdES**, together with RFC 5280
+//! Spanish FacturaE 3.0–3.2.2), **ASiC-S/E**, **JAdES**, **CB-AdES** (`COSE_Sign1`),
+//! and **eIDAS 2.0 EAA** (SD-JWT / mdoc / Token Status List), together with RFC 5280
 //! certificate path validation, RFC 6960 OCSP / RFC 5280 CRL verification, ETSI TS 119 612
 //! EU eIDAS Trusted List (TSL) parsing, and offline LTV (B-LT / B-LTA) upgrades.
 //!
 //! ## Cargo features
 //!
-//! All five signature formats are enabled by default and can be toggled individually:
+//! Default features enable `cades`, `pades`, `xades`, `asic`, `jades`, `cbades`, `eaa`,
+//! and `validation`, and each can be toggled individually:
 //! - `cades`: CAdES-B/EPES/T/LT/LTA CMS signatures and RFC 3161 timestamps.
 //! - `pades`: PAdES-B/EPES/T/LT/LTA PDF signatures, visible marks, `/DSS`, and shadow-attack classification (implies `cades`).
 //! - `xades`: XAdES-B/EPES/T/LT/LTA XML signatures and FacturaE 3.0–3.2.2.
 //! - `asic`: ETSI EN 319 162-1 ASiC-S and ASiC-E containers across B-B/T/LT/LTA (implies `cades` and `xades`).
 //! - `jades`: ETSI TS 119 182-1 JAdES-B/T/LT/LTA signatures (implies `cades`).
+//! - `cbades`: ETSI TS 119 152-1 CB-AdES (`COSE_Sign1`) signatures (implies `cades`).
+//! - `eaa`: eIDAS 2.0 SD-JWT VC, ISO 18013-5 mdoc, and Token Status List verification.
+//! - `validation`: Unified signature verification, ETSI EN 319 102-1 validation, LTV upgrades, and Evidence Records.
 //! - `software-key`: Opt-in pure-Rust PKCS#8 PEM/DER `SoftwareKey` implementation (off by default; zero OpenSSL).
+//! - `pkcs12`: Opt-in pure-Rust PKCS#12 (`.p12`/`.pfx`) parser + `SoftwareKey` (off by default; zero OpenSSL).
+//! - `serde`: Enables `Serialize`/`Deserialize` on options, verification/validation reports, and `PreparedExternalSignature`.
 //!
 //! ## Security model
 //!
@@ -22,7 +29,8 @@
 //! - Any key backend (HSM, PKCS#11, Cloud KMS, OS keychain, or `SoftwareKey`) plugs in via [`SigningKey`].
 //! - Offline verification checks cryptographic signature integrity, embedded RFC 3161 timestamps,
 //!   and leaf-certificate constraints; chain trust, revocation, and TSL qualification run only when
-//!   callers supply trust anchors and/or revocation evidence via [`verification::verify_with_trust`].
+//!   callers supply trust anchors and/or revocation evidence via `verification::verify_with_trust`
+//!   (requires the `validation` feature).
 //!
 //! ## Example
 //!
@@ -141,8 +149,9 @@ pub use firmica_validation::{
     parse_crypto_suite_json, parse_crypto_suite_xml, parse_trusted_list,
     parse_validation_policy_xml, parse_verified_trusted_list,
     parse_verified_trusted_list_with_policy, validate_certificate_etsi,
-    validate_evidence_record_etsi, validate_signature_etsi, validate_signature_etsi_at,
-    validate_timestamp_etsi, verify_certificate_chain, verify_certificate_chain_with_model,
+    validate_certificate_etsi_at, validate_evidence_record_etsi, validate_evidence_record_etsi_at,
+    validate_signature_etsi, validate_signature_etsi_at, validate_timestamp_etsi,
+    validate_timestamp_etsi_at, verify_certificate_chain, verify_certificate_chain_with_model,
     verify_certificate_chain_with_pool, verify_crl, verify_crl_detailed, verify_ocsp_response,
     verify_ocsp_response_detailed, BuildingBlockResult, CaCertificateConstraints,
     CertificateQualification, CertificateValidationInput, CertificateValidationReport, ChainStatus,

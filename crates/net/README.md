@@ -17,7 +17,9 @@ All protocol modules are enabled by default and can be trimmed individually via 
 | `csc` | yes | CSC API v2.0.0.2 / ETSI TS 119 432 OAuth2 PKCE+PAR+RAR client + cross-platform `RemoteCscSigningKey` (`SigningKey`) |
 | `oid4vc` | yes | OpenID4VCI / OpenID4VP 1.0 SSRF-hardened `Oid4vcClient` |
 | `triphase` | yes | AutoFirma HTTPS remote JSON/XML triphase batch client (`TriphaseBatchClient`) |
-| `ltv` | yes | Shared async online trust (AIA + OCSP/CRL + TSA cert revocation) and B-LT/B-LTA upgrade orchestrator (`firmica_net::ltv`) |
+| `ltv` | yes | Shared async online trust (`TrustCheckOptions`) and B-LT/B-LTA upgrade (`LtvUpgradeOptions`) orchestrator (`firmica_net::ltv`) |
+
+All high-throughput callers should construct and reuse a pooled `NetClient` via `NetClient::builder()` (supporting custom timeouts, explicit `ProxyConfig`, extra root CAs, and a bounded in-memory TTL `RevocationCache` for CRLs, OCSP responses, and AIA intermediates).
 
 Select only what you need (for example, RFC 3161 TSA only):
 
