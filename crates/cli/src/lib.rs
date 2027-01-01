@@ -849,7 +849,7 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
                     original_bytes: orig_bytes.as_deref(),
                     external_evidence_records: &er_refs,
                     trust_anchors: anchors,
-                    etsi_policy: policy,
+                    etsi_policy: std::borrow::Cow::Owned(policy),
                     fetch_online_revocation: args.check_revocation,
                     fetch_aia: args.aia_fetch,
                     pdf_password,

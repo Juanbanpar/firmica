@@ -93,6 +93,25 @@ pub struct CscClient {
 }
 
 impl CscClient {
+    /// Construct a CSC API v2 client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(
+        base_url: &str,
+        net_client: &crate::http::NetClient,
+    ) -> Result<Self, CscError> {
+        let mut parsed = validate_csc_base_url(base_url)?;
+        let trimmed = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&trimmed);
+        Ok(Self {
+            base_url: parsed,
+            proxy: net_client.proxy().cloned(),
+            direct_client: net_client.https_direct_client().clone(),
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(test)]
+            test_client: None,
+        })
+    }
+
     /// Construct a new CSC API v2 client bound to a validated public `https://` base URL
     /// (e.g. `"https://qtsp.example.eu"`).
     pub fn new(base_url: &str, proxy: Option<ProxyConfig>) -> Result<Self, CscError> {

@@ -12,17 +12,22 @@ use crate::{
     resolver::PublicIpResolver,
 };
 use reqwest::{redirect::Policy, Certificate as ReqwestCertificate, Client};
+#[cfg(feature = "revocation")]
+use std::time::SystemTime;
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
+use thiserror::Error;
 #[cfg(any(feature = "tsa", feature = "revocation", feature = "tsl"))]
 use url::Url;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+const TSL_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const TSL_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEFAULT_CRL_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_OCSP_TTL: Duration = Duration::from_secs(5 * 60);
@@ -31,6 +36,23 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 256;
 
 static DIRECT_HTTP_POOL: OnceLock<Client> = OnceLock::new();
 static DIRECT_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
+static DIRECT_TSL_HTTP_POOL: OnceLock<Client> = OnceLock::new();
+static DIRECT_TSL_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
+
+/// Errors returned while configuring or building a [`NetClient`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum NetClientError {
+    /// Explicit proxy configuration was invalid.
+    #[error("invalid proxy configuration: {0}")]
+    InvalidProxy(#[from] ProxyError),
+    /// Supplied custom root CA certificate PEM or DER was malformed.
+    #[error("invalid custom root CA certificate")]
+    InvalidRootCertificate,
+    /// Underlying HTTP/TLS client pool could not be initialized.
+    #[error("failed to build HTTP client pool")]
+    BuildFailed,
+}
 
 /// Return a process-wide pooled direct [`reqwest::Client`] guarded by [`PublicIpResolver`].
 #[allow(dead_code)]
@@ -55,11 +77,39 @@ pub(crate) fn pooled_direct_client(https_only: bool) -> Result<&'static Client, 
     Ok(slot.get_or_init(|| client))
 }
 
+/// Return a process-wide pooled direct [`reqwest::Client`] with extended TSL/LoTE timeouts
+/// (`20s` read / `30s` total) for multi-megabyte EU Trusted List XML downloads.
+#[allow(dead_code)]
+pub(crate) fn pooled_tsl_direct_client(https_only: bool) -> Result<&'static Client, ()> {
+    let slot = if https_only {
+        &DIRECT_TSL_HTTPS_POOL
+    } else {
+        &DIRECT_TSL_HTTP_POOL
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let client = base_builder(
+        https_only,
+        DEFAULT_CONNECT_TIMEOUT,
+        TSL_READ_TIMEOUT,
+        TSL_TOTAL_TIMEOUT,
+    )
+    .dns_resolver(Arc::new(PublicIpResolver))
+    .build()
+    .map_err(|_| ())?;
+    Ok(slot.get_or_init(|| client))
+}
+
+type OcspCacheKey = (String, Vec<u8>);
+type CachedBytes = (Instant, Arc<[u8]>);
+type CachedCerts = (Instant, Arc<[Vec<u8>]>);
+
 #[derive(Debug, Default)]
 struct RevocationCacheInner {
-    crls: HashMap<String, (Instant, Vec<u8>)>,
-    ocsps: HashMap<(String, Vec<u8>), (Instant, Vec<u8>)>,
-    aia_certs: HashMap<String, (Instant, Vec<Vec<u8>>)>,
+    crls: HashMap<String, CachedBytes>,
+    ocsps: HashMap<OcspCacheKey, CachedBytes>,
+    aia_certs: HashMap<String, CachedCerts>,
 }
 
 /// Optional thread-safe, bounded in-memory TTL cache for CRLs, OCSP responses, and
@@ -128,90 +178,123 @@ impl RevocationCache {
     }
 
     #[cfg(feature = "revocation")]
-    fn get_crl(&self, url: &str) -> Option<Vec<u8>> {
-        let now = Instant::now();
-        let guard = self.inner.read().ok()?;
-        let (ts, bytes) = guard.crls.get(url)?;
-        (now.saturating_duration_since(*ts) <= self.crl_ttl).then(|| bytes.clone())
+    fn compute_expiry(max_ttl: Duration, next_update: Option<SystemTime>) -> Option<Instant> {
+        let now_inst = Instant::now();
+        let effective = match next_update {
+            Some(nu) => {
+                let remaining = nu.duration_since(SystemTime::now()).ok()?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                max_ttl.min(remaining)
+            }
+            None => max_ttl,
+        };
+        if effective.is_zero() {
+            None
+        } else {
+            now_inst.checked_add(effective)
+        }
     }
 
     #[cfg(feature = "revocation")]
-    fn put_crl(&self, url: String, bytes: Vec<u8>) {
+    fn get_crl(&self, url: &str) -> Option<Arc<[u8]>> {
+        let now = Instant::now();
+        let guard = self.inner.read().ok()?;
+        let (expires_at, bytes) = guard.crls.get(url)?;
+        (now <= *expires_at).then(|| Arc::clone(bytes))
+    }
+
+    #[cfg(feature = "revocation")]
+    fn put_crl(&self, url: String, bytes: Vec<u8>, next_update: Option<SystemTime>) {
+        let Some(expires_at) = Self::compute_expiry(self.crl_ttl, next_update) else {
+            return;
+        };
+        let arc: Arc<[u8]> = bytes.into();
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
-            guard
-                .crls
-                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= self.crl_ttl);
-            if guard.crls.len() >= self.max_entries {
+            guard.crls.retain(|_, (exp, _)| now <= *exp);
+            if !guard.crls.contains_key(&url) && guard.crls.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .crls
                     .iter()
-                    .min_by_key(|(_, (ts, _))| *ts)
+                    .min_by_key(|(_, (exp, _))| *exp)
                     .map(|(k, _)| k.clone())
                 {
                     guard.crls.remove(&oldest);
                 }
             }
-            guard.crls.insert(url, (now, bytes));
+            guard.crls.insert(url, (expires_at, arc));
         }
     }
 
     #[cfg(feature = "revocation")]
-    fn get_ocsp(&self, url: &str, req_der: &[u8]) -> Option<Vec<u8>> {
+    fn get_ocsp(&self, url: &str, req_der: &[u8]) -> Option<Arc<[u8]>> {
         let now = Instant::now();
         let guard = self.inner.read().ok()?;
         let key = (url.to_owned(), req_der.to_vec());
-        let (ts, bytes) = guard.ocsps.get(&key)?;
-        (now.saturating_duration_since(*ts) <= self.ocsp_ttl).then(|| bytes.clone())
+        let (expires_at, bytes) = guard.ocsps.get(&key)?;
+        (now <= *expires_at).then(|| Arc::clone(bytes))
     }
 
     #[cfg(feature = "revocation")]
-    fn put_ocsp(&self, url: String, req_der: Vec<u8>, resp_der: Vec<u8>) {
+    fn put_ocsp(
+        &self,
+        url: String,
+        req_der: Vec<u8>,
+        resp_der: Vec<u8>,
+        next_update: Option<SystemTime>,
+    ) {
+        let Some(expires_at) = Self::compute_expiry(self.ocsp_ttl, next_update) else {
+            return;
+        };
+        let arc: Arc<[u8]> = resp_der.into();
+        let key = (url, req_der);
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
-            guard
-                .ocsps
-                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= self.ocsp_ttl);
-            if guard.ocsps.len() >= self.max_entries {
+            guard.ocsps.retain(|_, (exp, _)| now <= *exp);
+            if !guard.ocsps.contains_key(&key) && guard.ocsps.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .ocsps
                     .iter()
-                    .min_by_key(|(_, (ts, _))| *ts)
+                    .min_by_key(|(_, (exp, _))| *exp)
                     .map(|(k, _)| k.clone())
                 {
                     guard.ocsps.remove(&oldest);
                 }
             }
-            guard.ocsps.insert((url, req_der), (now, resp_der));
+            guard.ocsps.insert(key, (expires_at, arc));
         }
     }
 
     #[cfg(feature = "revocation")]
-    fn get_aia(&self, url: &str) -> Option<Vec<Vec<u8>>> {
+    fn get_aia(&self, url: &str) -> Option<Arc<[Vec<u8>]>> {
         let now = Instant::now();
         let guard = self.inner.read().ok()?;
-        let (ts, certs) = guard.aia_certs.get(url)?;
-        (now.saturating_duration_since(*ts) <= self.aia_ttl).then(|| certs.clone())
+        let (expires_at, certs) = guard.aia_certs.get(url)?;
+        (now <= *expires_at).then(|| Arc::clone(certs))
     }
 
     #[cfg(feature = "revocation")]
     fn put_aia(&self, url: String, certs: Vec<Vec<u8>>) {
+        let Some(expires_at) = Self::compute_expiry(self.aia_ttl, None) else {
+            return;
+        };
+        let arc: Arc<[Vec<u8>]> = certs.into();
         if let Ok(mut guard) = self.inner.write() {
             let now = Instant::now();
-            guard
-                .aia_certs
-                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= self.aia_ttl);
-            if guard.aia_certs.len() >= self.max_entries {
+            guard.aia_certs.retain(|_, (exp, _)| now <= *exp);
+            if !guard.aia_certs.contains_key(&url) && guard.aia_certs.len() >= self.max_entries {
                 if let Some(oldest) = guard
                     .aia_certs
                     .iter()
-                    .min_by_key(|(_, (ts, _))| *ts)
+                    .min_by_key(|(_, (exp, _))| *exp)
                     .map(|(k, _)| k.clone())
                 {
                     guard.aia_certs.remove(&oldest);
                 }
             }
-            guard.aia_certs.insert(url, (now, certs));
+            guard.aia_certs.insert(url, (expires_at, arc));
         }
     }
 }
@@ -224,6 +307,7 @@ pub struct NetClientBuilder {
     read_timeout: Duration,
     timeout: Duration,
     extra_roots: Vec<ReqwestCertificate>,
+    extra_root_ders: Vec<Vec<u8>>,
     revocation_cache: Option<RevocationCache>,
     #[cfg(feature = "test-loopback")]
     allow_loopback: bool,
@@ -237,6 +321,7 @@ impl Default for NetClientBuilder {
             read_timeout: DEFAULT_READ_TIMEOUT,
             timeout: DEFAULT_TOTAL_TIMEOUT,
             extra_roots: Vec::new(),
+            extra_root_ders: Vec::new(),
             revocation_cache: None,
             #[cfg(feature = "test-loopback")]
             allow_loopback: false,
@@ -271,16 +356,22 @@ impl NetClientBuilder {
 
     /// Trust an additional PEM-encoded root CA certificate (for enterprise CAs, corporate
     /// TLS proxies, or local HTTPS integration tests).
-    pub fn add_root_certificate_pem(mut self, pem: &[u8]) -> Result<Self, ProxyError> {
-        let cert = ReqwestCertificate::from_pem(pem).map_err(|_| ProxyError::InvalidUrl)?;
+    pub fn add_root_certificate_pem(mut self, pem: &[u8]) -> Result<Self, NetClientError> {
+        let cert = ReqwestCertificate::from_pem(pem)
+            .map_err(|_| NetClientError::InvalidRootCertificate)?;
         self.extra_roots.push(cert);
+        if let Some(der) = decode_first_pem_cert_der(pem) {
+            self.extra_root_ders.push(der);
+        }
         Ok(self)
     }
 
     /// Trust an additional DER-encoded root CA certificate.
-    pub fn add_root_certificate_der(mut self, der: &[u8]) -> Result<Self, ProxyError> {
-        let cert = ReqwestCertificate::from_der(der).map_err(|_| ProxyError::InvalidUrl)?;
+    pub fn add_root_certificate_der(mut self, der: &[u8]) -> Result<Self, NetClientError> {
+        let cert = ReqwestCertificate::from_der(der)
+            .map_err(|_| NetClientError::InvalidRootCertificate)?;
         self.extra_roots.push(cert);
+        self.extra_root_ders.push(der.to_vec());
         Ok(self)
     }
 
@@ -299,7 +390,7 @@ impl NetClientBuilder {
     }
 
     /// Build the configured pooled [`NetClient`].
-    pub fn build(self) -> Result<NetClient, ProxyError> {
+    pub fn build(self) -> Result<NetClient, NetClientError> {
         let apply_roots = |mut b: reqwest::ClientBuilder| -> reqwest::ClientBuilder {
             for cert in &self.extra_roots {
                 b = b.add_root_certificate(cert.clone());
@@ -329,8 +420,12 @@ impl NetClientBuilder {
             http_direct_b = http_direct_b.dns_resolver(resolver.clone());
             https_direct_b = https_direct_b.dns_resolver(resolver);
         }
-        let http_direct = http_direct_b.build().map_err(|_| ProxyError::InvalidUrl)?;
-        let https_direct = https_direct_b.build().map_err(|_| ProxyError::InvalidUrl)?;
+        let http_direct = http_direct_b
+            .build()
+            .map_err(|_| NetClientError::BuildFailed)?;
+        let https_direct = https_direct_b
+            .build()
+            .map_err(|_| NetClientError::BuildFailed)?;
 
         let (http_proxied, https_proxied) = if let Some(ref cfg) = self.proxy {
             let p1 = cfg.to_reqwest_proxy()?;
@@ -343,7 +438,7 @@ impl NetClientBuilder {
             ))
             .proxy(p1)
             .build()
-            .map_err(|_| ProxyError::InvalidUrl)?;
+            .map_err(|_| NetClientError::BuildFailed)?;
             let hsp = apply_roots(base_builder(
                 true,
                 self.connect_timeout,
@@ -352,7 +447,7 @@ impl NetClientBuilder {
             ))
             .proxy(p2)
             .build()
-            .map_err(|_| ProxyError::InvalidUrl)?;
+            .map_err(|_| NetClientError::BuildFailed)?;
             (Some(hp), Some(hsp))
         } else {
             (None, None)
@@ -364,6 +459,9 @@ impl NetClientBuilder {
             proxy: self.proxy,
             http_proxied,
             https_proxied,
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+            extra_root_ders: Arc::new(self.extra_root_ders),
             revocation_cache: self.revocation_cache,
             #[cfg(feature = "test-loopback")]
             allow_loopback: self.allow_loopback,
@@ -389,6 +487,12 @@ pub struct NetClient {
     #[allow(dead_code)]
     https_proxied: Option<Client>,
     #[allow(dead_code)]
+    connect_timeout: Duration,
+    #[allow(dead_code)]
+    read_timeout: Duration,
+    #[allow(dead_code)]
+    extra_root_ders: Arc<Vec<Vec<u8>>>,
+    #[allow(dead_code)]
     revocation_cache: Option<RevocationCache>,
     #[cfg(feature = "test-loopback")]
     #[allow(dead_code)]
@@ -402,7 +506,7 @@ impl NetClient {
     }
 
     /// Construct a pooled SSRF-hardened direct client (no ambient environment proxies).
-    pub fn new() -> Result<Self, ProxyError> {
+    pub fn new() -> Result<Self, NetClientError> {
         Self::builder().build()
     }
 
@@ -410,7 +514,7 @@ impl NetClient {
     ///
     /// Hosts matching `proxy.bypasses_host(host)` automatically route through the direct
     /// [`PublicIpResolver`]-guarded pool; all other hosts route through the explicit proxy pool.
-    pub fn with_proxy(proxy: Option<ProxyConfig>) -> Result<Self, ProxyError> {
+    pub fn with_proxy(proxy: Option<ProxyConfig>) -> Result<Self, NetClientError> {
         Self::builder().proxy(proxy).build()
     }
 
@@ -424,13 +528,39 @@ impl NetClient {
         self.revocation_cache.as_ref()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn https_direct_client(&self) -> &Client {
+        &self.https_direct
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn https_proxied_client(&self) -> Option<&Client> {
+        self.https_proxied.as_ref()
+    }
+
+    #[cfg(feature = "qwac")]
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    #[cfg(feature = "qwac")]
+    pub(crate) fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    #[cfg(feature = "qwac")]
+    pub(crate) fn extra_root_ders(&self) -> &[Vec<u8>] {
+        &self.extra_root_ders
+    }
+
     #[cfg(any(
         feature = "tsa",
         feature = "tsl",
         feature = "lote",
-        feature = "status-list"
+        feature = "status-list",
+        feature = "qwac"
     ))]
-    fn select_https_client(&self, host: &str) -> &Client {
+    pub(crate) fn select_https_client(&self, host: &str) -> &Client {
         match (&self.proxy, &self.https_proxied) {
             (Some(cfg), Some(client)) if !cfg.bypasses_host(host) => client,
             _ => &self.https_direct,
@@ -446,7 +576,10 @@ impl NetClient {
     }
 
     #[cfg(feature = "tsa")]
-    fn validate_tsa_for_client(&self, endpoint: &Url) -> Result<Url, crate::tsa::TsaError> {
+    pub(crate) fn validate_tsa_for_client(
+        &self,
+        endpoint: &Url,
+    ) -> Result<Url, crate::tsa::TsaError> {
         #[cfg(feature = "test-loopback")]
         if self.allow_loopback && endpoint.scheme() == "https" {
             return Ok(endpoint.clone());
@@ -455,7 +588,7 @@ impl NetClient {
     }
 
     #[cfg(feature = "revocation")]
-    fn validate_revocation_for_client(
+    pub(crate) fn validate_revocation_for_client(
         &self,
         endpoint: &Url,
     ) -> Result<Url, crate::revocation::RevocationError> {
@@ -508,7 +641,7 @@ impl NetClient {
         }
         if let Some(cache) = &self.revocation_cache {
             if let Some(hit) = cache.get_ocsp(endpoint.as_str(), request_der) {
-                return Ok(hit);
+                return Ok(hit.to_vec());
             }
         }
         let host = endpoint
@@ -518,11 +651,14 @@ impl NetClient {
             crate::revocation::post_ocsp(self.select_http_client(host), &endpoint, request_der)
                 .await?;
         if let Some(cache) = &self.revocation_cache {
-            cache.put_ocsp(
-                endpoint.as_str().to_owned(),
-                request_der.to_vec(),
-                resp.clone(),
-            );
+            if let Some(next_update) = firmica_validation::peek_ocsp_cache_next_update(&resp) {
+                cache.put_ocsp(
+                    endpoint.as_str().to_owned(),
+                    request_der.to_vec(),
+                    resp.clone(),
+                    next_update,
+                );
+            }
         }
         Ok(resp)
     }
@@ -549,7 +685,7 @@ impl NetClient {
         let endpoint = self.validate_revocation_for_client(endpoint)?;
         if let Some(cache) = &self.revocation_cache {
             if let Some(hit) = cache.get_ocsp(endpoint.as_str(), request_der) {
-                return Ok(hit);
+                return Ok(hit.to_vec());
             }
         }
         let full_url = crate::revocation::build_ocsp_get_url(&endpoint, request_der)?;
@@ -558,11 +694,14 @@ impl NetClient {
             .ok_or(crate::revocation::RevocationError::InvalidUrl)?;
         let resp = crate::revocation::get_ocsp(self.select_http_client(host), &full_url).await?;
         if let Some(cache) = &self.revocation_cache {
-            cache.put_ocsp(
-                endpoint.as_str().to_owned(),
-                request_der.to_vec(),
-                resp.clone(),
-            );
+            if let Some(next_update) = firmica_validation::peek_ocsp_cache_next_update(&resp) {
+                cache.put_ocsp(
+                    endpoint.as_str().to_owned(),
+                    request_der.to_vec(),
+                    resp.clone(),
+                    next_update,
+                );
+            }
         }
         Ok(resp)
     }
@@ -588,7 +727,7 @@ impl NetClient {
         let endpoint = self.validate_revocation_for_client(endpoint)?;
         if let Some(cache) = &self.revocation_cache {
             if let Some(hit) = cache.get_crl(endpoint.as_str()) {
-                return Ok(hit);
+                return Ok(hit.to_vec());
             }
         }
         let host = endpoint
@@ -596,7 +735,9 @@ impl NetClient {
             .ok_or(crate::revocation::RevocationError::InvalidUrl)?;
         let crl = crate::revocation::get_crl(self.select_http_client(host), &endpoint).await?;
         if let Some(cache) = &self.revocation_cache {
-            cache.put_crl(endpoint.as_str().to_owned(), crl.clone());
+            if let Some(next_update) = firmica_validation::peek_crl_cache_next_update(&crl) {
+                cache.put_crl(endpoint.as_str().to_owned(), crl.clone(), next_update);
+            }
         }
         Ok(crl)
     }
@@ -622,7 +763,7 @@ impl NetClient {
         let endpoint = self.validate_revocation_for_client(endpoint)?;
         if let Some(cache) = &self.revocation_cache {
             if let Some(hit) = cache.get_aia(endpoint.as_str()) {
-                return Ok(hit);
+                return Ok(hit.to_vec());
             }
         }
         let host = endpoint
@@ -654,6 +795,15 @@ impl NetClient {
         endpoint: &Url,
         allow_http: bool,
     ) -> Result<Vec<u8>, crate::tsl::TslFetchError> {
+        #[cfg(feature = "test-loopback")]
+        let endpoint = if self.allow_loopback
+            && (endpoint.scheme() == "https" || (allow_http && endpoint.scheme() == "http"))
+        {
+            endpoint.clone()
+        } else {
+            crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)?
+        };
+        #[cfg(not(feature = "test-loopback"))]
         let endpoint = crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)?;
         let host = endpoint
             .host_str()
@@ -692,6 +842,19 @@ impl NetClient {
         &self,
         raw_url: &str,
     ) -> Result<Vec<u8>, crate::lote::LoTEFetchError> {
+        #[cfg(feature = "test-loopback")]
+        let url = if self.allow_loopback {
+            let parsed =
+                Url::parse(raw_url).map_err(|_| crate::lote::LoTEFetchError::InvalidUrl)?;
+            if parsed.scheme() == "https" {
+                parsed
+            } else {
+                crate::lote::validate_lote_url(raw_url)?
+            }
+        } else {
+            crate::lote::validate_lote_url(raw_url)?
+        };
+        #[cfg(not(feature = "test-loopback"))]
         let url = crate::lote::validate_lote_url(raw_url)?;
         let host = url
             .host_str()
@@ -724,6 +887,19 @@ impl NetClient {
         &self,
         raw_url: &str,
     ) -> Result<Vec<u8>, crate::status_list::StatusListFetchError> {
+        #[cfg(feature = "test-loopback")]
+        let url = if self.allow_loopback {
+            let parsed = Url::parse(raw_url)
+                .map_err(|_| crate::status_list::StatusListFetchError::InvalidUrl)?;
+            if parsed.scheme() == "https" {
+                parsed
+            } else {
+                crate::status_list::validate_status_list_url(raw_url)?
+            }
+        } else {
+            crate::status_list::validate_status_list_url(raw_url)?
+        };
+        #[cfg(not(feature = "test-loopback"))]
         let url = crate::status_list::validate_status_list_url(raw_url)?;
         let host = url
             .host_str()
@@ -743,13 +919,14 @@ impl NetClient {
     }
 
     /// Probe an HTTPS website for its peer TLS certificate chain and optional ETSI TS 119 411-5
-    /// 2-QWAC TLS Certificate Binding using this client's configured proxy (if any).
+    /// 2-QWAC TLS Certificate Binding using this client's configured proxy, timeouts, extra root CAs,
+    /// and pooled HTTPS clients.
     #[cfg(feature = "qwac")]
     pub async fn probe_website_qwac(
         &self,
         raw_url: &str,
     ) -> Result<crate::qwac::QwacWebsiteProbe, crate::qwac::QwacFetchError> {
-        crate::qwac::probe_website_qwac(raw_url, self.proxy.as_ref()).await
+        crate::qwac::probe_website_qwac_with_client(self, raw_url).await
     }
 
     /// Fetch intermediate CA certificates via AIA `caIssuers` using this pooled client and cache.
@@ -821,6 +998,53 @@ fn base_builder(
         .timeout(timeout)
 }
 
+fn decode_first_pem_cert_der(pem: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(pem).ok()?;
+    let begin = text.find("-----BEGIN CERTIFICATE-----")?;
+    let rest = &text[begin + "-----BEGIN CERTIFICATE-----".len()..];
+    let end = rest.find("-----END CERTIFICATE-----")?;
+    let b64: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    decode_base64_std(&b64)
+}
+
+fn decode_base64_std(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])? as u32;
+        let b = val(chunk[1])? as u32;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        let c = if pad1 { 0 } else { val(chunk[2])? as u32 };
+        let d = if pad2 { 0 } else { val(chunk[3])? as u32 };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad1 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad2 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,7 +1108,19 @@ mod tests {
             hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut req = [0u8; 512];
             let _ = stream.read(&mut req).await;
-            let body = b"\x30\x03\x02\x01\x01";
+            // Minimal structurally valid DER CertificateList with far-future nextUpdate (2099).
+            // SEQUENCE {
+            //   SEQUENCE { SEQUENCE {}, SEQUENCE {}, UTCTime 250101000000Z, GeneralizedTime 20990101000000Z },
+            //   SEQUENCE { OID 1.2.840.10045.4.3.2 },
+            //   BIT STRING { 0x00 }
+            // }
+            let body: &[u8] = &[
+                0x30, 0x39, 0x30, 0x24, 0x30, 0x00, 0x30, 0x00, 0x17, 0x0d, b'2', b'5', b'0', b'1',
+                b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x18, 0x0f, b'2', b'0', b'9',
+                b'9', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x30, 0x0c,
+                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x05, 0x00, 0x03, 0x03,
+                0x00, 0x01, 0x02,
+            ];
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()

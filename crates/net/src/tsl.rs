@@ -16,7 +16,7 @@
 //!   expired cache file is never trusted.
 
 use crate::{
-    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    http::pooled_tsl_direct_client, proxy::ProxyConfig, public_ip::is_public,
     resolver::is_non_public_ip_error,
 };
 use firmica_validation::{
@@ -166,8 +166,8 @@ pub async fn fetch_tsl_xml(
         let client = build_proxied_tsl_client(cfg, !options.allow_http)?;
         get_tsl_xml(&client, &endpoint).await
     } else {
-        let client =
-            pooled_direct_client(!options.allow_http).map_err(|_| TslFetchError::Connection)?;
+        let client = pooled_tsl_direct_client(!options.allow_http)
+            .map_err(|()| TslFetchError::Connection)?;
         get_tsl_xml(client, &endpoint).await
     }
 }

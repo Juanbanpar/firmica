@@ -523,6 +523,18 @@ impl Default for TriphaseBatchClient {
 }
 
 impl TriphaseBatchClient {
+    /// Construct a triphase batch client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(net_client: &crate::http::NetClient) -> Self {
+        Self {
+            proxy: net_client.proxy().cloned(),
+            direct_client: Some(net_client.https_direct_client().clone()),
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(any(test, feature = "test-loopback"))]
+            allow_loopback_http: false,
+        }
+    }
+
     /// Construct a production SSRF-hardened client (requires public `https://` endpoints).
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
         let direct_client = Client::builder()

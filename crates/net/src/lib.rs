@@ -85,7 +85,7 @@ pub use csc::{
     CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
     MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
-pub use http::{NetClient, NetClientBuilder, RevocationCache};
+pub use http::{NetClient, NetClientBuilder, NetClientError, RevocationCache};
 #[cfg(feature = "lote")]
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,

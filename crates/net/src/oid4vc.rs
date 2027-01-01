@@ -138,6 +138,18 @@ impl Default for Oid4vcClient {
 }
 
 impl Oid4vcClient {
+    /// Construct an OpenID4VC client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(net_client: &crate::http::NetClient) -> Self {
+        Self {
+            proxy: net_client.proxy().cloned(),
+            direct_client: Some(net_client.https_direct_client().clone()),
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(test)]
+            test_client: None,
+        }
+    }
+
     /// Construct a new OpenID4VC client using an optional explicit [`ProxyConfig`].
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
         let direct_client = Client::builder()

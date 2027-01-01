@@ -3,9 +3,8 @@
 //! HTTP `Link: <url>; rel="tls-certificate-binding"` (RFC 8288) 2-QWAC JAdES bindings.
 
 use crate::{
-    proxy::ProxyConfig,
-    public_ip::is_public,
-    resolver::{is_non_public_ip_error, PublicIpResolver},
+    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    resolver::is_non_public_ip_error,
 };
 use reqwest::{header::LINK, redirect::Policy, Client, StatusCode};
 use std::{
@@ -14,14 +13,19 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_rustls::{
-    rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
+    rustls::{
+        pki_types::{CertificateDer, ServerName},
+        ClientConfig, RootCertStore,
+    },
     TlsConnector,
 };
 use url::{Host, Url};
+
+const MAX_CONNECT_LINE_BYTES: usize = 4096;
 
 /// Maximum accepted length of a website or 2-QWAC binding URL.
 pub const MAX_QWAC_URL_LEN: usize = 1024;
@@ -157,23 +161,37 @@ pub async fn probe_website_qwac(
         .ok_or(QwacFetchError::InvalidUrl)?;
 
     let active_proxy = proxy.filter(|p| !p.bypasses_host(host));
+    let tls_cfg = shared_tls_config()?;
 
-    // 1. Capture the peer TLS certificate chain via rustls (through HTTP CONNECT tunnel when proxied).
+    // 1. Capture the peer TLS certificate chain via rustls (through HTTP/HTTPS CONNECT tunnel when proxied).
     let tls_cert_chain_der = if let Some(proxy_cfg) = active_proxy {
-        capture_peer_tls_chain_via_proxy(host, port, proxy_cfg).await?
+        capture_peer_tls_chain_via_proxy(
+            host,
+            port,
+            proxy_cfg,
+            tls_cfg.clone(),
+            CONNECT_TIMEOUT,
+            READ_TIMEOUT,
+        )
+        .await?
     } else {
         let addrs = resolve_public_addrs(host, port).await?;
-        capture_peer_tls_chain(host, &addrs).await?
+        capture_peer_tls_chain(host, &addrs, tls_cfg, CONNECT_TIMEOUT).await?
     };
 
-    // 2. Inspect HTTP Link headers for a 2-QWAC TLS Certificate Binding URL
-    //    (HEAD first, falling back to GET on 405 Method Not Allowed / 501 Not Implemented).
-    let resp = if let Some(proxy_cfg) = active_proxy {
-        let client = build_proxied_http_client(proxy_cfg)?;
-        send_head_or_get(&client, &url).await?
-    } else {
-        send_head_or_get(pooled_direct_http_client()?, &url).await?
+    // 2. Build at most ONE proxied HTTP client for both the Link probe and binding download.
+    let proxied_http = match proxy {
+        Some(cfg) => Some(build_proxied_http_client(cfg)?),
+        None => None,
     };
+    let select_client = |target_host: &str| -> Result<&Client, QwacFetchError> {
+        match (proxy, proxied_http.as_ref()) {
+            (Some(cfg), Some(c)) if !cfg.bypasses_host(target_host) => Ok(c),
+            _ => pooled_direct_client(true).map_err(|()| QwacFetchError::Connection),
+        }
+    };
+
+    let resp = send_head_or_get(select_client(host)?, &url).await?;
 
     let mut binding_url: Option<Url> = None;
     for val in resp.headers().get_all(LINK) {
@@ -187,12 +205,69 @@ pub async fn probe_website_qwac(
 
     let tls_binding_jws = if let Some(ref b_url) = binding_url {
         let b_host = b_url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
-        let bytes = if let Some(proxy_cfg) = proxy.filter(|p| !p.bypasses_host(b_host)) {
-            let b_client = build_proxied_http_client(proxy_cfg)?;
-            fetch_bounded_bytes(&b_client, b_url.clone()).await?
-        } else {
-            fetch_bounded_bytes(pooled_direct_http_client()?, b_url.clone()).await?
-        };
+        let bytes = fetch_bounded_bytes(select_client(b_host)?, b_url.clone()).await?;
+        Some(String::from_utf8(bytes).map_err(|_| QwacFetchError::InvalidResponse)?)
+    } else {
+        None
+    };
+
+    Ok(QwacWebsiteProbe {
+        website_url: url.to_string(),
+        tls_cert_chain_der,
+        tls_binding_url: binding_url.map(|u| u.to_string()),
+        tls_binding_jws,
+    })
+}
+
+pub(crate) async fn probe_website_qwac_with_client(
+    net_client: &crate::http::NetClient,
+    raw_url: &str,
+) -> Result<QwacWebsiteProbe, QwacFetchError> {
+    let url = validate_qwac_url(raw_url)?;
+    let host = url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(QwacFetchError::InvalidUrl)?;
+
+    let proxy = net_client.proxy();
+    let active_proxy = proxy.filter(|p| !p.bypasses_host(host));
+    let tls_cfg = if net_client.extra_root_ders().is_empty() {
+        shared_tls_config()?
+    } else {
+        build_tls_config_with_extra_roots(net_client.extra_root_ders())?
+    };
+
+    let tls_cert_chain_der = if let Some(proxy_cfg) = active_proxy {
+        capture_peer_tls_chain_via_proxy(
+            host,
+            port,
+            proxy_cfg,
+            tls_cfg,
+            net_client.connect_timeout(),
+            net_client.read_timeout(),
+        )
+        .await?
+    } else {
+        let addrs = resolve_public_addrs(host, port).await?;
+        capture_peer_tls_chain(host, &addrs, tls_cfg, net_client.connect_timeout()).await?
+    };
+
+    let resp = send_head_or_get(net_client.select_https_client(host), &url).await?;
+
+    let mut binding_url: Option<Url> = None;
+    for val in resp.headers().get_all(LINK) {
+        if let Ok(s) = val.to_str() {
+            if let Some(found) = parse_tls_binding_link_header(s, &url) {
+                binding_url = Some(found);
+                break;
+            }
+        }
+    }
+
+    let tls_binding_jws = if let Some(ref b_url) = binding_url {
+        let b_host = b_url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
+        let bytes =
+            fetch_bounded_bytes(net_client.select_https_client(b_host), b_url.clone()).await?;
         Some(String::from_utf8(bytes).map_err(|_| QwacFetchError::InvalidResponse)?)
     } else {
         None
@@ -248,24 +323,23 @@ fn shared_tls_config() -> Result<Arc<ClientConfig>, QwacFetchError> {
         .map_err(|_| QwacFetchError::Connection)
 }
 
-static POOLED_DIRECT_HTTP: OnceLock<Result<Client, ()>> = OnceLock::new();
-
-fn pooled_direct_http_client() -> Result<&'static Client, QwacFetchError> {
-    POOLED_DIRECT_HTTP
-        .get_or_init(|| {
-            Client::builder()
-                .redirect(Policy::none())
-                .no_proxy()
-                .https_only(true)
-                .dns_resolver(Arc::new(PublicIpResolver))
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .timeout(TOTAL_TIMEOUT)
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| QwacFetchError::Connection)
+fn build_tls_config_with_extra_roots(
+    extra_root_ders: &[Vec<u8>],
+) -> Result<Arc<ClientConfig>, QwacFetchError> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra_root_ders {
+        let _ = roots.add(CertificateDer::from(der.clone()));
+    }
+    #[allow(deprecated)]
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| QwacFetchError::Connection)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, QwacFetchError> {
@@ -286,29 +360,36 @@ async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, 
 async fn capture_peer_tls_chain(
     host: &str,
     addrs: &[SocketAddr],
+    tls_cfg: Arc<ClientConfig>,
+    connect_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs))
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addrs))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
         .map_err(|_| QwacFetchError::Connection)?;
-    tls_handshake_extract_certs(host, stream).await
+    tls_handshake_extract_certs(host, stream, tls_cfg, connect_timeout).await
 }
 
 async fn capture_peer_tls_chain_via_proxy(
     host: &str,
     port: u16,
     proxy: &ProxyConfig,
+    tls_cfg: Arc<ClientConfig>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
     let proxy_url = proxy.url();
-    if proxy_url.scheme() != "http" {
-        return Err(QwacFetchError::Connection);
-    }
+    let is_https_proxy = match proxy_url.scheme() {
+        "http" => false,
+        "https" => true,
+        _ => return Err(QwacFetchError::Connection),
+    };
     let proxy_host = proxy_url.host_str().ok_or(QwacFetchError::Connection)?;
     let proxy_port = proxy_url
         .port_or_known_default()
         .ok_or(QwacFetchError::Connection)?;
-    let mut stream = tokio::time::timeout(
-        CONNECT_TIMEOUT,
+    let tcp = tokio::time::timeout(
+        connect_timeout,
         TcpStream::connect((proxy_host, proxy_port)),
     )
     .await
@@ -329,28 +410,46 @@ async fn capture_peer_tls_chain_via_proxy(
     }
     req.push_str("\r\n");
 
-    tokio::time::timeout(CONNECT_TIMEOUT, stream.write_all(req.as_bytes()))
+    if is_https_proxy {
+        let connector = TlsConnector::from(tls_cfg.clone());
+        let proxy_server_name =
+            ServerName::try_from(proxy_host.to_string()).map_err(|_| QwacFetchError::Connection)?;
+        let proxy_tls =
+            tokio::time::timeout(connect_timeout, connector.connect(proxy_server_name, tcp))
+                .await
+                .map_err(|_| QwacFetchError::Timeout)?
+                .map_err(|_| QwacFetchError::Connection)?;
+        let tunneled =
+            perform_connect_handshake(proxy_tls, req.as_bytes(), connect_timeout, read_timeout)
+                .await?;
+        tls_handshake_extract_certs(host, tunneled, tls_cfg, connect_timeout).await
+    } else {
+        let tunneled =
+            perform_connect_handshake(tcp, req.as_bytes(), connect_timeout, read_timeout).await?;
+        tls_handshake_extract_certs(host, tunneled, tls_cfg, connect_timeout).await
+    }
+}
+
+async fn perform_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    req_bytes: &[u8],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<S, QwacFetchError> {
+    tokio::time::timeout(connect_timeout, stream.write_all(req_bytes))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
         .map_err(|_| QwacFetchError::Connection)?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut status_line))
-        .await
-        .map_err(|_| QwacFetchError::Timeout)?
-        .map_err(|_| QwacFetchError::Connection)?;
-    if n == 0 || !status_line.contains(" 200") {
+    let status_line = read_bounded_line(&mut reader, read_timeout).await?;
+    if !is_http_200_status_line(&status_line) {
         return Err(QwacFetchError::Connection);
     }
     let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let read = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| QwacFetchError::Timeout)?
-            .map_err(|_| QwacFetchError::Connection)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let line = read_bounded_line(&mut reader, read_timeout).await?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
         }
         header_count += 1;
@@ -358,18 +457,63 @@ async fn capture_peer_tls_chain_via_proxy(
             return Err(QwacFetchError::InvalidResponse);
         }
     }
-    let stream = reader.into_inner();
-    tls_handshake_extract_certs(host, stream).await
+    Ok(reader.into_inner())
 }
 
-async fn tls_handshake_extract_certs(
+async fn read_bounded_line<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+    read_timeout: Duration,
+) -> Result<String, QwacFetchError> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = tokio::time::timeout(read_timeout, reader.fill_buf())
+            .await
+            .map_err(|_| QwacFetchError::Timeout)?
+            .map_err(|_| QwacFetchError::Connection)?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > MAX_CONNECT_LINE_BYTES {
+                return Err(QwacFetchError::InvalidResponse);
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if buf.len().saturating_add(take) > MAX_CONNECT_LINE_BYTES {
+            return Err(QwacFetchError::InvalidResponse);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    String::from_utf8(buf).map_err(|_| QwacFetchError::InvalidResponse)
+}
+
+fn is_http_200_status_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.split_ascii_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    matches!(version, "HTTP/1.0" | "HTTP/1.1") && code == "200"
+}
+
+async fn tls_handshake_extract_certs<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
-    stream: TcpStream,
+    stream: S,
+    tls_cfg: Arc<ClientConfig>,
+    connect_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, QwacFetchError> {
-    let connector = TlsConnector::from(shared_tls_config()?);
+    let connector = TlsConnector::from(tls_cfg);
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| QwacFetchError::InvalidUrl)?;
-    let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
+    let tls_stream = tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
         .await
         .map_err(|_| QwacFetchError::Timeout)?
         .map_err(|_| QwacFetchError::Connection)?;
@@ -436,6 +580,7 @@ fn build_proxied_http_client(proxy_cfg: &ProxyConfig) -> Result<Client, QwacFetc
         .map_err(|_| QwacFetchError::Connection)?;
     Client::builder()
         .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .no_proxy()
         .https_only(true)
         .proxy(reqwest_proxy)

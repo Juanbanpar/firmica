@@ -73,7 +73,7 @@ pub async fn check_document_trust_with_policy_and_er(
             original_bytes: original_bytes.as_deref(),
             external_evidence_records,
             trust_anchors,
-            etsi_policy,
+            etsi_policy: std::borrow::Cow::Owned(etsi_policy),
             fetch_online_revocation,
             fetch_aia,
             ..Default::default()
@@ -104,7 +104,7 @@ pub async fn check_document_trust_with_etsi(
         net_ltv::TrustCheckOptions {
             original_bytes: original_bytes.as_deref(),
             trust_anchors,
-            etsi_policy,
+            etsi_policy: std::borrow::Cow::Owned(etsi_policy),
             fetch_online_revocation,
             ..Default::default()
         },
@@ -129,7 +129,7 @@ pub async fn check_document_trust_with_policy(
         net_ltv::TrustCheckOptions {
             original_bytes: original_bytes.as_deref(),
             trust_anchors,
-            etsi_policy,
+            etsi_policy: std::borrow::Cow::Owned(etsi_policy),
             fetch_online_revocation,
             ..Default::default()
         },

@@ -13,7 +13,7 @@
 //!   [`firmica_validation::parse_verified_lote_with_policy`] before accepting or returning it.
 
 use crate::{
-    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    http::pooled_tsl_direct_client, proxy::ProxyConfig, public_ip::is_public,
     resolver::is_non_public_ip_error,
 };
 use firmica_validation::{
@@ -157,7 +157,7 @@ pub async fn fetch_lote_bytes(
             .map_err(|_| LoTEFetchError::Connection)?;
         fetch_with_client(&client, url).await
     } else {
-        let client = pooled_direct_client(true).map_err(|_| LoTEFetchError::Connection)?;
+        let client = pooled_tsl_direct_client(true).map_err(|()| LoTEFetchError::Connection)?;
         fetch_with_client(client, url).await
     }
 }
@@ -273,12 +273,14 @@ impl LoTEDiskCache {
             uniq
         );
         let tmp = self.dir.join(tmp_name);
-        let mut file = fs::File::create(&tmp).map_err(|_| LoTEFetchError::CacheIo)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp).map_err(|_| LoTEFetchError::CacheIo)?;
         file.write_all(raw_bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| {

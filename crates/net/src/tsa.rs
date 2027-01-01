@@ -6,21 +6,13 @@
 //! consent for the endpoint URL, constructing a request containing only the
 //! signature-value hash, and cryptographically verifying the returned token.
 
-use crate::{
-    proxy::ProxyConfig,
-    public_ip::is_public,
-    resolver::{is_non_public_ip_error, PublicIpResolver},
-};
+use crate::{proxy::ProxyConfig, public_ip::is_public, resolver::is_non_public_ip_error};
 use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
     redirect::Policy,
     Client, StatusCode,
 };
-use std::{
-    net::IpAddr,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 use url::{Host, Url};
 
 /// Maximum accepted length of a configured HTTPS TSA URL.
@@ -36,25 +28,8 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MIME_TIMESTAMP_QUERY: &str = "application/timestamp-query";
 const MIME_TIMESTAMP_REPLY: &str = "application/timestamp-reply";
 
-static POOLED_DIRECT_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
-
 fn pooled_direct_client() -> Result<&'static Client, TsaError> {
-    POOLED_DIRECT_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .https_only(true)
-                .redirect(Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .timeout(TOTAL_TIMEOUT)
-                .dns_resolver(Arc::new(PublicIpResolver))
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| TsaError::Connection)
+    crate::http::pooled_direct_client(true).map_err(|()| TsaError::Connection)
 }
 
 /// Static failures from TSA URL validation or HTTPS exchange; never includes

@@ -13,11 +13,7 @@
 //! - Disables HTTP redirects, retries, and ambient environment proxies.
 //! - Bounds OCSP requests (16 KiB), OCSP responses (64 KiB), and CRL downloads (8 MiB).
 
-use crate::{
-    proxy::ProxyConfig,
-    public_ip::is_public,
-    resolver::{is_non_public_ip_error, PublicIpResolver},
-};
+use crate::{proxy::ProxyConfig, public_ip::is_public, resolver::is_non_public_ip_error};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
 use reqwest::{
@@ -25,11 +21,7 @@ use reqwest::{
     redirect::Policy,
     Client, StatusCode,
 };
-use std::{
-    net::IpAddr,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 use url::{Host, Url};
 
 /// Maximum accepted length of a configured OCSP or CRL endpoint URL.
@@ -55,18 +47,8 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MIME_OCSP_REQUEST: &str = "application/ocsp-request";
 const MIME_OCSP_RESPONSE: &str = "application/ocsp-response";
 
-static POOLED_DIRECT_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
-
 fn pooled_direct_client() -> Result<&'static Client, RevocationError> {
-    POOLED_DIRECT_CLIENT
-        .get_or_init(|| {
-            base_client_builder()
-                .dns_resolver(Arc::new(PublicIpResolver))
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| RevocationError::Connection)
+    crate::http::pooled_direct_client(false).map_err(|()| RevocationError::Connection)
 }
 
 /// Static failures from opt-in OCSP/CRL URL validation or network exchange.

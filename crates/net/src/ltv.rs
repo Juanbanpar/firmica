@@ -10,8 +10,9 @@
 //! pooled HTTP/2 keep-alive, TLS session resumption, and CRL/AIA deduplication.
 
 use crate::{
-    blocking::block_on_safe, http::NetClient, revocation::validate_revocation_url,
-    tsa::validate_tsa_url, ProxyConfig,
+    blocking::block_on_safe,
+    http::{NetClient, RevocationCache},
+    ProxyConfig,
 };
 use firmica_engine::{
     extract_embedded_certificates_for_verified,
@@ -32,10 +33,12 @@ use firmica_validation::{
 };
 use secrecy::SecretString;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     sync::{Arc, OnceLock},
     time::SystemTime,
 };
+use url::Url;
 
 pub use firmica_engine::ltv::{collect_revocation_urls, load_trust_anchors};
 
@@ -46,12 +49,19 @@ static DEFAULT_LTV_CLIENT: OnceLock<NetClient> = OnceLock::new();
 
 fn resolve_client(proxy: Option<&ProxyConfig>) -> Result<NetClient, OnlineLtvError> {
     if let Some(cfg) = proxy {
-        return NetClient::with_proxy(Some(cfg.clone())).map_err(|_| OnlineLtvError::NetworkFailed);
+        return NetClient::builder()
+            .proxy(Some(cfg.clone()))
+            .revocation_cache(RevocationCache::new())
+            .build()
+            .map_err(|_| OnlineLtvError::NetworkFailed);
     }
     if let Some(client) = DEFAULT_LTV_CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = NetClient::new().map_err(|_| OnlineLtvError::NetworkFailed)?;
+    let built = NetClient::builder()
+        .revocation_cache(RevocationCache::new())
+        .build()
+        .map_err(|_| OnlineLtvError::NetworkFailed)?;
     Ok(DEFAULT_LTV_CLIENT.get_or_init(|| built).clone())
 }
 
@@ -89,10 +99,13 @@ pub struct TrustCheckOptions<'a> {
     pub original_bytes: Option<&'a [u8]>,
     /// Optional external detached RFC 4998 / RFC 6283 Evidence Records.
     pub external_evidence_records: &'a [&'a [u8]],
-    /// Additional trust anchors merged with `etsi_policy.trust_anchors` and `etsi_policy.trusted_lists`.
+    /// Additional trust anchors merged with `etsi_policy.trust_anchors` and acceptable TSLs.
     pub trust_anchors: Vec<TrustAnchor>,
-    /// ETSI EN 319 102-1 validation policy (trusted lists, crypto policy, constraints).
-    pub etsi_policy: EtsiValidationPolicy,
+    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] shared across requests.
+    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// ETSI EN 319 102-1 validation policy (borrowed via [`Cow::Borrowed`] to avoid
+    /// cloning loaded EU TSLs across requests, or owned via [`Cow::Owned`]).
+    pub etsi_policy: Cow<'a, EtsiValidationPolicy>,
     /// When `true`, fetch OCSP responses (preferred) or CRLs for valid signer and TSA chains.
     pub fetch_online_revocation: bool,
     /// When `true`, follow bounded AIA `caIssuers` pointers to complete intermediate CA chains.
@@ -198,8 +211,10 @@ pub(crate) async fn fetch_aia_intermediates_with_client(
                 if visited_urls.len() >= 16 || !visited_urls.insert(url_str.clone()) {
                     continue;
                 }
-                if let Ok(url) = validate_revocation_url(url_str) {
-                    urls_this_hop.push(url);
+                if let Ok(parsed) = Url::parse(url_str) {
+                    if let Ok(url) = client.validate_revocation_for_client(&parsed) {
+                        urls_this_hop.push(url);
+                    }
                 }
             }
         }
@@ -311,7 +326,10 @@ async fn fetch_single_cert_revocation(
         return (None, None);
     };
     for url in assessment.ocsp_urls() {
-        let Ok(parsed_url) = validate_revocation_url(url) else {
+        let Ok(raw_url) = Url::parse(url) else {
+            continue;
+        };
+        let Ok(parsed_url) = client.validate_revocation_for_client(&raw_url) else {
             continue;
         };
         for req in [
@@ -338,7 +356,10 @@ async fn fetch_single_cert_revocation(
         }
     }
     for url in assessment.crl_urls() {
-        let Ok(parsed_url) = validate_revocation_url(url) else {
+        let Ok(raw_url) = Url::parse(url) else {
+            continue;
+        };
+        let Ok(parsed_url) = client.validate_revocation_for_client(&raw_url) else {
             continue;
         };
         if let Ok(crl) = client.fetch_crl(&parsed_url).await {
@@ -370,27 +391,138 @@ pub async fn check_document_trust(
     let client = match resolve_client(proxy) {
         Ok(c) => c,
         Err(_) => {
-            // Fall back to pure offline evaluation when proxy setup fails.
-            let now = options.validation_time.unwrap_or_else(current_time);
-            let base = verify_at_with_password(
-                document_bytes,
-                options.original_bytes,
-                now,
-                options.pdf_password.as_ref(),
-            );
-            let report = validate_verified_document(
-                base.clone(),
-                document_bytes,
-                options.original_bytes,
-                options.external_evidence_records,
-                &options.etsi_policy,
-                now,
-                options.pdf_password.as_ref(),
-            );
-            return (base, report);
+            // Fall back to pure offline evaluation when proxy setup fails, still merging
+            // caller anchors/pool and evaluating per-signature trust consistently.
+            return check_document_trust_offline(document_bytes, options);
         }
     };
     check_document_trust_with_client(&client, document_bytes, options).await
+}
+
+fn check_document_trust_offline(
+    document_bytes: &[u8],
+    mut options: TrustCheckOptions<'_>,
+) -> (Verification, DocumentValidationReport) {
+    let now = options.validation_time.unwrap_or_else(current_time);
+    let mut base = verify_at_with_password(
+        document_bytes,
+        options.original_bytes,
+        now,
+        options.pdf_password.as_ref(),
+    );
+    merge_caller_anchors_and_pool(&mut options);
+    let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
+
+    let Verification::Signatures(ref mut sigs) = base else {
+        let etsi = validate_verified_document(
+            base.clone(),
+            document_bytes,
+            options.original_bytes,
+            options.external_evidence_records,
+            &options.etsi_policy,
+            now,
+            options.pdf_password.as_ref(),
+        );
+        return (base, etsi);
+    };
+
+    let mut all_intermediates = extract_embedded_certificates_for_verified(
+        sigs,
+        document_bytes,
+        options.original_bytes,
+        options.pdf_password.as_ref(),
+    );
+    for extra in &options.etsi_policy.extra_certificates_der {
+        if !all_intermediates.contains(extra) {
+            all_intermediates.push(extra.clone());
+        }
+    }
+
+    let etsi = validate_verified_document(
+        Verification::Signatures(sigs.clone()),
+        document_bytes,
+        options.original_bytes,
+        options.external_evidence_records,
+        &options.etsi_policy,
+        now,
+        options.pdf_password.as_ref(),
+    );
+    let trust_opts = TrustVerificationOptions {
+        trust_anchors: Vec::new(),
+        trust_anchor_pool: Some(anchor_pool),
+        extra_certificates_der: all_intermediates,
+        ocsp_responses_der: options.etsi_policy.extra_ocsps_der.clone(),
+        crls_der: options.etsi_policy.extra_crls_der.clone(),
+        reference_time: now,
+    };
+    for sig in sigs.iter_mut() {
+        sig.trust = evaluate_signature_trust(sig, &trust_opts);
+    }
+    (base, etsi)
+}
+
+fn merge_caller_anchors_and_pool(options: &mut TrustCheckOptions<'_>) {
+    if !options.trust_anchors.is_empty() {
+        let policy = options.etsi_policy.to_mut();
+        let mut policy_seen: HashSet<Vec<u8>> = policy
+            .trust_anchors
+            .iter()
+            .map(|a| a.certificate_der.clone())
+            .collect();
+        for anchor in std::mem::take(&mut options.trust_anchors) {
+            if policy_seen.insert(anchor.certificate_der.clone()) {
+                policy.trust_anchors.push(anchor);
+            }
+        }
+    }
+    if let Some(pool) = options.trust_anchor_pool.take() {
+        let policy = options.etsi_policy.to_mut();
+        if let Some(existing) = &policy.trust_anchor_pool {
+            let mut combined = (**existing).clone();
+            combined.extend(pool.anchors());
+            policy.trust_anchor_pool = Some(Arc::new(combined));
+        } else {
+            policy.trust_anchor_pool = Some(pool);
+        }
+    }
+}
+
+async fn fetch_pairs_revocations_concurrent(
+    client: &NetClient,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    now: SystemTime,
+    ocsp_out: &mut Vec<Vec<u8>>,
+    crl_out: &mut Vec<Vec<u8>>,
+    require_good_only: bool,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_REVOCATION_CONCURRENCY));
+    let mut handles = Vec::with_capacity(pairs.len());
+    for (subject_der, issuer_der) in pairs {
+        let c = client.clone();
+        let s = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = s.acquire_owned().await;
+            fetch_single_cert_revocation(&c, &subject_der, &issuer_der, now, require_good_only)
+                .await
+        }));
+    }
+    for handle in handles {
+        if let Ok((ocsp_opt, crl_opt)) = handle.await {
+            if let Some(resp) = ocsp_opt {
+                if !ocsp_out.contains(&resp) {
+                    ocsp_out.push(resp);
+                }
+            }
+            if let Some(crl) = crl_opt {
+                if !crl_out.contains(&crl) {
+                    crl_out.push(crl);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) async fn check_document_trust_with_client(
@@ -406,27 +538,10 @@ pub(crate) async fn check_document_trust_with_client(
         options.pdf_password.as_ref(),
     );
 
-    // Merge caller-supplied trust anchors with policy anchors & TSL anchors in O(N).
-    let mut policy_seen: HashSet<Vec<u8>> = options
-        .etsi_policy
-        .trust_anchors
-        .iter()
-        .map(|a| a.certificate_der.clone())
-        .collect();
-    for anchor in options.trust_anchors {
-        if policy_seen.insert(anchor.certificate_der.clone()) {
-            options.etsi_policy.trust_anchors.push(anchor);
-        }
-    }
-    let mut effective_anchors = options.etsi_policy.trust_anchors.clone();
-    let mut effective_seen = policy_seen;
-    for tsl in &options.etsi_policy.trusted_lists {
-        for anchor in tsl.anchors_at(now) {
-            if effective_seen.insert(anchor.certificate_der.clone()) {
-                effective_anchors.push(anchor);
-            }
-        }
-    }
+    merge_caller_anchors_and_pool(&mut options);
+    // Use policy's single-source-of-truth TSL acceptability rules (honoring
+    // `require_trusted_list_signature`, `tl_not_expired`, `tl_freshness`, `tl_version`).
+    let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
 
     let Verification::Signatures(ref mut sigs) = base else {
         let etsi = validate_verified_document(
@@ -454,12 +569,16 @@ pub(crate) async fn check_document_trust_with_client(
         }
     }
     if options.fetch_aia {
-        for c in fetch_aia_intermediates_with_client(client, &all_intermediates).await {
-            if inter_seen.insert(c.clone()) {
-                all_intermediates.push(c.clone());
-            }
-            if !options.etsi_policy.extra_certificates_der.contains(&c) {
-                options.etsi_policy.extra_certificates_der.push(c);
+        let fetched_aia = fetch_aia_intermediates_with_client(client, &all_intermediates).await;
+        if !fetched_aia.is_empty() {
+            let policy = options.etsi_policy.to_mut();
+            for c in fetched_aia {
+                if inter_seen.insert(c.clone()) {
+                    all_intermediates.push(c.clone());
+                }
+                if !policy.extra_certificates_der.contains(&c) {
+                    policy.extra_certificates_der.push(c);
+                }
             }
         }
     }
@@ -468,30 +587,29 @@ pub(crate) async fn check_document_trust_with_client(
     let mut crls_der = options.etsi_policy.extra_crls_der.clone();
 
     if options.fetch_online_revocation {
-        let anchor_pool = TrustAnchorPool::from_anchors(&effective_anchors);
+        // Deduplicate all (subject, issuer) pairs across all signatures & TSA chains so
+        // shared intermediate CAs are fetched concurrently and at most once.
+        let mut pair_seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
+        let mut pairs_to_fetch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for sig in sigs.iter() {
             if sig.check.status != Integrity::Valid {
                 continue;
             }
-            let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
-                continue;
-            };
-            let chain = verify_certificate_chain_with_pool(
-                leaf_der,
-                &all_intermediates,
-                &anchor_pool,
-                now,
-                ValidationModel::Shell,
-            );
-            fetch_chain_revocations_with_client(
-                client,
-                &chain.verified_chain_der,
-                now,
-                &mut ocsp_responses_der,
-                &mut crls_der,
-                false,
-            )
-            .await;
+            if let Some(leaf_der) = sig.check.certificate_der.as_deref() {
+                let chain = verify_certificate_chain_with_pool(
+                    leaf_der,
+                    &all_intermediates,
+                    &anchor_pool,
+                    now,
+                    ValidationModel::Shell,
+                );
+                for pair in chain.verified_chain_der.windows(2) {
+                    let key = (pair[0].clone(), pair[1].clone());
+                    if pair_seen.insert(key.clone()) {
+                        pairs_to_fetch.push(key);
+                    }
+                }
+            }
             if let Some(tsa_der) = sig
                 .check
                 .timestamp
@@ -505,21 +623,31 @@ pub(crate) async fn check_document_trust_with_client(
                     now,
                     ValidationModel::Shell,
                 );
-                fetch_chain_revocations_with_client(
-                    client,
-                    &tsa_chain.verified_chain_der,
-                    now,
-                    &mut ocsp_responses_der,
-                    &mut crls_der,
-                    false,
-                )
-                .await;
+                for pair in tsa_chain.verified_chain_der.windows(2) {
+                    let key = (pair[0].clone(), pair[1].clone());
+                    if pair_seen.insert(key.clone()) {
+                        pairs_to_fetch.push(key);
+                    }
+                }
             }
         }
+        let prev_ocsp_len = ocsp_responses_der.len();
+        let prev_crl_len = crls_der.len();
+        fetch_pairs_revocations_concurrent(
+            client,
+            pairs_to_fetch,
+            now,
+            &mut ocsp_responses_der,
+            &mut crls_der,
+            false,
+        )
+        .await;
+        if ocsp_responses_der.len() > prev_ocsp_len || crls_der.len() > prev_crl_len {
+            let policy = options.etsi_policy.to_mut();
+            policy.extra_ocsps_der = ocsp_responses_der.clone();
+            policy.extra_crls_der = crls_der.clone();
+        }
     }
-
-    options.etsi_policy.extra_ocsps_der = ocsp_responses_der.clone();
-    options.etsi_policy.extra_crls_der = crls_der.clone();
 
     // Reuse the single already-verified `sigs` slice for both ETSI validation and trust summary.
     let etsi = validate_verified_document(
@@ -533,8 +661,8 @@ pub(crate) async fn check_document_trust_with_client(
     );
 
     let trust_opts = TrustVerificationOptions {
-        trust_anchors: effective_anchors,
-        trust_anchor_pool: None,
+        trust_anchors: Vec::new(),
+        trust_anchor_pool: Some(anchor_pool),
         extra_certificates_der: all_intermediates,
         ocsp_responses_der,
         crls_der,
@@ -612,36 +740,77 @@ pub(crate) async fn upgrade_document_ltv_with_client(
     let mut crls: Vec<Vec<u8>> = Vec::new();
     let anchor_pool = TrustAnchorPool::from_anchors(options.trust_anchors);
 
+    let mut pair_seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut pairs_to_fetch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for sig in &valid_sigs {
-        let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
-            continue;
-        };
-        if !certificates.iter().any(|c| c.as_slice() == leaf_der) {
-            certificates.push(leaf_der.to_vec());
-        }
-        let chain = verify_certificate_chain_with_pool(
-            leaf_der,
-            &embedded_certs,
-            &anchor_pool,
-            now,
-            ValidationModel::Shell,
-        );
-        for cert in &chain.verified_chain_der {
-            if !certificates.contains(cert) {
-                certificates.push(cert.clone());
+        if let Some(leaf_der) = sig.check.certificate_der.as_deref() {
+            if !certificates.iter().any(|c| c.as_slice() == leaf_der) {
+                certificates.push(leaf_der.to_vec());
+            }
+            let chain = verify_certificate_chain_with_pool(
+                leaf_der,
+                &embedded_certs,
+                &anchor_pool,
+                now,
+                ValidationModel::Shell,
+            );
+            for cert in &chain.verified_chain_der {
+                if !certificates.contains(cert) {
+                    certificates.push(cert.clone());
+                }
+            }
+            if options.fetch_online_revocation {
+                for pair in chain.verified_chain_der.windows(2) {
+                    let key = (pair[0].clone(), pair[1].clone());
+                    if pair_seen.insert(key.clone()) {
+                        pairs_to_fetch.push(key);
+                    }
+                }
             }
         }
-        if options.fetch_online_revocation {
-            fetch_chain_revocations_with_client(
-                client,
-                &chain.verified_chain_der,
+        // Also collect embedded signature-timestamp TSA chains & revocations so B-LT
+        // upgrades satisfy strict `tsa_revocation_level == Fail`.
+        if let Some(tsa_der) = sig
+            .check
+            .timestamp
+            .as_ref()
+            .and_then(|ts| ts.certificate_der.as_deref())
+        {
+            if !certificates.iter().any(|c| c.as_slice() == tsa_der) {
+                certificates.push(tsa_der.to_vec());
+            }
+            let tsa_chain = verify_certificate_chain_with_pool(
+                tsa_der,
+                &embedded_certs,
+                &anchor_pool,
                 now,
-                &mut ocsps,
-                &mut crls,
-                true,
-            )
-            .await;
+                ValidationModel::Shell,
+            );
+            for cert in &tsa_chain.verified_chain_der {
+                if !certificates.contains(cert) {
+                    certificates.push(cert.clone());
+                }
+            }
+            if options.fetch_online_revocation {
+                for pair in tsa_chain.verified_chain_der.windows(2) {
+                    let key = (pair[0].clone(), pair[1].clone());
+                    if pair_seen.insert(key.clone()) {
+                        pairs_to_fetch.push(key);
+                    }
+                }
+            }
         }
+    }
+    if options.fetch_online_revocation {
+        fetch_pairs_revocations_concurrent(
+            client,
+            pairs_to_fetch,
+            now,
+            &mut ocsps,
+            &mut crls,
+            true,
+        )
+        .await;
     }
 
     let material = ValidationMaterial {
@@ -658,7 +827,10 @@ pub(crate) async fn upgrade_document_ltv_with_client(
     .map_err(map_engine_ltv_error)?;
 
     if let Some(url) = options.tsa_url {
-        let validated_tsa = validate_tsa_url(url).map_err(|_| OnlineLtvError::NetworkFailed)?;
+        let parsed_tsa = Url::parse(url).map_err(|_| OnlineLtvError::NetworkFailed)?;
+        let validated_tsa = client
+            .validate_tsa_for_client(&parsed_tsa)
+            .map_err(|_| OnlineLtvError::NetworkFailed)?;
         let nonce = random_tsa_nonce()?;
         let pooled_client = client.clone();
         let orig_owned = options.original_bytes.map(ToOwned::to_owned);
