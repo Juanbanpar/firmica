@@ -1198,6 +1198,12 @@ impl PdfOptions {
         self
     }
 
+    /// Attach a structured signature production place.
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
+    }
+
     /// Set the PDF `/ContactInfo` metadata entry.
     pub fn with_contact_info(mut self, contact_info: impl Into<String>) -> Self {
         self.contact_info = Some(contact_info.into());
@@ -1564,7 +1570,53 @@ impl From<XmlMode> for Format {
     }
 }
 
+impl From<CadesOptions> for Format {
+    fn from(options: CadesOptions) -> Self {
+        Self::Cades(options)
+    }
+}
+
+impl From<PdfOptions> for Format {
+    fn from(options: PdfOptions) -> Self {
+        Self::Pades(options)
+    }
+}
+
+impl From<XadesOptions> for Format {
+    fn from(options: XadesOptions) -> Self {
+        Self::Xades(options)
+    }
+}
+
+impl From<AsicFormatOptions> for Format {
+    fn from(options: AsicFormatOptions) -> Self {
+        Self::Asic(options)
+    }
+}
+
+impl From<JadesFormatOptions> for Format {
+    fn from(options: JadesFormatOptions) -> Self {
+        Self::Jades(options)
+    }
+}
+
+impl From<CbadesFormatOptions> for Format {
+    fn from(options: CbadesFormatOptions) -> Self {
+        Self::Cbades(options)
+    }
+}
+
 impl Format {
+    /// Construct a default PAdES (PDF) format.
+    pub fn pades() -> Self {
+        Self::Pades(PdfOptions::default())
+    }
+
+    /// Construct a Spanish FacturaE XAdES enveloped format.
+    pub fn facturae() -> Self {
+        Self::Xades(XadesOptions::facturae())
+    }
+
     /// Construct a plain CAdES format with no policy or claimed roles.
     pub const fn cades(mode: ContentMode) -> Self {
         Self::Cades(CadesOptions::new(mode))
@@ -1613,13 +1665,15 @@ impl Format {
         }
     }
 
-    /// Claimed XAdES/FacturaE/JAdES/CB-AdES signing production place, if any.
+    /// Claimed signing production place across CAdES, PAdES, XAdES, JAdES, and CB-AdES, if any.
     pub fn production_place(&self) -> Option<&SignatureProductionPlace> {
         match self {
+            Self::Cades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
+            Self::Pades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Xades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Jades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Cbades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
-            Self::Cades(_) | Self::Pades(_) | Self::Asic(_) => None,
+            Self::Asic(_) => None,
         }
     }
 

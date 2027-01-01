@@ -257,7 +257,26 @@ pub enum Verification {
 /// when supplied, is used only for detached CMS. No files, network or platform
 /// certificate stores are accessed.
 pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
-    verify_at(bytes, original, firmica_validation::current_time())
+    verify_at_with_password(bytes, original, firmica_validation::current_time(), None)
+}
+
+/// Password-aware variant of [`verify`] supporting user-password-encrypted PDFs.
+pub fn verify_with_password(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Verification {
+    verify_at_with_password(
+        bytes,
+        original,
+        firmica_validation::current_time(),
+        pdf_password,
+    )
+}
+
+/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
+pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
+    verify_at_with_password(bytes, original, now, None)
 }
 
 /// Stream-verify a detached CAdES CMS signature against an arbitrarily large original
@@ -317,13 +336,18 @@ pub fn verify_detached_cades_reader_at<R: std::io::Read>(
     }
 }
 
-/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
-pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
-    let _ = (now, original);
+/// Deterministic, password-aware variant of [`verify`] supporting user-password-encrypted PDFs.
+pub fn verify_at_with_password(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    now: SystemTime,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Verification {
+    let _ = (now, original, pdf_password);
 
     #[cfg(feature = "pades")]
     if bytes.starts_with(b"%PDF-") {
-        return match firmica_pades::verify(bytes) {
+        return match firmica_pades::verify_with_password(bytes, pdf_password) {
             Ok(signatures) if signatures.is_empty() => Verification::Unsigned,
             Ok(signatures) => Verification::Signatures(
                 signatures

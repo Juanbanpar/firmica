@@ -2739,6 +2739,7 @@ dependencies = [
  "read-fonts 0.47.0",
  "roxmltree",
  "secrecy",
+ "serde",
  "tempfile",
  "thiserror 2.0.24",
 ]

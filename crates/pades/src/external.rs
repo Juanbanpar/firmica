@@ -20,6 +20,7 @@ pub const MAX_RESERVED_CONTENTS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Deterministic incremental PDF revision awaiting an externally computed CMS DER signature.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PreparedPdfSignature {
     /// Complete PDF bytes with finalized `/ByteRange` and zero-padded `/Contents` slot.
     pub prepared_pdf: Vec<u8>,

@@ -12,6 +12,7 @@ categories = ["cryptography", "encoding"]
 
 [features]
 default = []
+serde = ["dep:serde", "firmica-signing/serde"]
 visual-diff = ["dep:hayro"]
 
 [dependencies]
@@ -24,6 +25,7 @@ encoding_rs = "0.8"
 read-fonts = "0.47"
 roxmltree.workspace = true
 secrecy.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 hayro = { version = "0.10", optional = true }
 

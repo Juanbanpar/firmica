@@ -18,7 +18,7 @@
 //!    reviewed leaf certificate before returning any output.
 
 use super::{ApprovalError, SigningReview};
-use crate::verification::{verify_at, Verification};
+use crate::verification::{verify_at_with_password, Verification};
 use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
     Engine,
@@ -58,11 +58,21 @@ pub enum ExternalSignError {
         "finalized signature failed cryptographic verification against the selected certificate"
     )]
     VerificationFailed,
+    /// RFC 3161 timestamping of the finalized external signature failed.
+    #[error("RFC 3161 timestamping of the finalized signature failed")]
+    TimestampFailed,
 }
 
 /// Prepared document with a unique sentinel signature awaiting an external signature.
 ///
-/// Consumed by [`Self::finalize`]. Cannot be cloned or reused.
+/// Consumed by [`Self::finalize`], [`Self::finalize_with_password`], or
+/// [`Self::finalize_with_timestamp_and_password`]. Cannot be cloned or reused.
+///
+/// When the `serde` feature is enabled, `PreparedExternalSignature` can be serialized
+/// across stateless HTTP requests (e.g. Redis / database storage between CSC `/signHash`
+/// or Web eID steps). Any PDF open password is never serialized (`#[serde(skip)]`);
+/// pass it again to [`Self::finalize_with_password`] after deserialization.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PreparedExternalSignature {
     algorithm: SignatureAlgorithm,
     digest: Vec<u8>,
@@ -73,6 +83,8 @@ pub struct PreparedExternalSignature {
     template_bytes: Vec<u8>,
     sentinel: Vec<u8>,
     prepared_at: SystemTime,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pdf_password: Option<secrecy::SecretString>,
 }
 
 impl PreparedExternalSignature {
@@ -121,9 +133,20 @@ impl PreparedExternalSignature {
             SigningCapability::for_key_algorithms(&[algorithm])
         };
 
+        let detached = is_detached_format(&format);
+        let original_document = if detached {
+            document.clone()
+        } else {
+            Vec::new()
+        };
+        let pdf_password_for_finalize = pdf_password.as_ref().map(|pw| {
+            use secrecy::ExposeSecret;
+            secrecy::SecretString::from(pw.expose_secret().to_owned())
+        });
+
         let review = SigningReview::prepare_headless_at(
             document_name.into(),
-            document.clone(),
+            document,
             identity,
             &capabilities,
             algorithm,
@@ -148,10 +171,11 @@ impl PreparedExternalSignature {
             tbs: key.captured_tbs,
             certificate_der: identity.certificate_der.clone(),
             format,
-            original_document: document,
+            original_document,
             template_bytes,
             sentinel,
             prepared_at: now,
+            pdf_password: pdf_password_for_finalize,
         })
     }
 
@@ -188,62 +212,245 @@ impl PreparedExternalSignature {
     /// exact selected leaf certificate before returning the bytes.
     ///
     /// For ECDSA algorithms, accepts either ASN.1 DER `SEQUENCE { r, s }` or raw
-    /// fixed-width IEEE P1363 `r || s`.
+    /// fixed-width IEEE P1363 `r || s`. Uses any PDF password originally supplied to
+    /// [`Self::prepare_at`] when verifying an encrypted PDF in-memory.
     pub fn finalize(self, raw_signature: &[u8]) -> Result<Vec<u8>, ExternalSignError> {
+        self.finalize_with_password(raw_signature, None)
+    }
+
+    /// Password-aware variant of [`Self::finalize`] for stateless flows where
+    /// `PreparedExternalSignature` was deserialized (since PDF passwords are never
+    /// serialized). Falls back to any in-memory password stored during [`Self::prepare_at`].
+    pub fn finalize_with_password(
+        self,
+        raw_signature: &[u8],
+        pdf_password: Option<&secrecy::SecretString>,
+    ) -> Result<Vec<u8>, ExternalSignError> {
         let normalized_sig = normalize_ecdsa_signature_to_der(self.algorithm, raw_signature)
             .map_err(|_| ExternalSignError::InvalidSignatureEncoding)?;
 
-        let assembled = match &self.format {
-            Format::Cades(_) => {
-                patch_der_octet_string(&self.template_bytes, &self.sentinel, &normalized_sig)?
-            }
-            Format::Pades(_) => patch_pades_contents_signature(
+        let assembled = assemble_external_signature(
+            &self.format,
+            &self.template_bytes,
+            &self.sentinel,
+            &normalized_sig,
+            self.algorithm,
+        )?;
+
+        let effective_pw = pdf_password.or(self.pdf_password.as_ref());
+        let detached_orig =
+            is_detached_format(&self.format).then_some(self.original_document.as_slice());
+        verify_finalized(
+            &assembled,
+            detached_orig,
+            self.prepared_at,
+            effective_pw,
+            &self.certificate_der,
+        )?;
+        Ok(assembled)
+    }
+
+    /// Splice `raw_signature` into the prepared document, attach a verified RFC 3161
+    /// (`-T`) timestamp via `exchange_tsa`, and cryptographically verify the assembled
+    /// document against the exact selected leaf certificate.
+    #[cfg(feature = "cades")]
+    pub fn finalize_with_timestamp<F>(
+        self,
+        raw_signature: &[u8],
+        tsa_digest: DigestAlgorithm,
+        nonce: u64,
+        exchange_tsa: F,
+    ) -> Result<Vec<u8>, ExternalSignError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, ExternalSignError>,
+    {
+        self.finalize_with_timestamp_and_password(
+            raw_signature,
+            tsa_digest,
+            nonce,
+            None,
+            exchange_tsa,
+        )
+    }
+
+    /// Password-aware variant of [`Self::finalize_with_timestamp`].
+    #[cfg(feature = "cades")]
+    pub fn finalize_with_timestamp_and_password<F>(
+        self,
+        raw_signature: &[u8],
+        tsa_digest: DigestAlgorithm,
+        nonce: u64,
+        pdf_password: Option<&secrecy::SecretString>,
+        exchange_tsa: F,
+    ) -> Result<Vec<u8>, ExternalSignError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, ExternalSignError>,
+    {
+        if nonce == 0 {
+            return Err(ExternalSignError::TimestampFailed);
+        }
+        let normalized_sig = normalize_ecdsa_signature_to_der(self.algorithm, raw_signature)
+            .map_err(|_| ExternalSignError::InvalidSignatureEncoding)?;
+
+        let effective_pw = pdf_password.or(self.pdf_password.as_ref());
+        let detached_orig =
+            is_detached_format(&self.format).then_some(self.original_document.as_slice());
+
+        let fetch_token = |target: &[u8], cb: F| -> Result<Vec<u8>, ExternalSignError> {
+            let req = firmica_cades::build_timestamp_request(tsa_digest, target, nonce)
+                .map_err(|_| ExternalSignError::TimestampFailed)?;
+            let resp = cb(&req)?;
+            firmica_cades::extract_verified_timestamp_token(&resp, target, nonce)
+                .map_err(|_| ExternalSignError::TimestampFailed)
+        };
+
+        let timestamped = match &self.format {
+            #[cfg(feature = "pades")]
+            Format::Pades(_) => patch_pades_contents_with_timestamp(
                 &self.template_bytes,
                 &self.sentinel,
                 &normalized_sig,
+                |sig_bytes| fetch_token(sig_bytes, exchange_tsa),
             )?,
+            Format::Cades(_) => {
+                let assembled = assemble_external_signature(
+                    &self.format,
+                    &self.template_bytes,
+                    &self.sentinel,
+                    &normalized_sig,
+                    self.algorithm,
+                )?;
+                let token = fetch_token(&normalized_sig, exchange_tsa)?;
+                firmica_cades::add_timestamp_token_for_signature(
+                    &assembled,
+                    &normalized_sig,
+                    &token,
+                )
+                .map_err(|_| ExternalSignError::TimestampFailed)?
+            }
+            #[cfg(feature = "xades")]
             Format::Xades(_) => {
-                let old_val = format_xml_or_jws_sig(&self.sentinel, self.algorithm)?;
-                let new_val = format_xml_or_jws_sig(&normalized_sig, self.algorithm)?;
-                replace_unique_bytes(
+                let assembled = assemble_external_signature(
+                    &self.format,
                     &self.template_bytes,
-                    B64.encode(old_val).as_bytes(),
-                    B64.encode(new_val).as_bytes(),
-                )?
+                    &self.sentinel,
+                    &normalized_sig,
+                    self.algorithm,
+                )?;
+                let target = firmica_xades::latest_signature_value_c14n(&assembled)
+                    .map_err(|_| ExternalSignError::TimestampFailed)?;
+                let token = fetch_token(&target, exchange_tsa)?;
+                firmica_xades::add_timestamp_token(&assembled, &token)
+                    .map_err(|_| ExternalSignError::TimestampFailed)?
             }
-            Format::Jades(_) => {
-                let old_val = format_xml_or_jws_sig(&self.sentinel, self.algorithm)?;
-                let new_val = format_xml_or_jws_sig(&normalized_sig, self.algorithm)?;
-                replace_unique_bytes(
+            #[cfg(feature = "jades")]
+            Format::Jades(opts) => {
+                if opts.serialization == firmica_signing::format::JadesSerialization::Compact {
+                    return Err(ExternalSignError::TimestampFailed);
+                }
+                let assembled = assemble_external_signature(
+                    &self.format,
                     &self.template_bytes,
-                    B64URL.encode(old_val).as_bytes(),
-                    B64URL.encode(new_val).as_bytes(),
-                )?
+                    &self.sentinel,
+                    &normalized_sig,
+                    self.algorithm,
+                )?;
+                let jws_sig = format_xml_or_jws_sig(&normalized_sig, self.algorithm)?;
+                let target = B64URL.encode(jws_sig).into_bytes();
+                let token = fetch_token(&target, exchange_tsa)?;
+                let assembled_str =
+                    std::str::from_utf8(&assembled).map_err(|_| ExternalSignError::PatchFailed)?;
+                firmica_jades::add_signature_timestamp(assembled_str, &token)
+                    .map_err(|_| ExternalSignError::TimestampFailed)?
+                    .into_bytes()
             }
+            #[cfg(feature = "cbades")]
             Format::Cbades(_) => {
-                let old_val = format_xml_or_jws_sig(&self.sentinel, self.algorithm)?;
-                let new_val = format_xml_or_jws_sig(&normalized_sig, self.algorithm)?;
-                replace_unique_bytes(&self.template_bytes, &old_val, &new_val)?
+                let assembled = assemble_external_signature(
+                    &self.format,
+                    &self.template_bytes,
+                    &self.sentinel,
+                    &normalized_sig,
+                    self.algorithm,
+                )?;
+                let target = format_xml_or_jws_sig(&normalized_sig, self.algorithm)?;
+                let token = fetch_token(&target, exchange_tsa)?;
+                firmica_cbades::add_signature_timestamp(&assembled, &token)
+                    .map_err(|_| ExternalSignError::TimestampFailed)?
             }
             _ => return Err(ExternalSignError::UnsupportedFormat),
         };
 
-        let detached_orig =
-            is_detached_format(&self.format).then_some(self.original_document.as_slice());
-        match verify_at(&assembled, detached_orig, self.prepared_at) {
-            Verification::Signatures(signatures)
-                if !signatures.is_empty()
-                    && signatures
-                        .iter()
-                        .all(|s| s.check.status == Integrity::Valid)
-                    && signatures.iter().any(|s| {
-                        s.check.certificate_der.as_deref() == Some(self.certificate_der.as_slice())
-                    }) =>
-            {
-                Ok(assembled)
-            }
-            _ => Err(ExternalSignError::VerificationFailed),
+        verify_finalized(
+            &timestamped,
+            detached_orig,
+            self.prepared_at,
+            effective_pw,
+            &self.certificate_der,
+        )?;
+        Ok(timestamped)
+    }
+}
+
+fn assemble_external_signature(
+    format: &Format,
+    template_bytes: &[u8],
+    sentinel: &[u8],
+    normalized_sig: &[u8],
+    algorithm: SignatureAlgorithm,
+) -> Result<Vec<u8>, ExternalSignError> {
+    match format {
+        Format::Cades(_) => patch_der_octet_string(template_bytes, sentinel, normalized_sig),
+        Format::Pades(_) => {
+            patch_pades_contents_signature(template_bytes, sentinel, normalized_sig)
         }
+        Format::Xades(_) => {
+            let old_val = format_xml_or_jws_sig(sentinel, algorithm)?;
+            let new_val = format_xml_or_jws_sig(normalized_sig, algorithm)?;
+            replace_unique_bytes(
+                template_bytes,
+                B64.encode(old_val).as_bytes(),
+                B64.encode(new_val).as_bytes(),
+            )
+        }
+        Format::Jades(_) => {
+            let old_val = format_xml_or_jws_sig(sentinel, algorithm)?;
+            let new_val = format_xml_or_jws_sig(normalized_sig, algorithm)?;
+            replace_unique_bytes(
+                template_bytes,
+                B64URL.encode(old_val).as_bytes(),
+                B64URL.encode(new_val).as_bytes(),
+            )
+        }
+        Format::Cbades(_) => {
+            let old_val = format_xml_or_jws_sig(sentinel, algorithm)?;
+            let new_val = format_xml_or_jws_sig(normalized_sig, algorithm)?;
+            replace_unique_bytes(template_bytes, &old_val, &new_val)
+        }
+        _ => Err(ExternalSignError::UnsupportedFormat),
+    }
+}
+
+fn verify_finalized(
+    assembled: &[u8],
+    detached_orig: Option<&[u8]>,
+    prepared_at: SystemTime,
+    pdf_password: Option<&secrecy::SecretString>,
+    expected_cert_der: &[u8],
+) -> Result<(), ExternalSignError> {
+    match verify_at_with_password(assembled, detached_orig, prepared_at, pdf_password) {
+        Verification::Signatures(signatures)
+            if !signatures.is_empty()
+                && signatures
+                    .iter()
+                    .all(|s| s.check.status == Integrity::Valid)
+                && signatures
+                    .iter()
+                    .any(|s| s.check.certificate_der.as_deref() == Some(expected_cert_der)) =>
+        {
+            Ok(())
+        }
+        _ => Err(ExternalSignError::VerificationFailed),
     }
 }
 
@@ -293,6 +500,9 @@ fn make_sentinel_signature(
     }
     if algorithm == SignatureAlgorithm::Ed448 {
         return Ok(deterministic_pattern(114, 0x73, 23));
+    }
+    if let Some(pqc_len) = algorithm.pqc_signature_len() {
+        return Ok(deterministic_pattern(pqc_len, 0x89, 37));
     }
     let assessment =
         assess_document_signing(cert_der, now).map_err(|_| ExternalSignError::UnsupportedKey)?;
@@ -538,16 +748,66 @@ fn find_unique_subslice(
     Ok(first)
 }
 
-fn to_hex(bytes: &[u8], uppercase: bool) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        if uppercase {
-            out.push_str(&format!("{b:02X}"));
-        } else {
-            out.push_str(&format!("{b:02x}"));
-        }
+#[cfg(all(feature = "pades", feature = "cades"))]
+fn patch_pades_contents_with_timestamp<F>(
+    pdf: &[u8],
+    sentinel: &[u8],
+    real_sig: &[u8],
+    fetch_token: F,
+) -> Result<Vec<u8>, ExternalSignError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ExternalSignError>,
+{
+    let sentinel_upper = to_hex(sentinel, true);
+    let sentinel_lower = to_hex(sentinel, false);
+    let (pos, uppercase) = if let Some(p) = find_unique_subslice(pdf, sentinel_upper.as_bytes())? {
+        (p, true)
+    } else if let Some(p) = find_unique_subslice(pdf, sentinel_lower.as_bytes())? {
+        (p, false)
+    } else {
+        return Err(ExternalSignError::PatchFailed);
+    };
+    let open = pdf[..pos]
+        .iter()
+        .rposition(|&b| b == b'<')
+        .ok_or(ExternalSignError::PatchFailed)?;
+    let close = pdf[pos..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|off| pos + off)
+        .ok_or(ExternalSignError::PatchFailed)?;
+    let hex_slice = &pdf[open + 1..close];
+    let cms_padded = decode_hex(hex_slice)?;
+    let (_, cms_len, cms_hdr) =
+        parse_der_header(&cms_padded).map_err(|()| ExternalSignError::PatchFailed)?;
+    let cms_total = cms_hdr + cms_len;
+    if cms_total > cms_padded.len() {
+        return Err(ExternalSignError::PatchFailed);
     }
-    out
+    let patched_cms = patch_der_octet_string(&cms_padded[..cms_total], sentinel, real_sig)?;
+    let token = fetch_token(real_sig)?;
+    let ts_cms = firmica_cades::add_timestamp_token_for_signature(&patched_cms, real_sig, &token)
+        .map_err(|_| ExternalSignError::TimestampFailed)?;
+    let ts_hex = to_hex(&ts_cms, uppercase);
+    if ts_hex.len() > hex_slice.len() {
+        return Err(ExternalSignError::TimestampFailed);
+    }
+    let mut out = pdf.to_vec();
+    out[open + 1..open + 1 + ts_hex.len()].copy_from_slice(ts_hex.as_bytes());
+    out[open + 1 + ts_hex.len()..close].fill(b'0');
+    Ok(out)
+}
+
+fn to_hex(bytes: &[u8], uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let table = if uppercase { UPPER } else { LOWER };
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(table[(b >> 4) as usize]);
+        out.push(table[(b & 0x0F) as usize]);
+    }
+    String::from_utf8(out).expect("ASCII hex digits")
 }
 
 fn decode_hex(hex: &[u8]) -> Result<Vec<u8>, ExternalSignError> {

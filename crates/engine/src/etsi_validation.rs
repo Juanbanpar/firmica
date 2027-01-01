@@ -351,7 +351,8 @@ pub fn validate_document_with_evidence_records(
         invalid_or_unsupported: false,
     };
 
-    let verification = verify(bytes, original);
+    let verification =
+        crate::verification::verify_at_with_password(bytes, original, policy.validation_time, None);
     let sigs = match verification {
         Verification::Unsigned => {
             report.unsigned = true;

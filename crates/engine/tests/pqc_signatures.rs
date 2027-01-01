@@ -520,6 +520,32 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
             other => panic!("expected tampered SLH-DSA JAdES to fail, got {other:?}"),
         }
 
+        // Two-phase PreparedExternalSignature round-trip with PQC (SLH-DSA / ML-DSA)
+        let ext_prep = firmica_engine::signing::PreparedExternalSignature::prepare_at(
+            "doc.bin",
+            payload.to_vec(),
+            fx.key.identity(),
+            alg,
+            Format::cades(ContentMode::Attached),
+            validation_time,
+            None,
+        )
+        .expect("PQC PreparedExternalSignature::prepare_at must succeed");
+        let tbs = ext_prep
+            .tbs_bytes()
+            .expect("message-only PQC must expose tbs_bytes");
+        let raw_sig = fx.key.sign(alg, SigningInput::Message(tbs)).unwrap();
+        let ext_signed = ext_prep
+            .finalize(&raw_sig.value)
+            .expect("PQC PreparedExternalSignature::finalize must succeed");
+        match verify(&ext_signed, None) {
+            Verification::Signatures(signatures) => {
+                assert_eq!(signatures[0].check.status, Integrity::Valid);
+                assert_eq!(signatures[0].check.algorithm, Some(alg));
+            }
+            other => panic!("unexpected PQC external signature verify result: {other:?}"),
+        }
+
         // Crypto policy toggle check
         let mut crypto_policy = CryptoValidationPolicy::default_etsi_119_312();
         assert_eq!(

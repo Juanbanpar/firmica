@@ -3,7 +3,7 @@
 //! Performs zero network I/O. Callers supply certificates, verified OCSP/CRL
 //! evidence, and (for B-LTA archive timestamps) an explicit RFC 3161 TSA callback.
 
-use crate::verification::{verify, DocumentSignature, SignatureFormat, Verification};
+use crate::verification::{DocumentSignature, SignatureFormat, Verification};
 use firmica_signing::{verification::Integrity, DigestAlgorithm};
 use firmica_validation::{parse_trusted_list, TrustAnchor};
 
@@ -117,7 +117,7 @@ pub fn embed_validation_data_with_pdf_password(
 ) -> Result<Vec<u8>, LtvError> {
     #[cfg(not(feature = "pades"))]
     let _ = pdf_password;
-    let format = eligible_ltv_format(document_bytes, original_bytes)?;
+    let format = eligible_ltv_format(document_bytes, original_bytes, pdf_password)?;
     match format {
         #[cfg(feature = "pades")]
         SignatureFormat::Pades => firmica_pades::add_dss_with_password(
@@ -230,7 +230,7 @@ where
     if nonce == 0 {
         return Err(LtvError::TimestampFailed);
     }
-    let format = eligible_ltv_format(document_bytes, original_bytes)?;
+    let format = eligible_ltv_format(document_bytes, original_bytes, pdf_password)?;
     #[cfg(not(feature = "pades"))]
     let _ = pdf_password;
     #[cfg(not(any(feature = "pades", feature = "cades")))]
@@ -338,8 +338,11 @@ where
 fn eligible_ltv_format(
     document_bytes: &[u8],
     original_bytes: Option<&[u8]>,
+    pdf_password: Option<&secrecy::SecretString>,
 ) -> Result<SignatureFormat, LtvError> {
-    let Verification::Signatures(sigs) = verify(document_bytes, original_bytes) else {
+    let Verification::Signatures(sigs) =
+        crate::verification::verify_with_password(document_bytes, original_bytes, pdf_password)
+    else {
         return Err(LtvError::NoEligibleSignature);
     };
     let Some(first_valid) = sigs.iter().find(|s| s.check.status == Integrity::Valid) else {

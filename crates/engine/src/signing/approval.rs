@@ -218,6 +218,68 @@ where
     )
 }
 
+/// Borrowed-slice, password-aware non-interactive timestamped (`-T`) signing helper.
+///
+/// Enforces the exact same leaf certificate constraints, size limits, and format
+/// preflight checks as [`sign_with_timestamp_digest`], without constructing an unused
+/// UI PDF preview, and supports encrypted PDFs via `pdf_password`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_bytes_with_timestamp_and_password<F>(
+    document_name: impl Into<String>,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    pdf_password: Option<secrecy::SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    let now = firmica_validation::current_time();
+    let review = SigningReview::prepare_headless_at(
+        document_name.into(),
+        document.to_vec(),
+        key.identity(),
+        key.capabilities(),
+        algorithm,
+        format,
+        now,
+        pdf_password,
+    )?;
+    review
+        .approve()
+        .sign_at_with_timestamp(key, now, tsa_digest, nonce, exchange_tsa)
+}
+
+/// Borrowed-slice non-interactive SHA-256 RFC 3161 (`-T`) timestamped signing helper.
+pub fn sign_bytes_with_timestamp<F>(
+    document_name: impl Into<String>,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    nonce: u64,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
+    sign_bytes_with_timestamp_and_password(
+        document_name,
+        document,
+        key,
+        algorithm,
+        format,
+        DigestAlgorithm::Sha256,
+        nonce,
+        None,
+        exchange_tsa,
+    )
+}
+
 /// Crypto-agile variant of [`sign_with_timestamp`] accepting SHA-256, SHA-384, or
 /// SHA-512 for the RFC 3161 message imprint digest.
 #[allow(clippy::too_many_arguments)]

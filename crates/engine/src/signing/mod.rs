@@ -16,8 +16,9 @@ pub use approval::sign_asic_e_multi_file;
 #[cfg(all(feature = "asic", feature = "cades"))]
 pub use approval::sign_asic_e_multi_file_with_timestamp;
 pub use approval::{
-    sign, sign_at_with_pdf_password, sign_bytes, sign_slice_at_with_pdf_password,
-    sign_with_timestamp, sign_with_timestamp_digest, ApprovedSignature,
+    sign, sign_at_with_pdf_password, sign_bytes, sign_bytes_with_timestamp,
+    sign_bytes_with_timestamp_and_password, sign_slice_at_with_pdf_password, sign_with_timestamp,
+    sign_with_timestamp_digest, ApprovedSignature,
 };
 #[cfg(feature = "cades")]
 pub use approval::{sign_detached_cades_reader, sign_detached_cades_reader_at};

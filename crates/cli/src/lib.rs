@@ -18,7 +18,7 @@ use firmica_engine::{
     ltv::load_trust_anchors,
     parse_lote, parse_trusted_list, parse_validation_policy_xml, parse_verified_lote_with_policy,
     sign_tls_certificate_binding,
-    signing::{sign_at_with_pdf_password, sign_with_timestamp_digest, ApprovalError},
+    signing::{sign_at_with_pdf_password, sign_bytes_with_timestamp_and_password, ApprovalError},
     validate_certificate, validate_document_with_evidence_records,
     validate_evidence_record_standalone, validate_qwac, validate_timestamp_token,
     verification::{verify, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES},
@@ -527,14 +527,15 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
         let endpoint = validate_tsa_url(tsa_str)
             .map_err(|e| CliError::InvalidArguments(format!("invalid TSA URL: {e}")))?;
         let nonce = random_tsa_nonce().map_err(|e| CliError::Operation(e.to_string()))?;
-        sign_with_timestamp_digest(
+        sign_bytes_with_timestamp_and_password(
             doc_name,
-            doc_bytes,
+            &doc_bytes,
             &mut key,
             algorithm,
             format,
             DigestAlgorithm::Sha256,
             nonce,
+            pdf_password,
             |req_der| {
                 request_timestamp_blocking_with_proxy(&endpoint, req_der, proxy.as_ref())
                     .map_err(|_| ApprovalError::TimestampFailed)
@@ -632,11 +633,12 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             .iter()
             .all(|s| s.indication == ValidationIndication::TotalPassed);
     let crypto_valid = matches!(&verification, Verification::Signatures(s) if !s.is_empty() && s.iter().all(|sig| sig.check.status == firmica_engine::Integrity::Valid));
-    let exit_code = if all_passed || (args.trust_anchor.is_empty() && crypto_valid) {
-        0
-    } else {
-        1
-    };
+    let exit_code =
+        if all_passed || (args.trust_anchor.is_empty() && args.policy.is_none() && crypto_valid) {
+            0
+        } else {
+            1
+        };
 
     let opts = ReportExportOptions::default();
     let ctx = DssReportContext::default();
