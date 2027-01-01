@@ -61,8 +61,9 @@ pub use assessment::{
 };
 #[cfg(feature = "full")]
 pub use chain::{
-    verify_certificate_chain, verify_certificate_chain_with_model, ChainStatus, ChainVerification,
-    TrustAnchor, ValidationModel,
+    verify_certificate_chain, verify_certificate_chain_with_model,
+    verify_certificate_chain_with_pool, ChainStatus, ChainVerification, TrustAnchor,
+    TrustAnchorPool, ValidationModel,
 };
 #[cfg(feature = "full")]
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
@@ -89,10 +90,11 @@ pub use eaa::{
 };
 #[cfg(feature = "full")]
 pub use etsi_engine::{
-    validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
-    EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
-    SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
-    ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
+    validate_signature_etsi, validate_signature_etsi_at, BuildingBlockResult, ConstraintLevel,
+    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
+    ProofOfExistence, SignatureValidationInput, TimestampValidationInput,
+    TimestampValidationResult, ValidationConstraintLevels, ValidationIndication,
+    ValidationSubIndication,
 };
 #[cfg(feature = "full")]
 pub use lote::{

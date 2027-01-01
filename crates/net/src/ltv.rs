@@ -4,36 +4,56 @@
 //!
 //! Never performs unsolicited network requests: online AIA, OCSP, CRL, and TSA
 //! exchanges execute only when explicitly enabled by the caller.
+//!
+//! Prefer reusing a [`NetClient`] (optionally configured with a [`crate::RevocationCache`])
+//! via [`NetClient::check_document_trust`] and [`NetClient::upgrade_document_ltv`] for
+//! pooled HTTP/2 keep-alive, TLS session resumption, and CRL/AIA deduplication.
 
 use crate::{
-    blocking::block_on_safe,
-    revocation::{
-        fetch_aia_certificates_with_proxy, fetch_crl_with_proxy, fetch_ocsp_with_proxy,
-        validate_revocation_url,
-    },
-    tsa::{request_timestamp_with_proxy, validate_tsa_url},
-    ProxyConfig,
+    blocking::block_on_safe, http::NetClient, revocation::validate_revocation_url,
+    tsa::validate_tsa_url, ProxyConfig,
 };
 use firmica_engine::{
-    extract_embedded_certificates,
+    extract_embedded_certificates_for_verified,
     ltv::{self as engine_ltv, ValidationMaterial},
-    validate_document_with_evidence_records,
+    validate_verified_document,
     verification::{
-        verify_at, verify_at_with_password, verify_with_trust, DocumentSignature, SignatureFormat,
+        evaluate_signature_trust, verify_at_with_password, DocumentSignature, SignatureFormat,
         TrustVerificationOptions, Verification,
     },
-    DocumentValidationReport, EtsiValidationPolicy, Integrity, TrustAnchor, TrustedListSummary,
+    DocumentValidationReport, EtsiValidationPolicy, Integrity, TrustAnchor, TrustAnchorPool,
+    TrustedListSummary,
 };
 use firmica_signing::DigestAlgorithm;
 use firmica_validation::{
     assess_document_signing, build_ocsp_request, build_ocsp_request_sha1, current_time,
-    parse_trusted_list, verify_certificate_chain, verify_crl, verify_ocsp_response,
-    RevocationStatus,
+    parse_trusted_list, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
+    RevocationStatus, ValidationModel,
 };
 use secrecy::SecretString;
-use std::time::SystemTime;
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+    time::SystemTime,
+};
 
 pub use firmica_engine::ltv::{collect_revocation_urls, load_trust_anchors};
+
+const MAX_AIA_CONCURRENCY: usize = 4;
+const MAX_REVOCATION_CONCURRENCY: usize = 4;
+
+static DEFAULT_LTV_CLIENT: OnceLock<NetClient> = OnceLock::new();
+
+fn resolve_client(proxy: Option<&ProxyConfig>) -> Result<NetClient, OnlineLtvError> {
+    if let Some(cfg) = proxy {
+        return NetClient::with_proxy(Some(cfg.clone())).map_err(|_| OnlineLtvError::NetworkFailed);
+    }
+    if let Some(client) = DEFAULT_LTV_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = NetClient::new().map_err(|_| OnlineLtvError::NetworkFailed)?;
+    Ok(DEFAULT_LTV_CLIENT.get_or_init(|| built).clone())
+}
 
 /// Failure during consent-gated online trust checking or LTV upgrade.
 #[non_exhaustive]
@@ -60,6 +80,57 @@ pub enum OnlineLtvError {
     /// Document profile cannot be upgraded (e.g. encrypted PDF without password or DocMDP `/P 1`).
     #[error("document profile does not permit LTV upgrade")]
     UnsupportedProfile,
+}
+
+/// Options controlling online/offline trust evaluation and ETSI EN 319 102-1 document validation.
+#[derive(Clone, Debug, Default)]
+pub struct TrustCheckOptions<'a> {
+    /// Original detached content bytes when validating a detached signature.
+    pub original_bytes: Option<&'a [u8]>,
+    /// Optional external detached RFC 4998 / RFC 6283 Evidence Records.
+    pub external_evidence_records: &'a [&'a [u8]],
+    /// Additional trust anchors merged with `etsi_policy.trust_anchors` and `etsi_policy.trusted_lists`.
+    pub trust_anchors: Vec<TrustAnchor>,
+    /// ETSI EN 319 102-1 validation policy (trusted lists, crypto policy, constraints).
+    pub etsi_policy: EtsiValidationPolicy,
+    /// When `true`, fetch OCSP responses (preferred) or CRLs for valid signer and TSA chains.
+    pub fetch_online_revocation: bool,
+    /// When `true`, follow bounded AIA `caIssuers` pointers to complete intermediate CA chains.
+    pub fetch_aia: bool,
+    /// Optional user/owner password for encrypted PDF inputs.
+    pub pdf_password: Option<SecretString>,
+    /// Optional explicit validation reference instant; defaults to `current_time()`.
+    pub validation_time: Option<SystemTime>,
+}
+
+/// Options controlling B-LT (and optional B-LTA) Long-Term Validation upgrades.
+#[derive(Clone, Debug)]
+pub struct LtvUpgradeOptions<'a> {
+    /// Original detached content bytes when upgrading a detached signature.
+    pub original_bytes: Option<&'a [u8]>,
+    /// Trust anchors used to build full signer chains for embedding.
+    pub trust_anchors: &'a [TrustAnchor],
+    /// When `true`, fetch AIA intermediates and `Good` OCSP/CRL revocation responses before embedding.
+    pub fetch_online_revocation: bool,
+    /// Optional authorized HTTPS RFC 3161 TSA endpoint to upgrade further to **B-LTA**.
+    pub tsa_url: Option<&'a str>,
+    /// Hash algorithm for the RFC 3161 `TimeStampReq` message imprint (default: SHA-256).
+    pub tsa_digest: DigestAlgorithm,
+    /// Optional user/owner password for encrypted PDF inputs.
+    pub pdf_password: Option<SecretString>,
+}
+
+impl Default for LtvUpgradeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            original_bytes: None,
+            trust_anchors: &[],
+            fetch_online_revocation: false,
+            tsa_url: None,
+            tsa_digest: DigestAlgorithm::Sha256,
+            pdf_password: None,
+        }
+    }
 }
 
 /// Generate a cryptographically random non-zero 64-bit RFC 3161 TSA nonce using
@@ -95,35 +166,62 @@ pub fn load_trust_anchors_and_tsls(
 }
 
 /// Opt-in bounded AIA `caIssuers` intermediate certificate fetcher (max 4 hops,
-/// max 16 distinct URLs, SSRF-hardened).
+/// max 16 distinct URLs, SSRF-hardened) using a shared pooled client.
 pub async fn fetch_aia_intermediates(
     seed_certs_der: &[Vec<u8>],
     proxy: Option<&ProxyConfig>,
 ) -> Vec<Vec<u8>> {
+    let Ok(client) = resolve_client(proxy) else {
+        return Vec::new();
+    };
+    fetch_aia_intermediates_with_client(&client, seed_certs_der).await
+}
+
+pub(crate) async fn fetch_aia_intermediates_with_client(
+    client: &NetClient,
+    seed_certs_der: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
     let now = current_time();
     let mut fetched: Vec<Vec<u8>> = Vec::new();
+    let mut known_certs: HashSet<Vec<u8>> = seed_certs_der.iter().cloned().collect();
     let mut queue: Vec<Vec<u8>> = seed_certs_der.to_vec();
-    let mut visited_urls: Vec<String> = Vec::new();
+    let mut visited_urls: HashSet<String> = HashSet::new();
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_AIA_CONCURRENCY));
+
     for _depth in 0..4 {
-        let mut next_queue = Vec::new();
+        let mut urls_this_hop = Vec::new();
         for cert_der in &queue {
             let Ok(assessment) = assess_document_signing(cert_der, now) else {
                 continue;
             };
             for url_str in assessment.ca_issuer_urls() {
-                if visited_urls.iter().any(|u| u == url_str) || visited_urls.len() >= 16 {
+                if visited_urls.len() >= 16 || !visited_urls.insert(url_str.clone()) {
                     continue;
                 }
-                visited_urls.push(url_str.clone());
-                let Ok(url) = validate_revocation_url(url_str) else {
-                    continue;
-                };
-                if let Ok(certs) = fetch_aia_certificates_with_proxy(&url, proxy).await {
-                    for c in certs {
-                        if !fetched.contains(&c) && !seed_certs_der.contains(&c) {
-                            fetched.push(c.clone());
-                            next_queue.push(c);
-                        }
+                if let Ok(url) = validate_revocation_url(url_str) {
+                    urls_this_hop.push(url);
+                }
+            }
+        }
+        if urls_this_hop.is_empty() {
+            break;
+        }
+        let mut handles = Vec::with_capacity(urls_this_hop.len());
+        for url in urls_this_hop {
+            let c = client.clone();
+            let s = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = s.acquire_owned().await;
+                c.fetch_aia_certificates(&url).await.ok()
+            }));
+        }
+        let mut next_queue = Vec::new();
+        for handle in handles {
+            if let Ok(Some(certs)) = handle.await {
+                for cert in certs {
+                    if known_certs.insert(cert.clone()) {
+                        fetched.push(cert.clone());
+                        next_queue.push(cert);
                     }
                 }
             }
@@ -138,10 +236,6 @@ pub async fn fetch_aia_intermediates(
 
 /// Fetch and cryptographically verify OCSP responses (preferred) or CRLs for every
 /// non-root certificate in `verified_chain_der` (ordered `[leaf, intermediate_1, ..., root]`).
-///
-/// When `require_good_only` is `true` (used during LTV embedding), only `Good`
-/// revocation responses are collected; otherwise both `Good` and `Revoked` responses
-/// are retained for validation reporting.
 pub async fn fetch_chain_revocations(
     verified_chain_der: &[Vec<u8>],
     now: SystemTime,
@@ -150,160 +244,249 @@ pub async fn fetch_chain_revocations(
     crl_out: &mut Vec<Vec<u8>>,
     require_good_only: bool,
 ) {
-    for pair in verified_chain_der.windows(2) {
-        let subject_der = &pair[0];
-        let issuer_der = &pair[1];
-        let Ok(assessment) = assess_document_signing(subject_der, now) else {
-            continue;
-        };
-        let mut fetched_ocsp = false;
-        for url in assessment.ocsp_urls() {
-            let Ok(parsed_url) = validate_revocation_url(url) else {
-                continue;
-            };
-            for req in [
-                build_ocsp_request_sha1(subject_der, issuer_der).ok(),
-                build_ocsp_request(subject_der, issuer_der, DigestAlgorithm::Sha256).ok(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Ok(resp) = fetch_ocsp_with_proxy(&parsed_url, &req, proxy).await {
-                    let status = verify_ocsp_response(&resp, subject_der, issuer_der, now);
-                    let accept = if require_good_only {
-                        matches!(status, RevocationStatus::Good { .. })
-                    } else {
-                        matches!(
-                            status,
-                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
-                        )
-                    };
-                    if accept {
-                        if !ocsp_out.contains(&resp) {
-                            ocsp_out.push(resp);
-                        }
-                        fetched_ocsp = true;
-                        break;
-                    }
+    let Ok(client) = resolve_client(proxy) else {
+        return;
+    };
+    fetch_chain_revocations_with_client(
+        &client,
+        verified_chain_der,
+        now,
+        ocsp_out,
+        crl_out,
+        require_good_only,
+    )
+    .await;
+}
+
+pub(crate) async fn fetch_chain_revocations_with_client(
+    client: &NetClient,
+    verified_chain_der: &[Vec<u8>],
+    now: SystemTime,
+    ocsp_out: &mut Vec<Vec<u8>>,
+    crl_out: &mut Vec<Vec<u8>>,
+    require_good_only: bool,
+) {
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = verified_chain_der
+        .windows(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_REVOCATION_CONCURRENCY));
+    let mut handles = Vec::with_capacity(pairs.len());
+    for (subject_der, issuer_der) in pairs {
+        let c = client.clone();
+        let s = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = s.acquire_owned().await;
+            fetch_single_cert_revocation(&c, &subject_der, &issuer_der, now, require_good_only)
+                .await
+        }));
+    }
+    for handle in handles {
+        if let Ok((ocsp_opt, crl_opt)) = handle.await {
+            if let Some(resp) = ocsp_opt {
+                if !ocsp_out.contains(&resp) {
+                    ocsp_out.push(resp);
                 }
             }
-            if fetched_ocsp {
-                break;
-            }
-        }
-        if !fetched_ocsp {
-            for url in assessment.crl_urls() {
-                let Ok(parsed_url) = validate_revocation_url(url) else {
-                    continue;
-                };
-                if let Ok(crl) = fetch_crl_with_proxy(&parsed_url, proxy).await {
-                    let status = verify_crl(&crl, subject_der, issuer_der, now);
-                    let accept = if require_good_only {
-                        matches!(status, RevocationStatus::Good { .. })
-                    } else {
-                        matches!(
-                            status,
-                            RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
-                        )
-                    };
-                    if accept {
-                        if !crl_out.contains(&crl) {
-                            crl_out.push(crl);
-                        }
-                        break;
-                    }
+            if let Some(crl) = crl_opt {
+                if !crl_out.contains(&crl) {
+                    crl_out.push(crl);
                 }
             }
         }
     }
 }
 
-/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
-/// qualification, optional external Evidence Records, and optional consent-gated online
-/// OCSP/CRL + AIA fetches on `document_bytes` under an explicit [`EtsiValidationPolicy`].
-///
-/// Feeds AIA-fetched intermediate certificates consistently into both `verify_with_trust`
-/// and `EtsiValidationPolicy`, and fetches revocation evidence for both signer chains
-/// and embedded signature-timestamp TSA chains when `fetch_online_revocation` is `true`.
-#[allow(clippy::too_many_arguments)]
-pub async fn check_document_trust_with_policy_and_er(
-    document_bytes: &[u8],
-    original_bytes: Option<&[u8]>,
-    external_evidence_records: &[&[u8]],
-    trust_anchors: Vec<TrustAnchor>,
-    mut etsi_policy: EtsiValidationPolicy,
-    fetch_online_revocation: bool,
-    fetch_aia: bool,
-    proxy: Option<&ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    let now = current_time();
-    let base = verify_at(document_bytes, original_bytes, now);
-    // Merge caller-supplied trust anchors without clobbering anchors already in `etsi_policy`.
-    for anchor in &trust_anchors {
-        if !etsi_policy
-            .trust_anchors
-            .iter()
-            .any(|existing| existing.certificate_der == anchor.certificate_der)
+async fn fetch_single_cert_revocation(
+    client: &NetClient,
+    subject_der: &[u8],
+    issuer_der: &[u8],
+    now: SystemTime,
+    require_good_only: bool,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Ok(assessment) = assess_document_signing(subject_der, now) else {
+        return (None, None);
+    };
+    for url in assessment.ocsp_urls() {
+        let Ok(parsed_url) = validate_revocation_url(url) else {
+            continue;
+        };
+        for req in [
+            build_ocsp_request_sha1(subject_der, issuer_der).ok(),
+            build_ocsp_request(subject_der, issuer_der, DigestAlgorithm::Sha256).ok(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            etsi_policy.trust_anchors.push(anchor.clone());
+            if let Ok(resp) = client.fetch_ocsp(&parsed_url, &req).await {
+                let status = verify_ocsp_response(&resp, subject_der, issuer_der, now);
+                let accept = if require_good_only {
+                    matches!(status, RevocationStatus::Good { .. })
+                } else {
+                    matches!(
+                        status,
+                        RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
+                    )
+                };
+                if accept {
+                    return (Some(resp), None);
+                }
+            }
         }
     }
-    let mut effective_anchors = etsi_policy.trust_anchors.clone();
-    for tsl in &etsi_policy.trusted_lists {
+    for url in assessment.crl_urls() {
+        let Ok(parsed_url) = validate_revocation_url(url) else {
+            continue;
+        };
+        if let Ok(crl) = client.fetch_crl(&parsed_url).await {
+            let status = verify_crl(&crl, subject_der, issuer_der, now);
+            let accept = if require_good_only {
+                matches!(status, RevocationStatus::Good { .. })
+            } else {
+                matches!(
+                    status,
+                    RevocationStatus::Good { .. } | RevocationStatus::Revoked { .. }
+                )
+            };
+            if accept {
+                return (None, Some(crl));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Evaluate document trust, ETSI EN 319 102-1 / TS 119 172-4 validation, optional
+/// external Evidence Records, and optional consent-gated online AIA + OCSP/CRL fetches
+/// in a **single** cryptographic document parse.
+pub async fn check_document_trust(
+    document_bytes: &[u8],
+    options: TrustCheckOptions<'_>,
+    proxy: Option<&ProxyConfig>,
+) -> (Verification, DocumentValidationReport) {
+    let client = match resolve_client(proxy) {
+        Ok(c) => c,
+        Err(_) => {
+            // Fall back to pure offline evaluation when proxy setup fails.
+            let now = options.validation_time.unwrap_or_else(current_time);
+            let base = verify_at_with_password(
+                document_bytes,
+                options.original_bytes,
+                now,
+                options.pdf_password.as_ref(),
+            );
+            let report = validate_verified_document(
+                base.clone(),
+                document_bytes,
+                options.original_bytes,
+                options.external_evidence_records,
+                &options.etsi_policy,
+                now,
+                options.pdf_password.as_ref(),
+            );
+            return (base, report);
+        }
+    };
+    check_document_trust_with_client(&client, document_bytes, options).await
+}
+
+pub(crate) async fn check_document_trust_with_client(
+    client: &NetClient,
+    document_bytes: &[u8],
+    mut options: TrustCheckOptions<'_>,
+) -> (Verification, DocumentValidationReport) {
+    let now = options.validation_time.unwrap_or_else(current_time);
+    let mut base = verify_at_with_password(
+        document_bytes,
+        options.original_bytes,
+        now,
+        options.pdf_password.as_ref(),
+    );
+
+    // Merge caller-supplied trust anchors with policy anchors & TSL anchors in O(N).
+    let mut policy_seen: HashSet<Vec<u8>> = options
+        .etsi_policy
+        .trust_anchors
+        .iter()
+        .map(|a| a.certificate_der.clone())
+        .collect();
+    for anchor in options.trust_anchors {
+        if policy_seen.insert(anchor.certificate_der.clone()) {
+            options.etsi_policy.trust_anchors.push(anchor);
+        }
+    }
+    let mut effective_anchors = options.etsi_policy.trust_anchors.clone();
+    let mut effective_seen = policy_seen;
+    for tsl in &options.etsi_policy.trusted_lists {
         for anchor in tsl.anchors_at(now) {
-            if !effective_anchors
-                .iter()
-                .any(|existing| existing.certificate_der == anchor.certificate_der)
-            {
+            if effective_seen.insert(anchor.certificate_der.clone()) {
                 effective_anchors.push(anchor);
             }
         }
     }
 
-    let mut all_intermediates = extract_embedded_certificates(document_bytes, original_bytes);
-    for extra in &etsi_policy.extra_certificates_der {
-        if !all_intermediates.contains(extra) {
-            all_intermediates.push(extra.clone());
-        }
-    }
-    if fetch_aia {
-        for c in fetch_aia_intermediates(&all_intermediates, proxy).await {
-            if !all_intermediates.contains(&c) {
-                all_intermediates.push(c.clone());
-            }
-            if !etsi_policy.extra_certificates_der.contains(&c) {
-                etsi_policy.extra_certificates_der.push(c);
-            }
-        }
-    }
-
-    let Verification::Signatures(ref sigs) = base else {
-        let etsi = validate_document_with_evidence_records(
+    let Verification::Signatures(ref mut sigs) = base else {
+        let etsi = validate_verified_document(
+            base.clone(),
             document_bytes,
-            original_bytes,
-            external_evidence_records,
-            &etsi_policy,
+            options.original_bytes,
+            options.external_evidence_records,
+            &options.etsi_policy,
+            now,
+            options.pdf_password.as_ref(),
         );
         return (base, etsi);
     };
 
-    let mut ocsp_responses_der = etsi_policy.extra_ocsps_der.clone();
-    let mut crls_der = etsi_policy.extra_crls_der.clone();
+    let mut all_intermediates = extract_embedded_certificates_for_verified(
+        sigs,
+        document_bytes,
+        options.original_bytes,
+        options.pdf_password.as_ref(),
+    );
+    let mut inter_seen: HashSet<Vec<u8>> = all_intermediates.iter().cloned().collect();
+    for extra in &options.etsi_policy.extra_certificates_der {
+        if inter_seen.insert(extra.clone()) {
+            all_intermediates.push(extra.clone());
+        }
+    }
+    if options.fetch_aia {
+        for c in fetch_aia_intermediates_with_client(client, &all_intermediates).await {
+            if inter_seen.insert(c.clone()) {
+                all_intermediates.push(c.clone());
+            }
+            if !options.etsi_policy.extra_certificates_der.contains(&c) {
+                options.etsi_policy.extra_certificates_der.push(c);
+            }
+        }
+    }
 
-    if fetch_online_revocation {
-        for sig in sigs {
+    let mut ocsp_responses_der = options.etsi_policy.extra_ocsps_der.clone();
+    let mut crls_der = options.etsi_policy.extra_crls_der.clone();
+
+    if options.fetch_online_revocation {
+        let anchor_pool = TrustAnchorPool::from_anchors(&effective_anchors);
+        for sig in sigs.iter() {
             if sig.check.status != Integrity::Valid {
                 continue;
             }
             let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
                 continue;
             };
-            let chain =
-                verify_certificate_chain(leaf_der, &all_intermediates, &effective_anchors, now);
-            fetch_chain_revocations(
+            let chain = verify_certificate_chain_with_pool(
+                leaf_der,
+                &all_intermediates,
+                &anchor_pool,
+                now,
+                ValidationModel::Shell,
+            );
+            fetch_chain_revocations_with_client(
+                client,
                 &chain.verified_chain_der,
                 now,
-                proxy,
                 &mut ocsp_responses_der,
                 &mut crls_der,
                 false,
@@ -315,12 +498,17 @@ pub async fn check_document_trust_with_policy_and_er(
                 .as_ref()
                 .and_then(|ts| ts.certificate_der.as_deref())
             {
-                let tsa_chain =
-                    verify_certificate_chain(tsa_der, &all_intermediates, &effective_anchors, now);
-                fetch_chain_revocations(
+                let tsa_chain = verify_certificate_chain_with_pool(
+                    tsa_der,
+                    &all_intermediates,
+                    &anchor_pool,
+                    now,
+                    ValidationModel::Shell,
+                );
+                fetch_chain_revocations_with_client(
+                    client,
                     &tsa_chain.verified_chain_der,
                     now,
-                    proxy,
                     &mut ocsp_responses_der,
                     &mut crls_der,
                     false,
@@ -330,119 +518,57 @@ pub async fn check_document_trust_with_policy_and_er(
         }
     }
 
-    etsi_policy.extra_ocsps_der = ocsp_responses_der.clone();
-    etsi_policy.extra_crls_der = crls_der.clone();
-    let etsi = validate_document_with_evidence_records(
+    options.etsi_policy.extra_ocsps_der = ocsp_responses_der.clone();
+    options.etsi_policy.extra_crls_der = crls_der.clone();
+
+    // Reuse the single already-verified `sigs` slice for both ETSI validation and trust summary.
+    let etsi = validate_verified_document(
+        Verification::Signatures(sigs.clone()),
         document_bytes,
-        original_bytes,
-        external_evidence_records,
-        &etsi_policy,
+        options.original_bytes,
+        options.external_evidence_records,
+        &options.etsi_policy,
+        now,
+        options.pdf_password.as_ref(),
     );
 
-    let opts = TrustVerificationOptions {
+    let trust_opts = TrustVerificationOptions {
         trust_anchors: effective_anchors,
         extra_certificates_der: all_intermediates,
         ocsp_responses_der,
         crls_der,
         reference_time: now,
     };
-    let verification = verify_with_trust(document_bytes, original_bytes, &opts);
-    (verification, etsi)
-}
+    for sig in sigs.iter_mut() {
+        sig.trust = evaluate_signature_trust(sig, &trust_opts);
+    }
 
-/// Convenience wrapper around [`check_document_trust_with_policy_and_er`] without
-/// external Evidence Records.
-#[allow(clippy::too_many_arguments)]
-pub async fn check_document_trust_with_policy(
-    document_bytes: &[u8],
-    original_bytes: Option<&[u8]>,
-    trust_anchors: Vec<TrustAnchor>,
-    etsi_policy: EtsiValidationPolicy,
-    fetch_online_revocation: bool,
-    fetch_aia: bool,
-    proxy: Option<&ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    check_document_trust_with_policy_and_er(
-        document_bytes,
-        original_bytes,
-        &[],
-        trust_anchors,
-        etsi_policy,
-        fetch_online_revocation,
-        fetch_aia,
-        proxy,
-    )
-    .await
-}
-
-/// Convenience wrapper using the default [`EtsiValidationPolicy`] with supplied
-/// trust anchors and Trusted Lists.
-pub async fn check_document_trust_with_etsi(
-    document_bytes: &[u8],
-    original_bytes: Option<&[u8]>,
-    trust_anchors: Vec<TrustAnchor>,
-    trusted_lists: Vec<TrustedListSummary>,
-    fetch_online_revocation: bool,
-    proxy: Option<&ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    let base_policy = EtsiValidationPolicy {
-        trust_anchors: trust_anchors.clone(),
-        trusted_lists,
-        ..EtsiValidationPolicy::default()
-    };
-    check_document_trust_with_policy(
-        document_bytes,
-        original_bytes,
-        trust_anchors,
-        base_policy,
-        fetch_online_revocation,
-        false,
-        proxy,
-    )
-    .await
+    (base, etsi)
 }
 
 /// Upgrade a signed PAdES, CAdES, XAdES, ASiC-S/E, JAdES, or CB-AdES document to
-/// **B-LT** (and **B-LTA** when an authorized HTTPS `tsa_url` is supplied) by
-/// embedding certificates, optional consent-gated OCSP/CRL responses, and an
-/// optional archive/document RFC 3161 timestamp.
-#[allow(clippy::too_many_arguments)]
+/// **B-LT** (and **B-LTA** when `options.tsa_url` is set) using a pooled HTTP client.
 pub async fn upgrade_document_ltv(
     document_bytes: &[u8],
-    original_bytes: Option<&[u8]>,
-    trust_anchors: &[TrustAnchor],
-    fetch_online_revocation: bool,
-    tsa_url: Option<&str>,
-    tsa_digest: DigestAlgorithm,
+    options: LtvUpgradeOptions<'_>,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, OnlineLtvError> {
-    upgrade_document_ltv_with_pdf_password(
-        document_bytes,
-        original_bytes,
-        trust_anchors,
-        fetch_online_revocation,
-        tsa_url,
-        tsa_digest,
-        proxy,
-        None,
-    )
-    .await
+    let client = resolve_client(proxy)?;
+    upgrade_document_ltv_with_client(&client, document_bytes, options).await
 }
 
-/// Password-aware variant of [`upgrade_document_ltv`] supporting encrypted PDFs.
-#[allow(clippy::too_many_arguments)]
-pub async fn upgrade_document_ltv_with_pdf_password(
+pub(crate) async fn upgrade_document_ltv_with_client(
+    client: &NetClient,
     document_bytes: &[u8],
-    original_bytes: Option<&[u8]>,
-    trust_anchors: &[TrustAnchor],
-    fetch_online_revocation: bool,
-    tsa_url: Option<&str>,
-    tsa_digest: DigestAlgorithm,
-    proxy: Option<&ProxyConfig>,
-    pdf_password: Option<SecretString>,
+    options: LtvUpgradeOptions<'_>,
 ) -> Result<Vec<u8>, OnlineLtvError> {
     let now = current_time();
-    let base = verify_at_with_password(document_bytes, original_bytes, now, pdf_password.as_ref());
+    let base = verify_at_with_password(
+        document_bytes,
+        options.original_bytes,
+        now,
+        options.pdf_password.as_ref(),
+    );
     let Verification::Signatures(sigs) = base else {
         return Err(OnlineLtvError::NoEligibleSignature);
     };
@@ -467,9 +593,14 @@ pub async fn upgrade_document_ltv_with_pdf_password(
         return Err(OnlineLtvError::UnsupportedFormat);
     }
 
-    let mut embedded_certs = extract_embedded_certificates(document_bytes, original_bytes);
-    if fetch_online_revocation {
-        for cert in fetch_aia_intermediates(&embedded_certs, proxy).await {
+    let mut embedded_certs = extract_embedded_certificates_for_verified(
+        &sigs,
+        document_bytes,
+        options.original_bytes,
+        options.pdf_password.as_ref(),
+    );
+    if options.fetch_online_revocation {
+        for cert in fetch_aia_intermediates_with_client(client, &embedded_certs).await {
             if !embedded_certs.contains(&cert) {
                 embedded_certs.push(cert);
             }
@@ -478,6 +609,7 @@ pub async fn upgrade_document_ltv_with_pdf_password(
     let mut certificates: Vec<Vec<u8>> = embedded_certs.clone();
     let mut ocsps: Vec<Vec<u8>> = Vec::new();
     let mut crls: Vec<Vec<u8>> = Vec::new();
+    let anchor_pool = TrustAnchorPool::from_anchors(options.trust_anchors);
 
     for sig in &valid_sigs {
         let Some(leaf_der) = sig.check.certificate_der.as_deref() else {
@@ -486,17 +618,23 @@ pub async fn upgrade_document_ltv_with_pdf_password(
         if !certificates.iter().any(|c| c.as_slice() == leaf_der) {
             certificates.push(leaf_der.to_vec());
         }
-        let chain = verify_certificate_chain(leaf_der, &embedded_certs, trust_anchors, now);
+        let chain = verify_certificate_chain_with_pool(
+            leaf_der,
+            &embedded_certs,
+            &anchor_pool,
+            now,
+            ValidationModel::Shell,
+        );
         for cert in &chain.verified_chain_der {
             if !certificates.contains(cert) {
                 certificates.push(cert.clone());
             }
         }
-        if fetch_online_revocation {
-            fetch_chain_revocations(
+        if options.fetch_online_revocation {
+            fetch_chain_revocations_with_client(
+                client,
                 &chain.verified_chain_der,
                 now,
-                proxy,
                 &mut ocsps,
                 &mut crls,
                 true,
@@ -512,17 +650,19 @@ pub async fn upgrade_document_ltv_with_pdf_password(
     };
     let mut upgraded = engine_ltv::embed_validation_data_with_pdf_password(
         document_bytes,
-        original_bytes,
+        options.original_bytes,
         &material,
-        pdf_password.as_ref(),
+        options.pdf_password.as_ref(),
     )
     .map_err(map_engine_ltv_error)?;
 
-    if let Some(url) = tsa_url {
+    if let Some(url) = options.tsa_url {
         let validated_tsa = validate_tsa_url(url).map_err(|_| OnlineLtvError::NetworkFailed)?;
         let nonce = random_tsa_nonce()?;
-        let proxy_owned = proxy.cloned();
-        let orig_owned = original_bytes.map(ToOwned::to_owned);
+        let pooled_client = client.clone();
+        let orig_owned = options.original_bytes.map(ToOwned::to_owned);
+        let pdf_password = options.pdf_password;
+        let tsa_digest = options.tsa_digest;
         upgraded = tokio::task::spawn_blocking(move || {
             engine_ltv::upgrade_archive_timestamp_with_pdf_password(
                 &upgraded,
@@ -532,7 +672,7 @@ pub async fn upgrade_document_ltv_with_pdf_password(
                 pdf_password.as_ref(),
                 |req_der| {
                     block_on_safe(
-                        request_timestamp_with_proxy(&validated_tsa, req_der, proxy_owned.as_ref()),
+                        pooled_client.request_timestamp(&validated_tsa, req_der),
                         || crate::TsaError::Connection,
                     )
                     .map_err(|_| engine_ltv::LtvError::TimestampFailed)

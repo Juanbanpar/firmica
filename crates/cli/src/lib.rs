@@ -30,8 +30,8 @@ use firmica_engine::{
 };
 use firmica_net::{
     ltv::{
-        check_document_trust_with_policy_and_er, load_trust_anchors_and_tsls, random_tsa_nonce,
-        upgrade_document_ltv_with_pdf_password,
+        check_document_trust, load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv,
+        LtvUpgradeOptions, TrustCheckOptions,
     },
     probe_website_qwac, request_timestamp_blocking_with_proxy, validate_tsa_url, ProxyConfig,
 };
@@ -614,14 +614,17 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
         );
         (v, r)
     } else {
-        check_document_trust_with_policy_and_er(
+        check_document_trust(
             &doc_bytes,
-            orig_bytes.as_deref(),
-            &er_refs,
-            anchors,
-            policy,
-            args.check_revocation,
-            args.aia_fetch,
+            TrustCheckOptions {
+                original_bytes: orig_bytes.as_deref(),
+                external_evidence_records: &er_refs,
+                trust_anchors: anchors,
+                etsi_policy: policy,
+                fetch_online_revocation: args.check_revocation,
+                fetch_aia: args.aia_fetch,
+                ..Default::default()
+            },
             proxy.as_ref(),
         )
         .await
@@ -693,15 +696,17 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
         .map(read_env_secret)
         .transpose()?;
 
-    let upgraded = upgrade_document_ltv_with_pdf_password(
+    let upgraded = upgrade_document_ltv(
         &doc_bytes,
-        orig_bytes.as_deref(),
-        &anchors,
-        args.fetch_revocation,
-        args.tsa_url.as_deref(),
-        DigestAlgorithm::Sha256,
+        LtvUpgradeOptions {
+            original_bytes: orig_bytes.as_deref(),
+            trust_anchors: &anchors,
+            fetch_online_revocation: args.fetch_revocation,
+            tsa_url: args.tsa_url.as_deref(),
+            tsa_digest: DigestAlgorithm::Sha256,
+            pdf_password,
+        },
         proxy.as_ref(),
-        pdf_password,
     )
     .await
     .map_err(|e| CliError::Operation(e.to_string()))?;

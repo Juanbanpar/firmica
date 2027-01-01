@@ -51,13 +51,16 @@ pub async fn check_document_trust(
     fetch_aia: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    net_ltv::check_document_trust_with_policy(
+    net_ltv::check_document_trust(
         &document_bytes,
-        original_bytes.as_deref(),
-        trust_anchors,
-        etsi_policy,
-        fetch_online_revocation,
-        fetch_aia,
+        net_ltv::TrustCheckOptions {
+            original_bytes: original_bytes.as_deref(),
+            trust_anchors,
+            etsi_policy,
+            fetch_online_revocation,
+            fetch_aia,
+            ..Default::default()
+        },
         proxy.as_ref(),
     )
     .await
@@ -76,11 +79,14 @@ pub async fn upgrade_document_ltv(
 ) -> Result<Vec<u8>, MobileVerifyError> {
     net_ltv::upgrade_document_ltv(
         &document_bytes,
-        original_bytes.as_deref(),
-        &trust_anchors,
-        fetch_online_revocation,
-        tsa_url.as_deref(),
-        tsa_digest,
+        net_ltv::LtvUpgradeOptions {
+            original_bytes: original_bytes.as_deref(),
+            trust_anchors: &trust_anchors,
+            fetch_online_revocation,
+            tsa_url: tsa_url.as_deref(),
+            tsa_digest,
+            pdf_password: None,
+        },
         proxy.as_ref(),
     )
     .await

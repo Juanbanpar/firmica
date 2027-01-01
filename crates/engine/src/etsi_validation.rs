@@ -15,7 +15,7 @@ use firmica_validation::{
     export_dss_simple_report_xml, export_etsi_validation_report_json,
     export_etsi_validation_report_with_context_json,
     export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml,
-    validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi,
+    validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi_at,
     CertificateValidationInput, CertificateValidationReport, DssReportContext,
     EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
     ReportError, ReportExportOptions, SignatureValidationInput, StandaloneEvidenceRecordInput,
@@ -619,19 +619,9 @@ pub fn validate_verified_document(
             is_ades: true,
         };
 
-        // Use explicit validation_time without mutating caller's policy (Track B2 replaces this with validate_signature_etsi_at).
-        let effective_policy;
-        let policy_ref = if policy.validation_time == validation_time {
-            policy
-        } else {
-            let mut p = policy.clone();
-            p.validation_time = validation_time;
-            effective_policy = p;
-            &effective_policy
-        };
         report
             .signatures
-            .push(validate_signature_etsi(&input, policy_ref));
+            .push(validate_signature_etsi_at(&input, policy, validation_time));
     }
 
     report

@@ -400,42 +400,71 @@ pub fn verify_crl_detailed(
     at_time: SystemTime,
     options: &RevocationCheckOptions,
 ) -> RevocationDetails {
+    verify_crl_detailed_at_times(crl_der, cert_der, issuer_der, &[at_time], options)
+        .into_iter()
+        .next()
+        .map_or_else(RevocationDetails::invalid, |(_, details)| details)
+}
+
+/// Parse and cryptographically verify a base CRL (and its matching serial entry) **once**,
+/// then evaluate its validity window and optional delta CRLs across every instant in `times`.
+///
+/// Avoids redundant multi-MiB DER parses and RSA/ECDSA CRL signature verifications when
+/// ETSI EN 319 102-1 probes revocation across multiple control times (validation time,
+/// Best Signature Time, and POE instants).
+pub(crate) fn verify_crl_detailed_at_times(
+    crl_der: &[u8],
+    cert_der: &[u8],
+    issuer_der: &[u8],
+    times: &[SystemTime],
+    options: &RevocationCheckOptions,
+) -> Vec<(SystemTime, RevocationDetails)> {
+    let invalid_all = || {
+        times
+            .iter()
+            .copied()
+            .map(|t| (t, RevocationDetails::invalid()))
+            .collect()
+    };
+    if times.is_empty() {
+        return Vec::new();
+    }
     if crl_der.is_empty()
         || crl_der.len() > MAX_CRL_BYTES
         || cert_der.len() > MAX_CERTIFICATE_BYTES
         || issuer_der.len() > MAX_CERTIFICATE_BYTES
     {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
     let (Ok(crl), Ok(cert), Ok(cert_issuer)) = (
         CertificateList::from_der(crl_der),
         Certificate::from_der(cert_der),
         Certificate::from_der(issuer_der),
     ) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
     // Parse CRL extensions and fail closed on unrecognized critical extensions.
     let Ok(crl_exts) = parse_crl_extensions(&crl) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
     // Reject standalone delta CRLs used directly as a base CRL (they only apply via options.delta_crls_der).
     if crl_exts.delta_crl_indicator.is_some() {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
 
     // Partitioned CRL checks (`IssuingDistributionPoint`, RFC 5280 §5.2.5).
     if let Some(idp) = &crl_exts.idp {
         if idp.only_contains_attribute_certs {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
         let target_is_ca = cert_is_ca(&cert);
         if idp.only_contains_user_certs && target_is_ca {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
         if idp.only_contains_ca_certs && !target_is_ca {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
     }
     let is_indirect_crl = crl_exts.idp.as_ref().is_some_and(|i| i.indirect_crl);
@@ -447,59 +476,54 @@ pub fn verify_crl_detailed(
         } else if is_indirect_crl {
             match find_indirect_crl_signer(&crl, options) {
                 Some(pair) => pair,
-                None => return RevocationDetails::invalid(),
+                None => return invalid_all(),
             }
         } else {
-            return RevocationDetails::invalid();
+            return invalid_all();
         };
 
     if !issuer_allows_crl_sign(&crl_signer) {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
     // Check AKI keyIdentifier against CRL signer's SKI when both are present.
     if let (Some(crl_aki), Some(signer_ski)) =
         (&crl_exts.aki_key_id, extract_ski_key_id(&crl_signer))
     {
         if crl_aki != &signer_ski {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
     }
 
     let Ok(tbs_der) = crl.tbs_cert_list.to_der() else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
     let Some(sig_bytes) = crl.signature.as_bytes() else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
     if verify_x509_signature(&crl_signer, &crl.signature_algorithm, &tbs_der, sig_bytes).is_err() {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
 
     let this_update = crl.tbs_cert_list.this_update.to_system_time();
-    if at_time + CLOCK_SKEW < this_update {
-        return RevocationDetails::invalid();
-    }
     let next_update_time = crl.tbs_cert_list.next_update.map(|t| t.to_system_time());
-    if let Some(next_up) = next_update_time {
-        if at_time > next_up + CLOCK_SKEW {
-            return RevocationDetails::invalid();
-        }
-    }
 
-    // Look up entry in the base CRL (respecting sticky `certificateIssuer` for indirect CRLs).
-    let Ok(mut matched_entry) = find_crl_entry(
+    // Look up entry in the base CRL ONCE (respecting sticky `certificateIssuer` for indirect CRLs).
+    let Ok(base_matched_entry) = find_crl_entry(
         &crl,
         &cert.tbs_certificate.serial_number,
         &cert_issuer.tbs_certificate.subject,
         is_indirect_crl,
     ) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
-    let mut effective_this_update = this_update;
-    let mut effective_next_update = next_update_time;
-
-    // Merge any matching RFC 5280 §5.2.4 delta CRLs supplied in `options.delta_crls_der`.
+    // Pre-verify any applicable RFC 5280 §5.2.4 delta CRLs ONCE across all probe times.
+    struct VerifiedDelta {
+        this_update: SystemTime,
+        next_update: Option<SystemTime>,
+        matched_entry: Option<(SystemTime, Option<String>)>,
+    }
+    let mut verified_deltas: Vec<VerifiedDelta> = Vec::new();
     if let Some(base_num) = &crl_exts.crl_number {
         for delta_der in &options.delta_crls_der {
             if delta_der.is_empty() || delta_der.len() > MAX_CRL_BYTES {
@@ -543,19 +567,6 @@ pub fn verify_crl_detailed(
             {
                 continue;
             }
-            let d_this = delta_crl.tbs_cert_list.this_update.to_system_time();
-            if at_time + CLOCK_SKEW < d_this {
-                continue;
-            }
-            let d_next = delta_crl
-                .tbs_cert_list
-                .next_update
-                .map(|t| t.to_system_time());
-            if let Some(dn) = d_next {
-                if at_time > dn + CLOCK_SKEW {
-                    continue;
-                }
-            }
             let delta_indirect = delta_exts.idp.as_ref().is_some_and(|i| i.indirect_crl);
             let Ok(delta_match) = find_crl_entry(
                 &delta_crl,
@@ -565,54 +576,95 @@ pub fn verify_crl_detailed(
             ) else {
                 continue;
             };
-            if d_this >= effective_this_update {
-                effective_this_update = d_this;
-                effective_next_update = d_next.or(effective_next_update);
+            verified_deltas.push(VerifiedDelta {
+                this_update: delta_crl.tbs_cert_list.this_update.to_system_time(),
+                next_update: delta_crl
+                    .tbs_cert_list
+                    .next_update
+                    .map(|t| t.to_system_time()),
+                matched_entry: delta_match,
+            });
+        }
+    }
+
+    let mut results = Vec::with_capacity(times.len());
+    for &at_time in times {
+        if at_time + CLOCK_SKEW < this_update {
+            results.push((at_time, RevocationDetails::invalid()));
+            continue;
+        }
+        if let Some(next_up) = next_update_time {
+            if at_time > next_up + CLOCK_SKEW {
+                results.push((at_time, RevocationDetails::invalid()));
+                continue;
             }
-            if let Some((rev_time, reason)) = delta_match {
+        }
+
+        let mut matched_entry = base_matched_entry.clone();
+        let mut effective_this_update = this_update;
+        let mut effective_next_update = next_update_time;
+
+        for delta in &verified_deltas {
+            if at_time + CLOCK_SKEW < delta.this_update {
+                continue;
+            }
+            if let Some(dn) = delta.next_update {
+                if at_time > dn + CLOCK_SKEW {
+                    continue;
+                }
+            }
+            if delta.this_update >= effective_this_update {
+                effective_this_update = delta.this_update;
+                effective_next_update = delta.next_update.or(effective_next_update);
+            }
+            if let Some((rev_time, ref reason)) = delta.matched_entry {
                 if reason.as_deref() == Some("removeFromCRL") {
                     matched_entry = None;
                 } else {
-                    matched_entry = Some((rev_time, reason));
+                    matched_entry = Some((rev_time, reason.clone()));
                 }
             }
         }
-    }
 
-    let status = match matched_entry {
-        Some((rev_time, reason)) if reason.as_deref() == Some("certificateHold") => {
-            RevocationStatus::OnHold {
+        let status = match matched_entry {
+            Some((rev_time, reason)) if reason.as_deref() == Some("certificateHold") => {
+                RevocationStatus::OnHold {
+                    source: RevocationSource::Crl,
+                    revocation_time: format_iso8601_time(rev_time),
+                }
+            }
+            Some((rev_time, reason)) => RevocationStatus::Revoked {
                 source: RevocationSource::Crl,
                 revocation_time: format_iso8601_time(rev_time),
-            }
-        }
-        Some((rev_time, reason)) => RevocationStatus::Revoked {
-            source: RevocationSource::Crl,
-            revocation_time: format_iso8601_time(rev_time),
-            reason,
-        },
-        None => RevocationStatus::Good {
-            source: RevocationSource::Crl,
-            this_update: Some(format_iso8601_time(effective_this_update)),
-            next_update: effective_next_update.map(format_iso8601_time),
-        },
-    };
+                reason,
+            },
+            None => RevocationStatus::Good {
+                source: RevocationSource::Crl,
+                this_update: Some(format_iso8601_time(effective_this_update)),
+                next_update: effective_next_update.map(format_iso8601_time),
+            },
+        };
 
-    RevocationDetails {
-        status,
-        produced_at: Some(effective_this_update),
-        this_update: Some(effective_this_update),
-        next_update: effective_next_update,
-        archive_cutoff: None,
-        expired_certs_on_crl: crl_exts.expired_certs_on_crl,
-        crl_number: crl_exts.crl_number,
-        is_delta_crl: false,
-        is_indirect_crl,
-        responder_has_ocsp_nocheck: false,
-        cert_hash_matched: None,
-        nonce_matched: None,
-        responder_cert_der: Some(crl_signer_der),
+        results.push((
+            at_time,
+            RevocationDetails {
+                status,
+                produced_at: Some(effective_this_update),
+                this_update: Some(effective_this_update),
+                next_update: effective_next_update,
+                archive_cutoff: None,
+                expired_certs_on_crl: crl_exts.expired_certs_on_crl,
+                crl_number: crl_exts.crl_number.clone(),
+                is_delta_crl: false,
+                is_indirect_crl,
+                responder_has_ocsp_nocheck: false,
+                cert_hash_matched: None,
+                nonce_matched: None,
+                responder_cert_der: Some(crl_signer_der.clone()),
+            },
+        ));
     }
+    results
 }
 
 /// Cryptographically verify a DER-encoded RFC 6960 `OCSPResponse` against `issuer_der`

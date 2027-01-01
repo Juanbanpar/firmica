@@ -7,13 +7,13 @@
 //! response size to [`MAX_STATUS_LIST_DOWNLOAD_BYTES`], and cryptographically verifies the
 //! downloaded list via [`firmica_eaa::verify_status_list`].
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    resolver::is_non_public_ip_error,
+};
 use firmica_eaa::{verify_status_list, EaaError, TokenStatusList, MAX_EAA_INPUT_BYTES};
 use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 use url::{Host, Url};
 
 /// Maximum accepted Token Status List URL length.
@@ -21,7 +21,6 @@ pub const MAX_STATUS_LIST_URL_LEN: usize = 1024;
 /// Maximum accepted Token Status List download size (8 MiB).
 pub const MAX_STATUS_LIST_DOWNLOAD_BYTES: usize = MAX_EAA_INPUT_BYTES;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -103,35 +102,32 @@ pub async fn fetch_status_list_bytes(
     let url = validate_status_list_url(raw_url)?;
     let use_proxy = proxy.filter(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
 
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .https_only(true)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT);
-
     if let Some(cfg) = use_proxy {
         let req_proxy = cfg
             .to_reqwest_proxy()
             .map_err(|_| StatusListFetchError::InvalidUrl)?;
-        builder = builder.proxy(req_proxy);
-    } else if let Some(Host::Domain(domain)) = url.host() {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| StatusListFetchError::Connection)?
-            .take(MAX_ADDRESSES)
-            .collect();
-        if addrs.is_empty() || addrs.iter().any(|addr| !is_public(addr.ip())) {
-            return Err(StatusListFetchError::NonPublicAddress);
-        }
-        builder = builder.resolve_to_addrs(domain, &addrs);
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .https_only(true)
+            .retry(reqwest::retry::never())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .proxy(req_proxy)
+            .build()
+            .map_err(|_| StatusListFetchError::Connection)?;
+        fetch_status_list_with_client(&client, url).await
+    } else {
+        let client = pooled_direct_client(true).map_err(|_| StatusListFetchError::Connection)?;
+        fetch_status_list_with_client(client, url).await
     }
+}
 
-    let client = builder
-        .build()
-        .map_err(|_| StatusListFetchError::Connection)?;
+pub(crate) async fn fetch_status_list_with_client(
+    client: &Client,
+    url: Url,
+) -> Result<Vec<u8>, StatusListFetchError> {
     let mut resp = client
         .get(url)
         .header(
@@ -141,7 +137,9 @@ pub async fn fetch_status_list_bytes(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
+            if is_non_public_ip_error(&e) {
+                StatusListFetchError::NonPublicAddress
+            } else if e.is_timeout() {
                 StatusListFetchError::Timeout
             } else {
                 StatusListFetchError::Connection

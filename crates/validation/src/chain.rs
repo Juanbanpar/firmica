@@ -16,7 +16,7 @@ use firmica_signing::{
     DigestAlgorithm, SignatureAlgorithm,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::SystemTime,
 };
 use x509_cert::{
@@ -237,12 +237,78 @@ pub fn verify_certificate_chain(
     )
 }
 
+/// Pre-parsed, subject-indexed pool of [`TrustAnchor`] certificates for high-throughput
+/// certificate chain validation without repeatedly DER-parsing thousands of TSL anchors.
+#[derive(Clone, Debug, Default)]
+pub struct TrustAnchorPool {
+    entries: Vec<(TrustAnchor, Certificate)>,
+    by_subject_der: HashMap<Vec<u8>, Vec<usize>>,
+    by_cert_der: HashMap<Vec<u8>, usize>,
+}
+
+impl TrustAnchorPool {
+    /// Parse and index all valid certificates in `trust_anchors` once in O(N).
+    pub fn from_anchors(trust_anchors: &[TrustAnchor]) -> Self {
+        let mut entries = Vec::with_capacity(trust_anchors.len());
+        let mut by_subject_der: HashMap<Vec<u8>, Vec<usize>> =
+            HashMap::with_capacity(trust_anchors.len());
+        let mut by_cert_der: HashMap<Vec<u8>, usize> = HashMap::with_capacity(trust_anchors.len());
+        for anchor in trust_anchors {
+            if anchor.certificate_der.is_empty()
+                || anchor.certificate_der.len() > MAX_CERTIFICATE_BYTES
+            {
+                continue;
+            }
+            if by_cert_der.contains_key(&anchor.certificate_der) {
+                continue;
+            }
+            let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
+                continue;
+            };
+            let idx = entries.len();
+            if let Ok(subj_der) = cert.tbs_certificate.subject.to_der() {
+                by_subject_der.entry(subj_der).or_default().push(idx);
+            }
+            by_cert_der.insert(anchor.certificate_der.clone(), idx);
+            entries.push((anchor.clone(), cert));
+        }
+        Self {
+            entries,
+            by_subject_der,
+            by_cert_der,
+        }
+    }
+
+    /// Number of indexed valid trust anchors.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the pool contains no valid trust anchors.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Verify an X.509 certificate chain under an explicit [`ValidationModel`] (`Shell`, `Chain`,
 /// or `Hybrid`) using backtracking path building and full RFC 5280 path validation.
 pub fn verify_certificate_chain_with_model(
     leaf_der: &[u8],
     intermediates_der: &[Vec<u8>],
     trust_anchors: &[TrustAnchor],
+    at_time: SystemTime,
+    model: ValidationModel,
+) -> ChainVerification {
+    let pool = TrustAnchorPool::from_anchors(trust_anchors);
+    verify_certificate_chain_with_pool(leaf_der, intermediates_der, &pool, at_time, model)
+}
+
+/// High-throughput variant of [`verify_certificate_chain_with_model`] reusing a pre-parsed,
+/// subject-indexed [`TrustAnchorPool`] across multiple signatures or timestamps.
+pub fn verify_certificate_chain_with_pool(
+    leaf_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    pool: &TrustAnchorPool,
     at_time: SystemTime,
     model: ValidationModel,
 ) -> ChainVerification {
@@ -259,39 +325,32 @@ pub fn verify_certificate_chain_with_model(
         return invalid(ChainStatus::InvalidCertificate);
     };
 
-    let parsed_anchors: Vec<(&TrustAnchor, Certificate)> = trust_anchors
-        .iter()
-        .filter(|a| a.certificate_der.len() <= MAX_CERTIFICATE_BYTES)
-        .filter_map(|a| Some((a, Certificate::from_der(&a.certificate_der).ok()?)))
-        .collect();
-    let parsed_intermediates: Vec<(&[u8], Certificate)> = intermediates_der
-        .iter()
-        .filter(|d| !d.is_empty() && d.len() <= MAX_CERTIFICATE_BYTES)
-        .filter_map(|d| Some((d.as_slice(), Certificate::from_der(d).ok()?)))
-        .collect();
-
     if !is_valid_at(&leaf, at_time) {
         return invalid(ChainStatus::ExpiredOrNotYetValid);
     }
 
-    // Direct trust anchor match (e.g. pinned leaf or trusted self-signed certificate).
-    if let Some((anchor, cert)) = parsed_anchors
-        .iter()
-        .find(|(a, _)| a.certificate_der.as_slice() == leaf_der)
-    {
+    // Direct trust anchor match (O(1) hash lookup).
+    if let Some(&idx) = pool.by_cert_der.get(leaf_der) {
+        let (anchor, cert) = &pool.entries[idx];
         return ChainVerification {
             status: ChainStatus::Trusted {
                 anchor_subject: cert.tbs_certificate.subject.to_string(),
                 chain_len: 1,
             },
             issuer_der: Some(anchor.certificate_der.clone()),
-            matched_anchor: Some((*anchor).clone()),
+            matched_anchor: Some(anchor.clone()),
             verified_chain_der: vec![leaf_der.to_vec()],
         };
     }
 
+    let parsed_intermediates: Vec<(&[u8], Certificate)> = intermediates_der
+        .iter()
+        .filter(|d| !d.is_empty() && d.len() <= MAX_CERTIFICATE_BYTES)
+        .filter_map(|d| Some((d.as_slice(), Certificate::from_der(d).ok()?)))
+        .collect();
+
     let mut ctx = SearchContext {
-        anchors: &parsed_anchors,
+        pool,
         intermediates: &parsed_intermediates,
         at_time,
         model,
@@ -312,7 +371,7 @@ pub fn verify_certificate_chain_with_model(
 }
 
 struct SearchContext<'a> {
-    anchors: &'a [(&'a TrustAnchor, Certificate)],
+    pool: &'a TrustAnchorPool,
     intermediates: &'a [(&'a [u8], Certificate)],
     at_time: SystemTime,
     model: ValidationModel,
@@ -379,8 +438,18 @@ fn dfs_build_path(
     let current = path.last().unwrap().1.clone();
     let check_t = issuer_check_time(&current, ctx.at_time, ctx.model);
 
-    // 1. Try all matching trust anchors first (ordered by SKI==AKI match).
-    let anchor_candidates = rank_candidates(&current, ctx.anchors.iter().map(|(a, c)| (*a, c)));
+    // 1. Try all matching trust anchors first via O(1) subject-name lookup (ordered by SKI==AKI match).
+    let issuer_der_key = current.tbs_certificate.issuer.to_der().ok();
+    let indexed_slice: &[usize] = issuer_der_key
+        .as_deref()
+        .and_then(|key| ctx.pool.by_subject_der.get(key))
+        .map_or(&[], Vec::as_slice);
+    let anchor_candidates = rank_candidates(
+        &current,
+        indexed_slice
+            .iter()
+            .map(|&idx| (&ctx.pool.entries[idx].0, &ctx.pool.entries[idx].1)),
+    );
     for (anchor, anchor_cert) in anchor_candidates {
         match verify_cert_link(&current, anchor_cert) {
             Ok(()) => {}

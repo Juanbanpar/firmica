@@ -85,7 +85,7 @@ pub use csc::{
     CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
     MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
-pub use http::NetClient;
+pub use http::{NetClient, NetClientBuilder, RevocationCache};
 #[cfg(feature = "lote")]
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,
@@ -95,10 +95,9 @@ pub use lote::{
 };
 #[cfg(feature = "ltv")]
 pub use ltv::{
-    check_document_trust_with_etsi, check_document_trust_with_policy,
-    check_document_trust_with_policy_and_er, fetch_aia_intermediates, fetch_chain_revocations,
-    load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv,
-    upgrade_document_ltv_with_pdf_password, OnlineLtvError,
+    check_document_trust, fetch_aia_intermediates, fetch_chain_revocations,
+    load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv, LtvUpgradeOptions,
+    OnlineLtvError, TrustCheckOptions,
 };
 #[cfg(feature = "oid4vc")]
 pub use oid4vc::{

@@ -21,7 +21,7 @@ use crate::{
         TimestampQualification,
     },
     revocation::{
-        verify_crl_detailed, verify_ocsp_response_detailed, RevocationCheckOptions,
+        verify_crl_detailed_at_times, verify_ocsp_response_detailed, RevocationCheckOptions,
         RevocationDetails, RevocationSource, RevocationStatus,
     },
     time::parse_iso8601_time,
@@ -497,10 +497,20 @@ pub struct EtsiSignatureValidation {
 }
 
 /// Validate a single signature according to **ETSI EN 319 102-1**, **ETSI TS 119 312**, and
-/// **ETSI TS 119 172-4** using purely offline evidence.
+/// **ETSI TS 119 172-4** using purely offline evidence at `policy.validation_time`.
 pub fn validate_signature_etsi(
     input: &SignatureValidationInput,
     policy: &EtsiValidationPolicy,
+) -> EtsiSignatureValidation {
+    validate_signature_etsi_at(input, policy, policy.validation_time)
+}
+
+/// Validate a single signature at an explicit `validation_time` without cloning or mutating
+/// a shared [`EtsiValidationPolicy`] (e.g. a server holding loaded EU TSLs across requests).
+pub fn validate_signature_etsi_at(
+    input: &SignatureValidationInput,
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
 ) -> EtsiSignatureValidation {
     let mut blocks = Vec::new();
     let mut warnings = Vec::new();
@@ -510,10 +520,10 @@ pub fn validate_signature_etsi(
         format_label: input.format_label.clone(),
         indication: ValidationIndication::Indeterminate,
         sub_indication: Some(ValidationSubIndication::Generic),
-        validation_time: policy.validation_time,
-        best_signature_time: policy.validation_time,
+        validation_time,
+        best_signature_time: validation_time,
         poes: vec![ProofOfExistence {
-            time: policy.validation_time,
+            time: validation_time,
             kind: PoeKind::ValidationTime,
             tsa_subject: None,
             tsa_trusted: false,
@@ -679,8 +689,7 @@ pub fn validate_signature_etsi(
         return result;
     };
 
-    let Ok(leaf_assessment_at_val) = assess_document_signing(leaf_der, policy.validation_time)
-    else {
+    let Ok(leaf_assessment_at_val) = assess_document_signing(leaf_der, validation_time) else {
         let msg = "signing certificate DER is malformed";
         blocks.push(BuildingBlockResult {
             name: "ISC".into(),
@@ -716,7 +725,14 @@ pub fn validate_signature_etsi(
     let mut earliest_arc_ts: Option<SystemTime> = None;
 
     for ts_in in &input.timestamps {
-        let ts_res = validate_timestamp(ts_in, &all_certs, &all_crls, &all_ocsps, policy);
+        let ts_res = validate_timestamp_at(
+            ts_in,
+            &all_certs,
+            &all_crls,
+            &all_ocsps,
+            policy,
+            validation_time,
+        );
         if ts_res.indication == ValidationIndication::TotalPassed {
             if let Some(gen_time) = ts_res.gen_time {
                 let poe = ProofOfExistence {
@@ -778,12 +794,13 @@ pub fn validate_signature_etsi(
                 kind: PoeKind::EvidenceRecord,
                 check: ts_check.clone(),
             };
-            let ts_res = validate_timestamp_with_poe(
+            let ts_res = validate_timestamp_with_poe_at(
                 &ts_in,
                 &all_certs,
                 &all_crls,
                 &all_ocsps,
                 policy,
+                validation_time,
                 covering_poe,
             );
             if ts_res.indication == ValidationIndication::TotalPassed {
@@ -831,7 +848,7 @@ pub fn validate_signature_etsi(
         .iter()
         .map(|p| p.time)
         .min()
-        .unwrap_or(policy.validation_time);
+        .unwrap_or(validation_time);
     result.best_signature_time = best_signature_time;
 
     // Timestamp ordering checks (ETSI EN 319 102-1 §5.6.3.4) & TimestampDelay.
@@ -1076,7 +1093,7 @@ pub fn validate_signature_etsi(
     }
 
     // 5. X.509 Certificate Validation (XCV) at Best Signature Time
-    let anchors_at_bst = collect_anchors_at(policy, best_signature_time);
+    let anchors_at_bst = collect_anchors_at_time(policy, best_signature_time, validation_time);
     let chain = verify_certificate_chain_with_model(
         leaf_der,
         &all_certs,
@@ -1088,7 +1105,7 @@ pub fn validate_signature_etsi(
     result.verified_chain_der = chain.verified_chain_der.clone();
 
     // Candidate instants at which revocation evidence may be cryptographically evaluated.
-    let mut rev_probe_times: Vec<SystemTime> = vec![policy.validation_time, best_signature_time];
+    let mut rev_probe_times: Vec<SystemTime> = vec![validation_time, best_signature_time];
     for poe in &trusted_poes {
         if !rev_probe_times.contains(&poe.time) {
             rev_probe_times.push(poe.time);
@@ -1537,14 +1554,23 @@ pub fn validate_signature_etsi(
     result
 }
 
-fn validate_timestamp(
+fn validate_timestamp_at(
     ts: &TimestampValidationInput,
     all_certs: &[Vec<u8>],
     all_crls: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
 ) -> TimestampValidationResult {
-    validate_timestamp_with_poe(ts, all_certs, all_crls, all_ocsps, policy, None)
+    validate_timestamp_with_poe_at(
+        ts,
+        all_certs,
+        all_crls,
+        all_ocsps,
+        policy,
+        validation_time,
+        None,
+    )
 }
 
 pub(crate) fn validate_timestamp_with_poe(
@@ -1553,6 +1579,26 @@ pub(crate) fn validate_timestamp_with_poe(
     all_crls: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     policy: &EtsiValidationPolicy,
+    covering_poe: Option<SystemTime>,
+) -> TimestampValidationResult {
+    validate_timestamp_with_poe_at(
+        ts,
+        all_certs,
+        all_crls,
+        all_ocsps,
+        policy,
+        policy.validation_time,
+        covering_poe,
+    )
+}
+
+pub(crate) fn validate_timestamp_with_poe_at(
+    ts: &TimestampValidationInput,
+    all_certs: &[Vec<u8>],
+    all_crls: &[Vec<u8>],
+    all_ocsps: &[Vec<u8>],
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
     covering_poe: Option<SystemTime>,
 ) -> TimestampValidationResult {
     let gen_time = ts.check.gen_time.as_deref().and_then(parse_iso8601_time);
@@ -1592,7 +1638,7 @@ pub(crate) fn validate_timestamp_with_poe(
     // Crypto evaluation instant: when a newer ER/archive POE protects this timestamp (RFC 4998 §5.3),
     // evaluate crypto constraints at the earliest covering POE or genTime.
     let crypto_eval_time = match covering_poe {
-        Some(poe_t) => poe_t.min(policy.validation_time),
+        Some(poe_t) => poe_t.min(validation_time),
         None => gen_t,
     };
 
@@ -1633,7 +1679,7 @@ pub(crate) fn validate_timestamp_with_poe(
         }
     }
 
-    let anchors_at_gen = collect_anchors_at(policy, gen_t);
+    let anchors_at_gen = collect_anchors_at_time(policy, gen_t, validation_time);
     let tsa_chain = verify_certificate_chain_with_model(
         tsa_cert_der,
         all_certs,
@@ -1661,7 +1707,7 @@ pub(crate) fn validate_timestamp_with_poe(
 
     // Check TSA certificate revocation (mandatory revocation check when `policy.tsa_revocation_level == Fail`).
     if let Some(issuer_der) = tsa_chain.issuer_der.as_deref() {
-        let probe = [policy.validation_time, gen_t];
+        let probe = [validation_time, gen_t];
         let enforce_rev_crypto =
             policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
         let tsa_rev_opts =
@@ -1916,6 +1962,7 @@ pub(crate) fn evaluate_cert_revocation(
         }
     };
 
+    // Evaluate OCSP responses first across probe times.
     for &t in probe_times {
         for ocsp in ocsps {
             if enforce_crypto {
@@ -1952,7 +1999,13 @@ pub(crate) fn evaluate_cert_revocation(
                 }
             }
         }
-        for crl in crls {
+    }
+
+    // Parse and cryptographically verify each CRL ONCE across all probe times (avoiding
+    // repeated multi-MiB DER parses and signature verifications per control time).
+    for crl in crls {
+        let mut eligible_times: Vec<SystemTime> = Vec::with_capacity(probe_times.len());
+        for &t in probe_times {
             if enforce_crypto {
                 let status = rev_crypto.check_crl_crypto(crl, t);
                 if status != CryptoAlgorithmStatus::Accepted {
@@ -1965,7 +2018,14 @@ pub(crate) fn evaluate_cert_revocation(
                     continue;
                 }
             }
-            let details = verify_crl_detailed(crl, cert_der, issuer_der, t, rev_opts);
+            eligible_times.push(t);
+        }
+        if eligible_times.is_empty() {
+            continue;
+        }
+        for (t, details) in
+            verify_crl_detailed_at_times(crl, cert_der, issuer_der, &eligible_times, rev_opts)
+        {
             match &details.status {
                 RevocationStatus::Revoked { .. } => return (Some(details.status), None),
                 RevocationStatus::OnHold { .. } => {
@@ -2161,21 +2221,25 @@ pub(crate) fn check_intermediate_revocation(
     (ValidationIndication::TotalPassed, None)
 }
 
-fn is_tsl_acceptable(tsl: &TrustedListSummary, policy: &EtsiValidationPolicy) -> bool {
+fn is_tsl_acceptable(
+    tsl: &TrustedListSummary,
+    policy: &EtsiValidationPolicy,
+    validation_time: SystemTime,
+) -> bool {
     if policy.require_trusted_list_signature && !tsl.signature_verified {
         return false;
     }
     let eidas = &policy.extended.eidas;
     if eidas.tl_not_expired == ConstraintLevel::Fail {
         if let Some(nu) = tsl.next_update.as_deref().and_then(parse_iso8601_time) {
-            if policy.validation_time > nu {
+            if validation_time > nu {
                 return false;
             }
         }
     }
     if eidas.tl_freshness_level == ConstraintLevel::Fail {
         if let (Some(max_age), Some(issued)) = (eidas.tl_freshness, tsl.list_issue_time) {
-            if policy.validation_time > issued + max_age {
+            if validation_time > issued + max_age {
                 return false;
             }
         }
@@ -2194,16 +2258,23 @@ pub(crate) fn collect_anchors_at(
     policy: &EtsiValidationPolicy,
     at_time: SystemTime,
 ) -> Vec<TrustAnchor> {
+    collect_anchors_at_time(policy, at_time, policy.validation_time)
+}
+
+pub(crate) fn collect_anchors_at_time(
+    policy: &EtsiValidationPolicy,
+    at_time: SystemTime,
+    validation_time: SystemTime,
+) -> Vec<TrustAnchor> {
     let mut anchors = policy.trust_anchors.clone();
+    let mut seen: std::collections::HashSet<Vec<u8>> =
+        anchors.iter().map(|a| a.certificate_der.clone()).collect();
     for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy) {
+        if !is_tsl_acceptable(tsl, policy, validation_time) {
             continue;
         }
         for anchor in tsl.anchors_at(at_time) {
-            if !anchors
-                .iter()
-                .any(|a| a.certificate_der == anchor.certificate_der)
-            {
+            if seen.insert(anchor.certificate_der.clone()) {
                 anchors.push(anchor);
             }
         }
@@ -2216,7 +2287,7 @@ pub(crate) fn find_tsl_service<'a>(
     anchor_der: &[u8],
 ) -> Option<&'a TrustService> {
     for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy) {
+        if !is_tsl_acceptable(tsl, policy, policy.validation_time) {
             continue;
         }
         if let Some(svc) = tsl.find_service_for_anchor(anchor_der) {
@@ -2232,7 +2303,7 @@ pub(crate) fn find_tsl_service_of_type<'a>(
     service_type: &str,
 ) -> Option<&'a TrustService> {
     for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy) {
+        if !is_tsl_acceptable(tsl, policy, policy.validation_time) {
             continue;
         }
         if let Some(svc) = tsl.services.iter().find(|s| {

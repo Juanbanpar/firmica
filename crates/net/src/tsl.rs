@@ -15,7 +15,10 @@
 //!   [`firmica_validation::parse_verified_trusted_list_with_policy`] on read so a tampered or
 //!   expired cache file is never trusted.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    resolver::is_non_public_ip_error,
+};
 use firmica_validation::{
     parse_verified_trusted_list_with_policy, TrustAnchor, TrustedListSummary, TslError,
     TslVerificationPolicy, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
@@ -25,11 +28,14 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write as _,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 use url::{Host, Url};
+
+static TSL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Official European Commission EU List of Trusted Lists (LOTL) XML endpoint.
 pub const EU_LOTL_URL: &str = "https://ec.europa.eu/tools/lotl/eu-lotl.xml";
@@ -43,7 +49,6 @@ pub const MAX_TSL_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of ETSI TS 119 612 pivot-LOTL hops followed during OJ certificate rotation.
 pub const MAX_PIVOT_HOPS: usize = 32;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,8 +157,19 @@ pub async fn fetch_tsl_xml(
     options: &TslFetchOptions,
 ) -> Result<Vec<u8>, TslFetchError> {
     let endpoint = validate_tsl_url(endpoint.as_str(), options.allow_http)?;
-    let client = build_tsl_client(&endpoint, options.proxy.as_ref()).await?;
-    get_tsl_xml(&client, &endpoint).await
+    let host_str = endpoint.host_str().unwrap_or_default();
+    if let Some(cfg) = options
+        .proxy
+        .as_ref()
+        .filter(|c| !c.bypasses_host(host_str))
+    {
+        let client = build_proxied_tsl_client(cfg, !options.allow_http)?;
+        get_tsl_xml(&client, &endpoint).await
+    } else {
+        let client =
+            pooled_direct_client(!options.allow_http).map_err(|_| TslFetchError::Connection)?;
+        get_tsl_xml(client, &endpoint).await
+    }
 }
 
 /// Download an ETSI TS 119 612 Trusted List or EU LOTL XML document and cryptographically
@@ -277,7 +293,17 @@ impl TslDiskCache {
         }
         create_private_dir(&self.dir)?;
         let final_path = self.cache_path(url);
-        let tmp_path = final_path.with_extension("xml.tmp");
+        let uniq = TSL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.{}-{}.tmp",
+            final_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tsl.xml"),
+            std::process::id(),
+            uniq
+        );
+        let tmp_path = self.dir.join(tmp_name);
         write_private_file(&tmp_path, xml_bytes)?;
         fs::rename(&tmp_path, &final_path).map_err(|_| {
             let _ = fs::remove_file(&tmp_path);
@@ -720,13 +746,20 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     from_cache = true;
                     Ok(hit)
                 } else {
-                    c.load_or_fetch_verified(
+                    match fetch_verified_trusted_list(
                         &url,
                         &ptr.signing_certificates,
                         validation_time,
                         &fetch_options,
                     )
                     .await
+                    {
+                        Ok((summary, xml)) => {
+                            let _ = c.store(&url, &xml);
+                            Ok(summary)
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             } else {
                 fetch_verified_trusted_list(
@@ -804,60 +837,24 @@ fn extract_next_lotl_signers(
     Ok(next_ptr.signing_certificates.clone())
 }
 
-async fn build_tsl_client(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Client, TslFetchError> {
-    let mut builder = Client::builder()
+fn build_proxied_tsl_client(cfg: &ProxyConfig, https_only: bool) -> Result<Client, TslFetchError> {
+    let req_proxy = cfg
+        .to_reqwest_proxy()
+        .map_err(|_| TslFetchError::Connection)?;
+    Client::builder()
         .no_proxy()
+        .https_only(https_only)
         .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
-        .pool_max_idle_per_host(0);
-
-    let host_str = endpoint.host_str().unwrap_or_default();
-    let use_proxy = proxy.filter(|cfg| !cfg.bypasses_host(host_str));
-
-    if let Some(cfg) = use_proxy {
-        let req_proxy = cfg
-            .to_reqwest_proxy()
-            .map_err(|_| TslFetchError::Connection)?;
-        builder = builder.proxy(req_proxy);
-    } else {
-        let addrs = resolve_public_addresses(endpoint).await?;
-        if let Some(Host::Domain(domain)) = endpoint.host() {
-            builder = builder.resolve_to_addrs(domain, &addrs);
-        }
-    }
-
-    builder.build().map_err(|_| TslFetchError::Connection)
+        .proxy(req_proxy)
+        .build()
+        .map_err(|_| TslFetchError::Connection)
 }
 
-async fn resolve_public_addresses(endpoint: &Url) -> Result<Vec<SocketAddr>, TslFetchError> {
-    let host = endpoint.host().ok_or(TslFetchError::InvalidUrl)?;
-    let port = endpoint
-        .port_or_known_default()
-        .ok_or(TslFetchError::InvalidUrl)?;
-    let addrs: Vec<SocketAddr> = match host {
-        Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        Host::Domain(domain) => tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| TslFetchError::Connection)?
-            .take(MAX_ADDRESSES + 1)
-            .collect(),
-    };
-    if addrs.is_empty() || addrs.len() > MAX_ADDRESSES {
-        return Err(TslFetchError::NonPublicAddress);
-    }
-    if addrs.iter().any(|addr| !is_public(addr.ip())) {
-        return Err(TslFetchError::NonPublicAddress);
-    }
-    Ok(addrs)
-}
-
-async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetchError> {
+pub(crate) async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetchError> {
     let mut response = client
         .get(endpoint.clone())
         .header(
@@ -894,7 +891,9 @@ async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetc
 }
 
 fn classify_error(err: reqwest::Error) -> TslFetchError {
-    if err.is_timeout() {
+    if is_non_public_ip_error(&err) {
+        TslFetchError::NonPublicAddress
+    } else if err.is_timeout() {
         TslFetchError::Timeout
     } else {
         TslFetchError::Connection
