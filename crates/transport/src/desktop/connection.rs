@@ -30,7 +30,9 @@ pub(super) async fn handle(
     activity_reset: Arc<Notify>,
     requests: mpsc::Sender<PendingRequest>,
 ) -> Result<(), TransportError> {
-    let expected_host = stream.local_addr()?.to_string();
+    let local_addr = stream.local_addr()?;
+    let expected_ip_host = local_addr.to_string();
+    let expected_localhost_host = format!("localhost:{}", local_addr.port());
     let acceptor = TlsAcceptor::from(tls);
     let stream = timeout(Duration::from_secs(5), acceptor.accept(stream))
         .await
@@ -50,8 +52,14 @@ pub(super) async fn handle(
             .next()
             .and_then(|value| value.to_str().ok())
             .filter(|_| headers.next().is_none());
-        let host_ok = request.headers().get("host").and_then(|v| v.to_str().ok())
-            == Some(expected_host.as_str());
+        let host_ok = request
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| {
+                h == expected_ip_host.as_str()
+                    || h.eq_ignore_ascii_case(expected_localhost_host.as_str())
+            });
         let valid_target = host_ok && request.uri().path() == "/";
         let allowed = origins.borrow();
         if let Some(authorized) = single_origin

@@ -29,7 +29,7 @@ pub fn update<E: From<Error>>(
     lock_name: &str,
     edit: impl FnOnce(Option<SecretBox<Vec<u8>>>) -> Result<Vec<u8>, E>,
 ) -> Result<(), E> {
-    let directory = storage::prepare(&storage::config_base()?)?;
+    let directory = storage::prepare(&storage::config_base()?, PROFILE_PARENT)?;
     let _lock = storage::lock(&directory.join(lock_name))?;
     let bytes = edit(read_optional(&directory, name)?)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {

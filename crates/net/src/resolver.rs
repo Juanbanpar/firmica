@@ -27,8 +27,7 @@ impl Error for NonPublicIpError {}
 
 /// Return `true` if `err` (or any source in its chain) was caused by
 /// [`PublicIpResolver`] rejecting a non-public IP address.
-#[allow(dead_code)]
-pub(crate) fn is_non_public_ip_error(err: &(dyn Error + 'static)) -> bool {
+pub fn is_non_public_ip_error(err: &(dyn Error + 'static)) -> bool {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(source) = current {
         if source.is::<NonPublicIpError>() {

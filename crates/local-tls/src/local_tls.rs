@@ -14,6 +14,7 @@ use openssl::{
     nid::Nid,
     pkey::{PKey, Private},
     rand::rand_bytes,
+    ssl::{SslContext, SslFiletype, SslMethod},
     stack::Stack,
     x509::{
         extension::{
@@ -63,6 +64,98 @@ const PROFILE_PARENT: &str = "firmica";
 const PROFILE_PARENT: &str = "org.firmica.client";
 #[cfg(windows)]
 const PROFILE_PARENT: &str = "firmica-config";
+
+const DEFAULT_CA_CN: &str = "Firmica local browser CA";
+const DEFAULT_LEAF_CN: &str = "Firmica loopback listener";
+const DEFAULT_NSS_NICKNAME: &str = "Firmica Local Loopback CA";
+
+/// Application branding and per-user storage identity for [`Profiles`] and [`crate::browser_trust`].
+///
+/// Third-party applications embedding `firmica-local-tls` should construct a custom
+/// [`AppIdentity`] via [`AppIdentity::custom`] so their loopback CA, server leaf CN,
+/// NSS nickname, and config directory do not collide with Firmica Desktop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppIdentity {
+    /// Subdirectory name created under the platform per-user config directory.
+    pub config_dir_name: String,
+    /// X.509 Common Name for the per-user NameConstraints-locked loopback CA.
+    pub ca_common_name: String,
+    /// X.509 Common Name for the loopback server leaf certificate.
+    pub leaf_common_name: String,
+    /// NSS database nickname used on Linux Chromium/Gecko stores.
+    pub nss_nickname: String,
+}
+
+impl Default for AppIdentity {
+    fn default() -> Self {
+        Self::firmica()
+    }
+}
+
+impl AppIdentity {
+    /// Default identity used by Firmica Desktop.
+    pub fn firmica() -> Self {
+        Self {
+            config_dir_name: PROFILE_PARENT.to_owned(),
+            ca_common_name: DEFAULT_CA_CN.to_owned(),
+            leaf_common_name: DEFAULT_LEAF_CN.to_owned(),
+            nss_nickname: DEFAULT_NSS_NICKNAME.to_owned(),
+        }
+    }
+
+    /// Construct a validated custom application identity.
+    ///
+    /// Rejects empty fields, control characters, path separators, or `..` traversal
+    /// components in `config_dir_name`.
+    pub fn custom(
+        config_dir_name: impl Into<String>,
+        ca_common_name: impl Into<String>,
+        leaf_common_name: impl Into<String>,
+        nss_nickname: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let config_dir_name = config_dir_name.into();
+        let ca_common_name = ca_common_name.into();
+        let leaf_common_name = leaf_common_name.into();
+        let nss_nickname = nss_nickname.into();
+
+        if config_dir_name.is_empty()
+            || config_dir_name.len() > 128
+            || config_dir_name == "."
+            || config_dir_name == ".."
+            || config_dir_name
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\')
+        {
+            return Err(Error::Directory);
+        }
+        for label in [&ca_common_name, &leaf_common_name, &nss_nickname] {
+            if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(Self {
+            config_dir_name,
+            ca_common_name,
+            leaf_common_name,
+            nss_nickname,
+        })
+    }
+}
+
+/// Checks that a setting is exactly one canonical HTTP(S) browser origin.
+/// Wildcards, paths, credentials, queries, fragments and opaque origins are rejected.
+pub fn validate_origin(origin: &str) -> Result<(), Error> {
+    if origin.len() > 2048 || origin.contains('*') {
+        return Err(Error::Origin);
+    }
+    let parsed = url::Url::parse(origin).map_err(|_| Error::Origin)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.origin().ascii_serialization() != origin
+    {
+        return Err(Error::Origin);
+    }
+    Ok(())
+}
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
@@ -174,7 +267,8 @@ pub fn execute(command: Command) -> Result<(), Error> {
         Command::Renew => profiles.renew()?,
         Command::Status => profiles.load()?.ok_or(Error::Missing)?,
         Command::Origins { command } => {
-            let directory = profile_directory(&profiles.base)?.ok_or(Error::Missing)?;
+            let directory =
+                profile_directory(&profiles.base, &profiles.identity)?.ok_or(Error::Missing)?;
             let origins = match command {
                 OriginCommand::List => read_origins(&directory)?,
                 OriginCommand::Add { origin } => update_origins(&directory, origin, true)?,
@@ -205,23 +299,38 @@ fn print_origins(origins: &BTreeSet<String>) {
 /// Browser TLS profiles stored under a desktop configuration directory.
 pub struct Profiles {
     base: PathBuf,
+    identity: AppIdentity,
 }
 
 impl Profiles {
-    /// Use the platform configuration directory for the current user.
+    /// Use the platform configuration directory for the current user with [`AppIdentity::firmica`].
     pub fn system() -> Result<Self, Error> {
-        Ok(Self::at(storage::config_base()?))
+        Self::system_with_identity(AppIdentity::firmica())
     }
 
-    /// Use an explicit configuration directory. The profile keeps its usual
-    /// ownership, permissions and publication checks.
+    /// Use the platform configuration directory for the current user with a custom [`AppIdentity`].
+    pub fn system_with_identity(identity: AppIdentity) -> Result<Self, Error> {
+        Ok(Self::at_with_identity(storage::config_base()?, identity))
+    }
+
+    /// Use an explicit configuration directory with [`AppIdentity::firmica`].
     pub fn at(base: PathBuf) -> Self {
-        Self { base }
+        Self::at_with_identity(base, AppIdentity::firmica())
+    }
+
+    /// Use an explicit configuration directory and custom [`AppIdentity`].
+    pub fn at_with_identity(base: PathBuf, identity: AppIdentity) -> Self {
+        Self { base, identity }
+    }
+
+    /// Active [`AppIdentity`] for this profile manager.
+    pub fn identity(&self) -> &AppIdentity {
+        &self.identity
     }
 
     /// Read and validate the profile and its authorized origins.
     pub fn load(&self) -> Result<Option<Profile>, Error> {
-        load(&self.base)
+        load(&self.base, &self.identity)
     }
 
     /// Report the public trust configuration after validating the profile.
@@ -231,12 +340,12 @@ impl Profiles {
 
     /// Create a TLS identity and authorize the first browser origin.
     pub fn initialize(&self, origin: &str) -> Result<Profile, Error> {
-        initialize(&self.base, Some(origin))
+        initialize(&self.base, Some(origin), &self.identity)
     }
 
     /// Create a TLS identity with an optional initial browser origin.
     pub fn initialize_profile(&self, origin: Option<&str>) -> Result<Profile, Error> {
-        initialize(&self.base, origin)
+        initialize(&self.base, origin, &self.identity)
     }
 
     /// Return the existing validated TLS profile, or create a new unique local
@@ -248,7 +357,7 @@ impl Profiles {
         if let Some(profile) = self.load()? {
             return Ok(profile);
         }
-        match initialize(&self.base, None) {
+        match initialize(&self.base, None, &self.identity) {
             Ok(profile) => Ok(profile),
             Err(Error::Exists) => self.load()?.ok_or(Error::Invalid),
             Err(error) => Err(error),
@@ -261,7 +370,7 @@ impl Profiles {
     /// If no profile exists yet, initializes a new one. Fails closed if
     /// directory permissions or the saved origin list are invalid.
     pub fn renew(&self) -> Result<Profile, Error> {
-        renew(&self.base)
+        renew(&self.base, &self.identity)
     }
 
     /// Export a copy of the public trust certificate (`ca.pem`) without overwriting
@@ -285,11 +394,15 @@ impl Profiles {
         Ok(())
     }
 
-    /// Verify the saved TLS profile, rustls server identity, and IPv4 loopback binding.
+    /// Verify the saved TLS profile, OpenSSL server certificate/key pair, and IPv4 loopback binding.
     pub fn self_test(&self) -> Result<ProfileStatus, Error> {
         let profile = self.load()?.ok_or(Error::Missing)?;
-        firmica_transport::load_tls(&profile.certificate, &profile.key)
+        let mut ctx = SslContext::builder(SslMethod::tls_server()).map_err(|_| Error::Invalid)?;
+        ctx.set_certificate_chain_file(&profile.certificate)
             .map_err(|_| Error::Invalid)?;
+        ctx.set_private_key_file(&profile.key, SslFiletype::PEM)
+            .map_err(|_| Error::Invalid)?;
+        ctx.check_private_key().map_err(|_| Error::Invalid)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         drop(listener);
         profile.status()
@@ -297,25 +410,25 @@ impl Profiles {
 
     /// Update the authorized origins while keeping the existing TLS identity.
     pub fn update_origin(&self, origin: String, add: bool) -> Result<ProfileStatus, Error> {
-        let directory = profile_directory(&self.base)?.ok_or(Error::Missing)?;
+        let directory = profile_directory(&self.base, &self.identity)?.ok_or(Error::Missing)?;
         let mut profile = read_profile(&directory)?;
         profile.origins = update_origins(&directory, origin, add)?;
         profile.status()
     }
 }
 
-fn initialize(base: &Path, origin: Option<&str>) -> Result<Profile, Error> {
+fn initialize(base: &Path, origin: Option<&str>, identity: &AppIdentity) -> Result<Profile, Error> {
     if let Some(origin) = origin {
-        firmica_transport::validate_origin(origin).map_err(|_| Error::Origin)?;
+        validate_origin(origin)?;
     }
-    let parent = storage::prepare(base)?;
+    let parent = storage::prepare(base, &identity.config_dir_name)?;
     let destination = parent.join("browser-tls");
     if fs::symlink_metadata(&destination).is_ok() {
         return Err(Error::Exists);
     }
     let staging = storage::staging(&parent)?;
-    let (authority_key, authority) = authority()?;
-    let (server_key, server) = listener(&authority_key, &authority)?;
+    let (authority_key, authority) = authority(&identity.ca_common_name)?;
+    let (server_key, server) = listener(&authority_key, &authority, &identity.leaf_common_name)?;
     // No CA key bytes are serialized, even into the temporary profile.
     drop(authority_key);
     let server_key = SecretBox::new(Box::new(server_key.private_key_to_pem_pkcs8()?));
@@ -333,11 +446,11 @@ fn initialize(base: &Path, origin: Option<&str>) -> Result<Profile, Error> {
     read_profile(&destination)
 }
 
-fn renew(base: &Path) -> Result<Profile, Error> {
-    let Some(directory) = profile_directory(base)? else {
-        return match initialize(base, None) {
+fn renew(base: &Path, identity: &AppIdentity) -> Result<Profile, Error> {
+    let Some(directory) = profile_directory(base, identity)? else {
+        return match initialize(base, None, identity) {
             Ok(profile) => Ok(profile),
-            Err(Error::Exists) => load(base)?.ok_or(Error::Invalid),
+            Err(Error::Exists) => load(base, identity)?.ok_or(Error::Invalid),
             Err(error) => Err(error),
         };
     };
@@ -349,8 +462,8 @@ fn renew(base: &Path) -> Result<Profile, Error> {
         origin_bytes.push('\n');
     }
     let staging = storage::staging(&directory)?;
-    let (authority_key, authority) = authority()?;
-    let (server_key, server) = listener(&authority_key, &authority)?;
+    let (authority_key, authority) = authority(&identity.ca_common_name)?;
+    let (server_key, server) = listener(&authority_key, &authority, &identity.leaf_common_name)?;
     // No CA key bytes are serialized, even into the temporary staging directory.
     drop(authority_key);
     let server_key = SecretBox::new(Box::new(server_key.private_key_to_pem_pkcs8()?));
@@ -368,15 +481,15 @@ fn renew(base: &Path) -> Result<Profile, Error> {
     read_profile(&directory)
 }
 
-fn load(base: &Path) -> Result<Option<Profile>, Error> {
-    profile_directory(base)?
+fn load(base: &Path, identity: &AppIdentity) -> Result<Option<Profile>, Error> {
+    profile_directory(base, identity)?
         .as_deref()
         .map(read_profile)
         .transpose()
 }
 
-fn profile_directory(base: &Path) -> Result<Option<PathBuf>, Error> {
-    let parent = base.join(PROFILE_PARENT);
+fn profile_directory(base: &Path, identity: &AppIdentity) -> Result<Option<PathBuf>, Error> {
+    let parent = base.join(&identity.config_dir_name);
     let directory = parent.join("browser-tls");
     for (path, private) in [
         (base, false),
@@ -398,7 +511,7 @@ fn read_origins(directory: &Path) -> Result<BTreeSet<String>, Error> {
         .map_err(|_| Error::Origin)?
         .split_terminator('\n')
     {
-        firmica_transport::validate_origin(origin).map_err(|_| Error::Origin)?;
+        validate_origin(origin)?;
         if !origins.insert(origin.to_owned()) {
             return Err(Error::Origin);
         }
@@ -407,7 +520,7 @@ fn read_origins(directory: &Path) -> Result<BTreeSet<String>, Error> {
 }
 
 fn update_origins(directory: &Path, origin: String, add: bool) -> Result<BTreeSet<String>, Error> {
-    firmica_transport::validate_origin(&origin).map_err(|_| Error::Origin)?;
+    validate_origin(&origin)?;
     // Lock a separate file so replacing the allowlist does not replace the lock.
     let _lock = storage::lock(&directory.join("origins.lock"))?;
     let mut origins = read_origins(directory)?;
@@ -508,9 +621,9 @@ fn certificate(key: &PKey<Private>, common_name: &str) -> Result<X509Builder, Er
     Ok(certificate)
 }
 
-fn authority() -> Result<(PKey<Private>, X509), Error> {
+fn authority(common_name: &str) -> Result<(PKey<Private>, X509), Error> {
     let key = key()?;
-    let mut builder = certificate(&key, "Firmica local browser CA")?;
+    let mut builder = certificate(&key, common_name)?;
     let name = builder.x509v3_context(None, None);
     let identifier = SubjectKeyIdentifier::new().build(&name)?;
     builder.append_extension(BasicConstraints::new().critical().ca().pathlen(0).build()?)?;
@@ -545,9 +658,13 @@ fn authority() -> Result<(PKey<Private>, X509), Error> {
     Ok((key, builder.build()))
 }
 
-fn listener(issuer: &PKey<Private>, authority: &X509) -> Result<(PKey<Private>, X509), Error> {
+fn listener(
+    issuer: &PKey<Private>,
+    authority: &X509,
+    common_name: &str,
+) -> Result<(PKey<Private>, X509), Error> {
     let key = key()?;
-    let mut builder = certificate(&key, "Firmica loopback listener")?;
+    let mut builder = certificate(&key, common_name)?;
     builder.set_issuer_name(authority.subject_name())?;
     builder.append_extension(BasicConstraints::new().critical().build()?)?;
     builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
@@ -555,6 +672,7 @@ fn listener(issuer: &PKey<Private>, authority: &X509) -> Result<(PKey<Private>, 
     let context = builder.x509v3_context(Some(authority), None);
     let subject = SubjectAlternativeName::new()
         .ip("127.0.0.1")
+        .dns("localhost")
         .build(&context)?;
     let identifier = AuthorityKeyIdentifier::new().keyid(true).build(&context)?;
     builder.append_extension(subject)?;
@@ -571,7 +689,7 @@ mod tests {
     #[test]
     fn root_constraints_reject_an_otherwise_valid_non_loopback_certificate() {
         let temporary = tempfile::tempdir().unwrap();
-        let (issuer, authority) = authority().unwrap();
+        let (issuer, authority) = authority(DEFAULT_CA_CN).unwrap();
         let key = key().unwrap();
         let mut builder = certificate(&key, "Synthetic forbidden host").unwrap();
         builder.set_issuer_name(authority.subject_name()).unwrap();

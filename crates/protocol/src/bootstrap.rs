@@ -22,6 +22,37 @@ impl fmt::Debug for WebSocketBootstrap {
 }
 
 impl WebSocketBootstrap {
+    /// Construct and validate a [`WebSocketBootstrap`] directly without synthesizing an
+    /// `afirma://` URI (useful for embedders and integration tests).
+    ///
+    /// Enforces protocol 4.x, 1–3 unprivileged ports (`>= 1024`), and a 16–128 byte
+    /// ASCII alphanumeric session identifier.
+    pub fn new(
+        version: ProtocolVersion,
+        ports: Vec<u16>,
+        session: impl Into<String>,
+        asynchronous: bool,
+    ) -> Result<Self, ParseError> {
+        if version.major != 4 {
+            return Err(ParseError::Version);
+        }
+        let session = session.into();
+        if !(16..=128).contains(&session.len())
+            || !session.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(ParseError::Session);
+        }
+        if ports.is_empty() || ports.len() > 3 || ports.iter().any(|p| *p < 1024) {
+            return Err(ParseError::Ports);
+        }
+        Ok(Self {
+            version,
+            ports,
+            session,
+            asynchronous,
+        })
+    }
+
     /// Requires protocol 4/4.1, an ASCII alphanumeric session and 1–3 unprivileged ports.
     /// AutoScript compatibility codes above 3 use asynchronous protocol 4.1, even
     /// when the bootstrap advertises 4. The pinned client uses this form so it can

@@ -11,9 +11,10 @@ keywords = ["dnie", "smartcard", "pace", "pcsc", "eidas"]
 categories = ["cryptography", "authentication", "hardware-support"]
 
 [features]
-default = []
+default = ["cwa14890"]
 cwa14890 = ["dep:crypto-bigint"]
 pcsc = ["dep:pcsc"]
+ccid = ["dep:firmica-ccid"]
 test-cwa-keyset = ["cwa14890", "dep:serde", "dep:serde_json"]
 fuzzing = []
 
@@ -24,6 +25,7 @@ bp384.workspace = true
 cbc = { version = "0.2.1", default-features = false, features = ["alloc", "block-padding"] }
 der = { workspace = true, features = ["std", "oid"] }
 elliptic-curve = { version = "0.14.3", default-features = false, features = ["arithmetic", "sec1"] }
+firmica-ccid = { workspace = true, optional = true }
 firmica-signing.workspace = true
 flate2.workspace = true
 getrandom = { version = "0.4.3", default-features = false, features = ["sys_rng"] }

@@ -23,8 +23,8 @@ pub use placement::{
 pub use text::{ExtractedText, TextLine};
 
 use hayro::{
-    hayro_interpret::{InterpreterSettings, TransformExt},
-    hayro_syntax::Pdf,
+    hayro_interpret::{InterpreterCache, InterpreterSettings, TransformExt},
+    hayro_syntax::{LoadPdfError, Pdf},
     vello_cpu::color::palette::css::WHITE,
     PixmapSettings, RenderCache, RenderSettings,
 };
@@ -42,6 +42,8 @@ pub const MIN_ALLOWED_DIMENSION: u32 = 160;
 pub const MAX_PREVIEW_BYTES: usize = firmica_signing::limits::MAX_CONTENT_BYTES + 5 * 1024 * 1024;
 /// Maximum cached rendered pages retained per [`Preview`] instance.
 const DEFAULT_CACHE_CAPACITY: usize = 8;
+/// Maximum cached extracted-text pages retained per [`Preview`] instance.
+const DEFAULT_TEXT_CACHE_CAPACITY: usize = 32;
 
 /// Errors returned while opening or rendering a PDF preview.
 #[derive(Debug, Error)]
@@ -49,9 +51,15 @@ pub enum Error {
     /// Input PDF exceeds [`MAX_PREVIEW_BYTES`].
     #[error("PDF exceeds the preview size limit")]
     TooLarge,
-    /// Input PDF could not be parsed or decrypted.
-    #[error("cannot open PDF document for preview")]
-    Open,
+    /// Input PDF is encrypted and requires a password.
+    #[error("PDF is encrypted and requires a password")]
+    PasswordRequired,
+    /// Provided password did not decrypt the PDF.
+    #[error("incorrect PDF password")]
+    InvalidPassword,
+    /// Input PDF is malformed, empty, or uses an unsupported PDF feature.
+    #[error("invalid or unsupported PDF document")]
+    InvalidPdf,
     /// Requested one-based page number does not exist.
     #[error("invalid PDF page number {0}")]
     InvalidPage(u32),
@@ -83,17 +91,36 @@ pub struct RenderedPage {
     pub text: Arc<ExtractedText>,
 }
 
-/// Stateful PDF preview session with a bounded rendered-page LRU cache.
-///
-/// Reuses the parsed [`Pdf`] across page flips and caches rendered pages keyed by
-/// `(page, quantized_max_dimension)`.
+/// Raw unencoded RGBA8 rendered PDF page (4 bytes per pixel, premultiplied sRGB)
+/// avoiding PNG compression overhead for native GPU/canvas consumers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderedRgbaPage {
+    /// One-based page number.
+    pub page: u32,
+    /// Total selectable pages in the PDF.
+    pub pages: u32,
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel height.
+    pub height: u32,
+    /// Raw RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba: Arc<[u8]>,
+    /// Affine transform `[a, b, c, d, x, y]` mapping PDF user space to normalized `[0, 1]`.
+    pub transform: [f64; 6],
+    /// Extracted accessible text lines and reading-order plain text for this page.
+    pub text: Arc<ExtractedText>,
+}
+
+/// Stateful PDF preview session with bounded rendered-page and text LRU caches.
 pub struct Preview {
     pdf: Pdf,
     pages: u32,
     cache: HashMap<(u32, u32), RenderedPage>,
     order: VecDeque<(u32, u32)>,
     text_cache: HashMap<u32, Arc<ExtractedText>>,
+    text_order: VecDeque<u32>,
     cache_capacity: usize,
+    text_cache_capacity: usize,
 }
 
 impl Preview {
@@ -116,13 +143,20 @@ impl Preview {
         if bytes.len() > MAX_PREVIEW_BYTES {
             return Err(Error::TooLarge);
         }
-        let pdf = match password.filter(|pw| !pw.is_empty()) {
-            Some(pw) => Pdf::new_with_password(bytes, pw).map_err(|_| Error::Open)?,
-            None => Pdf::new(bytes).map_err(|_| Error::Open)?,
+        let supplied_pw = password.filter(|pw| !pw.is_empty());
+        let pdf = match supplied_pw {
+            Some(pw) => Pdf::new_with_password(bytes, pw).map_err(|err| match err {
+                LoadPdfError::Decryption(_) => Error::InvalidPassword,
+                _ => Error::InvalidPdf,
+            })?,
+            None => Pdf::new(bytes).map_err(|err| match err {
+                LoadPdfError::Decryption(_) => Error::PasswordRequired,
+                _ => Error::InvalidPdf,
+            })?,
         };
         let pages = u32::try_from(pdf.pages().len()).map_err(|_| Error::InvalidDimensions)?;
         if pages == 0 {
-            return Err(Error::Open);
+            return Err(Error::InvalidPdf);
         }
         Ok(Self {
             pdf,
@@ -130,7 +164,9 @@ impl Preview {
             cache: HashMap::new(),
             order: VecDeque::new(),
             text_cache: HashMap::new(),
+            text_order: VecDeque::new(),
             cache_capacity: DEFAULT_CACHE_CAPACITY,
+            text_cache_capacity: DEFAULT_TEXT_CACHE_CAPACITY,
         })
     }
 
@@ -139,9 +175,10 @@ impl Preview {
         self.pages
     }
 
-    /// Render one-based `page_number` with its longest pixel dimension capped at `max_dimension`.
+    /// Render one-based `page_number` to a PNG-encoded [`RenderedPage`] with its longest
+    /// pixel dimension capped at `max_dimension`.
     ///
-    /// Results are cached in a bounded LRU cache so revisiting recent pages is instantaneous.
+    /// Results are cached in a bounded LRU cache and share decoded fonts/glyphs across pages.
     pub fn render_page(
         &mut self,
         page_number: u32,
@@ -154,68 +191,124 @@ impl Preview {
             return Ok(hit);
         }
 
-        let index = usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
-            .map_err(|_| Error::InvalidPage(page_number))?;
-        let page = self
-            .pdf
-            .pages()
-            .get(index)
-            .ok_or(Error::InvalidPage(page_number))?;
-        let crop = page.intersected_crop_box();
-        let (width, height) = page.render_dimensions();
-        if crop.width() <= 0.0 || crop.height() <= 0.0 || !width.is_finite() || !height.is_finite()
-        {
-            return Err(Error::InvalidDimensions);
-        }
-        let target_dim = clamped_dim as f32;
-        let scale = target_dim / width.max(height).max(1.0);
-        if width * scale < 1.0 || height * scale < 1.0 {
-            return Err(Error::InvalidDimensions);
-        }
-
-        let interpreter_settings = InterpreterSettings::default();
-        let render_cache = RenderCache::new();
-        let pixmap = hayro::render(
-            page,
-            &render_cache,
-            &interpreter_settings,
-            &RenderSettings::default(),
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
-        );
+        let (pixmap, transform, text) = self.rasterize_page(page_number, clamped_dim)?;
         let pixel_width = u32::from(pixmap.width());
         let pixel_height = u32::from(pixmap.height());
         let png: Arc<[u8]> = pixmap.into_png().map_err(|_| Error::Encode)?.into();
-
-        let text = if let Some(cached_text) = self.text_cache.get(&page_number) {
-            cached_text.clone()
-        } else {
-            let extracted = Arc::new(text::extract_page_text(
-                page,
-                &hayro::hayro_interpret::InterpreterCache::new(),
-                &interpreter_settings,
-            ));
-            self.text_cache.insert(page_number, extracted.clone());
-            extracted
-        };
-
-        let [a, b, c, d, x, y] = page.initial_transform(true).to_kurbo().as_coeffs();
-        let (w, h) = (f64::from(width), f64::from(height));
         let rendered = RenderedPage {
             page: page_number,
             pages: self.pages,
             width: pixel_width,
             height: pixel_height,
             png,
-            transform: [a / w, b / h, c / w, d / h, x / w, y / h],
+            transform,
             text,
         };
 
         self.insert(key, rendered.clone());
         Ok(rendered)
+    }
+
+    /// Render one-based `page_number` directly to raw RGBA8 pixels without PNG compression,
+    /// reusing the bounded extracted-text cache across zoom levels.
+    pub fn render_page_rgba(
+        &mut self,
+        page_number: u32,
+        max_dimension: u32,
+    ) -> Result<RenderedRgbaPage, Error> {
+        let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
+        let (pixmap, transform, text) = self.rasterize_page(page_number, clamped_dim)?;
+        Ok(pixmap_to_rgba_page(
+            page_number,
+            self.pages,
+            &pixmap,
+            transform,
+            text,
+        ))
+    }
+
+    /// Batch-render multiple one-based pages directly to raw RGBA8 pixels while sharing
+    /// a single `hayro` [`RenderCache`] and [`InterpreterCache`] across every page in
+    /// the batch (reusing decoded fonts, glyphs, and images across pages).
+    pub fn render_pages_rgba(
+        &mut self,
+        pages: &[u32],
+        max_dimension: u32,
+    ) -> Result<Vec<RenderedRgbaPage>, Error> {
+        let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
+        let mut results = Vec::with_capacity(pages.len());
+        let mut newly_extracted: Vec<(u32, Arc<ExtractedText>)> = Vec::new();
+        {
+            let all_pages = self.pdf.pages();
+            let render_cache = RenderCache::new();
+            let interpreter_cache = InterpreterCache::new();
+            let interpreter_settings = InterpreterSettings::default();
+            for &page_number in pages {
+                let index =
+                    usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
+                        .map_err(|_| Error::InvalidPage(page_number))?;
+                let page = all_pages
+                    .get(index)
+                    .ok_or(Error::InvalidPage(page_number))?;
+                let cached = self.text_cache.get(&page_number).cloned();
+                let (pixmap, transform, text, was_new) = render_one_page(
+                    page,
+                    clamped_dim,
+                    &render_cache,
+                    &interpreter_cache,
+                    &interpreter_settings,
+                    cached,
+                )?;
+                if was_new {
+                    newly_extracted.push((page_number, text.clone()));
+                }
+                results.push(pixmap_to_rgba_page(
+                    page_number,
+                    self.pages,
+                    &pixmap,
+                    transform,
+                    text,
+                ));
+            }
+        }
+        for (page_number, extracted) in newly_extracted {
+            self.insert_text(page_number, extracted);
+        }
+        Ok(results)
+    }
+
+    fn rasterize_page(
+        &mut self,
+        page_number: u32,
+        clamped_dim: u32,
+    ) -> Result<(hayro::vello_cpu::Pixmap, [f64; 6], Arc<ExtractedText>), Error> {
+        let index = usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
+            .map_err(|_| Error::InvalidPage(page_number))?;
+        let cached_text = self.text_cache.get(&page_number).cloned();
+        let (pixmap, transform, text, was_new) = {
+            let page = self
+                .pdf
+                .pages()
+                .get(index)
+                .ok_or(Error::InvalidPage(page_number))?;
+            let render_cache = RenderCache::new();
+            let interpreter_cache = InterpreterCache::new();
+            let interpreter_settings = InterpreterSettings::default();
+            render_one_page(
+                page,
+                clamped_dim,
+                &render_cache,
+                &interpreter_cache,
+                &interpreter_settings,
+                cached_text,
+            )?
+        };
+        if was_new {
+            self.insert_text(page_number, text.clone());
+        } else {
+            self.touch_text(page_number);
+        }
+        Ok((pixmap, transform, text))
     }
 
     fn touch(&mut self, key: (u32, u32)) {
@@ -234,6 +327,102 @@ impl Preview {
             }
         }
     }
+
+    fn touch_text(&mut self, page: u32) {
+        if let Some(pos) = self
+            .text_order
+            .iter()
+            .position(|existing| *existing == page)
+        {
+            self.text_order.remove(pos);
+        }
+        self.text_order.push_back(page);
+    }
+
+    fn insert_text(&mut self, page: u32, value: Arc<ExtractedText>) {
+        self.text_cache.insert(page, value);
+        self.touch_text(page);
+        while self.text_order.len() > self.text_cache_capacity {
+            if let Some(oldest) = self.text_order.pop_front() {
+                self.text_cache.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn pixmap_to_rgba_page(
+    page: u32,
+    pages: u32,
+    pixmap: &hayro::vello_cpu::Pixmap,
+    transform: [f64; 6],
+    text: Arc<ExtractedText>,
+) -> RenderedRgbaPage {
+    let mut rgba = Vec::with_capacity(pixmap.data().len() * 4);
+    for px in pixmap.data() {
+        rgba.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+    }
+    RenderedRgbaPage {
+        page,
+        pages,
+        width: u32::from(pixmap.width()),
+        height: u32::from(pixmap.height()),
+        rgba: rgba.into(),
+        transform,
+        text,
+    }
+}
+
+fn render_one_page<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    clamped_dim: u32,
+    render_cache: &RenderCache<'a>,
+    interpreter_cache: &InterpreterCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    cached_text: Option<Arc<ExtractedText>>,
+) -> Result<(hayro::vello_cpu::Pixmap, [f64; 6], Arc<ExtractedText>, bool), Error> {
+    let crop = page.intersected_crop_box();
+    let (width, height) = page.render_dimensions();
+    if crop.width() <= 0.0 || crop.height() <= 0.0 || !width.is_finite() || !height.is_finite() {
+        return Err(Error::InvalidDimensions);
+    }
+    let target_dim = clamped_dim as f32;
+    let scale = target_dim / width.max(height).max(1.0);
+    if width * scale < 1.0 || height * scale < 1.0 {
+        return Err(Error::InvalidDimensions);
+    }
+
+    let pixmap = hayro::render(
+        page,
+        render_cache,
+        interpreter_settings,
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+
+    let (text, was_new) = match cached_text {
+        Some(existing) => (existing, false),
+        None => (
+            Arc::new(text::extract_page_text(
+                page,
+                interpreter_cache,
+                interpreter_settings,
+            )),
+            true,
+        ),
+    };
+
+    let [a, b, c, d, x, y] = page.initial_transform(true).to_kurbo().as_coeffs();
+    let (w, h) = (f64::from(width), f64::from(height));
+    Ok((
+        pixmap,
+        [a / w, b / h, c / w, d / h, x / w, y / h],
+        text,
+        was_new,
+    ))
 }
 
 #[cfg(test)]
@@ -296,6 +485,29 @@ mod tests {
             preview.render_page(99, DEFAULT_MAX_DIMENSION),
             Err(Error::InvalidPage(99))
         ));
-        assert!(matches!(Preview::open(b"not a pdf"), Err(Error::Open)));
+        assert!(matches!(
+            Preview::open(b"not a pdf"),
+            Err(Error::InvalidPdf)
+        ));
+    }
+
+    #[test]
+    fn renders_rgba_pixmap_and_shares_normalized_box_type() {
+        let mut preview = Preview::open(FIXTURE_PDF).expect("fixture PDF opens");
+        let rgba = preview
+            .render_page_rgba(1, 512)
+            .expect("page 1 renders to RGBA");
+        assert_eq!(rgba.page, 1);
+        assert_eq!(rgba.pages, 1);
+        assert!(rgba.width > 0 && rgba.height > 0);
+        assert_eq!(
+            rgba.rgba.len(),
+            (rgba.width as usize) * (rgba.height as usize) * 4
+        );
+        assert!(rgba.transform.iter().all(|v| v.is_finite()));
+
+        // Verify NormalizedBox is unified across firmica-signing and firmica-pdf-preview.
+        let b: NormalizedBox = firmica_signing::placement::NormalizedBox::default();
+        assert_eq!(b.fitted(), b);
     }
 }

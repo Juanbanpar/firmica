@@ -82,8 +82,9 @@ pub use firmica_jades::{
 #[cfg(feature = "pades")]
 pub use firmica_pades::{
     audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, inspect_pdfa,
-    inspect_pdfa_with_password, pdfa_audit_summary_fields, PdfAAuditReport, PdfACategory,
-    PdfAConformance, PdfAFinding, PdfAFlavor, PdfAProfile, PdfASeverity,
+    inspect_pdfa_with_password, pdfa_audit_summary_fields, NormalizedBox, PdfAAuditReport,
+    PdfACategory, PdfAConformance, PdfAFinding, PdfAFlavor, PdfAProfile, PdfASeverity,
+    PdfPlacementBlueprint, PlacementBuild,
 };
 #[cfg(feature = "pkcs12")]
 pub use firmica_signing::pkcs12;

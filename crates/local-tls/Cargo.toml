@@ -19,11 +19,11 @@ clap = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 der.workspace = true
-firmica-transport = { workspace = true, features = ["desktop"] }
 openssl.workspace = true
 secrecy.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+url.workspace = true
 x509-cert.workspace = true
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

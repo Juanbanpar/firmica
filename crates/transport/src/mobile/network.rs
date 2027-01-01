@@ -1,12 +1,40 @@
 use super::Error;
-use firmica_net::{is_public_ip, ProxyConfig};
+#[cfg(test)]
+use firmica_net::is_public_ip;
+use firmica_net::{
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+    ProxyConfig,
+};
 use reqwest::{redirect::Policy, Client};
-use std::{net::SocketAddr, time::Duration};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use url::Url;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+static POOLED_DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn pooled_direct_client() -> Result<&'static Client, Error> {
+    if let Some(c) = POOLED_DIRECT_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .dns_resolver(Arc::new(PublicIpResolver))
+        .build()
+        .map_err(|_| Error::Connection)?;
+    Ok(POOLED_DIRECT_CLIENT.get_or_init(|| built))
+}
 
 pub(super) async fn exchange(
     endpoint: &Url,
@@ -15,9 +43,9 @@ pub(super) async fn exchange(
     proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, Error> {
     let host = endpoint.host_str().ok_or(Error::Endpoint)?;
-    let client = if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
-        let reqwest_proxy = reqwest_proxy_from_config(proxy)?;
-        Client::builder()
+    if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
+        let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| Error::Connection)?;
+        let client = Client::builder()
             .no_proxy()
             .proxy(reqwest_proxy)
             .https_only(true)
@@ -26,37 +54,16 @@ pub(super) async fn exchange(
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()
-            .map_err(|_| Error::Connection)?
-    } else {
-        let port = endpoint.port_or_known_default().ok_or(Error::Endpoint)?;
-        let resolved = tokio::net::lookup_host((host, port))
-            .await
             .map_err(|_| Error::Connection)?;
-        let mut addresses = Vec::new();
-        for address in resolved {
-            if !is_public_ip(address.ip()) {
-                return Err(Error::Address);
-            }
-            if addresses.contains(&address) {
-                continue;
-            }
-            if addresses.len() >= MAX_ADDRESSES {
-                return Err(Error::Address);
-            }
-            addresses.push(address);
-        }
-        if addresses.is_empty() {
-            return Err(Error::Connection);
-        }
-        client(host, &addresses)
-            .build()
-            .map_err(|_| Error::Connection)?
-    };
-    post(&client, endpoint, fields, maximum).await
+        post(&client, endpoint, fields, maximum).await
+    } else {
+        let client = pooled_direct_client()?;
+        post(client, endpoint, fields, maximum).await
+    }
 }
 
+#[cfg(test)]
 fn client(host: &str, addresses: &[SocketAddr]) -> reqwest::ClientBuilder {
-    // Pin the addresses checked above while retaining the URL host for TLS.
     Client::builder()
         .no_proxy()
         .https_only(true)
@@ -96,44 +103,10 @@ async fn post(
     Ok(body)
 }
 
-fn reqwest_proxy_from_config(proxy: &ProxyConfig) -> Result<reqwest::Proxy, Error> {
-    let mut base = proxy.url().clone();
-    let username = (!base.username().is_empty())
-        .then(|| percent_decode_utf8(base.username()))
-        .transpose()?;
-    let password = base.password().map(percent_decode_utf8).transpose()?;
-    let _ = base.set_username("");
-    let _ = base.set_password(None);
-    let mut reqwest_proxy = reqwest::Proxy::https(base.as_str()).map_err(|_| Error::Connection)?;
-    if let Some(user) = username {
-        reqwest_proxy = reqwest_proxy.basic_auth(&user, password.as_deref().unwrap_or(""));
-    }
-    Ok(reqwest_proxy)
-}
-
-fn percent_decode_utf8(input: &str) -> Result<String, Error> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(Error::Connection);
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| Error::Connection)?;
-            let value = u8::from_str_radix(hex, 16).map_err(|_| Error::Connection)?;
-            out.push(value);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| Error::Connection)
-}
-
 fn request_error(error: reqwest::Error) -> Error {
-    if error.is_timeout() {
+    if is_non_public_ip_error(&error) {
+        Error::Address
+    } else if error.is_timeout() {
         Error::Timeout
     } else {
         Error::Connection

@@ -1,13 +1,13 @@
 //! macOS per-user login Keychain trust management via `/usr/bin/security`.
 
 use super::{Error, StoreKind, TrustReport, TrustState, TrustTarget, VerifiedCa};
+use crate::local_tls::AppIdentity;
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
 
 const SECURITY_BIN: &str = "/usr/bin/security";
-const CA_COMMON_NAME: &str = "Firmica local browser CA";
 
 fn login_keychain() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -23,12 +23,12 @@ fn login_keychain() -> Option<PathBuf> {
     legacy.is_file().then_some(legacy)
 }
 
-fn is_trusted(keychain: &Path, expected_sha256_hex: &str) -> TrustState {
+fn is_trusted(keychain: &Path, expected_sha256_hex: &str, ca_cn: &str) -> TrustState {
     if !Path::new(SECURITY_BIN).is_file() {
         return TrustState::ToolUnavailable;
     }
     let output = Command::new(SECURITY_BIN)
-        .args(["find-certificate", "-a", "-Z", "-c", CA_COMMON_NAME])
+        .args(["find-certificate", "-a", "-Z", "-c", ca_cn])
         .arg(keychain)
         .output();
     let Ok(output) = output else {
@@ -50,7 +50,7 @@ fn is_trusted(keychain: &Path, expected_sha256_hex: &str) -> TrustState {
     }
 }
 
-pub(super) fn inspect(ca: &VerifiedCa) -> TrustReport {
+pub(super) fn inspect(ca: &VerifiedCa, identity: &AppIdentity) -> TrustReport {
     let Some(keychain) = login_keychain() else {
         return TrustReport {
             targets: vec![TrustTarget {
@@ -61,7 +61,7 @@ pub(super) fn inspect(ca: &VerifiedCa) -> TrustReport {
             }],
         };
     };
-    let state = is_trusted(&keychain, &ca.sha256_hex);
+    let state = is_trusted(&keychain, &ca.sha256_hex, &identity.ca_common_name);
     TrustReport {
         targets: vec![TrustTarget {
             kind: StoreKind::MacOsLoginKeychain,
@@ -72,15 +72,19 @@ pub(super) fn inspect(ca: &VerifiedCa) -> TrustReport {
     }
 }
 
-pub(super) fn install_all(ca_pem: &Path, ca: &VerifiedCa) -> Result<TrustReport, Error> {
+pub(super) fn install_all(
+    ca_pem: &Path,
+    ca: &VerifiedCa,
+    identity: &AppIdentity,
+) -> Result<TrustReport, Error> {
     if !Path::new(SECURITY_BIN).is_file() {
         return Err(Error::ToolUnavailable);
     }
     let keychain = login_keychain().ok_or(Error::ToolUnavailable)?;
-    // Remove stale prior Firmica CA entries before installing the current one.
+    // Remove stale prior CA entries for this identity before installing the current one.
     for _ in 0..8 {
         let deleted = Command::new(SECURITY_BIN)
-            .args(["delete-certificate", "-c", CA_COMMON_NAME])
+            .args(["delete-certificate", "-c", &identity.ca_common_name])
             .arg(&keychain)
             .output()?;
         if !deleted.status.success() {
@@ -96,26 +100,26 @@ pub(super) fn install_all(ca_pem: &Path, ca: &VerifiedCa) -> Result<TrustReport,
     if !status.status.success() {
         return Err(Error::OperationFailed);
     }
-    let report = inspect(ca);
+    let report = inspect(ca, identity);
     if !report.any_trusted() {
         return Err(Error::OperationFailed);
     }
     Ok(report)
 }
 
-pub(super) fn remove_all(ca: &VerifiedCa) -> Result<TrustReport, Error> {
+pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<TrustReport, Error> {
     if !Path::new(SECURITY_BIN).is_file() {
         return Err(Error::ToolUnavailable);
     }
     let keychain = login_keychain().ok_or(Error::ToolUnavailable)?;
     for _ in 0..8 {
         let deleted = Command::new(SECURITY_BIN)
-            .args(["delete-certificate", "-c", CA_COMMON_NAME])
+            .args(["delete-certificate", "-c", &identity.ca_common_name])
             .arg(&keychain)
             .output()?;
         if !deleted.status.success() {
             break;
         }
     }
-    Ok(inspect(ca))
+    Ok(inspect(ca, identity))
 }
