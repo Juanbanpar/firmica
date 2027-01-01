@@ -243,6 +243,34 @@ pub enum DefaultFileFormat {
     CbadesDetached,
 }
 
+impl DefaultFileFormat {
+    /// Canonical lowercase serialized string value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pades => "pades",
+            Self::Cades => "cades",
+            Self::XadesEnveloped => "xades_enveloped",
+            Self::XadesEnveloping => "xades_enveloping",
+            Self::XadesDetached => "xades_detached",
+            Self::Facturae => "facturae",
+            Self::AsicSCades => "asic_s_cades",
+            Self::AsicSXades => "asic_s_xades",
+            Self::AsicECades => "asic_e_cades",
+            Self::AsicEXades => "asic_e_xades",
+            Self::JadesFlattened => "jades_flattened",
+            Self::JadesGeneral => "jades_general",
+            Self::JadesCompact => "jades_compact",
+            Self::CbadesAttached => "cbades_attached",
+            Self::CbadesDetached => "cbades_detached",
+        }
+    }
+
+    /// Whether this choice is valid for arbitrary binary files (non-PDF / non-XML).
+    pub const fn is_general_binary_format(self) -> bool {
+        !matches!(self, Self::Pades | Self::XadesEnveloped | Self::Facturae)
+    }
+}
+
 /// Default multi-signature operation when signing an already-signed document.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,6 +282,27 @@ pub enum MultisignDefault {
     CountersignLeafs,
     /// Countersignature targeting all signature tree nodes (`target=tree`).
     CountersignTree,
+}
+
+impl MultisignDefault {
+    /// Canonical lowercase serialized string value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosign => "cosign",
+            Self::CountersignLeafs => "countersign_leafs",
+            Self::CountersignTree => "countersign_tree",
+        }
+    }
+
+    /// Corresponding [`firmica_signing::format::CountersignTarget`] when this is a countersignature mode.
+    #[cfg(feature = "signing")]
+    pub const fn countersign_target(self) -> Option<firmica_signing::format::CountersignTarget> {
+        match self {
+            Self::Cosign => None,
+            Self::CountersignLeafs => Some(firmica_signing::format::CountersignTarget::Leafs),
+            Self::CountersignTree => Some(firmica_signing::format::CountersignTarget::Tree),
+        }
+    }
 }
 
 /// Preferred certificate source for local signing.

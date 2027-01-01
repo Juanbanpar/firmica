@@ -60,6 +60,18 @@ pub struct CbadesValidationData {
     pub ocsps_der: Vec<Vec<u8>>,
 }
 
+impl CbadesValidationData {
+    /// Construct validation data from DER-encoded certificates, CRLs, and OCSP responses,
+    /// matching the field convention of other Firmica format crates.
+    pub fn new(certificates: Vec<Vec<u8>>, crls: Vec<Vec<u8>>, ocsps: Vec<Vec<u8>>) -> Self {
+        Self {
+            certificates_der: certificates,
+            crls_der: crls,
+            ocsps_der: ocsps,
+        }
+    }
+}
+
 /// Sign `payload` as an ETSI TS 119 152-1 **CB-AdES-B-B** `COSE_Sign1` (CBOR Tag 18).
 pub fn sign_sign1(
     key: &mut dyn SigningKey,

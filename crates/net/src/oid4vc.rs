@@ -56,7 +56,10 @@ pub enum Oid4vcNetError {
     /// Remote server returned 401/403 authorization error.
     #[error("OpenID4VC server rejected authorization")]
     Unauthorized,
-    /// Remote server returned unexpected HTTP status, redirect, or oversized/malformed response.
+    /// Remote server returned an unexpected HTTP status code (e.g. 302, 400, 500).
+    #[error("OpenID4VC endpoint returned unexpected HTTP status {0}")]
+    HttpStatus(u16),
+    /// Remote server returned an oversized or malformed response.
     #[error("OpenID4VC endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// Underlying `firmica-eaa` OpenID4VCI / OpenID4VP protocol or cryptographic failure.
@@ -461,7 +464,7 @@ async fn read_bounded_response(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             return Err(Oid4vcNetError::Unauthorized);
         }
-        _ => return Err(Oid4vcNetError::InvalidResponse),
+        status => return Err(Oid4vcNetError::HttpStatus(status.as_u16())),
     }
     if resp
         .content_length()

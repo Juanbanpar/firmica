@@ -1,14 +1,28 @@
 use super::{signing_requests, SigningEnd};
+#[cfg(feature = "nss")]
+use crate::backends::nss::native;
+#[cfg(feature = "dnie")]
+use crate::backends::pcsc_dnie as pcsc_backend;
+#[cfg(feature = "pkcs11")]
+use crate::backends::pkcs11 as token;
+#[cfg(feature = "nss")]
+use crate::wire::nss;
+#[cfg(feature = "dnie")]
+use crate::wire::pcsc_dnie as pcsc_wire;
 use crate::{
-    backends::{nss::native, pcsc_dnie as pcsc_backend, pkcs11 as token},
-    wire::{encode_identity, nss, pcsc_dnie as pcsc_wire, pkcs11, write_frame},
+    wire::{encode_identity, pkcs11, write_frame},
+    WorkerError,
+};
+#[cfg(feature = "dnie")]
+use crate::{
     PcscCardProtocol, PcscDiscoveredCard, PcscDiscoveredCertificate, PcscDiscoveryResult,
-    PcscPacePrompt, WorkerError,
+    PcscPacePrompt,
 };
 use firmica_signing::SigningKey;
 use secrecy::ExposeSecret;
 use std::io::{Read, Write};
 
+#[cfg(feature = "pkcs11")]
 pub(super) fn discover_pkcs11(bytes: &[u8], output: &mut impl Write) -> Result<(), WorkerError> {
     let (module, fingerprint) = pkcs11::decode_request(bytes)?;
     let outcome = token::verify_module(module, fingerprint)
@@ -20,6 +34,7 @@ pub(super) fn discover_pkcs11(bytes: &[u8], output: &mut impl Write) -> Result<(
     }
 }
 
+#[cfg(feature = "pkcs11")]
 pub(super) fn open_pkcs11(
     request: pkcs11::OpenRequest,
     input: &mut impl Read,
@@ -44,6 +59,7 @@ pub(super) fn open_pkcs11(
     end_session(outcome, output)
 }
 
+#[cfg(feature = "nss")]
 pub(super) fn discover_nss(bytes: &[u8], output: &mut impl Write) -> Result<(), WorkerError> {
     let database = nss::decode_discovery(bytes)?;
     let outcome =
@@ -54,6 +70,7 @@ pub(super) fn discover_nss(bytes: &[u8], output: &mut impl Write) -> Result<(), 
     }
 }
 
+#[cfg(feature = "nss")]
 pub(super) fn open_nss(
     request: nss::OpenRequest,
     input: &mut impl Read,
@@ -70,6 +87,7 @@ pub(super) fn open_nss(
     end_session(outcome, output)
 }
 
+#[cfg(feature = "dnie")]
 pub(super) fn discover_pcsc_dnie(bytes: &[u8], output: &mut impl Write) -> Result<(), WorkerError> {
     let can = pcsc_wire::decode_discovery_request(bytes)?;
     let outcome = pcsc_backend::discover(can.as_ref()).and_then(|res| {
@@ -117,6 +135,7 @@ pub(super) fn discover_pcsc_dnie(bytes: &[u8], output: &mut impl Write) -> Resul
     }
 }
 
+#[cfg(feature = "dnie")]
 pub(super) fn open_pcsc_dnie(
     request: pcsc_wire::OpenRequest,
     input: &mut impl Read,

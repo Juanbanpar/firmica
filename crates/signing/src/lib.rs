@@ -5,6 +5,15 @@
 //! callers must obtain consent and apply certificate policy before signing.
 //! Implementations may block for native cryptography or token I/O; call them off
 //! the main thread.
+//!
+//! # Example
+//! ```
+//! use firmica_signing::{DigestAlgorithm, SignatureAlgorithm};
+//!
+//! let digest = DigestAlgorithm::Sha256.digest(b"hello firmica");
+//! assert_eq!(digest.len(), 32);
+//! assert_eq!(SignatureAlgorithm::EcdsaP256Sha256.digest(), DigestAlgorithm::Sha256);
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -36,6 +45,26 @@ use ripemd::Ripemd160;
 use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
+
+/// Output of a single-pass multi-algorithm streaming digest via
+/// [`DigestAlgorithm::digest_reader_multi`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamDigests {
+    /// Computed `(algorithm, digest_bytes)` pairs in the requested order.
+    pub digests: Vec<(DigestAlgorithm, Vec<u8>)>,
+    /// Total number of bytes read from the stream.
+    pub bytes_read: u64,
+}
+
+impl StreamDigests {
+    /// Look up the computed digest bytes for `algorithm`, if present.
+    pub fn get(&self, algorithm: DigestAlgorithm) -> Option<&[u8]> {
+        self.digests
+            .iter()
+            .find(|(alg, _)| *alg == algorithm)
+            .map(|(_, digest)| digest.as_slice())
+    }
+}
 
 /// Hash algorithm paired with a [`SignatureAlgorithm`] or digest reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +237,188 @@ impl DigestAlgorithm {
                 }
                 h.finalize().to_vec()
             }
+        }
+    }
+
+    /// Stream-hash bytes from `reader` in fixed 64 KiB chunks simultaneously across
+    /// one or more digest algorithms in a single O(1)-memory pass.
+    ///
+    /// When `max_bytes` is `Some(limit)`, returns [`std::io::ErrorKind::InvalidData`]
+    /// if the stream yields more than `limit` bytes.
+    pub fn digest_reader_multi<R: std::io::Read>(
+        algorithms: &[Self],
+        reader: &mut R,
+        max_bytes: Option<u64>,
+    ) -> std::io::Result<StreamDigests> {
+        enum ActiveHasher {
+            Sha1(Sha1),
+            Sha224(Sha224),
+            Sha256(Sha256),
+            Sha384(Sha384),
+            Sha512(Sha512),
+            Sha3_224(Sha3_224),
+            Sha3_256(Sha3_256),
+            Sha3_384(Sha3_384),
+            Sha3_512(Sha3_512),
+            Shake256(shake::Shake256),
+            Ripemd160(Ripemd160),
+        }
+
+        let mut active: Vec<(Self, ActiveHasher)> = algorithms
+            .iter()
+            .copied()
+            .map(|alg| {
+                let h = match alg {
+                    Self::Sha1 => ActiveHasher::Sha1(Sha1::new()),
+                    Self::Sha224 => ActiveHasher::Sha224(Sha224::new()),
+                    Self::Sha256 => ActiveHasher::Sha256(Sha256::new()),
+                    Self::Sha384 => ActiveHasher::Sha384(Sha384::new()),
+                    Self::Sha512 => ActiveHasher::Sha512(Sha512::new()),
+                    Self::Sha3_224 => ActiveHasher::Sha3_224(Sha3_224::new()),
+                    Self::Sha3_256 => ActiveHasher::Sha3_256(Sha3_256::new()),
+                    Self::Sha3_384 => ActiveHasher::Sha3_384(Sha3_384::new()),
+                    Self::Sha3_512 => ActiveHasher::Sha3_512(Sha3_512::new()),
+                    Self::Shake256 => ActiveHasher::Shake256(shake::Shake256::default()),
+                    Self::Ripemd160 => ActiveHasher::Ripemd160(Ripemd160::new()),
+                };
+                (alg, h)
+            })
+            .collect();
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if let Some(limit) = max_bytes {
+                if total > limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "input stream exceeded maximum byte bound",
+                    ));
+                }
+            }
+            let chunk = &buf[..n];
+            for (_, h) in &mut active {
+                match h {
+                    ActiveHasher::Sha1(x) => x.update(chunk),
+                    ActiveHasher::Sha224(x) => x.update(chunk),
+                    ActiveHasher::Sha256(x) => x.update(chunk),
+                    ActiveHasher::Sha384(x) => x.update(chunk),
+                    ActiveHasher::Sha512(x) => x.update(chunk),
+                    ActiveHasher::Sha3_224(x) => x.update(chunk),
+                    ActiveHasher::Sha3_256(x) => x.update(chunk),
+                    ActiveHasher::Sha3_384(x) => x.update(chunk),
+                    ActiveHasher::Sha3_512(x) => x.update(chunk),
+                    ActiveHasher::Shake256(x) => {
+                        use shake::Update;
+                        x.update(chunk);
+                    }
+                    ActiveHasher::Ripemd160(x) => x.update(chunk),
+                }
+            }
+        }
+        let digests = active
+            .into_iter()
+            .map(|(alg, h)| {
+                let d = match h {
+                    ActiveHasher::Sha1(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha224(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha256(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha384(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha512(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha3_224(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha3_256(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha3_384(x) => x.finalize().to_vec(),
+                    ActiveHasher::Sha3_512(x) => x.finalize().to_vec(),
+                    ActiveHasher::Shake256(x) => {
+                        use shake::{ExtendableOutput, XofReader};
+                        let mut out = vec![0u8; 64];
+                        x.finalize_xof().read(&mut out);
+                        out
+                    }
+                    ActiveHasher::Ripemd160(x) => x.finalize().to_vec(),
+                };
+                (alg, d)
+            })
+            .collect();
+        Ok(StreamDigests {
+            digests,
+            bytes_read: total,
+        })
+    }
+
+    /// Stream-hash bytes from `reader` in fixed 64 KiB chunks without loading the
+    /// full input into memory, returning `(digest_bytes, total_bytes_read)`.
+    ///
+    /// When `max_bytes` is `Some(limit)`, returns [`std::io::ErrorKind::InvalidData`]
+    /// if the stream yields more than `limit` bytes.
+    pub fn digest_reader<R: std::io::Read>(
+        self,
+        reader: &mut R,
+        max_bytes: Option<u64>,
+    ) -> std::io::Result<(Vec<u8>, u64)> {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        macro_rules! stream_hasher {
+            ($h:expr) => {{
+                let mut hasher = $h;
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if let Some(limit) = max_bytes {
+                        if total > limit {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "input stream exceeded maximum byte bound",
+                            ));
+                        }
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok((hasher.finalize().to_vec(), total))
+            }};
+        }
+        match self {
+            Self::Sha1 => stream_hasher!(Sha1::new()),
+            Self::Sha224 => stream_hasher!(Sha224::new()),
+            Self::Sha256 => stream_hasher!(Sha256::new()),
+            Self::Sha384 => stream_hasher!(Sha384::new()),
+            Self::Sha512 => stream_hasher!(Sha512::new()),
+            Self::Sha3_224 => stream_hasher!(Sha3_224::new()),
+            Self::Sha3_256 => stream_hasher!(Sha3_256::new()),
+            Self::Sha3_384 => stream_hasher!(Sha3_384::new()),
+            Self::Sha3_512 => stream_hasher!(Sha3_512::new()),
+            Self::Shake256 => {
+                use shake::{ExtendableOutput, Update, XofReader};
+                let mut hasher = shake::Shake256::default();
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if let Some(limit) = max_bytes {
+                        if total > limit {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "input stream exceeded maximum byte bound",
+                            ));
+                        }
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let mut out = vec![0u8; 64];
+                hasher.finalize_xof().read(&mut out);
+                Ok((out, total))
+            }
+            Self::Ripemd160 => stream_hasher!(Ripemd160::new()),
         }
     }
 }
@@ -1220,4 +1431,42 @@ pub trait SigningKey {
         algorithm: SignatureAlgorithm,
         input: SigningInput<'_>,
     ) -> Result<Signature, SigningError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn digest_reader_matches_in_memory_digest_and_enforces_max_bytes() {
+        let payload = vec![0xA5u8; 200_000]; // spans multiple 64 KiB chunks
+        for alg in [
+            DigestAlgorithm::Sha1,
+            DigestAlgorithm::Sha224,
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha384,
+            DigestAlgorithm::Sha512,
+            DigestAlgorithm::Sha3_224,
+            DigestAlgorithm::Sha3_256,
+            DigestAlgorithm::Sha3_384,
+            DigestAlgorithm::Sha3_512,
+            DigestAlgorithm::Shake256,
+            DigestAlgorithm::Ripemd160,
+        ] {
+            let expected = alg.digest(&payload);
+            let mut cursor = Cursor::new(&payload);
+            let (actual, len) = alg
+                .digest_reader(&mut cursor, Some(payload.len() as u64))
+                .expect("digest_reader should succeed at exact limit");
+            assert_eq!(len, payload.len() as u64);
+            assert_eq!(actual, expected, "mismatch for {alg:?}");
+
+            let mut cursor_over = Cursor::new(&payload);
+            let err = alg
+                .digest_reader(&mut cursor_over, Some((payload.len() - 1) as u64))
+                .expect_err("must reject stream exceeding max_bytes");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
 }

@@ -28,7 +28,9 @@ rustix = { workspace = true, features = ["process", "fs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 firmica-core = { workspace = true, features = ["signing"] }
+firmica-cli.workspace = true
 firmica-engine.workspace = true
+firmica-local-tls = { workspace = true, features = ["cli"] }
 firmica-net.workspace = true
 firmica-providers.workspace = true
 firmica-signing.workspace = true

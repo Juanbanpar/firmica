@@ -16,6 +16,13 @@
 //!
 //! Parsing and signing may block; run them off the main thread and confirm
 //! provider cleanup succeeds before publishing output.
+//!
+//! # Example
+//! ```
+//! use firmica_pades::{verify, VerificationError};
+//!
+//! assert_eq!(verify(b"not a pdf"), Err(VerificationError::Invalid));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -30,6 +37,7 @@ mod font;
 mod modification;
 mod pdfa;
 mod pdfa_audit;
+pub mod placement;
 mod preflight;
 mod revision;
 mod verification;
@@ -71,6 +79,7 @@ pub use pdfa_audit::{
     audit_pdfa, audit_pdfa_against, audit_pdfa_with_password, pdfa_audit_summary_fields,
     PdfAAuditReport, PdfACategory, PdfAFinding, PdfAFlavor, PdfASeverity,
 };
+pub use placement::{NormalizedBox, PdfPlacementBlueprint, PlacementBuild};
 pub use preflight::{
     preflight, preflight_with_password, resolve_pages, resolve_pages_with_password,
 };

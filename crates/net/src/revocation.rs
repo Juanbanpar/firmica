@@ -13,7 +13,11 @@
 //! - Disables HTTP redirects, retries, and ambient environment proxies.
 //! - Bounds OCSP requests (16 KiB), OCSP responses (64 KiB), and CRL downloads (8 MiB).
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::is_public,
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
 use reqwest::{
@@ -22,7 +26,8 @@ use reqwest::{
     Client, StatusCode,
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use url::{Host, Url};
@@ -44,12 +49,25 @@ pub const MAX_AIA_CERTIFICATES: usize = 32;
 
 const OID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MIME_OCSP_REQUEST: &str = "application/ocsp-request";
 const MIME_OCSP_RESPONSE: &str = "application/ocsp-response";
+
+static POOLED_DIRECT_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+
+fn pooled_direct_client() -> Result<&'static Client, RevocationError> {
+    POOLED_DIRECT_CLIENT
+        .get_or_init(|| {
+            base_client_builder()
+                .dns_resolver(Arc::new(PublicIpResolver))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| RevocationError::Connection)
+}
 
 /// Static failures from opt-in OCSP/CRL URL validation or network exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -379,7 +397,7 @@ where
     crate::blocking::block_on_safe(future, || RevocationError::Connection)
 }
 
-async fn post_ocsp(
+pub(crate) async fn post_ocsp(
     client: &Client,
     endpoint: &Url,
     request_der: &[u8],
@@ -395,7 +413,7 @@ async fn post_ocsp(
     read_bounded_response(&mut response, MAX_OCSP_RESPONSE_BYTES).await
 }
 
-async fn get_crl(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
+pub(crate) async fn get_crl(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
     let mut response = client
         .get(endpoint.clone())
         .header(ACCEPT, "application/pkix-crl, application/octet-stream")
@@ -405,7 +423,7 @@ async fn get_crl(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationE
     read_bounded_response(&mut response, MAX_CRL_RESPONSE_BYTES).await
 }
 
-async fn get_ocsp(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
+pub(crate) async fn get_ocsp(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
     let mut response = client
         .get(endpoint.clone())
         .header(ACCEPT, MIME_OCSP_RESPONSE)
@@ -415,7 +433,7 @@ async fn get_ocsp(client: &Client, endpoint: &Url) -> Result<Vec<u8>, Revocation
     read_bounded_response(&mut response, MAX_OCSP_RESPONSE_BYTES).await
 }
 
-async fn get_aia(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
+pub(crate) async fn get_aia(client: &Client, endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
     let mut response = client
         .get(endpoint.clone())
         .header(
@@ -443,42 +461,16 @@ async fn build_client(
     proxy: Option<&ProxyConfig>,
 ) -> Result<Client, RevocationError> {
     let host = endpoint.host_str().ok_or(RevocationError::InvalidUrl)?;
-    let builder = base_client_builder();
     if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
         let reqwest_proxy = proxy
             .to_reqwest_proxy()
             .map_err(|_| RevocationError::Connection)?;
-        return builder
+        return base_client_builder()
             .proxy(reqwest_proxy)
             .build()
             .map_err(|_| RevocationError::Connection);
     }
-    let port = endpoint
-        .port_or_known_default()
-        .ok_or(RevocationError::InvalidUrl)?;
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| RevocationError::Connection)?;
-    let mut addresses: Vec<SocketAddr> = Vec::new();
-    for address in resolved {
-        if !is_public(address.ip()) {
-            return Err(RevocationError::NonPublicAddress);
-        }
-        if addresses.contains(&address) {
-            continue;
-        }
-        if addresses.len() >= MAX_ADDRESSES {
-            return Err(RevocationError::NonPublicAddress);
-        }
-        addresses.push(address);
-    }
-    if addresses.is_empty() {
-        return Err(RevocationError::Connection);
-    }
-    builder
-        .resolve_to_addrs(host, &addresses)
-        .build()
-        .map_err(|_| RevocationError::Connection)
+    Ok(pooled_direct_client()?.clone())
 }
 
 async fn read_bounded_response(
@@ -508,7 +500,9 @@ async fn read_bounded_response(
 }
 
 fn map_reqwest_error(error: reqwest::Error) -> RevocationError {
-    if error.is_timeout() {
+    if is_non_public_ip_error(&error) {
+        RevocationError::NonPublicAddress
+    } else if error.is_timeout() {
         RevocationError::Timeout
     } else {
         RevocationError::Connection

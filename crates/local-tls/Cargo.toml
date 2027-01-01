@@ -1,0 +1,36 @@
+[package]
+name = "firmica-local-tls"
+description = "Per-user NameConstraints-locked loopback HTTPS identity provisioning and browser/OS trust-store management"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "localhost", "loopback", "nss", "browser-trust"]
+categories = ["cryptography", "network-programming", "os"]
+
+[features]
+default = []
+cli = ["dep:clap"]
+
+[dependencies]
+clap = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+der.workspace = true
+firmica-transport = { workspace = true, features = ["desktop"] }
+openssl.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+x509-cert.workspace = true
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+dirs = "6"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["process", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell"] }

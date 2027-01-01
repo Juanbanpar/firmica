@@ -19,9 +19,15 @@ pub enum LtvError {
     NoEligibleSignature,
     /// Format does not support LTV embedding or its Cargo feature is disabled.
     #[error(
-        "LTV upgrade is supported for enabled PAdES, CAdES, XAdES, ASiC, and JAdES formats only"
+        "LTV upgrade is supported for enabled PAdES, CAdES, XAdES, ASiC, JAdES, and CB-AdES formats only"
     )]
     UnsupportedFormat,
+    /// Document exceeds maximum resource bounds during LTV upgrade.
+    #[error("document exceeds resource limits for LTV upgrade")]
+    InputTooLarge,
+    /// Document has restrictions (e.g. encrypted PDF without password or DocMDP /P 1) blocking LTV upgrade.
+    #[error("document restrictions or encryption prevent LTV upgrade")]
+    UnsupportedProfile,
     /// Outbound TSA exchange callback failed or returned an unverified token.
     #[error("timestamp request or token verification failed")]
     TimestampFailed,
@@ -123,7 +129,11 @@ pub fn embed_validation_data_with_pdf_password(
             },
             pdf_password,
         )
-        .map_err(|_| LtvError::EncodingFailed),
+        .map_err(|err| match err {
+            firmica_pades::PadesError::InputTooLarge => LtvError::InputTooLarge,
+            firmica_pades::PadesError::UnsupportedPdf => LtvError::UnsupportedProfile,
+            _ => LtvError::EncodingFailed,
+        }),
         #[cfg(feature = "cades")]
         SignatureFormat::Cades => firmica_cades::add_validation_data(
             document_bytes,

@@ -1,3 +1,4 @@
+#[cfg(any(feature = "keystore", feature = "pkcs11", feature = "nss"))]
 use firmica_certificates::CertificateError;
 
 /// Rejection of an encrypted container or its selected signing identity.
@@ -26,6 +27,7 @@ pub enum ImportError {
     BackendFailure,
 }
 
+#[cfg(any(feature = "keystore", feature = "pkcs11", feature = "nss"))]
 impl From<CertificateError> for ImportError {
     fn from(error: CertificateError) -> Self {
         match error {

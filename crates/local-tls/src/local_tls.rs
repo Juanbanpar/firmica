@@ -1,5 +1,6 @@
 //! Per-user browser TLS provisioning. Only the server key is persisted; the issuing
 //! CA key is discarded. Trust-store changes remain an explicit external action.
+#[cfg(feature = "cli")]
 use clap::Subcommand;
 use der::{
     asn1::{Ia5String, OctetString},
@@ -49,7 +50,7 @@ use unix as storage;
 #[cfg(windows)]
 use windows as storage;
 
-pub(crate) mod app_config;
+pub mod app_config;
 
 /// Default private per-user directory for verified EU LOTL / Member State TSL cache files.
 pub fn default_tsl_cache_dir() -> Result<PathBuf, Error> {
@@ -67,12 +68,12 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 const LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
 const RENEWAL_NOTICE_DAYS: i32 = 30;
 
-#[derive(Subcommand)]
+#[cfg_attr(feature = "cli", derive(Subcommand))]
 pub enum Command {
     /// Create a unique local TLS identity. Existing profiles are never replaced.
     Init {
         /// Optional initial browser origin, such as `https://example.org` (without a trailing slash).
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         origin: Option<String>,
     },
     /// Ensure a valid local TLS identity exists, creating one if absent.
@@ -83,12 +84,12 @@ pub enum Command {
     Status,
     /// Manage the browser origins authorized to connect.
     Origins {
-        #[command(subcommand)]
+        #[cfg_attr(feature = "cli", command(subcommand))]
         command: OriginCommand,
     },
 }
 
-#[derive(Subcommand)]
+#[cfg_attr(feature = "cli", derive(Subcommand))]
 pub enum OriginCommand {
     /// Show the authorized origins.
     List,

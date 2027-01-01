@@ -11,9 +11,6 @@ pub(crate) const MAX_ALIAS_BYTES: usize = 1024;
 /// Maximum encrypted Java keystore size accepted by the controlled worker.
 pub const MAX_JAVA_STORE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum encoded PKCS#12 size (8 MiB).
-pub const MAX_PKCS12_BYTES: usize = 8 * 1024 * 1024;
-
 /// Format authenticated by the key worker. JKS and CaseExactJKS share a format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JavaFormat {

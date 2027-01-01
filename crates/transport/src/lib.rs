@@ -7,6 +7,17 @@
 //! - `tsa` feature: re-exports `firmica_net::tsa`, `firmica_net::revocation`,
 //!   `firmica_net::tsl`, and `firmica_net::proxy` for explicit-consent RFC 3161 timestamping,
 //!   OCSP/CRL fetches, and EU LOTL/TSL synchronization.
+//!
+//! # Example
+//! ```
+//! # #[cfg(feature = "desktop")]
+//! # {
+//! use firmica_transport::validate_origin;
+//!
+//! assert!(validate_origin("https://sede.example.gob.es").is_ok());
+//! assert!(validate_origin("javascript:alert(1)").is_err());
+//! # }
+//! ```
 
 #[cfg(feature = "desktop")]
 mod desktop;

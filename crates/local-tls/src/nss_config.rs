@@ -54,7 +54,7 @@ fn valid_sql_db(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn shared_database() -> Option<PathBuf> {
+pub fn shared_database() -> Option<PathBuf> {
     let home = std::env::home_dir();
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

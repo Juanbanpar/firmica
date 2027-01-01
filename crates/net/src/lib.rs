@@ -43,6 +43,7 @@
 mod blocking;
 #[cfg(feature = "csc")]
 pub mod csc;
+pub mod http;
 #[cfg(feature = "lote")]
 pub mod lote;
 #[cfg(feature = "ltv")]
@@ -71,16 +72,20 @@ mod test_tls;
 
 #[cfg(feature = "csc")]
 pub use csc::{
-    build_authorization_url, build_credential_rar, digest_algorithm_to_csc_oid, generate_pkce_pair,
-    signature_algorithm_to_csc_oid, validate_csc_base_url, BlockingCscHashSigner, CscAuthInfo,
-    CscAuthorizeRequest, CscAuthorizeResponse, CscCertInfo, CscClient, CscCredentialInfoRequest,
-    CscCredentialInfoResponse, CscCredentialsListRequest, CscCredentialsListResponse,
-    CscDocumentDigest, CscError, CscHashSigner, CscInfoResponse, CscKeyInfo, CscOAuthConfig,
-    CscOAuthTokenResponse, CscParResponse, CscPkceChallenge, CscRarAuthorizationDetail,
+    authorize_and_connect_with_browser, build_authorization_url, build_credential_rar,
+    connect_with_bearer_token, csc_oid_to_signature_algorithms, digest_algorithm_to_csc_oid,
+    discover_rssp, generate_pkce_pair, parse_oauth_callback_request_line, resolve_oauth_config,
+    signature_algorithm_to_csc_oid, validate_csc_base_url, ActiveCscSession, BlockingCscHashSigner,
+    CscAuthInfo, CscAuthorizeRequest, CscAuthorizeResponse, CscCertInfo, CscClient,
+    CscCredentialInfoRequest, CscCredentialInfoResponse, CscCredentialsListRequest,
+    CscCredentialsListResponse, CscDocumentDigest, CscError, CscHashSigner, CscInfoResponse,
+    CscKeyInfo, CscOAuthConfig, CscOAuthTokenResponse, CscParResponse, CscPkceChallenge,
+    CscProfileConfig, CscRarAuthorizationDetail, CscRemoteCredential, CscSessionError,
     CscSignDocItem, CscSignDocRequest, CscSignDocResponse, CscSignHashRequest, CscSignHashResponse,
     CscSignatureActivation, CscTimestampRequest, CscTimestampResponse, RemoteCscSigningKey,
     MAX_CSC_RESPONSE_BYTES, MAX_CSC_URL_LEN,
 };
+pub use http::NetClient;
 #[cfg(feature = "lote")]
 pub use lote::{
     fetch_lote_bytes, fetch_verified_lote, fetch_verified_lote_blocking, run_lote_validation_job,

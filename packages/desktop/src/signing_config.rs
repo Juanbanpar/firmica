@@ -10,7 +10,12 @@
 
 use crate::local_tls::{self, app_config};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use firmica_core::preferences::{OverwriteBehavior, SignatureLevel, ValidationModelPreference};
+pub use firmica_core::preferences::{
+    DefaultFileFormat as FileFormatChoice, MultisignDefault as MultisignOperation,
+    OverwriteBehavior, SignatureLevel, ValidationModelPreference, BUILTIN_POLICY_IDS,
+    MAX_CUSTOM_POLICIES, MAX_PREFERENCES_BYTES as MAX_IMPORT_BYTES,
+    PREFERENCES_SCHEMA_VERSION as SCHEMA_VERSION,
+};
 use firmica_net::{validate_csc_base_url, validate_lote_url};
 use firmica_signing::{
     format::{
@@ -34,17 +39,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Current `config.toml` schema version (accepts both v1 and v2 on load).
-pub const SCHEMA_VERSION: u32 = 2;
 const FILE: &str = "config.toml";
 const LOCK: &str = "config.lock";
-const MAX_IMPORT_BYTES: usize = 256 * 1024;
 const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_CUSTOM_POLICIES: usize = 64;
-
-/// Built-in policy reference identifiers recognized in `[pades]`, `[cades]`, `[xades]`, `[facturae]`.
-pub const BUILTIN_POLICY_IDS: [&str; 5] =
-    ["none", "age_19", "age_18", "facturae_31", "facturae_30"];
 
 /// Errors returned while loading, validating, importing, exporting, or hashing policy files.
 #[derive(Debug, thiserror::Error)]
@@ -66,103 +63,6 @@ pub enum SigningConfigError {
 impl From<local_tls::Error> for SigningConfigError {
     fn from(error: local_tls::Error) -> Self {
         Self::Storage(error.to_string())
-    }
-}
-
-/// Preferred signing format for a file category (`[formats]`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileFormatChoice {
-    /// PAdES (PDF only).
-    Pades,
-    /// CAdES.
-    Cades,
-    /// XAdES Enveloped (XML only).
-    XadesEnveloped,
-    /// XAdES Enveloping.
-    XadesEnveloping,
-    /// XAdES Internally Detached.
-    XadesDetached,
-    /// Spanish FacturaE enveloped XAdES-EPES (FacturaE XML only).
-    Facturae,
-    /// ASiC-S container with CAdES signature.
-    AsicSCades,
-    /// ASiC-S container with XAdES signature.
-    AsicSXades,
-    /// ASiC-E container with CAdES signature.
-    AsicECades,
-    /// ASiC-E container with XAdES signature.
-    AsicEXades,
-    /// JAdES Flattened JSON Serialization.
-    JadesFlattened,
-    /// JAdES General JSON Serialization.
-    JadesGeneral,
-    /// JAdES Compact Serialization.
-    JadesCompact,
-    /// CB-AdES COSE_Sign1 attached signature.
-    CbadesAttached,
-    /// CB-AdES COSE_Sign1 detached signature.
-    CbadesDetached,
-}
-
-impl FileFormatChoice {
-    /// Canonical TOML string value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pades => "pades",
-            Self::Cades => "cades",
-            Self::XadesEnveloped => "xades_enveloped",
-            Self::XadesEnveloping => "xades_enveloping",
-            Self::XadesDetached => "xades_detached",
-            Self::Facturae => "facturae",
-            Self::AsicSCades => "asic_s_cades",
-            Self::AsicSXades => "asic_s_xades",
-            Self::AsicECades => "asic_e_cades",
-            Self::AsicEXades => "asic_e_xades",
-            Self::JadesFlattened => "jades_flattened",
-            Self::JadesGeneral => "jades_general",
-            Self::JadesCompact => "jades_compact",
-            Self::CbadesAttached => "cbades_attached",
-            Self::CbadesDetached => "cbades_detached",
-        }
-    }
-
-    /// Whether this choice is valid for arbitrary binary files (non-PDF / non-XML).
-    pub const fn is_general_binary_format(self) -> bool {
-        !matches!(self, Self::Pades | Self::XadesEnveloped | Self::Facturae)
-    }
-}
-
-/// Default multi-signature operation for CAdES or XAdES (`multisign_operation`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MultisignOperation {
-    /// Parallel co-signature.
-    #[default]
-    Cosign,
-    /// Countersignature targeting only leaf signatures (`target=leafs`).
-    CountersignLeafs,
-    /// Countersignature targeting every node in the signature tree (`target=tree`).
-    CountersignTree,
-}
-
-impl MultisignOperation {
-    /// Canonical TOML string value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cosign => "cosign",
-            Self::CountersignLeafs => "countersign_leafs",
-            Self::CountersignTree => "countersign_tree",
-        }
-    }
-
-    /// Corresponding [`CountersignTarget`] when this is a countersignature mode.
-    pub const fn countersign_target(self) -> Option<CountersignTarget> {
-        match self {
-            Self::Cosign => None,
-            Self::CountersignLeafs => Some(CountersignTarget::Leafs),
-            Self::CountersignTree => Some(CountersignTarget::Tree),
-        }
     }
 }
 

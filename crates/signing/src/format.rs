@@ -22,6 +22,7 @@ pub const MAX_RUBRIC_IMAGE_DIMENSION: u32 = 2048;
 
 /// Validated raster payload for a visible PDF signature rubric image.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RubricImageData {
     /// Validated JPEG stream (`components` is `1` for DeviceGray or `3` for DeviceRGB).
     Jpeg {
@@ -41,6 +42,7 @@ pub enum RubricImageData {
 
 /// Validated raster image for a visible PDF signature mark (`signatureRubricImage`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RubricImage {
     /// Width in pixels (`1..=MAX_RUBRIC_IMAGE_DIMENSION`).
     pub width: u32,
@@ -138,6 +140,7 @@ pub fn is_valid_oid(value: &str) -> bool {
 /// Separate from [`crate::DigestAlgorithm`]: signing digests remain SHA-256/384/512 only,
 /// while official Spanish AGE 1.8/1.9 and FacturaE 3.1 policies publish SHA-1 policy hashes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PolicyDigestAlgorithm {
     /// SHA-1 (20 bytes) — used by official AGE 1.8/1.9 and FacturaE 3.1 policy digests.
     Sha1,
@@ -164,6 +167,7 @@ impl PolicyDigestAlgorithm {
 /// Explicit signature policy (ETSI EPES / AGE / FacturaE), embedded offline
 /// without performing network fetches.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignaturePolicy {
     /// Policy identifier: OID (`2.16.724...`), URN (`urn:oid:...`), or HTTP(S) URI (XAdES/FacturaE).
     pub identifier: String,
@@ -326,6 +330,7 @@ fn is_winansi_appearance_char(ch: char) -> bool {
 
 /// Whether CMS embeds the exact document bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ContentMode {
     /// Include an OCTET STRING, including for empty content.
     Attached,
@@ -335,6 +340,7 @@ pub enum ContentMode {
 
 /// One visual placement of the signature on a specific PDF page.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignaturePlacement {
     /// One-based page number.
     pub page: u32,
@@ -344,6 +350,7 @@ pub struct SignaturePlacement {
 
 /// Relative placement of a hand-drawn signature when combined with text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DrawingPosition {
     /// Place the drawing above the text lines.
     #[default]
@@ -354,6 +361,7 @@ pub enum DrawingPosition {
 
 /// Built-in PDF Type 1 font family for visible signature text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AppearanceFont {
     /// PDF standard `Courier` family (`layer2FontFamily=0`).
     Courier,
@@ -366,6 +374,7 @@ pub enum AppearanceFont {
 
 /// Built-in PDF Type 1 font style (`layer2FontStyle` 0..=3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AppearanceFontStyle {
     /// Regular weight and upright posture (`layer2FontStyle=0`).
     #[default]
@@ -406,6 +415,7 @@ pub const MAX_APPEARANCE_LINES: u16 = 64;
 
 /// Caller-supplied TrueType/OpenType font bytes for Unicode & PDF/A visible stamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EmbeddedFontData {
     /// PostScript / display base name (ASCII printable, no spaces; sanitized on embed).
     pub name: String,
@@ -427,6 +437,7 @@ impl EmbeddedFontData {
 /// Relative placement of an image/drawing with respect to visible signature text
 /// (DSS `SignerTextPosition` / `ImageAndText` layout parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageTextLayout {
     /// Place the graphic above the text block.
     #[default]
@@ -443,6 +454,7 @@ pub enum ImageTextLayout {
 
 /// Horizontal text alignment within the visible signature text box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextHorizontalAlign {
     /// Align lines flush left.
     #[default]
@@ -455,6 +467,7 @@ pub enum TextHorizontalAlign {
 
 /// Vertical text alignment within the visible signature text box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextVerticalAlign {
     /// Align the text block near the top of the box.
     #[default]
@@ -468,6 +481,7 @@ pub enum TextVerticalAlign {
 /// Image scaling mode within the visible signature graphic area
 /// (DSS `ImageScaling` parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageScaling {
     /// Preserve aspect ratio and fit completely inside the target box.
     #[default]
@@ -482,6 +496,7 @@ pub enum ImageScaling {
 
 /// Visual layout styling for a PDF signature appearance box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AppearanceStyle {
     /// How the freehand drawing is positioned relative to the text (used when
     /// [`Self::image_text_layout`] is `None`).
@@ -523,6 +538,7 @@ pub struct AppearanceStyle {
 /// Deferred page selection for browser PAdES `signaturePage` / `signaturePages`
 /// before the PDF's total page count is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PageTarget {
     /// One explicit 1-based page number.
     Page(u32),
@@ -538,6 +554,7 @@ pub enum PageTarget {
 
 /// Optional PDF signature appearance in page user-space coordinates.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Appearance {
     /// Visual placements across one or more PDF pages.
     ///
@@ -588,6 +605,7 @@ impl Appearance {
 
 /// Template for generating visible signature text from the selected certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignatureTemplate {
     /// Template body supporting AutoFirma-style `$$...$$` placeholders.
     pub body: String,
@@ -801,6 +819,7 @@ pub fn render_signature_template(
 
 /// Signature operation kind (initial signature, parallel cosignature, or countersignature).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignOperation {
     /// Initial signature over document bytes.
     #[default]
@@ -813,6 +832,7 @@ pub enum SignOperation {
 
 /// Which existing signatures a CAdES or XAdES countersignature covers (`target=leafs|tree`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CountersignTarget {
     /// Countersign only leaf signatures (signatures without existing countersignatures).
     #[default]
@@ -823,6 +843,7 @@ pub enum CountersignTarget {
 
 /// Standard ETSI commitment type indication (ETSI EN 319 122-1 §5.2.3 / EN 319 132-1 §5.2.6 / TS 119 182-1 §5.2.5).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommitmentType {
     /// Commitment type OID (e.g. `1.2.840.113549.1.9.16.6.1`) or ETSI URI.
     pub identifier: String,
@@ -904,6 +925,7 @@ impl CommitmentType {
 
 /// ETSI `SPUserNotice` qualifier for a signature policy (RFC 5126 §5.8.1 / EN 319 122-1 §5.2.9).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpUserNotice {
     /// Optional organization name (`NoticeReference.organization`).
     pub organization: Option<String>,
@@ -942,6 +964,7 @@ impl SpUserNotice {
 /// ETSI `SPDocSpecification` identifying the technical specification of a signature policy
 /// (ETSI EN 319 122-1 §5.2.9 / EN 319 132-1 §5.2.9 / TS 119 182-1 §5.2.6).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpDocSpecification {
     /// Specification OID (`2.16...`) or URI.
     pub identifier: String,
@@ -959,6 +982,7 @@ impl SpDocSpecification {
 
 /// CMS `SignerIdentifier` selection (RFC 5652 §5.3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignerIdentifierMode {
     /// Standard `IssuerAndSerialNumber` (`SignerInfo.version = 1`).
     #[default]
@@ -969,6 +993,7 @@ pub enum SignerIdentifierMode {
 
 /// CAdES `id-aa-ets-contentHints` (`1.2.840.113549.1.9.16.2.4`, RFC 2634 §5.2).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CadesContentHints {
     /// Optional human-readable description of the signed content.
     pub content_description: Option<String>,
@@ -989,6 +1014,7 @@ impl CadesContentHints {
 
 /// CAdES signature options including optional EPES policy, claimed roles, production place, and operation kind.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CadesOptions {
     /// Whether signed content is embedded or detached.
     pub mode: ContentMode,
@@ -1015,6 +1041,24 @@ impl CadesOptions {
             claimed_roles: Vec::new(),
             production_place: None,
         }
+    }
+
+    /// Attach an explicit ETSI signature policy (CAdES-EPES).
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Append a claimed signer role (`id-aa-ets-signerAttr`).
+    pub fn with_claimed_role(mut self, role: impl Into<String>) -> Self {
+        self.claimed_roles.push(role.into());
+        self
+    }
+
+    /// Set the claimed signing production place (`id-aa-ets-signerLocation`).
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
     }
 }
 
@@ -1072,6 +1116,7 @@ pub enum PdfFieldLock {
 /// ETSI `SignaturePolicyStore` metadata for embedding inside a PAdES CMS unsigned attribute
 /// (`id-aa-ets-sigPolicyStore`, `0.4.0.19122.1.3`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PdfPolicyStore {
     /// Policy technical specification OID (`SPDocSpecification.spDSpecOID`).
     pub sp_doc_spec_oid: String,
@@ -1085,6 +1130,7 @@ pub struct PdfPolicyStore {
 
 /// PDF signature placement and optional dictionary metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PdfOptions {
     /// `None` creates an invisible widget on the first page.
     pub appearance: Option<Appearance>,
@@ -1132,6 +1178,61 @@ pub struct PdfOptions {
     /// Optional explicit byte size reserved for the `/Contents` hexadecimal placeholder
     /// (`4096..=2_097_152`). Defaults to automatic sizing.
     pub reserved_contents_bytes: Option<usize>,
+}
+
+impl PdfOptions {
+    /// Create default invisible PAdES options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the PDF `/Reason` metadata entry.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// Set the PDF `/Location` metadata entry.
+    pub fn with_location(mut self, location: impl Into<String>) -> Self {
+        self.location = Some(location.into());
+        self
+    }
+
+    /// Set the PDF `/ContactInfo` metadata entry.
+    pub fn with_contact_info(mut self, contact_info: impl Into<String>) -> Self {
+        self.contact_info = Some(contact_info.into());
+        self
+    }
+
+    /// Attach a visible signature [`Appearance`].
+    pub fn with_appearance(mut self, appearance: Appearance) -> Self {
+        self.appearance = Some(appearance);
+        self
+    }
+
+    /// Attach an explicit ETSI signature policy (PAdES-EPES).
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Apply an ISO 32000 `/DocMDP` certification permission level on the first signature.
+    pub fn with_certification(mut self, level: DocMdpPermission) -> Self {
+        self.certification_level = Some(level);
+        self
+    }
+
+    /// Apply an ISO 32000 §12.8.2.3 `/FieldMDP` form-field lock action.
+    pub fn with_field_lock(mut self, lock: PdfFieldLock) -> Self {
+        self.field_lock = Some(lock);
+        self
+    }
+
+    /// Append a claimed signer role.
+    pub fn with_claimed_role(mut self, role: impl Into<String>) -> Self {
+        self.claimed_roles.push(role.into());
+        self
+    }
 }
 
 /// Placement of content relative to an XML Signature.
@@ -1201,6 +1302,7 @@ impl SignatureProductionPlace {
 
 /// XAdES signature options including optional EPES policy, claimed roles, and FacturaE metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct XadesOptions {
     /// Placement of signed content relative to the XML signature.
     pub mode: XmlMode,
@@ -1245,6 +1347,24 @@ impl XadesOptions {
             facturae: true,
         }
     }
+
+    /// Attach an explicit ETSI signature policy (XAdES-EPES).
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Append a claimed signer role.
+    pub fn with_claimed_role(mut self, role: impl Into<String>) -> Self {
+        self.claimed_roles.push(role.into());
+        self
+    }
+
+    /// Set the claimed signing production place.
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
+    }
 }
 
 impl From<XmlMode> for XadesOptions {
@@ -1255,6 +1375,7 @@ impl From<XmlMode> for XadesOptions {
 
 /// ETSI EN 319 162-1 ASiC container profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AsicContainerKind {
     /// Simple ASiC-S (`.asics`) for one root-level file.
     Simple,
@@ -1264,6 +1385,7 @@ pub enum AsicContainerKind {
 
 /// Signature syntax embedded inside an ASiC container.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AsicSignatureFormat {
     /// Detached CAdES CMS signature (`META-INF/signature*.p7s`).
     Cades,
@@ -1273,6 +1395,7 @@ pub enum AsicSignatureFormat {
 
 /// Complete ASiC-S / ASiC-E signing options bound to a document review.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AsicFormatOptions {
     /// Simple (`.asics`) or Extended (`.asice`) container.
     pub kind: AsicContainerKind,
@@ -1294,10 +1417,23 @@ impl AsicFormatOptions {
             claimed_roles: Vec::new(),
         }
     }
+
+    /// Attach an explicit ETSI signature policy.
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Append a claimed signer role.
+    pub fn with_claimed_role(mut self, role: impl Into<String>) -> Self {
+        self.claimed_roles.push(role.into());
+        self
+    }
 }
 
 /// RFC 7515 / ETSI TS 119 182-1 JAdES serialization layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum JadesSerialization {
     /// JWS Compact Serialization (`<protected>.<payload>.<signature>`).
     Compact,
@@ -1309,6 +1445,7 @@ pub enum JadesSerialization {
 
 /// Complete JAdES signing options bound to a document review.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct JadesFormatOptions {
     /// Compact JWS or Flattened JSON JWS serialization.
     pub serialization: JadesSerialization,
@@ -1330,10 +1467,29 @@ impl JadesFormatOptions {
             production_place: None,
         }
     }
+
+    /// Set the JWS `cty` content type header.
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Attach an explicit ETSI signature policy (`sigPId`).
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Set the claimed signing production place (`sigPl`).
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
+    }
 }
 
 /// ETSI TS 119 152-1 CB-AdES (COSE/CBOR) format options bound to a document review.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CbadesFormatOptions {
     /// When `true`, omits the payload from `COSE_Sign1` (`payload = null`) for detached signing.
     pub detached: bool,
@@ -1355,6 +1511,24 @@ impl CbadesFormatOptions {
             production_place: None,
         }
     }
+
+    /// Set the COSE `content type` header (label 3).
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Attach an explicit ETSI signature policy (`sigPId`, label 266).
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Set the claimed signing production place (`sigPl`, label 263).
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
+    }
 }
 
 /// Complete format choices bound to an immutable document review.
@@ -1362,6 +1536,7 @@ impl CbadesFormatOptions {
 #[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Format {
     /// CMS/CAdES content placement and optional policy/roles.
     Cades(CadesOptions),

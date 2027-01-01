@@ -37,7 +37,12 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", windows),
+    feature = "keystore",
+    feature = "pkcs11"
+))]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
@@ -48,36 +53,41 @@ mod error;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+#[cfg(feature = "keystore")]
 mod keystore;
 mod limits;
 mod process;
 mod server;
 mod wire;
 
-pub use backends::{
-    pkcs11::fingerprint_pkcs11_module,
-    pkcs8::{Pkcs8Certificates, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES, MAX_PKCS8_LEAF_BYTES},
+#[cfg(feature = "pkcs11")]
+pub use backends::pkcs11::fingerprint_pkcs11_module;
+#[cfg(feature = "keystore")]
+pub use backends::pkcs8::{
+    Pkcs8Certificates, MAX_PKCS8_CHAIN_BYTES, MAX_PKCS8_KEY_BYTES, MAX_PKCS8_LEAF_BYTES,
 };
+#[cfg(feature = "nss")]
 pub use client::nss::{discover_nss, NssCertificate};
-pub use client::{
-    pcsc_dnie::{
-        discover_pcsc_dnie, PcscCardProtocol, PcscDiscoveredCard, PcscDiscoveredCertificate,
-        PcscDiscoveryResult, PcscDnieCredentials, PcscPacePrompt,
-    },
-    pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token},
-    WorkerKey,
+#[cfg(feature = "dnie")]
+pub use client::pcsc_dnie::{
+    discover_pcsc_dnie, PcscCardProtocol, PcscDiscoveredCard, PcscDiscoveredCertificate,
+    PcscDiscoveryResult, PcscDnieCredentials, PcscPacePrompt,
 };
+#[cfg(feature = "pkcs11")]
+pub use client::pkcs11::{discover_pkcs11, Pkcs11Certificate, Pkcs11Pins, Pkcs11Token};
+pub use client::WorkerKey;
 pub use error::{ImportError, WorkerError};
 use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES};
-pub use keystore::{
-    JavaFormat, KeyStore, KeyStoreEntry, KeyStoreFormat, MAX_JAVA_STORE_BYTES, MAX_PKCS12_BYTES,
-};
+#[cfg(feature = "keystore")]
+pub use keystore::{JavaFormat, KeyStore, KeyStoreEntry, KeyStoreFormat, MAX_JAVA_STORE_BYTES};
 #[cfg(target_os = "linux")]
 pub use limits::MAX_ADDRESS_SPACE_BYTES;
 #[cfg(windows)]
 use limits::MAX_COMMITTED_MEMORY_BYTES;
 #[cfg(target_os = "macos")]
 use limits::MAX_PHYSICAL_FOOTPRINT_BYTES;
+pub use limits::MAX_PKCS12_BYTES;
+#[cfg(any(feature = "pkcs11", feature = "dnie"))]
 use limits::TOKEN_INTERACTION_TIMEOUT;
 pub use limits::{MAX_CPU_SECONDS, MAX_PASSWORD_BYTES, MAX_SIGNING_INPUT_BYTES, OPERATION_TIMEOUT};
 

@@ -1,5 +1,5 @@
 use super::{
-    review::{permitted_assessment, require_capability},
+    review::{permitted_assessment, prepare_format_for_slice, require_capability},
     ApprovalError, SigningReview,
 };
 #[cfg(feature = "asic")]
@@ -16,7 +16,10 @@ use firmica_signing::format::JadesSerialization;
 use firmica_signing::format::SignOperation;
 #[cfg(feature = "asic")]
 use firmica_signing::format::{AsicContainerKind, AsicSignatureFormat};
-use firmica_signing::{format::Format, DigestAlgorithm, SignatureAlgorithm, SigningKey};
+use firmica_signing::{
+    format::Format, limits::MAX_CONTENT_BYTES, DigestAlgorithm, SignatureAlgorithm, SigningKey,
+};
+use firmica_validation::CertificateAssessment;
 use std::time::SystemTime;
 
 /// Programmatically sign `document` in one call for non-interactive server and
@@ -34,8 +37,33 @@ pub fn sign(
     algorithm: SignatureAlgorithm,
     format: impl Into<Format>,
 ) -> Result<Vec<u8>, ApprovalError> {
-    sign_at_with_pdf_password(
-        document_name,
+    let name = document_name.into();
+    sign_slice_at_with_pdf_password(
+        &name,
+        &document,
+        key,
+        algorithm,
+        format,
+        firmica_validation::current_time(),
+        None,
+    )
+}
+
+/// Zero-copy borrowed-slice non-interactive signing helper.
+///
+/// Enforces the exact same leaf certificate constraints, size limits, and format
+/// preflight checks as [`SigningReview::prepare`] without copying `document` or
+/// generating an unused UI PDF preview.
+pub fn sign_bytes(
+    document_name: impl Into<String>,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+) -> Result<Vec<u8>, ApprovalError> {
+    let name = document_name.into();
+    sign_slice_at_with_pdf_password(
+        &name,
         document,
         key,
         algorithm,
@@ -45,25 +73,37 @@ pub fn sign(
     )
 }
 
-/// Borrowed-slice, deterministic-clock non-interactive signing helper.
+/// Zero-copy deterministic-clock, password-aware non-interactive signing helper.
 ///
-/// Avoids generating an unused UI PDF preview and supports encrypted PDFs via
-/// `pdf_password`.
-pub fn sign_bytes(
-    document_name: impl Into<String>,
+/// Avoids copying `document` or allocating an interactive [`SigningReview`] while
+/// running the exact same name/size/identity/certificate/format preflight checks.
+pub fn sign_slice_at_with_pdf_password(
+    document_name: &str,
     document: &[u8],
     key: &mut dyn SigningKey,
     algorithm: SignatureAlgorithm,
     format: impl Into<Format>,
+    now: SystemTime,
+    pdf_password: Option<&secrecy::SecretString>,
 ) -> Result<Vec<u8>, ApprovalError> {
-    sign_at_with_pdf_password(
+    if document_name.len() > 4096 || document_name.trim().is_empty() {
+        return Err(ApprovalError::InvalidDocumentName);
+    }
+    if document.len() > MAX_CONTENT_BYTES || !key.identity().within_limits() {
+        return Err(ApprovalError::InputTooLarge);
+    }
+    require_capability(key.capabilities(), algorithm)?;
+    let assessment = permitted_assessment(&key.identity().certificate_der, now)?;
+    let mut format = format.into();
+    prepare_format_for_slice(document, &assessment, now, &mut format, pdf_password, false)?;
+    execute_format_sign(
         document_name,
-        document.to_vec(),
+        document,
         key,
         algorithm,
         format,
-        firmica_validation::current_time(),
-        None,
+        &assessment,
+        pdf_password,
     )
 }
 
@@ -77,17 +117,79 @@ pub fn sign_at_with_pdf_password(
     now: SystemTime,
     pdf_password: Option<secrecy::SecretString>,
 ) -> Result<Vec<u8>, ApprovalError> {
-    let review = SigningReview::prepare_headless_at(
-        document_name.into(),
-        document,
-        key.identity(),
-        key.capabilities(),
+    let name = document_name.into();
+    sign_slice_at_with_pdf_password(
+        &name,
+        &document,
+        key,
         algorithm,
         format,
         now,
-        pdf_password,
-    )?;
-    review.approve().sign_at(key, now)
+        pdf_password.as_ref(),
+    )
+}
+
+/// Stream-sign an arbitrarily large detached document from `reader` in 64 KiB chunks
+/// into a detached CAdES CMS `SignedData` container (O(1) RAM, lifting the 16 MiB
+/// in-memory `MAX_CONTENT_BYTES` bound).
+///
+/// Enforces the same leaf-certificate assessment, capability, and identity-limit
+/// checks as [`sign`]. When `max_bytes` is `Some(limit)`, rejects streams exceeding
+/// `limit` bytes.
+#[cfg(feature = "cades")]
+pub fn sign_detached_cades_reader<R: std::io::Read>(
+    reader: &mut R,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::CadesOptions,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, ApprovalError> {
+    sign_detached_cades_reader_at(
+        reader,
+        key,
+        algorithm,
+        options,
+        firmica_validation::current_time(),
+        max_bytes,
+    )
+}
+
+/// Deterministic-clock variant of [`sign_detached_cades_reader`].
+#[cfg(feature = "cades")]
+pub fn sign_detached_cades_reader_at<R: std::io::Read>(
+    reader: &mut R,
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    options: firmica_signing::format::CadesOptions,
+    now: SystemTime,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, ApprovalError> {
+    if options.operation != SignOperation::Sign {
+        return Err(ApprovalError::UnsupportedFormat);
+    }
+    if !key.identity().within_limits() {
+        return Err(ApprovalError::InputTooLarge);
+    }
+    require_capability(key.capabilities(), algorithm)?;
+    let assessment = permitted_assessment(&key.identity().certificate_der, now)?;
+    let signing_options = SigningOptions {
+        algorithm,
+        mode: firmica_signing::format::ContentMode::Detached,
+        signing_time: assessment.assessed_at(),
+        policy: options.policy,
+        claimed_roles: options.claimed_roles,
+    };
+    let ext = firmica_cades::CadesExtendedOptions {
+        production_place: options.production_place,
+        ..Default::default()
+    };
+    Ok(firmica_cades::sign_detached_reader(
+        key,
+        reader,
+        signing_options,
+        &ext,
+        max_bytes,
+    )?)
 }
 
 /// Programmatically sign `document` and attach a verified SHA-256 RFC 3161 (`-T`)
@@ -232,155 +334,15 @@ impl ApprovedSignature {
         }
         require_capability(key.capabilities(), review.algorithm)?;
         let assessment = permitted_assessment(&review.identity.certificate_der, now)?;
-        #[cfg(feature = "asic")]
-        let doc_name = review.document_name().to_owned();
-        #[cfg(not(any(
-            feature = "cades",
-            feature = "pades",
-            feature = "xades",
-            feature = "asic",
-            feature = "jades"
-        )))]
-        let _ = assessment;
-        Ok(match review.format {
-            #[cfg(feature = "cades")]
-            Format::Cades(options) => {
-                let signing_options = SigningOptions {
-                    algorithm: review.algorithm,
-                    mode: options.mode,
-                    signing_time: assessment.assessed_at(),
-                    policy: options.policy,
-                    claimed_roles: options.claimed_roles,
-                };
-                match options.operation {
-                    SignOperation::Sign => firmica_cades::sign_with_location(
-                        key,
-                        &review.document,
-                        signing_options,
-                        options.production_place.as_ref(),
-                    )?,
-                    SignOperation::Cosign => {
-                        firmica_cades::cosign(key, &review.document, signing_options)?
-                    }
-                    SignOperation::Countersign => firmica_cades::countersign_with_target(
-                        key,
-                        &review.document,
-                        signing_options,
-                        options.countersign_target,
-                    )?,
-                }
-            }
-            #[cfg(feature = "pades")]
-            Format::Pades(options) => firmica_pades::sign_with_password(
-                key,
-                &review.document,
-                review.algorithm,
-                &options,
-                assessment.assessed_at(),
-                review.pdf_password.as_ref(),
-            )?,
-            #[cfg(feature = "xades")]
-            Format::Xades(options) => match options.operation {
-                SignOperation::Sign => firmica_xades::sign(
-                    key,
-                    &review.document,
-                    review.algorithm,
-                    options,
-                    assessment.assessed_at(),
-                )?,
-                SignOperation::Cosign => firmica_xades::cosign(
-                    key,
-                    &review.document,
-                    review.algorithm,
-                    options,
-                    assessment.assessed_at(),
-                )?,
-                SignOperation::Countersign => firmica_xades::countersign(
-                    key,
-                    &review.document,
-                    review.algorithm,
-                    options,
-                    assessment.assessed_at(),
-                )?,
-            },
-            #[cfg(feature = "asic")]
-            Format::Asic(options) => {
-                let entry_name = sanitize_asic_entry_name(&doc_name);
-                let payload = AsicPayload {
-                    name: &entry_name,
-                    mime_type: None,
-                    bytes: &review.document,
-                };
-                let asic_opts = AsicSigningOptions {
-                    signature_kind: match options.signature_format {
-                        AsicSignatureFormat::Cades => AsicSignatureKind::Cades,
-                        AsicSignatureFormat::Xades => AsicSignatureKind::Xades,
-                    },
-                    algorithm: review.algorithm,
-                    signing_time: assessment.assessed_at(),
-                    policy: options.policy,
-                    claimed_roles: options.claimed_roles,
-                };
-                match options.kind {
-                    AsicContainerKind::Simple => {
-                        firmica_asic::sign_asic_s(key, payload, asic_opts)?
-                    }
-                    AsicContainerKind::Extended => {
-                        firmica_asic::sign_asic_e(key, &[payload], asic_opts)?
-                    }
-                }
-            }
-            #[cfg(feature = "jades")]
-            Format::Jades(options) => {
-                let jades_opts = JadesOptions {
-                    content_type: options.content_type,
-                    policy: options.policy,
-                    production_place: options.production_place,
-                };
-                let encoded = match options.serialization {
-                    JadesSerialization::Compact => firmica_jades::sign_compact(
-                        key,
-                        &review.document,
-                        review.algorithm,
-                        &jades_opts,
-                        assessment.assessed_at(),
-                    )?,
-                    JadesSerialization::FlattenedJson => firmica_jades::sign_json(
-                        key,
-                        &review.document,
-                        review.algorithm,
-                        &jades_opts,
-                        assessment.assessed_at(),
-                    )?,
-                    JadesSerialization::GeneralJson => firmica_jades::sign_general_json(
-                        key,
-                        &review.document,
-                        review.algorithm,
-                        &jades_opts,
-                        assessment.assessed_at(),
-                    )?,
-                };
-                encoded.into_bytes()
-            }
-            #[cfg(feature = "cbades")]
-            Format::Cbades(options) => {
-                let cb_opts = firmica_cbades::CbadesOptions {
-                    detached: options.detached,
-                    content_type: options.content_type,
-                    policy: options.policy,
-                    production_place: options.production_place,
-                    ..firmica_cbades::CbadesOptions::default()
-                };
-                firmica_cbades::sign_sign1(
-                    key,
-                    &review.document,
-                    review.algorithm,
-                    &cb_opts,
-                    assessment.assessed_at(),
-                )?
-            }
-            _ => return Err(ApprovalError::UnsupportedFormat),
-        })
+        execute_format_sign(
+            &review.name,
+            &review.document,
+            key,
+            review.algorithm,
+            review.format,
+            &assessment,
+            review.pdf_password.as_ref(),
+        )
     }
 
     /// Deterministic-clock variant of [`Self::sign_with_timestamp_digest`].
@@ -645,6 +607,158 @@ impl ApprovedSignature {
             _ => Err(ApprovalError::TimestampFailed),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_format_sign(
+    document_name: &str,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: Format,
+    assessment: &CertificateAssessment,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Result<Vec<u8>, ApprovalError> {
+    #[cfg(not(feature = "asic"))]
+    let _ = document_name;
+    #[cfg(not(feature = "pades"))]
+    let _ = pdf_password;
+    #[cfg(not(any(
+        feature = "cades",
+        feature = "pades",
+        feature = "xades",
+        feature = "asic",
+        feature = "jades",
+        feature = "cbades"
+    )))]
+    let _ = (document, key, algorithm, assessment);
+    Ok(match format {
+        #[cfg(feature = "cades")]
+        Format::Cades(options) => {
+            let signing_options = SigningOptions {
+                algorithm,
+                mode: options.mode,
+                signing_time: assessment.assessed_at(),
+                policy: options.policy,
+                claimed_roles: options.claimed_roles,
+            };
+            match options.operation {
+                SignOperation::Sign => firmica_cades::sign_with_location(
+                    key,
+                    document,
+                    signing_options,
+                    options.production_place.as_ref(),
+                )?,
+                SignOperation::Cosign => firmica_cades::cosign(key, document, signing_options)?,
+                SignOperation::Countersign => firmica_cades::countersign_with_target(
+                    key,
+                    document,
+                    signing_options,
+                    options.countersign_target,
+                )?,
+            }
+        }
+        #[cfg(feature = "pades")]
+        Format::Pades(options) => firmica_pades::sign_with_password(
+            key,
+            document,
+            algorithm,
+            &options,
+            assessment.assessed_at(),
+            pdf_password,
+        )?,
+        #[cfg(feature = "xades")]
+        Format::Xades(options) => match options.operation {
+            SignOperation::Sign => {
+                firmica_xades::sign(key, document, algorithm, options, assessment.assessed_at())?
+            }
+            SignOperation::Cosign => {
+                firmica_xades::cosign(key, document, algorithm, options, assessment.assessed_at())?
+            }
+            SignOperation::Countersign => firmica_xades::countersign(
+                key,
+                document,
+                algorithm,
+                options,
+                assessment.assessed_at(),
+            )?,
+        },
+        #[cfg(feature = "asic")]
+        Format::Asic(options) => {
+            let entry_name = sanitize_asic_entry_name(document_name);
+            let payload = AsicPayload {
+                name: &entry_name,
+                mime_type: None,
+                bytes: document,
+            };
+            let asic_opts = AsicSigningOptions {
+                signature_kind: match options.signature_format {
+                    AsicSignatureFormat::Cades => AsicSignatureKind::Cades,
+                    AsicSignatureFormat::Xades => AsicSignatureKind::Xades,
+                },
+                algorithm,
+                signing_time: assessment.assessed_at(),
+                policy: options.policy,
+                claimed_roles: options.claimed_roles,
+            };
+            match options.kind {
+                AsicContainerKind::Simple => firmica_asic::sign_asic_s(key, payload, asic_opts)?,
+                AsicContainerKind::Extended => {
+                    firmica_asic::sign_asic_e(key, &[payload], asic_opts)?
+                }
+            }
+        }
+        #[cfg(feature = "jades")]
+        Format::Jades(options) => {
+            let jades_opts = JadesOptions {
+                content_type: options.content_type,
+                policy: options.policy,
+                production_place: options.production_place,
+            };
+            let encoded = match options.serialization {
+                JadesSerialization::Compact => firmica_jades::sign_compact(
+                    key,
+                    document,
+                    algorithm,
+                    &jades_opts,
+                    assessment.assessed_at(),
+                )?,
+                JadesSerialization::FlattenedJson => firmica_jades::sign_json(
+                    key,
+                    document,
+                    algorithm,
+                    &jades_opts,
+                    assessment.assessed_at(),
+                )?,
+                JadesSerialization::GeneralJson => firmica_jades::sign_general_json(
+                    key,
+                    document,
+                    algorithm,
+                    &jades_opts,
+                    assessment.assessed_at(),
+                )?,
+            };
+            encoded.into_bytes()
+        }
+        #[cfg(feature = "cbades")]
+        Format::Cbades(options) => {
+            let cb_opts = firmica_cbades::CbadesOptions {
+                detached: options.detached,
+                content_type: options.content_type,
+                policy: options.policy,
+                production_place: options.production_place,
+                ..firmica_cbades::CbadesOptions::default()
+            };
+            firmica_cbades::sign_sign1(
+                key,
+                document,
+                algorithm,
+                &cb_opts,
+                assessment.assessed_at(),
+            )?
+        }
+        _ => return Err(ApprovalError::UnsupportedFormat),
+    })
 }
 
 #[cfg(feature = "asic")]

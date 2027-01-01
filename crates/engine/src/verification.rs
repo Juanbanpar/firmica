@@ -260,6 +260,63 @@ pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
     verify_at(bytes, original, firmica_validation::current_time())
 }
 
+/// Stream-verify a detached CAdES CMS signature against an arbitrarily large original
+/// document read from `original_reader` in 64 KiB chunks (O(1) RAM, lifting the 16 MiB
+/// [`MAX_ORIGINAL_BYTES`] bound).
+#[cfg(feature = "cades")]
+pub fn verify_detached_cades_reader<R: std::io::Read>(
+    signature_bytes: &[u8],
+    original_reader: &mut R,
+    max_bytes: Option<u64>,
+) -> Verification {
+    verify_detached_cades_reader_at(
+        signature_bytes,
+        original_reader,
+        max_bytes,
+        firmica_validation::current_time(),
+    )
+}
+
+/// Deterministic-clock variant of [`verify_detached_cades_reader`].
+#[cfg(feature = "cades")]
+pub fn verify_detached_cades_reader_at<R: std::io::Read>(
+    signature_bytes: &[u8],
+    original_reader: &mut R,
+    max_bytes: Option<u64>,
+    now: SystemTime,
+) -> Verification {
+    match firmica_cades::verify_detached_reader(signature_bytes, original_reader, max_bytes) {
+        Ok(firmica_cades::Verification::NeedsOriginal) => Verification::NeedsOriginal,
+        Ok(firmica_cades::Verification::Signatures(signatures)) => Verification::Signatures(
+            signatures
+                .into_iter()
+                .map(|check| {
+                    let certificate = check
+                        .certificate_der
+                        .as_deref()
+                        .and_then(|der| CertificateSummary::from_der(der, now));
+                    DocumentSignature {
+                        format: SignatureFormat::Cades,
+                        check,
+                        certificate,
+                        later_pdf_revision: None,
+                        pdf_later_revision_kind: None,
+                        pdf_has_dss: false,
+                        pdf_reason: None,
+                        pdf_location: None,
+                        pdf_contact_info: None,
+                        pdf_certification_level: None,
+                        pdf_field_lock: None,
+                        trust: TrustEvaluation::default(),
+                    }
+                })
+                .collect(),
+        ),
+        Err(firmica_cades::VerificationError::Invalid) => Verification::Invalid,
+        Err(firmica_cades::VerificationError::Unsupported) => Verification::Unsupported,
+    }
+}
+
 /// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
 pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
     let _ = (now, original);

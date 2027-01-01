@@ -9,24 +9,42 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-fuzzing = []
-test-cwa-keyset = ["firmica-dnie/test-cwa-keyset"]
+default = ["keystore", "pkcs11", "nss", "dnie"]
+keystore = [
+    "dep:cesu8",
+    "dep:der",
+    "dep:firmica-certificates",
+    "dep:foreign-types",
+    "dep:openssl",
+    "dep:openssl-sys",
+    "dep:pem-rfc7468",
+]
+pkcs11 = ["dep:firmica-certificates", "dep:openssl", "dep:pkcs11-client"]
+nss = [
+    "dep:firmica-certificates",
+    "dep:libloading",
+    "dep:openssl",
+    "dep:pkcs11-client",
+]
+dnie = ["dep:firmica-dnie", "dep:pcsc"]
+fuzzing = ["keystore", "pkcs11", "nss", "dnie"]
+test-cwa-keyset = ["dnie", "firmica-dnie/test-cwa-keyset"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-firmica-certificates.workspace = true
-firmica-dnie = { workspace = true, features = ["cwa14890", "pcsc"] }
+firmica-certificates = { workspace = true, optional = true }
+firmica-dnie = { workspace = true, features = ["cwa14890", "pcsc"], optional = true }
 firmica-signing.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
-openssl.workspace = true
-openssl-sys = "0.9"
-foreign-types = "0.3"
-cesu8.workspace = true
-der = { workspace = true, features = ["derive", "oid"] }
-pem-rfc7468.workspace = true
-pcsc.workspace = true
-pkcs11-client.workspace = true
-libloading = "0.8"
+openssl = { workspace = true, optional = true }
+openssl-sys = { version = "0.9", optional = true }
+foreign-types = { version = "0.3", optional = true }
+cesu8 = { workspace = true, optional = true }
+der = { workspace = true, features = ["derive", "oid"], optional = true }
+pem-rfc7468 = { workspace = true, optional = true }
+pcsc = { workspace = true, optional = true }
+pkcs11-client = { workspace = true, optional = true }
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { workspace = true, features = ["process", "fs", "event"] }

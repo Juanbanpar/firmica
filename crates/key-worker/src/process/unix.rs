@@ -23,12 +23,14 @@ pub(crate) struct Process {
 }
 
 impl Process {
+    #[cfg(any(feature = "keystore", feature = "pkcs11", feature = "dnie"))]
     pub(crate) fn spawn(executable: &Path) -> Result<Self, WorkerError> {
         let mut command = Command::new(executable);
         Self::sanitize_env(&mut command, false);
         Self::start(&mut command)
     }
 
+    #[cfg(feature = "nss")]
     pub(crate) fn spawn_nss(executable: &Path) -> Result<Self, WorkerError> {
         let mut command = Command::new(executable);
         // NSS loads companion libraries itself, after the worker starts.

@@ -4,6 +4,14 @@
 //! request/response payloads (`signing`), and mobile intermediate-servlet
 //! envelopes (`mobile` feature). Parsing validates size and structural bounds
 //! without authorizing or executing any operation.
+//!
+//! # Example
+//! ```
+//! use firmica_protocol::{Operation, ProtocolRequest};
+//!
+//! let req = ProtocolRequest::parse("afirma://sign?v=4&op=sign&format=PAdES").unwrap();
+//! assert_eq!(req.operation, Operation::Sign);
+//! ```
 
 mod bootstrap;
 mod envelope;

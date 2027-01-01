@@ -149,6 +149,29 @@ pub fn sign_with_extended_options(
     )
 }
 
+/// Stream-hash an arbitrarily large detached document from `reader` in 64 KiB chunks
+/// (O(1) memory, lifting the 16 MiB in-memory `MAX_CONTENT_BYTES` limit) and encode
+/// a detached CAdES CMS `SignedData` container.
+///
+/// When `max_bytes` is `Some(limit)`, fails closed with [`CadesError::InputTooLarge`]
+/// if the stream exceeds `limit` bytes.
+pub fn sign_detached_reader<R: std::io::Read>(
+    key: &mut dyn SigningKey,
+    reader: &mut R,
+    options: SigningOptions,
+    ext: &CadesExtendedOptions,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, CadesError> {
+    let digest_alg = options.algorithm.cms_digest();
+    let (digest, _total) = digest_alg
+        .digest_reader(reader, max_bytes)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::InvalidData => CadesError::InputTooLarge,
+            _ => CadesError::Encoding,
+        })?;
+    sign_detached_digest(key, &digest, options, ext)
+}
+
 /// Encode a **detached** CAdES signature directly from a pre-computed content digest
 /// (`DigestDocument` workflow, e.g. large-file or server-side digest signing without raw bytes).
 ///

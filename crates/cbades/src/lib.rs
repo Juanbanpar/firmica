@@ -7,6 +7,13 @@
 //! certificate binding, public-key signatures (RSA-PKCS1, RSA-PSS, ECDSA, EdDSA, ML-DSA),
 //! recursive `cSig` counter-signatures, and embedded RFC 3161 `sigTst`/`arcTst` tokens.
 //! It does not establish certificate-chain trust, revocation, or legal qualification.
+//!
+//! # Example
+//! ```
+//! use firmica_cbades::{verify, CbadesError};
+//!
+//! assert_eq!(verify(b"not cbor"), Err(CbadesError::InvalidCbor));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -21,6 +28,9 @@ pub use encoding::{
     cosign_multi, countersign_sign1, sign_multi, sign_sign1, sign_sign1_with_timestamp,
     CbadesOptions, CbadesValidationData,
 };
+
+/// Consistent format-crate alias for [`CbadesValidationData`].
+pub type ValidationData = CbadesValidationData;
 pub use error::CbadesError;
 pub use verification::{
     extract_signature_details, extract_validation_data, inspect_ltv, verify, verify_detached,

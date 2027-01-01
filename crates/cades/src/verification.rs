@@ -105,6 +105,48 @@ pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, V
     )))
 }
 
+/// Stream-verify a **detached** CMS `SignedData` container against an arbitrarily large
+/// original document read from `reader` in 64 KiB chunks (O(1) memory, supporting files
+/// larger than [`crate::MAX_CONTENT_BYTES`]).
+///
+/// Computes the required digest(s) in a single streaming pass over `reader`. For attached
+/// CMS containers (those with encapsulated content), falls back to standard verification
+/// without reading `reader`.
+pub fn verify_detached_reader<R: std::io::Read>(
+    encoded: &[u8],
+    reader: &mut R,
+    max_bytes: Option<u64>,
+) -> Result<Verification, VerificationError> {
+    let data = decode(encoded, false)?;
+    if data.encap_content_info.econtent.is_some() {
+        return verify(encoded, None);
+    }
+    let mut algs: Vec<DigestAlgorithm> = Vec::new();
+    for signer in data.signer_infos.0.iter() {
+        if let Some(alg) = digest_algorithm(signer.digest_alg.oid) {
+            if !algs.contains(&alg) {
+                algs.push(alg);
+            }
+        }
+    }
+    if algs.is_empty() {
+        algs.push(DigestAlgorithm::Sha256);
+    }
+    let streamed = DigestAlgorithm::digest_reader_multi(&algs, reader, max_bytes)
+        .map_err(|_| VerificationError::Unsupported)?;
+    Ok(Verification::Signatures(check(
+        &data,
+        None,
+        &|alg| {
+            streamed
+                .get(alg)
+                .map(ToOwned::to_owned)
+                .ok_or(Integrity::Unsupported)
+        },
+        false,
+    )))
+}
+
 /// Detailed ETSI EN 319 122-1 signed/unsigned metadata extracted from one top-level `SignerInfo`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CadesSignatureDetails {

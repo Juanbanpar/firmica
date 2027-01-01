@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 dioxus = { workspace = true, features = ["router"] }
+firmica-ccid.workspace = true
 firmica-core = { workspace = true, features = ["signing"] }
 firmica-dnie.workspace = true
 firmica-protocol.workspace = true

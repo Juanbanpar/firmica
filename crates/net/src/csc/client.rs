@@ -454,7 +454,7 @@ async fn read_bounded_response(mut resp: reqwest::Response) -> Result<Vec<u8>, C
     match resp.status() {
         StatusCode::OK | StatusCode::CREATED => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(CscError::Unauthorized),
-        _ => return Err(CscError::InvalidResponse),
+        status => return Err(CscError::HttpStatus(status.as_u16())),
     }
     if resp
         .content_length()

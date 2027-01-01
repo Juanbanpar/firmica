@@ -6,14 +6,19 @@
 //! consent for the endpoint URL, constructing a request containing only the
 //! signature-value hash, and cryptographically verifying the returned token.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::is_public,
+    resolver::{is_non_public_ip_error, PublicIpResolver},
+};
 use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
     redirect::Policy,
     Client, StatusCode,
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use url::{Host, Url};
@@ -25,12 +30,32 @@ pub const MAX_TSA_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum accepted DER size of an inbound RFC 3161 `TimeStampResp` (260 KiB).
 pub const MAX_TSA_RESPONSE_BYTES: usize = 256 * 1024 + 4096;
 
-const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MIME_TIMESTAMP_QUERY: &str = "application/timestamp-query";
 const MIME_TIMESTAMP_REPLY: &str = "application/timestamp-reply";
+
+static POOLED_DIRECT_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+
+fn pooled_direct_client() -> Result<&'static Client, TsaError> {
+    POOLED_DIRECT_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .https_only(true)
+                .redirect(Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                .dns_resolver(Arc::new(PublicIpResolver))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| TsaError::Connection)
+}
 
 /// Static failures from TSA URL validation or HTTPS exchange; never includes
 /// document bytes, secrets, or server-controlled error text.
@@ -136,45 +161,22 @@ pub async fn request_timestamp_with_proxy(
         return Err(TsaError::RequestTooLarge);
     }
     let host = endpoint.host_str().ok_or(TsaError::InvalidUrl)?;
-    let client = if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
+    if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
         let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| TsaError::Connection)?;
-        build_proxied_client(reqwest_proxy)
+        let client = build_proxied_client(reqwest_proxy)
             .build()
-            .map_err(|_| TsaError::Connection)?
-    } else {
-        let port = endpoint
-            .port_or_known_default()
-            .ok_or(TsaError::InvalidUrl)?;
-        let resolved = tokio::net::lookup_host((host, port))
-            .await
             .map_err(|_| TsaError::Connection)?;
-        let mut addresses = Vec::new();
-        for address in resolved {
-            if !is_public(address.ip()) {
-                return Err(TsaError::NonPublicAddress);
-            }
-            if addresses.contains(&address) {
-                continue;
-            }
-            if addresses.len() >= MAX_ADDRESSES {
-                return Err(TsaError::NonPublicAddress);
-            }
-            addresses.push(address);
-        }
-        if addresses.is_empty() {
-            return Err(TsaError::Connection);
-        }
-        build_client(host, &addresses)
-            .build()
-            .map_err(|_| TsaError::Connection)?
-    };
-    post_query(&client, &endpoint, request_der).await
+        post_query(&client, &endpoint, request_der).await
+    } else {
+        let client = pooled_direct_client()?;
+        post_query(client, &endpoint, request_der).await
+    }
 }
 
 /// Blocking wrapper around [`request_timestamp`] for use inside blocking signing threads.
 ///
 /// Reuses the current Tokio runtime handle when called inside `spawn_blocking`,
-/// or creates a minimal single-threaded runtime otherwise.
+/// or reuses the shared lazy Tokio runtime otherwise.
 pub fn request_timestamp_blocking(endpoint: &Url, request_der: &[u8]) -> Result<Vec<u8>, TsaError> {
     request_timestamp_blocking_with_proxy(endpoint, request_der, None)
 }
@@ -191,7 +193,8 @@ pub fn request_timestamp_blocking_with_proxy(
     )
 }
 
-fn build_client(host: &str, addresses: &[SocketAddr]) -> reqwest::ClientBuilder {
+#[cfg(test)]
+fn build_client(host: &str, addresses: &[std::net::SocketAddr]) -> reqwest::ClientBuilder {
     Client::builder()
         .no_proxy()
         .https_only(true)
@@ -215,7 +218,7 @@ fn build_proxied_client(proxy: reqwest::Proxy) -> reqwest::ClientBuilder {
         .timeout(TOTAL_TIMEOUT)
 }
 
-async fn post_query(
+pub(crate) async fn post_query(
     client: &Client,
     endpoint: &Url,
     request_der: &[u8],
@@ -251,7 +254,9 @@ async fn post_query(
 }
 
 fn map_reqwest_error(error: reqwest::Error) -> TsaError {
-    if error.is_timeout() {
+    if is_non_public_ip_error(&error) {
+        TsaError::NonPublicAddress
+    } else if error.is_timeout() {
         TsaError::Timeout
     } else {
         TsaError::Connection

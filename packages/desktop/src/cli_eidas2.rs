@@ -3,16 +3,16 @@
 
 use crate::signing;
 use clap::Args;
+use firmica_cli::helpers as cli_helpers;
 use firmica_engine::{
-    audit_pdfa, audit_pdfa_against,
     cbades::{sign_sign1, CbadesOptions},
     eaa::{verify_mdoc, verify_sd_jwt, verify_status_list, TokenStatusValue},
     export_dss_eaa_report_json, export_dss_eaa_report_xml, export_dss_lote_analysis_json,
     export_dss_lote_analysis_xml, export_dss_qwac_report_json, export_dss_qwac_report_xml,
-    parse_lote, parse_trusted_list, parse_verified_lote, sign_tls_certificate_binding,
-    validate_eaa_qualification, validate_qwac, AttestationStatus, DigestAlgorithm, EaaFormat,
-    EaaQualificationInput, EtsiValidationPolicy, LoTEVerificationPolicy, PdfAFlavor, PdfASeverity,
-    QwacValidationInput, TrustAnchor, TrustedListSummary, ValidationIndication, MAX_LOTE_BYTES,
+    parse_lote, parse_trusted_list, sign_tls_certificate_binding, validate_eaa_qualification,
+    validate_qwac, AttestationStatus, DigestAlgorithm, EaaFormat, EaaQualificationInput,
+    EtsiValidationPolicy, LoTEVerificationPolicy, PdfASeverity, QwacValidationInput, TrustAnchor,
+    TrustedListSummary, ValidationIndication, MAX_LOTE_BYTES,
 };
 use firmica_net::probe_website_qwac;
 use firmica_providers::{
@@ -23,7 +23,6 @@ use firmica_signing::SignatureAlgorithm;
 use secrecy::{ExposeSecretMut, SecretString};
 use serde_json::json;
 use std::{
-    io::{self, BufRead},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::SystemTime,
@@ -31,7 +30,6 @@ use std::{
 use thiserror::Error;
 
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Errors returned by eIDAS 2.0 CLI subcommands.
 #[derive(Debug, Error)]
@@ -68,29 +66,8 @@ pub struct VerifyLoteArgs {
 
 /// Execute `firmica verify-lote`.
 pub fn execute_verify_lote(args: VerifyLoteArgs) -> Result<(), Eidas2CliError> {
-    let raw = read_bounded(&args.input, MAX_LOTE_BYTES)?;
-    let now = SystemTime::now();
-    let summary = if args.signers.is_empty() {
-        parse_lote(&raw).map_err(|e| Eidas2CliError::Operation(e.to_string()))?
-    } else {
-        let mut anchors = Vec::new();
-        for p in &args.signers {
-            for der in load_certs_from_file(p)? {
-                if let Some(a) = TrustAnchor::from_der(der) {
-                    anchors.push(a);
-                }
-            }
-        }
-        parse_verified_lote(&raw, &anchors, now)
-            .map_err(|e| Eidas2CliError::Operation(e.to_string()))?
-    };
-
-    let records = vec![firmica_engine::LoTEAnalysisRecord {
-        id: args.input.display().to_string(),
-        url: args.input.display().to_string(),
-        summary: summary.clone(),
-        validation_time: now,
-    }];
+    let (summary, records) = cli_helpers::verify_lote_file(&args.input, &args.signers)
+        .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
     if let Some(ref out_path) = args.dss_report {
         let content = if out_path
             .extension()
@@ -607,49 +584,11 @@ pub struct VerifyPdfaArgs {
 
 /// Execute `firmica verify-pdfa` offline.
 pub fn execute_verify_pdfa(args: VerifyPdfaArgs) -> Result<(), Eidas2CliError> {
-    let raw = read_bounded(&args.input, MAX_INPUT_BYTES)?;
-    let report = if let Some(ref prof) = args.profile {
-        let flavor = PdfAFlavor::parse_label(prof).ok_or_else(|| {
-            Eidas2CliError::Operation(format!(
-                "unknown PDF/A profile '{prof}' (expected 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e, or 4f)"
-            ))
-        })?;
-        audit_pdfa_against(&raw, flavor)
-            .map_err(|e| Eidas2CliError::Operation(format!("PDF/A audit failed: {e}")))?
-    } else {
-        audit_pdfa(&raw)
-            .map_err(|e| Eidas2CliError::Operation(format!("PDF/A audit failed: {e}")))?
-    };
+    let report = cli_helpers::audit_pdfa_file(&args.input, args.profile.as_deref())
+        .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
 
     if args.json {
-        let findings: Vec<serde_json::Value> = report
-            .findings
-            .iter()
-            .map(|f| {
-                json!({
-                    "clause": f.clause,
-                    "category": f.category.as_str(),
-                    "severity": match f.severity {
-                        PdfASeverity::Error => "error",
-                        PdfASeverity::Warning => "warning",
-                    },
-                    "object_id": f.object_id.map(|(o, g)| format!("{o} {g} R")),
-                    "message": f.message,
-                })
-            })
-            .collect();
-        let out = json!({
-            "profile": report.profile_label(),
-            "compliant": report.compliant,
-            "pdf_version": report.pdf_version,
-            "checked_objects": report.checked_objects,
-            "checked_fonts": report.checked_fonts,
-            "checked_annotations": report.checked_annotations,
-            "checked_embedded_files": report.checked_embedded_files,
-            "error_count": report.error_count(),
-            "warning_count": report.warning_count(),
-            "findings": findings,
-        });
+        let out = cli_helpers::format_pdfa_report_json(&report);
         println!(
             "{}",
             serde_json::to_string_pretty(&out)
@@ -699,56 +638,16 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), Eidas2CliError> {
 }
 
 fn load_certs_from_file(path: &Path) -> Result<Vec<Vec<u8>>, Eidas2CliError> {
-    let bytes = read_bounded(path, MAX_INPUT_BYTES)?;
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        if text.contains("-----BEGIN CERTIFICATE-----") {
-            let mut out = Vec::new();
-            let mut rest = text;
-            while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
-                let after = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
-                let Some(end) = after.find("-----END CERTIFICATE-----") else {
-                    break;
-                };
-                let b64: String = after[..end]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                use base64::{engine::general_purpose::STANDARD as B64, Engine};
-                let der = B64
-                    .decode(b64)
-                    .map_err(|_| Eidas2CliError::ReadInput(path.display().to_string()))?;
-                out.push(der);
-                rest = &after[end + "-----END CERTIFICATE-----".len()..];
-            }
-            return Ok(out);
-        }
-    }
-    Ok(vec![bytes])
+    cli_helpers::load_certs_from_file(path)
+        .map_err(|_| Eidas2CliError::ReadInput(path.display().to_string()))
 }
 
 fn build_policy_from_paths(
     anchors: &[PathBuf],
     tsls: &[PathBuf],
 ) -> Result<EtsiValidationPolicy, Eidas2CliError> {
-    let mut policy = EtsiValidationPolicy {
-        require_revocation_check: false,
-        ..EtsiValidationPolicy::default()
-    };
-    for p in anchors {
-        for der in load_certs_from_file(p)? {
-            if let Some(a) = TrustAnchor::from_der(der) {
-                policy.trust_anchors.push(a);
-            }
-        }
-    }
-    for p in tsls {
-        let bytes = read_bounded(p, MAX_INPUT_BYTES)?;
-        if let Ok(tsl) = parse_trusted_list(&bytes) {
-            policy.trust_anchors.extend(tsl.anchors.clone());
-            policy.trusted_lists.push(tsl);
-        }
-    }
-    Ok(policy)
+    cli_helpers::build_policy_from_paths(anchors, tsls)
+        .map_err(|e| Eidas2CliError::Operation(e.to_string()))
 }
 
 fn read_passphrase(
@@ -756,31 +655,8 @@ fn read_passphrase(
     password_stdin: bool,
     empty_password: bool,
 ) -> Result<SecretString, Eidas2CliError> {
-    if empty_password {
-        return Ok(SecretString::from(String::new()));
-    }
-    if let Some(var) = password_env {
-        let val = std::env::var(var).map_err(|_| Eidas2CliError::MissingPassword)?;
-        if val.len() > MAX_PASSWORD_BYTES {
-            return Err(Eidas2CliError::MissingPassword);
-        }
-        return Ok(SecretString::from(val));
-    }
-    if password_stdin {
-        let mut line = String::new();
-        let read = io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(|_| Eidas2CliError::MissingPassword)?;
-        if read == 0 || line.len() > MAX_PASSWORD_BYTES {
-            return Err(Eidas2CliError::MissingPassword);
-        }
-        while line.ends_with('\n') || line.ends_with('\r') {
-            line.pop();
-        }
-        return Ok(SecretString::from(line));
-    }
-    Err(Eidas2CliError::MissingPassword)
+    cli_helpers::read_password(password_env, password_stdin, empty_password)
+        .map_err(|_| Eidas2CliError::MissingPassword)
 }
 
 fn open_pkcs12_session(
@@ -813,18 +689,6 @@ fn open_pkcs12_session(
 fn pick_default_algorithm(
     caps: &[firmica_signing::SigningCapability],
 ) -> Result<SignatureAlgorithm, Eidas2CliError> {
-    for preferred in [
-        SignatureAlgorithm::EcdsaP256Sha256,
-        SignatureAlgorithm::EcdsaP384Sha384,
-        SignatureAlgorithm::RsaPssSha256,
-        SignatureAlgorithm::RsaPkcs1v15Sha256,
-        SignatureAlgorithm::Ed25519,
-    ] {
-        if caps.iter().any(|c| c.algorithm == preferred) {
-            return Ok(preferred);
-        }
-    }
-    caps.first()
-        .map(|c| c.algorithm)
+    cli_helpers::pick_default_algorithm(caps)
         .ok_or_else(|| Eidas2CliError::Operation("no usable signing algorithm on key".into()))
 }

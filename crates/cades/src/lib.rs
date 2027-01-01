@@ -19,14 +19,21 @@
 //! provider cleanup succeeds before publishing output.
 //!
 //! # Example
+//! ```
+//! use firmica_cades::verify;
+//!
+//! assert!(verify(b"not a cms signature", None).is_err());
+//! ```
+//!
+//! # Signing Example
 //! ```no_run
-//! use firmica_cades::{sign, ContentMode, SigningOptions};
+//! use firmica_cades::{sign, CadesSigningOptions, ContentMode};
 //! use firmica_signing::{SignatureAlgorithm, SigningKey};
 //! use std::time::SystemTime;
 //!
 //! fn encode(key: &mut dyn SigningKey, document: &[u8]) -> Result<Vec<u8>, firmica_cades::CadesError> {
 //!     // The caller has already selected an identity and authorized this operation.
-//!     sign(key, document, SigningOptions {
+//!     sign(key, document, CadesSigningOptions {
 //!         algorithm: SignatureAlgorithm::RsaPkcs1v15Sha256,
 //!         mode: ContentMode::Detached,
 //!         signing_time: SystemTime::now(),
@@ -55,9 +62,9 @@ use der::asn1::ObjectIdentifier;
 pub use encoding::{
     cosign, cosign_detached, cosign_detached_with_signature_value, cosign_with_signature_value,
     countersign, countersign_signer, countersign_with_signature_values, countersign_with_target,
-    preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_pdf_digest,
-    sign_pdf_digest_extended, sign_pdf_digest_with_options, sign_with_extended_options,
-    sign_with_location, CadesExtendedOptions, SigningOptions,
+    preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_detached_reader,
+    sign_pdf_digest, sign_pdf_digest_extended, sign_pdf_digest_with_options,
+    sign_with_extended_options, sign_with_location, CadesExtendedOptions, SigningOptions,
 };
 pub use error::CadesError;
 pub use firmica_signing::format::{
@@ -72,6 +79,11 @@ pub use ltv::{
     extract_validation_data_per_signer, inspect_ltv, CadesLtvSummary, CadesPolicyStoreInput,
     CadesSignerTimestamps, CadesValidationData,
 };
+
+/// Consistent format-crate alias for [`SigningOptions`].
+pub type CadesSigningOptions = SigningOptions;
+/// Consistent format-crate alias for [`CadesValidationData`].
+pub type ValidationData = CadesValidationData;
 pub use timestamp::{
     add_timestamp_token, add_timestamp_token_for_signature, build_content_timestamp_request,
     build_timestamp_request, build_timestamp_request_digest, build_timestamp_request_slices,
@@ -81,8 +93,9 @@ pub use timestamp::{
     MAX_TIMESTAMP_TOKEN_BYTES,
 };
 pub use verification::{
-    extract_signature_details, verify, verify_pdf_digest, verify_pdf_pkcs7_sha1, verify_pdf_slices,
-    verify_pdf_x509_rsa_sha1, CadesSignatureDetails, Verification, VerificationError,
+    extract_signature_details, verify, verify_detached_reader, verify_pdf_digest,
+    verify_pdf_pkcs7_sha1, verify_pdf_slices, verify_pdf_x509_rsa_sha1, CadesSignatureDetails,
+    Verification, VerificationError,
 };
 
 const DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");

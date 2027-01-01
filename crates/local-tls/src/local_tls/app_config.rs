@@ -7,11 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn path(name: &str) -> Result<PathBuf, Error> {
+pub fn path(name: &str) -> Result<PathBuf, Error> {
     Ok(storage::config_base()?.join(PROFILE_PARENT).join(name))
 }
 
-pub(crate) fn read(name: &str) -> Result<Option<SecretBox<Vec<u8>>>, Error> {
+pub fn read(name: &str) -> Result<Option<SecretBox<Vec<u8>>>, Error> {
     let base = storage::config_base()?;
     let directory = base.join(PROFILE_PARENT);
     match storage::check_directory(&directory, true) {
@@ -24,7 +24,7 @@ pub(crate) fn read(name: &str) -> Result<Option<SecretBox<Vec<u8>>>, Error> {
     }
 }
 
-pub(crate) fn update<E: From<Error>>(
+pub fn update<E: From<Error>>(
     name: &str,
     lock_name: &str,
     edit: impl FnOnce(Option<SecretBox<Vec<u8>>>) -> Result<Vec<u8>, E>,

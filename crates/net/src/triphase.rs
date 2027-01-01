@@ -73,7 +73,10 @@ pub enum TriphaseError {
     /// TCP or TLS connection failed.
     #[error("triphase batch connection failed")]
     Connection,
-    /// Server returned a non-200 HTTP status, redirect, or oversized response.
+    /// Server returned an unexpected HTTP status code (e.g. 302, 400, 500).
+    #[error("triphase batch server returned unexpected HTTP status {0}")]
+    HttpStatus(u16),
+    /// Server returned an oversized or empty HTTP response.
     #[error("triphase batch server returned an invalid or oversized response")]
     HttpResponse,
     /// Malformed or oversized `TriphaseData` / `PresignBatch` payload.
@@ -679,7 +682,7 @@ impl TriphaseBatchClient {
                 }
             })?;
         if resp.status() != StatusCode::OK {
-            return Err(TriphaseError::HttpResponse);
+            return Err(TriphaseError::HttpStatus(resp.status().as_u16()));
         }
         if resp
             .content_length()

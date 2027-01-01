@@ -12,6 +12,7 @@
 
 mod client;
 mod oauth;
+pub mod session;
 mod signer;
 mod types;
 
@@ -20,6 +21,11 @@ pub use oauth::{
     build_authorization_url, build_credential_rar, generate_pkce_pair, CscDocumentDigest,
     CscOAuthConfig, CscOAuthTokenResponse, CscParResponse, CscPkceChallenge,
     CscRarAuthorizationDetail,
+};
+pub use session::{
+    authorize_and_connect_with_browser, clone_secret, connect_with_bearer_token,
+    csc_oid_to_signature_algorithms, discover_rssp, parse_oauth_callback_request_line,
+    resolve_oauth_config, ActiveCscSession, CscProfileConfig, CscRemoteCredential, CscSessionError,
 };
 pub use signer::{BlockingCscHashSigner, CscHashSigner, RemoteCscSigningKey};
 pub use types::{

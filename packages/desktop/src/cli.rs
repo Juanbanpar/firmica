@@ -119,26 +119,7 @@ impl CliFormat {
 }
 
 fn detect_default_format(bytes: &[u8]) -> Format {
-    if bytes.starts_with(b"%PDF-") {
-        return Format::Pades(PdfOptions::default());
-    }
-    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if let Ok(text) = std::str::from_utf8(trimmed) {
-        let start = text.trim_start();
-        if start.starts_with('<') {
-            if is_facturae_xml(start) {
-                return Format::Xades(XadesOptions::facturae());
-            }
-            return Format::xades(XmlMode::Enveloped);
-        }
-    }
-    Format::cades(ContentMode::Attached)
-}
-
-fn is_facturae_xml(xml: &str) -> bool {
-    let prefix = &xml[..xml.len().min(4096)];
-    prefix.contains("http://www.facturae.es/Facturae/")
-        || prefix.contains("http://www.facturae.gob.es/formato/Versiones/Facturae")
+    firmica_cli::helpers::detect_default_format(bytes)
 }
 
 /// Optional PAdES DocMDP certification permission level (`ISO 32000-1 §12.8.2.2`).

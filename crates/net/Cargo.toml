@@ -34,6 +34,7 @@ csc = [
     "dep:der",
     "dep:firmica-signing",
     "dep:firmica-validation",
+    "dep:getrandom",
     "dep:secrecy",
     "dep:serde",
     "dep:serde_json",

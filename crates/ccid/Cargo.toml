@@ -1,0 +1,13 @@
+[package]
+name = "firmica-ccid"
+description = "Pure-Rust zero-dependency USB CCID Rev 1.1 smart card command framer and response parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["ccid", "smartcard", "usb", "iso7816", "apdu"]
+categories = ["hardware-support", "encoding", "wasm"]
+
+[dependencies]

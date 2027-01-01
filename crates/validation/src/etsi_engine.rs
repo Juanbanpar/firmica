@@ -409,6 +409,43 @@ impl Default for EtsiValidationPolicy {
     }
 }
 
+impl EtsiValidationPolicy {
+    /// Construct an offline validation policy anchored on `trust_anchors` with
+    /// `require_revocation_check: false`.
+    ///
+    /// Unlike [`Self::default`] (which enforces strict ETSI EN 319 102-1 revocation
+    /// checking and yields `Indeterminate` when no OCSP/CRL evidence is embedded),
+    /// this constructor is convenient for offline verification when only CA trust
+    /// anchors are available. Any embedded or explicitly supplied OCSP/CRL responses
+    /// are still verified and enforced if present.
+    pub fn offline_with_anchors(trust_anchors: Vec<TrustAnchor>) -> Self {
+        Self {
+            trust_anchors,
+            require_revocation_check: false,
+            ..Self::default()
+        }
+    }
+
+    /// Construct an offline validation policy anchored on ETSI TS 119 612
+    /// `trusted_lists` (automatically extracting their trust anchors) with
+    /// `require_revocation_check: false`.
+    ///
+    /// Any embedded or explicitly supplied OCSP/CRL responses are still verified and
+    /// enforced if present.
+    pub fn offline_with_trusted_lists(trusted_lists: Vec<TrustedListSummary>) -> Self {
+        let trust_anchors = trusted_lists
+            .iter()
+            .flat_map(|tsl| tsl.anchors.iter().cloned())
+            .collect();
+        Self {
+            trust_anchors,
+            trusted_lists,
+            require_revocation_check: false,
+            ..Self::default()
+        }
+    }
+}
+
 /// Result of an individual ETSI EN 319 102-1 validation building block (FC, ISC, CV, XCV, SAV, POE).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
