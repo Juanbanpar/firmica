@@ -135,6 +135,9 @@ pub fn inspect_nss_database_with_nickname(
     expected_ca_der: &[u8],
     nickname: &str,
 ) -> TrustState {
+    if !crate::local_tls::validate_identity_label(nickname) {
+        return TrustState::NotTrusted;
+    }
     let Some(certutil) = find_certutil() else {
         return TrustState::ToolUnavailable;
     };
@@ -147,11 +150,11 @@ fn inspect_with_certutil(
     expected_ca_der: &[u8],
     nickname: &str,
 ) -> TrustState {
-    if !db_dir.join("cert9.db").is_file() {
+    if !crate::local_tls::validate_identity_label(nickname) || !db_dir.join("cert9.db").is_file() {
         return TrustState::NotTrusted;
     }
     let db_arg = format!("sql:{}", db_dir.display());
-    // 1. Export the stored certificate by nickname and verify exact DER match.
+    // 1. Export stored certificate(s) by nickname and require a single unambiguous exact DER match.
     let export = Command::new(certutil)
         .args(["-L", "-d", &db_arg, "-n", nickname, "-a"])
         .output();
@@ -161,16 +164,20 @@ fn inspect_with_certutil(
     if !export.status.success() {
         return TrustState::NotTrusted;
     }
-    let Ok(stored_cert) = X509::from_pem(&export.stdout) else {
+    let Ok(stored_certs) = X509::stack_from_pem(&export.stdout) else {
         return TrustState::NotTrusted;
     };
-    let Ok(stored_der) = stored_cert.to_der() else {
+    if stored_certs.len() != 1 {
+        return TrustState::NotTrusted;
+    }
+    let Ok(stored_der) = stored_certs[0].to_der() else {
         return TrustState::NotTrusted;
     };
     if stored_der != expected_ca_der {
         return TrustState::NotTrusted;
     }
-    // 2. Verify trust flags grant SSL CA trust ('C' in the first trust triplet).
+    // 2. Verify trust flags grant SSL CA trust ('C' in the first trust triplet)
+    //    on the single unambiguous matching nickname entry.
     let list = Command::new(certutil).args(["-L", "-d", &db_arg]).output();
     let Ok(list) = list else {
         return TrustState::NotTrusted;
@@ -188,20 +195,21 @@ fn inspect_with_certutil(
 }
 
 fn certutil_list_has_ssl_ca_trust(stdout: &str, nickname: &str) -> bool {
-    stdout.lines().any(|line| {
+    let mut matched = 0usize;
+    let mut trusted = false;
+    for line in stdout.lines() {
         let trimmed = line.trim();
         let Some((left, flags)) = trimmed.rsplit_once(char::is_whitespace) else {
-            return false;
+            continue;
         };
-        if flags.matches(',').count() != 2 {
-            return false;
+        if flags.matches(',').count() != 2 || left.trim() != nickname {
+            continue;
         }
-        if left.trim() != nickname {
-            return false;
-        }
+        matched += 1;
         let ssl_flags = flags.split(',').next().unwrap_or("");
-        ssl_flags.contains('C')
-    })
+        trusted = ssl_flags.contains('C');
+    }
+    matched == 1 && trusted
 }
 
 /// Install a verified NameConstraints-locked CA PEM into a specific SQL NSS database
@@ -230,6 +238,9 @@ pub fn install_nss_database_with_nickname(
     nickname: &str,
     create_if_missing: bool,
 ) -> Result<(), Error> {
+    if !crate::local_tls::validate_identity_label(nickname) {
+        return Err(Error::OperationFailed);
+    }
     let ca = super::verify_ca_certificate(ca_pem, expected_fingerprint)?;
     let certutil = find_certutil().ok_or(Error::ToolUnavailable)?;
     install_with_certutil(
@@ -302,6 +313,9 @@ pub fn remove_nss_database(db_dir: &Path) -> Result<(), Error> {
 
 /// Remove a loopback CA under a custom NSS nickname from a specific SQL NSS database directory.
 pub fn remove_nss_database_with_nickname(db_dir: &Path, nickname: &str) -> Result<(), Error> {
+    if !crate::local_tls::validate_identity_label(nickname) {
+        return Err(Error::OperationFailed);
+    }
     let certutil = find_certutil().ok_or(Error::ToolUnavailable)?;
     remove_with_certutil(&certutil, db_dir, nickname)
 }
@@ -328,7 +342,7 @@ pub(super) fn inspect(ca: &VerifiedCa, identity: &AppIdentity) -> TrustReport {
         .into_iter()
         .map(|(kind, label, path)| {
             let state = match &certutil {
-                Some(bin) => inspect_with_certutil(bin, &path, &ca.der, &identity.nss_nickname),
+                Some(bin) => inspect_with_certutil(bin, &path, &ca.der, identity.nss_nickname()),
                 None => TrustState::ToolUnavailable,
             };
             TrustTarget {
@@ -356,7 +370,7 @@ pub(super) fn install_all(
             &path,
             ca_pem,
             &ca.der,
-            &identity.nss_nickname,
+            identity.nss_nickname(),
             create,
         )
         .is_ok()
@@ -374,7 +388,7 @@ pub(super) fn install_all(
 pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<TrustReport, Error> {
     let certutil = find_certutil().ok_or(Error::ToolUnavailable)?;
     for (_, _, path) in user_targets() {
-        let _ = remove_with_certutil(&certutil, &path, &identity.nss_nickname);
+        let _ = remove_with_certutil(&certutil, &path, identity.nss_nickname());
     }
     Ok(inspect(ca, identity))
 }
@@ -444,5 +458,38 @@ Acme                                                         C,,
             "LibreWolf (work)"
         );
         assert_eq!(gecko_browser_label(Path::new("/home/u/.zen/p1"), ""), "Zen");
+    }
+
+    #[test]
+    fn certutil_list_rejects_duplicate_nicknames_and_invalid_public_nicknames() {
+        let single_trusted = "Firmica Local Loopback CA                                    C,,  \n";
+        assert!(certutil_list_has_ssl_ca_trust(
+            single_trusted,
+            "Firmica Local Loopback CA"
+        ));
+        let prefix_only = "Firmica Local Loopback CA 2                                  C,,  \n";
+        assert!(!certutil_list_has_ssl_ca_trust(
+            prefix_only,
+            "Firmica Local Loopback CA"
+        ));
+        // Duplicate nickname entries (one untrusted, one trusted) must fail closed.
+        let duplicate = "\
+Firmica Local Loopback CA                                    ,,   \n\
+Firmica Local Loopback CA                                    C,,  \n";
+        assert!(!certutil_list_has_ssl_ca_trust(
+            duplicate,
+            "Firmica Local Loopback CA"
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            inspect_nss_database_with_nickname(tmp.path(), b"der", "-bad"),
+            TrustState::NotTrusted
+        );
+        assert_eq!(
+            inspect_nss_database_with_nickname(tmp.path(), b"der", " padded "),
+            TrustState::NotTrusted
+        );
+        assert!(remove_nss_database_with_nickname(tmp.path(), "-bad").is_err());
     }
 }

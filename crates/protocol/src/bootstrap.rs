@@ -33,7 +33,7 @@ impl WebSocketBootstrap {
         session: impl Into<String>,
         asynchronous: bool,
     ) -> Result<Self, ParseError> {
-        if version.major != 4 {
+        if version.major != 4 || version.minor > 1 {
             return Err(ParseError::Version);
         }
         let session = session.into();
@@ -106,5 +106,67 @@ impl WebSocketBootstrap {
     /// Session secret for exact comparison at the transport boundary.
     pub fn session(&self) -> &str {
         &self.session
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_new_validates_version_ports_session_and_async_upgrade() {
+        let session = "AbCdEf0123456789";
+        let sync = WebSocketBootstrap::new(
+            ProtocolVersion { major: 4, minor: 0 },
+            vec![63117],
+            session,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sync.version, ProtocolVersion { major: 4, minor: 0 });
+        assert!(!sync.asynchronous);
+
+        // Asynchronous 4.0 upgrades to 4.1 (matching `from_request`).
+        let async_boot = WebSocketBootstrap::new(
+            ProtocolVersion { major: 4, minor: 0 },
+            vec![63117, 63118],
+            session,
+            true,
+        )
+        .unwrap();
+        assert_eq!(async_boot.version, ProtocolVersion { major: 4, minor: 1 });
+        assert!(async_boot.asynchronous);
+
+        // Reject unsupported minor versions (`4.2+`), bad ports, and short sessions.
+        assert_eq!(
+            WebSocketBootstrap::new(
+                ProtocolVersion { major: 4, minor: 2 },
+                vec![63117],
+                session,
+                false,
+            )
+            .unwrap_err(),
+            ParseError::Version
+        );
+        assert_eq!(
+            WebSocketBootstrap::new(
+                ProtocolVersion { major: 4, minor: 1 },
+                vec![443],
+                session,
+                false,
+            )
+            .unwrap_err(),
+            ParseError::Ports
+        );
+        assert_eq!(
+            WebSocketBootstrap::new(
+                ProtocolVersion { major: 4, minor: 1 },
+                vec![63117],
+                "too-short",
+                false,
+            )
+            .unwrap_err(),
+            ParseError::Session
+        );
     }
 }

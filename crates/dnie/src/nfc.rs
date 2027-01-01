@@ -46,9 +46,19 @@ pub struct NfcDnieCertificate {
 impl NfcDnieCertificate {
     /// Build a [`CertificateIdentity`] for signing review and format encoders.
     pub fn identity(&self) -> CertificateIdentity {
+        self.identity_with_certs(Vec::new())
+    }
+
+    /// Build a [`CertificateIdentity`] carrying additional intermediate CA certificates
+    /// (e.g. `AC DNIE 004/005/006`) so it matches [`with_nfc_signing_key_with_certs`]
+    /// during `ApprovedSignature` identity checks.
+    pub fn identity_with_certs(
+        &self,
+        additional_certificates: Vec<Vec<u8>>,
+    ) -> CertificateIdentity {
         CertificateIdentity {
             certificate_der: self.der.clone(),
-            additional_certificates: Vec::new(),
+            additional_certificates,
         }
     }
 }
@@ -163,6 +173,10 @@ where
 
 /// Variant of [`with_nfc_signing_key`] that attaches additional intermediate CA certificates
 /// (e.g. `AC DNIE 004/005/006`) so AdES encoders embed the complete signing chain.
+///
+/// When pairing with `firmica_engine::signing::SigningReview` / `ApprovedSignature`, build
+/// the review with [`NfcDnieCertificate::identity_with_certs`] using the same
+/// `additional_certificates` so the review identity matches the opened key.
 pub fn with_nfc_signing_key_with_certs<T, R, F>(
     transport: T,
     cert: &NfcDnieCertificate,

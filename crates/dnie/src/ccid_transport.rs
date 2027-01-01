@@ -7,8 +7,8 @@
 
 use crate::{ApduTransport, DnieError};
 use firmica_ccid::{
-    CcidClassDescriptor, CcidError, CcidFramer, CcidVoltage, RDR_TO_PC_DATA_BLOCK,
-    RDR_TO_PC_PARAMETERS, RDR_TO_PC_SLOT_STATUS,
+    CcidClassDescriptor, CcidError, CcidExchangeLevel, CcidFramer, CcidVoltage,
+    RDR_TO_PC_DATA_BLOCK, RDR_TO_PC_PARAMETERS, RDR_TO_PC_SLOT_STATUS,
 };
 
 /// Bridge implementing [`ApduTransport`] over any USB CCID bulk-OUT / bulk-IN pair.
@@ -35,6 +35,9 @@ where
         mut write_packet: W,
         mut read_packet: R,
     ) -> Result<Self, DnieError> {
+        if max_chunk == 0 {
+            return Err(DnieError::TokenUnsupported);
+        }
         let slot = framer.slot();
         let (seq, cmd) = framer.encode_power_on(voltage);
         write_packet(&cmd).map_err(map_ccid_error)?;
@@ -47,7 +50,7 @@ where
         .map_err(map_ccid_error)?;
         Ok(Self {
             framer,
-            max_chunk: max_chunk.max(1),
+            max_chunk,
             atr: resp.data,
             write_packet,
             read_packet,
@@ -56,6 +59,10 @@ where
 
     /// Convenience constructor deriving [`CcidFramer`] exchange level and bulk chunk
     /// size directly from a parsed USB [`CcidClassDescriptor`].
+    ///
+    /// Fails closed with [`DnieError::TokenUnsupported`] when `slot > descriptor.max_slot_index`
+    /// or the reader only supports character-level exchanges (`CcidExchangeLevel::Character`),
+    /// which cannot carry ISO 7816-4 APDUs.
     pub fn power_on_from_descriptor(
         slot: u8,
         descriptor: &CcidClassDescriptor,
@@ -63,6 +70,11 @@ where
         write_packet: W,
         read_packet: R,
     ) -> Result<Self, DnieError> {
+        if slot > descriptor.max_slot_index
+            || descriptor.exchange_level() == CcidExchangeLevel::Character
+        {
+            return Err(DnieError::TokenUnsupported);
+        }
         let framer = CcidFramer::new(slot, descriptor.exchange_level());
         Self::power_on(
             framer,
@@ -185,5 +197,81 @@ mod tests {
             .transmit_raw(&[0x00, 0xA4, 0x00, 0x0C, 0x02, 0x3F, 0x00])
             .expect("chained APDU exchange succeeds");
         assert_eq!(resp, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x90, 0x00]);
+    }
+
+    #[test]
+    fn ccid_apdu_transport_enforces_descriptor_bounds_and_handles_params_and_power_off() {
+        // Reject max_chunk == 0.
+        let framer = CcidFramer::new(0, CcidExchangeLevel::ShortAndExtendedApdu);
+        assert!(matches!(
+            CcidApduTransport::power_on(
+                framer,
+                0,
+                CcidVoltage::Auto,
+                |_| Ok(()),
+                || Ok(Vec::new())
+            ),
+            Err(DnieError::TokenUnsupported)
+        ));
+
+        // Build a synthetic 54-byte CCID class descriptor: max_slot_index = 0, Character level (dwFeatures = 0).
+        let mut char_desc_raw = [0u8; 54];
+        char_desc_raw[0] = 54;
+        char_desc_raw[1] = 0x21;
+        char_desc_raw[4] = 0; // max_slot_index = 0
+        char_desc_raw[44..48].copy_from_slice(&271u32.to_le_bytes()); // dwMaxCCIDMessageLength
+        let char_desc = CcidClassDescriptor::parse(&char_desc_raw).unwrap();
+        assert!(matches!(
+            CcidApduTransport::power_on_from_descriptor(
+                0,
+                &char_desc,
+                CcidVoltage::Auto,
+                |_| Ok(()),
+                || Ok(Vec::new())
+            ),
+            Err(DnieError::TokenUnsupported)
+        ));
+
+        // Extended APDU descriptor (dwFeatures = 0x0004_0000): reject out-of-range slot 1.
+        let mut apdu_desc_raw = char_desc_raw;
+        apdu_desc_raw[40..44].copy_from_slice(&0x0004_0000u32.to_le_bytes());
+        let apdu_desc = CcidClassDescriptor::parse(&apdu_desc_raw).unwrap();
+        assert!(matches!(
+            CcidApduTransport::power_on_from_descriptor(
+                1,
+                &apdu_desc,
+                CcidVoltage::Auto,
+                |_| Ok(()),
+                || Ok(Vec::new())
+            ),
+            Err(DnieError::TokenUnsupported)
+        ));
+
+        // Slot 0 succeeds with power_on_from_descriptor -> set_parameters -> power_off.
+        let mk_pkt = |msg_type: u8, seq: u8, data: &[u8]| -> Vec<u8> {
+            let mut p = vec![msg_type];
+            p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            p.extend_from_slice(&[0x00, seq, 0x00, 0x00, 0x00]);
+            p.extend_from_slice(data);
+            p
+        };
+        let mut q = VecDeque::from([
+            mk_pkt(RDR_TO_PC_DATA_BLOCK, 1, &[0x3B, 0x00]),
+            mk_pkt(RDR_TO_PC_PARAMETERS, 2, &[0x11, 0x00, 0x00, 0x0A, 0x00]),
+            mk_pkt(RDR_TO_PC_SLOT_STATUS, 3, &[]),
+        ]);
+        let mut transport = CcidApduTransport::power_on_from_descriptor(
+            0,
+            &apdu_desc,
+            CcidVoltage::Auto,
+            |_| Ok(()),
+            move || q.pop_front().ok_or(CcidError::MessageTooShort),
+        )
+        .unwrap();
+        let params = transport
+            .set_parameters(0x00, &[0x11, 0x00, 0x00, 0x0A, 0x00])
+            .unwrap();
+        assert_eq!(params, vec![0x11, 0x00, 0x00, 0x0A, 0x00]);
+        transport.power_off().unwrap();
     }
 }

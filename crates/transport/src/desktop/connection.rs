@@ -52,10 +52,11 @@ pub(super) async fn handle(
             .next()
             .and_then(|value| value.to_str().ok())
             .filter(|_| headers.next().is_none());
-        let host_ok = request
-            .headers()
-            .get("host")
+        let mut host_headers = request.headers().get_all("host").iter();
+        let host_ok = host_headers
+            .next()
             .and_then(|v| v.to_str().ok())
+            .filter(|_| host_headers.next().is_none())
             .is_some_and(|h| {
                 h == expected_ip_host.as_str()
                     || h.eq_ignore_ascii_case(expected_localhost_host.as_str())

@@ -50,7 +50,7 @@ pub(super) fn install_all(
     let certutil = certutil_path().ok_or(Error::ToolUnavailable)?;
     // Remove any stale prior CA for this identity before installing the current one.
     let _ = Command::new(&certutil)
-        .args(["-user", "-delstore", "ROOT", &identity.ca_common_name])
+        .args(["-user", "-delstore", "ROOT", identity.ca_common_name()])
         .output();
     // Triggers Windows' own native per-user confirmation dialog (no admin required).
     let status = Command::new(&certutil)
@@ -70,7 +70,7 @@ pub(super) fn install_all(
 pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<TrustReport, Error> {
     let certutil = certutil_path().ok_or(Error::ToolUnavailable)?;
     let _ = Command::new(&certutil)
-        .args(["-user", "-delstore", "ROOT", &identity.ca_common_name])
+        .args(["-user", "-delstore", "ROOT", identity.ca_common_name()])
         .output();
     Ok(inspect(ca, identity))
 }

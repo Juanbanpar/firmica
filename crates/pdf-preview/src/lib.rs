@@ -269,8 +269,11 @@ impl Preview {
     ) -> Result<Vec<RenderedPage>, Error> {
         let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
         let mut results = Vec::with_capacity(pages.len());
+        let mut cache_hits: Vec<(u32, u32)> = Vec::new();
         let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
-        let mut newly_rendered: Vec<((u32, u32), RenderedPage)> = Vec::new();
+        let mut batch_text_order: Vec<u32> = Vec::new();
+        let mut batch_rendered: HashMap<(u32, u32), RenderedPage> = HashMap::new();
+        let mut newly_rendered_order: Vec<(u32, u32)> = Vec::new();
         {
             let all_pages = self.pdf.pages();
             let render_cache = RenderCache::new();
@@ -279,6 +282,11 @@ impl Preview {
             for &page_number in pages {
                 let key = (page_number, clamped_dim);
                 if let Some(hit) = self.cache.get(&key).cloned() {
+                    cache_hits.push(key);
+                    results.push(hit);
+                    continue;
+                }
+                if let Some(hit) = batch_rendered.get(&key).cloned() {
                     results.push(hit);
                     continue;
                 }
@@ -300,8 +308,8 @@ impl Preview {
                     &interpreter_settings,
                     cached,
                 )?;
-                if was_new {
-                    batch_text.insert(page_number, text.clone());
+                if was_new && batch_text.insert(page_number, text.clone()).is_none() {
+                    batch_text_order.push(page_number);
                 }
                 let rendered = RenderedPage {
                     page: page_number,
@@ -312,15 +320,23 @@ impl Preview {
                     transform,
                     text,
                 };
-                newly_rendered.push((key, rendered.clone()));
+                batch_rendered.insert(key, rendered.clone());
+                newly_rendered_order.push(key);
                 results.push(rendered);
             }
         }
-        for (page_number, extracted) in batch_text {
-            self.insert_text(page_number, extracted);
+        for key in cache_hits {
+            self.touch(key);
         }
-        for (key, rendered) in newly_rendered {
-            self.insert(key, rendered);
+        for page_number in batch_text_order {
+            if let Some(extracted) = batch_text.remove(&page_number) {
+                self.insert_text(page_number, extracted);
+            }
+        }
+        for key in newly_rendered_order {
+            if let Some(rendered) = batch_rendered.remove(&key) {
+                self.insert(key, rendered);
+            }
         }
         Ok(results)
     }
@@ -336,6 +352,7 @@ impl Preview {
         let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
         let mut results = Vec::with_capacity(pages.len());
         let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
+        let mut batch_text_order: Vec<u32> = Vec::new();
         {
             let all_pages = self.pdf.pages();
             let render_cache = RenderCache::new();
@@ -360,8 +377,8 @@ impl Preview {
                     &interpreter_settings,
                     cached,
                 )?;
-                if was_new {
-                    batch_text.insert(page_number, text.clone());
+                if was_new && batch_text.insert(page_number, text.clone()).is_none() {
+                    batch_text_order.push(page_number);
                 }
                 results.push(pixmap_to_rgba_page(
                     page_number,
@@ -372,8 +389,10 @@ impl Preview {
                 ));
             }
         }
-        for (page_number, extracted) in batch_text {
-            self.insert_text(page_number, extracted);
+        for page_number in batch_text_order {
+            if let Some(extracted) = batch_text.remove(&page_number) {
+                self.insert_text(page_number, extracted);
+            }
         }
         Ok(results)
     }
@@ -606,5 +625,21 @@ mod tests {
         // Verify NormalizedBox is unified across firmica-signing and firmica-pdf-preview.
         let b: NormalizedBox = firmica_signing::placement::NormalizedBox::default();
         assert_eq!(b.fitted(), b);
+
+        // Standalone extract_text + batch render_pages (with duplicate page deduplication) + render_pages_rgba.
+        let text = preview.extract_text(1).expect("extract_text succeeds");
+        assert!(!text.plain_text.trim().is_empty());
+
+        let batch_png = preview
+            .render_pages(&[1, 1], 512)
+            .expect("batch PNG render succeeds");
+        assert_eq!(batch_png.len(), 2);
+        assert!(Arc::ptr_eq(&batch_png[0].png, &batch_png[1].png));
+
+        let batch_rgba = preview
+            .render_pages_rgba(&[1, 1], 512)
+            .expect("batch RGBA render succeeds");
+        assert_eq!(batch_rgba.len(), 2);
+        assert_eq!(batch_rgba[0].rgba.len(), batch_rgba[1].rgba.len());
     }
 }

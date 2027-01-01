@@ -347,4 +347,64 @@ async fn sign_pades_metadata_visible_appearance_force_and_policy_exit_code() {
     );
     let policy_json: serde_json::Value = serde_json::from_str(&policy_out).unwrap();
     assert_eq!(policy_json["crypto_valid"], true);
+
+    // Reject conflicting `--alias` + `--key-index` and `--alias` with `--pkcs8`.
+    let conflict_cli = Cli::try_parse_from([
+        "firmica-cli",
+        "sign",
+        pdf.to_str().unwrap(),
+        "-o",
+        out_pdf.to_str().unwrap(),
+        "--pkcs8",
+        key_path.to_str().unwrap(),
+        "--cert",
+        cert_path.to_str().unwrap(),
+        "--alias",
+        "a",
+        "--key-index",
+        "0",
+        "--force",
+    ])
+    .expect("parse conflict sign");
+    assert!(run(conflict_cli).await.is_err());
+
+    let pkcs8_alias_cli = Cli::try_parse_from([
+        "firmica-cli",
+        "sign",
+        pdf.to_str().unwrap(),
+        "-o",
+        out_pdf.to_str().unwrap(),
+        "--pkcs8",
+        key_path.to_str().unwrap(),
+        "--cert",
+        cert_path.to_str().unwrap(),
+        "--alias",
+        "only-for-pkcs12",
+        "--force",
+    ])
+    .expect("parse pkcs8 alias sign");
+    assert!(run(pkcs8_alias_cli).await.is_err());
+
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim.bin");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("out_symlink.pdf");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let symlink_cli = Cli::try_parse_from([
+            "firmica-cli",
+            "sign",
+            pdf.to_str().unwrap(),
+            "-o",
+            link.to_str().unwrap(),
+            "--pkcs8",
+            key_path.to_str().unwrap(),
+            "--cert",
+            cert_path.to_str().unwrap(),
+            "--force",
+        ])
+        .expect("parse symlink force sign");
+        assert!(run(symlink_cli).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    }
 }

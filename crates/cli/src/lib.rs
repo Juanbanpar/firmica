@@ -511,6 +511,11 @@ fn load_software_key(
     alias: Option<&str>,
     key_index: Option<usize>,
 ) -> Result<SoftwareKey, CliError> {
+    if alias.is_some() && key_index.is_some() {
+        return Err(CliError::InvalidArguments(
+            "--alias and --key-index cannot be combined".into(),
+        ));
+    }
     if let Some(p12_path) = pkcs12 {
         let p12_bytes = read_bounded(p12_path, MAX_INPUT_BYTES)?;
         let password = read_password(password_env, password_stdin, empty_password)?;
@@ -537,6 +542,11 @@ fn load_software_key(
         };
         Ok(selected.key)
     } else if let (Some(key_path), Some(cert_path)) = (pkcs8, cert) {
+        if alias.is_some() || key_index.is_some() {
+            return Err(CliError::InvalidArguments(
+                "--alias and --key-index are only valid with --pkcs12".into(),
+            ));
+        }
         let key_raw = Zeroizing::new(read_bounded(key_path, 64 * 1024)?);
         let key_der = decode_pkcs8_pem_or_der(&key_raw)?;
         let cert_raw = read_bounded(cert_path, 512 * 1024)?;
@@ -634,6 +644,8 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             sign_detached_cades_reader(&mut reader, &mut key, algorithm, cades_opts, None)
                 .map_err(|e| CliError::Operation(e.to_string()))?
         };
+        // Close the input handle before writing so Windows allows `--input == --output --force`.
+        drop(reader);
         write_private(&args.output, &signed, args.force)?;
         let out = json!({
             "status": "signed",
@@ -1613,17 +1625,23 @@ fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError>
         let mut file = opts
             .open(path)
             .map_err(|_| CliError::WriteOutput(path.display().to_string()))?;
-        return file
+        if file
             .write_all(bytes)
             .and_then(|()| file.sync_all())
-            .map_err(|_| CliError::WriteOutput(path.display().to_string()));
+            .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(CliError::WriteOutput(path.display().to_string()));
+        }
+        return Ok(());
     }
 
-    // Refuse to replace a symlink even with `--force`, and stage to a private `0600`
-    // sibling temp file before atomic rename so partial writes or `--input == --output`
-    // never corrupt the target or preserve loose permissions.
+    // Refuse to replace symlinks, directories, FIFOs, sockets, or device nodes even with
+    // `--force`, and stage to a short private `0600` sibling temp file before atomic rename
+    // so long output filenames never hit ENAMETOOLONG and partial writes never corrupt target.
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if !meta.is_file() {
             return Err(CliError::WriteOutput(path.display().to_string()));
         }
     }
@@ -1631,10 +1649,6 @@ fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError>
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("firmica-out");
     let pid = std::process::id();
     let mut nonce = [0u8; 8];
     let _ = std::time::SystemTime::now()
@@ -1644,7 +1658,7 @@ fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError>
     let mut tmp_file = None;
     for attempt in 0u32..32 {
         let candidate = parent.join(format!(
-            ".{stem}.{pid}.{:016x}.{attempt}.tmp",
+            ".firmica.{pid}.{:016x}.{attempt}.tmp",
             u64::from_be_bytes(nonce)
         ));
         let mut opts = OpenOptions::new();

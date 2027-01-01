@@ -286,10 +286,10 @@ impl fmt::Display for CcidError {
 
 impl std::error::Error for CcidError {}
 
-/// Parsed CCID bulk-IN response (`RDR_to_PC_DataBlock` or `RDR_to_PC_SlotStatus`).
+/// Parsed CCID bulk-IN response (`RDR_to_PC_DataBlock`, `RDR_to_PC_SlotStatus`, or `RDR_to_PC_Parameters`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CcidResponse {
-    /// Raw CCID `bMessageType` (`0x80` or `0x81`).
+    /// Raw CCID `bMessageType` (`0x80`, `0x81`, or `0x82`).
     pub msg_type: u8,
     /// Target reader slot index (`bSlot`).
     pub slot: u8,
@@ -586,6 +586,9 @@ impl CcidFramer {
             return Err(CcidError::UnexpectedMessageType(msg_type));
         }
         let declared_len = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+        if declared_len > MAX_CCID_PAYLOAD_LEN {
+            return Err(CcidError::ChainLimitExceeded);
+        }
         let available = raw.len() - CCID_HEADER_LEN;
         if declared_len > available {
             return Err(CcidError::LengthMismatch {
@@ -752,7 +755,8 @@ impl CcidFramer {
                 if combined.len() > MAX_CCID_PAYLOAD_LEN {
                     return Err(CcidError::ChainLimitExceeded);
                 }
-                for _ in 0..MAX_CCID_CHAIN_FRAMES {
+                // `first` counts as frame 1, so allow at most `MAX_CCID_CHAIN_FRAMES - 1` follow-up blocks.
+                for _ in 1..MAX_CCID_CHAIN_FRAMES {
                     // Request next chained response block via empty XfrBlock with wLevelParameter=0x0010.
                     let (cont_seq, cont_frame) = self.encode_xfr_block(&[], 0x00, 0x0010)?;
                     write_packet(&cont_frame)?;
@@ -981,5 +985,34 @@ mod tests {
             .unwrap();
         assert_eq!(out, b"PART1-PART2-END\x90\x00");
         assert_eq!(sent_level_params, vec![0x0000, 0x0010, 0x0010]);
+
+        // Reject declared payload exceeding MAX_CCID_PAYLOAD_LEN on single-block response.
+        let mut huge_hdr = vec![RDR_TO_PC_DATA_BLOCK];
+        huge_hdr.extend_from_slice(&((MAX_CCID_PAYLOAD_LEN as u32) + 1).to_le_bytes());
+        huge_hdr.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            CcidFramer::decode_response_for_slot(&huge_hdr, 0, 1),
+            Err(CcidError::ChainLimitExceeded)
+        );
+
+        // Reject unexpected bMessageType in receive_for_slot_with_time_extension.
+        let slot_status_pkt = vec![RDR_TO_PC_SLOT_STATUS, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(
+            CcidFramer::receive_for_slot_with_time_extension(
+                0,
+                1,
+                Some(RDR_TO_PC_DATA_BLOCK),
+                || Ok(slot_status_pkt.clone())
+            ),
+            Err(CcidError::UnexpectedMessageType(RDR_TO_PC_SLOT_STATUS))
+        );
+
+        // Reject outbound chaining exceeding MAX_CCID_CHAIN_FRAMES.
+        let mut tiny_framer = CcidFramer::new(0, CcidExchangeLevel::ShortAndExtendedApdu);
+        let big_apdu = vec![0xAA; MAX_CCID_CHAIN_FRAMES + 2];
+        assert_eq!(
+            tiny_framer.encode_apdu_blocks(&big_apdu, 1),
+            Err(CcidError::ChainLimitExceeded)
+        );
     }
 }

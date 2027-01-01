@@ -76,20 +76,25 @@ const DEFAULT_NSS_NICKNAME: &str = "Firmica Local Loopback CA";
 /// NSS nickname, and config directory do not collide with Firmica Desktop.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppIdentity {
-    /// Subdirectory name created under the platform per-user config directory.
-    pub config_dir_name: String,
-    /// X.509 Common Name for the per-user NameConstraints-locked loopback CA.
-    pub ca_common_name: String,
-    /// X.509 Common Name for the loopback server leaf certificate.
-    pub leaf_common_name: String,
-    /// NSS database nickname used on Linux Chromium/Gecko stores.
-    pub nss_nickname: String,
+    config_dir_name: String,
+    ca_common_name: String,
+    leaf_common_name: String,
+    nss_nickname: String,
 }
 
 impl Default for AppIdentity {
     fn default() -> Self {
         Self::firmica()
     }
+}
+
+pub(crate) fn validate_identity_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.trim() == label
+        && label.len() <= 128
+        && !label.starts_with('-')
+        && !label.starts_with('/')
+        && !label.chars().any(char::is_control)
 }
 
 impl AppIdentity {
@@ -105,8 +110,10 @@ impl AppIdentity {
 
     /// Construct a validated custom application identity.
     ///
-    /// Rejects empty fields, control characters, path separators, or `..` traversal
-    /// components in `config_dir_name`.
+    /// Rejects empty fields, control characters, path separators, Windows-reserved
+    /// characters (`:` or trailing `.`/space), or `..` traversal components in
+    /// `config_dir_name`, and rejects leading `-`/`/`, control chars, or surrounding
+    /// whitespace in certificate/NSS labels.
     pub fn custom(
         config_dir_name: impl Into<String>,
         ca_common_name: impl Into<String>,
@@ -122,20 +129,16 @@ impl AppIdentity {
             || config_dir_name.len() > 128
             || config_dir_name == "."
             || config_dir_name == ".."
+            || config_dir_name.ends_with('.')
+            || config_dir_name.ends_with(' ')
             || config_dir_name
                 .chars()
-                .any(|c| c.is_control() || c == '/' || c == '\\')
+                .any(|c| c.is_control() || c == '/' || c == '\\' || c == ':')
         {
             return Err(Error::Directory);
         }
         for label in [&ca_common_name, &leaf_common_name, &nss_nickname] {
-            if label.is_empty()
-                || label.trim() != label.as_str()
-                || label.len() > 128
-                || label.starts_with('-')
-                || label.starts_with('/')
-                || label.chars().any(char::is_control)
-            {
+            if !validate_identity_label(label) {
                 return Err(Error::Invalid);
             }
         }
@@ -145,6 +148,26 @@ impl AppIdentity {
             leaf_common_name,
             nss_nickname,
         })
+    }
+
+    /// Subdirectory name created under the platform per-user config directory.
+    pub fn config_dir_name(&self) -> &str {
+        &self.config_dir_name
+    }
+
+    /// X.509 Common Name for the per-user NameConstraints-locked loopback CA.
+    pub fn ca_common_name(&self) -> &str {
+        &self.ca_common_name
+    }
+
+    /// X.509 Common Name for the loopback server leaf certificate.
+    pub fn leaf_common_name(&self) -> &str {
+        &self.leaf_common_name
+    }
+
+    /// NSS database nickname used on Linux Chromium/Gecko stores.
+    pub fn nss_nickname(&self) -> &str {
+        &self.nss_nickname
     }
 }
 

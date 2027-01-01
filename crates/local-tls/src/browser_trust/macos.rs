@@ -61,7 +61,7 @@ pub(super) fn inspect(ca: &VerifiedCa, identity: &AppIdentity) -> TrustReport {
             }],
         };
     };
-    let state = is_trusted(&keychain, &ca.sha256_hex, &identity.ca_common_name);
+    let state = is_trusted(&keychain, &ca.sha256_hex, identity.ca_common_name());
     TrustReport {
         targets: vec![TrustTarget {
             kind: StoreKind::MacOsLoginKeychain,
@@ -84,7 +84,7 @@ pub(super) fn install_all(
     // Remove stale prior CA entries for this identity before installing the current one.
     for _ in 0..8 {
         let deleted = Command::new(SECURITY_BIN)
-            .args(["delete-certificate", "-c", &identity.ca_common_name])
+            .args(["delete-certificate", "-c", identity.ca_common_name()])
             .arg(&keychain)
             .output()?;
         if !deleted.status.success() {
@@ -114,7 +114,7 @@ pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<Trus
     let keychain = login_keychain().ok_or(Error::ToolUnavailable)?;
     for _ in 0..8 {
         let deleted = Command::new(SECURITY_BIN)
-            .args(["delete-certificate", "-c", &identity.ca_common_name])
+            .args(["delete-certificate", "-c", identity.ca_common_name()])
             .arg(&keychain)
             .output()?;
         if !deleted.status.success() {
