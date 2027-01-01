@@ -24,9 +24,10 @@ use thiserror::Error;
     feature = "tsa",
     feature = "revocation",
     feature = "tsl",
-    feature = "lote",
-    feature = "status-list",
-    feature = "qwac"
+    all(
+        feature = "test-loopback",
+        any(feature = "lote", feature = "status-list", feature = "qwac")
+    )
 ))]
 use url::Url;
 

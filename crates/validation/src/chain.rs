@@ -248,35 +248,16 @@ pub struct TrustAnchorPool {
 
 impl TrustAnchorPool {
     /// Parse and index all valid certificates in `trust_anchors` once in O(N).
+    ///
+    /// Preserves TSL qualification metadata on duplicate DER certificates via [`Self::extend`].
     pub fn from_anchors(trust_anchors: &[TrustAnchor]) -> Self {
-        let mut entries = Vec::with_capacity(trust_anchors.len());
-        let mut by_subject_der: HashMap<Vec<u8>, Vec<usize>> =
-            HashMap::with_capacity(trust_anchors.len());
-        let mut by_cert_der: HashMap<Vec<u8>, usize> = HashMap::with_capacity(trust_anchors.len());
-        for anchor in trust_anchors {
-            if anchor.certificate_der.is_empty()
-                || anchor.certificate_der.len() > MAX_CERTIFICATE_BYTES
-            {
-                continue;
-            }
-            if by_cert_der.contains_key(&anchor.certificate_der) {
-                continue;
-            }
-            let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
-                continue;
-            };
-            let idx = entries.len();
-            if let Ok(subj_der) = cert.tbs_certificate.subject.to_der() {
-                by_subject_der.entry(subj_der).or_default().push(idx);
-            }
-            by_cert_der.insert(anchor.certificate_der.clone(), idx);
-            entries.push((anchor.clone(), cert));
-        }
-        Self {
-            entries,
-            by_subject_der,
-            by_cert_der,
-        }
+        let mut pool = Self {
+            entries: Vec::with_capacity(trust_anchors.len()),
+            by_subject_der: HashMap::with_capacity(trust_anchors.len()),
+            by_cert_der: HashMap::with_capacity(trust_anchors.len()),
+        };
+        pool.extend(trust_anchors.iter().cloned());
+        pool
     }
 
     /// Build a pool from all granted anchors across one or more Trusted Lists at `at_time`.
@@ -333,6 +314,26 @@ impl TrustAnchorPool {
     /// O(1) membership check by exact certificate DER bytes.
     pub(crate) fn contains_cert_der(&self, der: &[u8]) -> bool {
         self.by_cert_der.contains_key(der)
+    }
+
+    /// O(1) lookup of all pre-parsed `(TrustAnchor, Certificate)` entries matching `subject_der`.
+    pub(crate) fn find_by_subject_der<'a>(
+        &'a self,
+        subject_der: &[u8],
+    ) -> impl Iterator<Item = (&'a TrustAnchor, &'a Certificate)> {
+        self.by_subject_der
+            .get(subject_der)
+            .into_iter()
+            .flat_map(|indices| {
+                indices
+                    .iter()
+                    .map(|&idx| (&self.entries[idx].0, &self.entries[idx].1))
+            })
+    }
+
+    /// Iterate over all pre-parsed `(TrustAnchor, Certificate)` entries without re-parsing DER.
+    pub(crate) fn iter_parsed(&self) -> impl Iterator<Item = (&TrustAnchor, &Certificate)> {
+        self.entries.iter().map(|(anchor, cert)| (anchor, cert))
     }
 
     /// Iterate over all indexed [`TrustAnchor`] entries in this pool.

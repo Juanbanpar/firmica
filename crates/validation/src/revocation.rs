@@ -762,43 +762,59 @@ fn verify_ocsp_inner(
         if responder_matches_cert(&resp_data.responder_id, &issuer) {
             (issuer.clone(), issuer_der.to_vec(), false, None)
         } else {
+            let mut seen_candidates: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
             let mut candidate_certs: Vec<(Vec<u8>, Certificate)> = Vec::new();
+            let mut all_intermediates: Vec<Vec<u8>> = Vec::new();
             for (raw, c) in &basic.embedded_certs {
-                candidate_certs.push((raw.clone(), c.clone()));
+                if seen_candidates.insert(raw.clone()) {
+                    all_intermediates.push(raw.clone());
+                    candidate_certs.push((raw.clone(), c.clone()));
+                }
             }
             for raw in &options.extra_certs_der {
                 if let Ok(c) = Certificate::from_der(raw) {
-                    if !candidate_certs.iter().any(|(d, _)| d == raw) {
+                    if seen_candidates.insert(raw.clone()) {
+                        all_intermediates.push(raw.clone());
                         candidate_certs.push((raw.clone(), c));
                     }
                 }
             }
+            all_intermediates.push(issuer_der.to_vec());
+
             for anchor in &options.trust_anchors {
                 if let Ok(c) = Certificate::from_der(&anchor.certificate_der) {
-                    if !candidate_certs
-                        .iter()
-                        .any(|(d, _)| d == &anchor.certificate_der)
-                    {
+                    if seen_candidates.insert(anchor.certificate_der.clone()) {
                         candidate_certs.push((anchor.certificate_der.clone(), c));
                     }
                 }
             }
+            // Query pre-parsed TrustAnchorPool in O(1) for ByName or zero-reparse scan for ByKey
+            // without cloning thousands of non-matching TSL anchors into `all_intermediates`.
             if let Some(pool) = options.trust_anchor_pool.as_deref() {
-                for anchor in pool.iter() {
-                    if let Ok(c) = Certificate::from_der(&anchor.certificate_der) {
-                        if !candidate_certs
-                            .iter()
-                            .any(|(d, _)| d == &anchor.certificate_der)
-                        {
-                            candidate_certs.push((anchor.certificate_der.clone(), c));
+                match &resp_data.responder_id {
+                    ResponderId::ByName(name) => {
+                        if let Ok(name_der) = name.to_der() {
+                            for (anchor, cert) in pool.find_by_subject_der(&name_der) {
+                                if seen_candidates.insert(anchor.certificate_der.clone()) {
+                                    candidate_certs
+                                        .push((anchor.certificate_der.clone(), cert.clone()));
+                                }
+                            }
+                        }
+                    }
+                    ResponderId::ByKey(_) => {
+                        for (anchor, cert) in pool.iter_parsed() {
+                            if responder_matches_cert(&resp_data.responder_id, cert)
+                                && seen_candidates.insert(anchor.certificate_der.clone())
+                            {
+                                candidate_certs
+                                    .push((anchor.certificate_der.clone(), cert.clone()));
+                            }
                         }
                     }
                 }
             }
-
-            let mut all_intermediates: Vec<Vec<u8>> =
-                candidate_certs.iter().map(|(d, _)| d.clone()).collect();
-            all_intermediates.push(issuer_der.to_vec());
 
             // Lazily build/merge the delegated responder anchor pool only if direct link
             // verification against `issuer` fails.
@@ -1111,26 +1127,38 @@ fn find_indirect_crl_signer(
     crl: &CertificateList,
     options: &RevocationCheckOptions,
 ) -> Option<(Certificate, Vec<u8>)> {
-    let mut candidates: Vec<Vec<u8>> = options.trusted_crl_issuers_der.clone();
-    for a in &options.trust_anchors {
-        if !candidates.contains(&a.certificate_der) {
-            candidates.push(a.certificate_der.clone());
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    for raw in &options.trusted_crl_issuers_der {
+        if !seen.insert(raw.as_slice()) {
+            continue;
         }
-    }
-    if let Some(pool) = options.trust_anchor_pool.as_deref() {
-        for a in pool.iter() {
-            if !candidates.contains(&a.certificate_der) {
-                candidates.push(a.certificate_der.clone());
+        if let Ok(cert) = Certificate::from_der(raw) {
+            if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer
+                && issuer_allows_crl_sign(&cert)
+            {
+                return Some((cert, raw.clone()));
             }
         }
     }
-    for raw in candidates {
-        let Ok(cert) = Certificate::from_der(&raw) else {
+    for anchor in &options.trust_anchors {
+        if !seen.insert(anchor.certificate_der.as_slice()) {
             continue;
-        };
-        if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer && issuer_allows_crl_sign(&cert)
-        {
-            return Some((cert, raw));
+        }
+        if let Ok(cert) = Certificate::from_der(&anchor.certificate_der) {
+            if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer
+                && issuer_allows_crl_sign(&cert)
+            {
+                return Some((cert, anchor.certificate_der.clone()));
+            }
+        }
+    }
+    if let Some(pool) = options.trust_anchor_pool.as_deref() {
+        if let Ok(issuer_der) = crl.tbs_cert_list.issuer.to_der() {
+            for (anchor, cert) in pool.find_by_subject_der(&issuer_der) {
+                if seen.insert(anchor.certificate_der.as_slice()) && issuer_allows_crl_sign(cert) {
+                    return Some((cert.clone(), anchor.certificate_der.clone()));
+                }
+            }
         }
     }
     None
@@ -1690,29 +1718,18 @@ pub(crate) fn peek_crl_outer_header(
                 ));
             }
             let mut tr = SliceReader::new(tbs.value())?;
-            let first = AnyRef::decode(&mut tr)?;
-            if first.tag() == Tag::Integer {
+            if tr.peek_tag()? == Tag::Integer {
                 // RFC 5280 §5.1.2.1: optional version must be v2(1).
-                if first.value() != [1] {
+                let ver = AnyRef::decode(&mut tr)?;
+                if ver.value() != [1] {
                     return Err(der::Error::new(
                         der::ErrorKind::Value { tag: Tag::Integer },
                         tr.position(),
                     ));
                 }
-                let _tbs_sig = AlgorithmIdentifierOwned::decode(&mut tr)?;
-            } else if first.tag() == Tag::Sequence {
-                // v1 CRL: `first` itself must be a valid `AlgorithmIdentifier`.
-                let mut alg_r = SliceReader::new(first.value())?;
-                let _oid = der::asn1::ObjectIdentifier::decode(&mut alg_r)?;
-            } else {
-                return Err(der::Error::new(
-                    der::ErrorKind::TagUnexpected {
-                        expected: Some(Tag::Sequence),
-                        actual: first.tag(),
-                    },
-                    tr.position(),
-                ));
             }
+            // Both v1 and v2 CRLs carry a full RFC 5280 `AlgorithmIdentifier` here.
+            let _tbs_sig = AlgorithmIdentifierOwned::decode(&mut tr)?;
             let issuer = AnyRef::decode(&mut tr)?;
             if issuer.tag() != Tag::Sequence {
                 return Err(der::Error::new(

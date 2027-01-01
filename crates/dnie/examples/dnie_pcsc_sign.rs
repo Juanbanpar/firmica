@@ -1,7 +1,7 @@
 //! Example: Discover Spanish DNIe / FNMT CERES cards over PC/SC without OpenSC.
 //!
 //! Run with:
-//! `cargo run -p firmica-dnie --features cwa14890,pcsc --example dnie_pcsc_sign`
+//! `cargo run -p firmica-dnie --features pcsc --example dnie_pcsc_sign`
 
 #[cfg(feature = "pcsc")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,5 +48,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(feature = "pcsc"))]
 fn main() {
-    eprintln!("Build with `--features cwa14890,pcsc` to run this example.");
+    eprintln!("Build with `--features pcsc` to run this example.");
 }

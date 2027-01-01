@@ -466,13 +466,26 @@ fn check_document_trust_offline(
 fn merge_caller_anchors_and_pool(options: &mut TrustCheckOptions<'_>) {
     if !options.trust_anchors.is_empty() {
         let policy = options.etsi_policy.to_mut();
-        let mut policy_seen: HashSet<Vec<u8>> = policy
+        let mut index_by_der: HashMap<Vec<u8>, usize> = policy
             .trust_anchors
             .iter()
-            .map(|a| a.certificate_der.clone())
+            .enumerate()
+            .map(|(i, a)| (a.certificate_der.clone(), i))
             .collect();
         for anchor in std::mem::take(&mut options.trust_anchors) {
-            if policy_seen.insert(anchor.certificate_der.clone()) {
+            if let Some(&idx) = index_by_der.get(&anchor.certificate_der) {
+                if policy.trust_anchors[idx].qualified_service_type.is_none()
+                    && anchor.qualified_service_type.is_some()
+                {
+                    policy.trust_anchors[idx].qualified_service_type =
+                        anchor.qualified_service_type;
+                    if anchor.label.is_some() {
+                        policy.trust_anchors[idx].label = anchor.label;
+                    }
+                }
+            } else {
+                let idx = policy.trust_anchors.len();
+                index_by_der.insert(anchor.certificate_der.clone(), idx);
                 policy.trust_anchors.push(anchor);
             }
         }

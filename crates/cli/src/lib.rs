@@ -1683,6 +1683,7 @@ fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError>
         .and_then(|()| file.sync_all())
         .is_err()
     {
+        drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(CliError::WriteOutput(path.display().to_string()));
     }

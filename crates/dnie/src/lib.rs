@@ -7,9 +7,9 @@
 //! `flate2`, `x509-cert`, and pure-Rust FIPS 46-3 DES/3DES/Retail MAC) with zero
 //! C/OpenSSL or PC/SC dependencies.
 //!
-//! Enable the optional `cwa14890` feature to include CEN CWA-14890 contact Spanish
+//! The `cwa14890` feature is enabled by default to include CEN CWA-14890 contact Spanish
 //! DNIe and FNMT CERES 4.30+ mutual authentication and 2-key 3DES-CBC / Retail MAC
-//! Secure Messaging.
+//! Secure Messaging (disable default features for a minimal NFC-only PACE build).
 //!
 //! # Example
 //! ```
