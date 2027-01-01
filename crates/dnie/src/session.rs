@@ -328,6 +328,12 @@ impl<T: ApduTransport> DnieSigningKey<T> {
         self
     }
 
+    /// Consume this signing key and return its underlying [`ApduTransport`] (for example
+    /// to call `CcidApduTransport::power_off` or reuse a session without reconnecting).
+    pub fn into_transport(self) -> T {
+        self.channel.transport
+    }
+
     fn verify_pin_now(&mut self) -> Result<(), DnieError> {
         let pin_bytes = self.pin.expose_secret().as_bytes();
         let resp = self

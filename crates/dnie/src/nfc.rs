@@ -9,8 +9,8 @@ use crate::{
 use firmica_signing::{
     CertificateIdentity, SignatureAlgorithm, SigningCapability, SigningInput, SigningKey,
 };
+use rsa::{pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts, PublicKey};
 use secrecy::SecretString;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x509_cert::{
     der::{asn1::ObjectIdentifier, Decode},
@@ -128,13 +128,12 @@ pub fn discover_dnie_on_transport<T: ApduTransport>(
         let Some((default_algorithm, capabilities)) = cert_capabilities(&entry.der) else {
             continue;
         };
-        let cert_sha256: [u8; 32] = Sha256::digest(&entry.der).into();
         certs.push(NfcDnieCertificate {
             label: entry.label,
             key_ref: entry.key_ref,
             requires_consent: entry.requires_consent,
             der: entry.der,
-            cert_sha256,
+            cert_sha256: entry.cert_sha256,
             pin_retries_left: card.pin_retries_left,
             capabilities,
             default_algorithm,
@@ -159,8 +158,26 @@ where
     T: ApduTransport,
     F: FnOnce(&mut dyn SigningKey) -> Result<R, firmica_signing::SigningError>,
 {
+    with_nfc_signing_key_with_certs(transport, cert, can, pin, Vec::new(), sign_fn)
+}
+
+/// Variant of [`with_nfc_signing_key`] that attaches additional intermediate CA certificates
+/// (e.g. `AC DNIE 004/005/006`) so AdES encoders embed the complete signing chain.
+pub fn with_nfc_signing_key_with_certs<T, R, F>(
+    transport: T,
+    cert: &NfcDnieCertificate,
+    can: SecretString,
+    pin: SecretString,
+    additional_certificates: Vec<Vec<u8>>,
+    sign_fn: F,
+) -> Result<R, NfcDnieError>
+where
+    T: ApduTransport,
+    F: FnOnce(&mut dyn SigningKey) -> Result<R, firmica_signing::SigningError>,
+{
     let mut key =
-        open_signing_key_on_transport(transport, &cert.cert_sha256, cert.key_ref, pin, Some(can))?;
+        open_signing_key_on_transport(transport, &cert.cert_sha256, cert.key_ref, pin, Some(can))?
+            .with_additional_certificates(additional_certificates);
     sign_fn(&mut key).map_err(|_| NfcDnieError::SigningFailed)
 }
 
@@ -182,6 +199,16 @@ fn cert_capabilities(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<Signing
     let cert = Certificate::from_der(cert_der).ok()?;
     let oid = cert.tbs_certificate.subject_public_key_info.algorithm.oid;
     if oid == RSA_OID {
+        let spki_bits = cert
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .as_bytes()?;
+        let rsa_pub = PublicKey::from_pkcs1_der(spki_bits).ok()?;
+        let modulus_bits = rsa_pub.size() * 8;
+        if !(2048..=8192).contains(&modulus_bits) {
+            return None;
+        }
         let algs = [
             SignatureAlgorithm::RsaPkcs1v15Sha256,
             SignatureAlgorithm::RsaPkcs1v15Sha384,

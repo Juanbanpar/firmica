@@ -536,6 +536,9 @@ impl CcidFramer {
         if self.exchange_level != CcidExchangeLevel::ShortAndExtendedApdu {
             return Err(CcidError::ApduTooLarge);
         }
+        if apdu.len().div_ceil(max_chunk) > MAX_CCID_CHAIN_FRAMES {
+            return Err(CcidError::ChainLimitExceeded);
+        }
         let chunks: Vec<&[u8]> = apdu.chunks(max_chunk).collect();
         let last_idx = chunks.len() - 1;
         let mut frames = Vec::with_capacity(chunks.len());
@@ -667,9 +670,43 @@ impl CcidFramer {
         Err(CcidError::TimeExtensionLimit)
     }
 
+    /// Read bulk-IN packets until a non-WTX response arrives, strictly validating
+    /// `bSlot`, `bSeq`, and optional expected `bMessageType` (e.g. [`RDR_TO_PC_DATA_BLOCK`]).
+    pub fn receive_for_slot_with_time_extension<F>(
+        expected_slot: u8,
+        expected_seq: u8,
+        expected_msg_type: Option<u8>,
+        mut read_packet: F,
+    ) -> Result<CcidResponse, CcidError>
+    where
+        F: FnMut() -> Result<Vec<u8>, CcidError>,
+    {
+        for _ in 0..=MAX_CCID_TIME_EXTENSIONS {
+            let raw = read_packet()?;
+            let resp = Self::decode_response_for_slot(&raw, expected_slot, expected_seq)?;
+            if let Some(exp_ty) = expected_msg_type {
+                if resp.msg_type != exp_ty {
+                    return Err(CcidError::UnexpectedMessageType(resp.msg_type));
+                }
+            }
+            if resp.is_time_extension() {
+                continue;
+            }
+            if resp.icc_status == CcidIccStatus::NoIccPresent {
+                return Err(CcidError::CardAbsent);
+            }
+            if resp.cmd_status == CcidCommandStatus::Failed {
+                return Err(CcidError::CommandFailed(resp.error));
+            }
+            return Ok(resp);
+        }
+        Err(CcidError::TimeExtensionLimit)
+    }
+
     /// Execute a full CCID Rev 1.1 APDU exchange with automatic outbound block chaining,
-    /// Waiting Time Extension (WTX) retries, `bSlot` + `bSeq` validation, and inbound
-    /// response chaining (`bChainParameter = 0x01 / 0x03 / 0x02`) reassembly.
+    /// Waiting Time Extension (WTX) retries, `bSlot` + `bSeq` + `RDR_TO_PC_DATA_BLOCK`
+    /// validation, and inbound response chaining (`bChainParameter = 0x01 / 0x03 / 0x02`)
+    /// reassembly.
     ///
     /// `write_packet` sends a bulk-OUT CCID frame and `read_packet` reads one bulk-IN frame.
     pub fn exchange_apdu_chained<W, R>(
@@ -687,29 +724,21 @@ impl CcidFramer {
         let last_idx = frames.len() - 1;
         let expected_slot = self.slot;
 
-        let receive_checked = |seq: u8, read_fn: &mut R| -> Result<CcidResponse, CcidError> {
-            for _ in 0..=MAX_CCID_TIME_EXTENSIONS {
-                let raw = read_fn()?;
-                let resp = Self::decode_response_for_slot(&raw, expected_slot, seq)?;
-                if resp.is_time_extension() {
-                    continue;
-                }
-                if resp.icc_status == CcidIccStatus::NoIccPresent {
-                    return Err(CcidError::CardAbsent);
-                }
-                if resp.cmd_status == CcidCommandStatus::Failed {
-                    return Err(CcidError::CommandFailed(resp.error));
-                }
-                return Ok(resp);
-            }
-            Err(CcidError::TimeExtensionLimit)
-        };
-
         let mut last_resp = None;
         for (idx, (seq, frame)) in frames.into_iter().enumerate() {
             write_packet(&frame)?;
-            let resp = receive_checked(seq, &mut read_packet)?;
+            let resp = Self::receive_for_slot_with_time_extension(
+                expected_slot,
+                seq,
+                Some(RDR_TO_PC_DATA_BLOCK),
+                &mut read_packet,
+            )?;
             if idx < last_idx {
+                if resp.chain_parameter() != Some(CcidChainParameter::EmptyContinue)
+                    || !resp.data.is_empty()
+                {
+                    return Err(CcidError::ChainLimitExceeded);
+                }
                 continue;
             }
             last_resp = Some(resp);
@@ -717,7 +746,7 @@ impl CcidFramer {
 
         let first = last_resp.ok_or(CcidError::MessageTooShort)?;
         match first.chain_parameter() {
-            Some(CcidChainParameter::Single) | None => Ok(first.data),
+            Some(CcidChainParameter::Single) => Ok(first.data),
             Some(CcidChainParameter::Begin) => {
                 let mut combined = first.data;
                 if combined.len() > MAX_CCID_PAYLOAD_LEN {
@@ -727,7 +756,12 @@ impl CcidFramer {
                     // Request next chained response block via empty XfrBlock with wLevelParameter=0x0010.
                     let (cont_seq, cont_frame) = self.encode_xfr_block(&[], 0x00, 0x0010)?;
                     write_packet(&cont_frame)?;
-                    let chunk = receive_checked(cont_seq, &mut read_packet)?;
+                    let chunk = Self::receive_for_slot_with_time_extension(
+                        expected_slot,
+                        cont_seq,
+                        Some(RDR_TO_PC_DATA_BLOCK),
+                        &mut read_packet,
+                    )?;
                     if combined
                         .len()
                         .checked_add(chunk.data.len())
@@ -738,15 +772,13 @@ impl CcidFramer {
                     combined.extend_from_slice(&chunk.data);
                     match chunk.chain_parameter() {
                         Some(CcidChainParameter::Continue) => continue,
-                        Some(CcidChainParameter::End) | Some(CcidChainParameter::Single) => {
-                            return Ok(combined);
-                        }
+                        Some(CcidChainParameter::End) => return Ok(combined),
                         _ => return Err(CcidError::ChainLimitExceeded),
                     }
                 }
                 Err(CcidError::ChainLimitExceeded)
             }
-            _ => Ok(first.data),
+            _ => Err(CcidError::ChainLimitExceeded),
         }
     }
 }

@@ -6,7 +6,10 @@
 //! FNMT CERES 4.30+, or ISO/IEC 7816-4 PKCS#15 smart cards without `pcscd` or OpenSC.
 
 use crate::{ApduTransport, DnieError};
-use firmica_ccid::{CcidError, CcidFramer, CcidVoltage};
+use firmica_ccid::{
+    CcidClassDescriptor, CcidError, CcidFramer, CcidVoltage, RDR_TO_PC_DATA_BLOCK,
+    RDR_TO_PC_PARAMETERS, RDR_TO_PC_SLOT_STATUS,
+};
 
 /// Bridge implementing [`ApduTransport`] over any USB CCID bulk-OUT / bulk-IN pair.
 pub struct CcidApduTransport<W, R> {
@@ -32,13 +35,16 @@ where
         mut write_packet: W,
         mut read_packet: R,
     ) -> Result<Self, DnieError> {
+        let slot = framer.slot();
         let (seq, cmd) = framer.encode_power_on(voltage);
         write_packet(&cmd).map_err(map_ccid_error)?;
-        let resp = CcidFramer::receive_with_time_extension(seq, &mut read_packet)
-            .map_err(map_ccid_error)?;
-        if resp.slot != framer.slot() {
-            return Err(DnieError::Protocol);
-        }
+        let resp = CcidFramer::receive_for_slot_with_time_extension(
+            slot,
+            seq,
+            Some(RDR_TO_PC_DATA_BLOCK),
+            &mut read_packet,
+        )
+        .map_err(map_ccid_error)?;
         Ok(Self {
             framer,
             max_chunk: max_chunk.max(1),
@@ -48,12 +54,60 @@ where
         })
     }
 
+    /// Convenience constructor deriving [`CcidFramer`] exchange level and bulk chunk
+    /// size directly from a parsed USB [`CcidClassDescriptor`].
+    pub fn power_on_from_descriptor(
+        slot: u8,
+        descriptor: &CcidClassDescriptor,
+        voltage: CcidVoltage,
+        write_packet: W,
+        read_packet: R,
+    ) -> Result<Self, DnieError> {
+        let framer = CcidFramer::new(slot, descriptor.exchange_level());
+        Self::power_on(
+            framer,
+            descriptor.max_xfr_chunk(),
+            voltage,
+            write_packet,
+            read_packet,
+        )
+    }
+
+    /// Issue `PC_to_RDR_SetParameters` (`0x61`) for readers that do not perform
+    /// automatic PPS/parameter negotiation (`dwFeatures & 0x02 == 0`).
+    pub fn set_parameters(
+        &mut self,
+        protocol: u8,
+        protocol_data: &[u8],
+    ) -> Result<Vec<u8>, DnieError> {
+        let slot = self.framer.slot();
+        let (seq, cmd) = self
+            .framer
+            .encode_set_parameters(protocol, protocol_data)
+            .map_err(map_ccid_error)?;
+        (self.write_packet)(&cmd).map_err(map_ccid_error)?;
+        let resp = CcidFramer::receive_for_slot_with_time_extension(
+            slot,
+            seq,
+            Some(RDR_TO_PC_PARAMETERS),
+            &mut self.read_packet,
+        )
+        .map_err(map_ccid_error)?;
+        Ok(resp.data)
+    }
+
     /// Power off the ICC slot cleanly (`PC_to_RDR_IccPowerOff`).
     pub fn power_off(mut self) -> Result<(), DnieError> {
+        let slot = self.framer.slot();
         let (seq, cmd) = self.framer.encode_power_off();
         (self.write_packet)(&cmd).map_err(map_ccid_error)?;
-        let _ = CcidFramer::receive_with_time_extension(seq, &mut self.read_packet)
-            .map_err(map_ccid_error)?;
+        let _ = CcidFramer::receive_for_slot_with_time_extension(
+            slot,
+            seq,
+            Some(RDR_TO_PC_SLOT_STATUS),
+            &mut self.read_packet,
+        )
+        .map_err(map_ccid_error)?;
         Ok(())
     }
 

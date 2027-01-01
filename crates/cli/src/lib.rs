@@ -22,9 +22,8 @@ use firmica_engine::{
         sign_at_with_pdf_password, sign_bytes_with_timestamp_and_password,
         sign_detached_cades_reader, sign_detached_cades_reader_with_timestamp, ApprovalError,
     },
-    validate_certificate, validate_document_with_evidence_records, validate_document_with_password,
-    validate_evidence_record_standalone, validate_qwac, validate_timestamp_token,
-    validate_verified_document,
+    validate_certificate, validate_evidence_record_standalone, validate_qwac,
+    validate_timestamp_token, validate_verified_document,
     verification::{
         verify_detached_cades_reader, verify_with_password, Verification, MAX_ORIGINAL_BYTES,
         MAX_SIGNED_DOCUMENT_BYTES,
@@ -79,7 +78,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Sign a document using a pure-Rust PKCS#12 or PKCS#8 key.
-    Sign(SignArgs),
+    Sign(Box<SignArgs>),
     /// Verify a signed document (offline by default; opt-in trust/revocation/ETSI reports).
     Verify(VerifyArgs),
     /// Upgrade a valid signed document to B-LT or B-LTA.
@@ -193,6 +192,12 @@ pub struct SignArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Signature format.
     #[arg(long, value_enum, default_value_t = CliFormat::Auto)]
     pub format: CliFormat,
@@ -424,6 +429,12 @@ pub struct CreateQwac2BindingArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Binding validity duration in seconds (default: 86400 = 24 hours).
     #[arg(long, default_value_t = 86_400)]
     pub ttl_secs: u64,
@@ -458,6 +469,12 @@ pub struct SignCbadesArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Produce a detached CB-AdES signature (payload omitted from `COSE_Sign1`).
     #[arg(long)]
     pub detached: bool,
@@ -467,7 +484,7 @@ pub struct SignCbadesArgs {
 /// process exit code (`0` for pass, `1` for validation failure).
 pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
     match cli.command {
-        Command::Sign(args) => run_sign(args),
+        Command::Sign(args) => run_sign(*args),
         Command::Verify(args) => run_verify(args).await,
         Command::UpgradeLtv(args) => run_upgrade_ltv(args).await,
         Command::VerifyCert(args) => run_verify_cert(args),
@@ -483,6 +500,7 @@ pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_software_key(
     pkcs12: Option<&Path>,
     pkcs8: Option<&Path>,
@@ -490,16 +508,34 @@ fn load_software_key(
     password_env: Option<&str>,
     password_stdin: bool,
     empty_password: bool,
+    alias: Option<&str>,
+    key_index: Option<usize>,
 ) -> Result<SoftwareKey, CliError> {
     if let Some(p12_path) = pkcs12 {
         let p12_bytes = read_bounded(p12_path, MAX_INPUT_BYTES)?;
         let password = read_password(password_env, password_stdin, empty_password)?;
-        parse_pkcs12(&p12_bytes, password.expose_secret())
-            .map_err(|e| CliError::Operation(format!("PKCS#12 unlock failed: {e}")))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))
-            .map(|entry| entry.key)
+        let entries = parse_pkcs12(&p12_bytes, password.expose_secret())
+            .map_err(|e| CliError::Operation(format!("PKCS#12 unlock failed: {e}")))?;
+        let selected = if let Some(target_alias) = alias {
+            entries
+                .into_iter()
+                .find(|e| e.alias.as_deref() == Some(target_alias))
+                .ok_or_else(|| {
+                    CliError::InvalidArguments(format!(
+                        "no PKCS#12 identity with alias '{target_alias}'"
+                    ))
+                })?
+        } else if let Some(idx) = key_index {
+            entries.into_iter().nth(idx).ok_or_else(|| {
+                CliError::InvalidArguments(format!("PKCS#12 identity index {idx} out of range"))
+            })?
+        } else {
+            entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))?
+        };
+        Ok(selected.key)
     } else if let (Some(key_path), Some(cert_path)) = (pkcs8, cert) {
         let key_raw = Zeroizing::new(read_bounded(key_path, 64 * 1024)?);
         let key_der = decode_pkcs8_pem_or_der(&key_raw)?;
@@ -539,6 +575,8 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
 
     let algorithm = if let Some(ref alg_str) = args.algorithm {
@@ -784,7 +822,7 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             if !meta.is_file() {
                 return Err(CliError::ReadInput(orig_path.display().to_string()));
             }
-            meta.len() as usize > MAX_ORIGINAL_BYTES
+            meta.len() > MAX_ORIGINAL_BYTES as u64
         }
         None => false,
     };
@@ -793,6 +831,12 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
         if args.check_revocation || args.aia_fetch {
             return Err(CliError::InvalidArguments(
                 "online revocation/AIA checks are not supported with streamed detached originals larger than 16 MiB"
+                    .into(),
+            ));
+        }
+        if !er_refs.is_empty() {
+            return Err(CliError::InvalidArguments(
+                "--evidence-record is not supported with streamed detached originals larger than 16 MiB"
                     .into(),
             ));
         }
@@ -806,7 +850,7 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             verification.clone(),
             &doc_bytes,
             None,
-            &er_refs,
+            &[],
             &policy,
             firmica_validation::current_time(),
             None,
@@ -825,22 +869,17 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             && !args.aia_fetch
             && er_refs.is_empty()
         {
+            let now = firmica_validation::current_time();
             let v = verify_with_password(&doc_bytes, orig_bytes.as_deref(), pdf_password.as_ref());
-            let r = if pdf_password.is_some() {
-                validate_document_with_password(
-                    &doc_bytes,
-                    orig_bytes.as_deref(),
-                    &policy,
-                    pdf_password.as_ref(),
-                )
-            } else {
-                validate_document_with_evidence_records(
-                    &doc_bytes,
-                    orig_bytes.as_deref(),
-                    &[],
-                    &policy,
-                )
-            };
+            let r = validate_verified_document(
+                v.clone(),
+                &doc_bytes,
+                orig_bytes.as_deref(),
+                &[],
+                &policy,
+                now,
+                pdf_password.as_ref(),
+            );
             (v, r)
         } else {
             check_document_trust(
@@ -1241,6 +1280,8 @@ fn run_create_qwac2_binding(args: CreateQwac2BindingArgs) -> Result<(String, i32
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
     let alg = key
         .default_algorithm()
@@ -1277,6 +1318,8 @@ fn run_sign_cbades(args: SignCbadesArgs) -> Result<(String, i32), CliError> {
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
     let alg = key
         .default_algorithm()
@@ -1548,7 +1591,7 @@ fn decode_pkcs8_pem_or_der(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliError> {
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, CliError> {
     let meta =
         std::fs::metadata(path).map_err(|_| CliError::ReadInput(path.display().to_string()))?;
-    if !meta.is_file() || meta.len() as usize > limit {
+    if !meta.is_file() || meta.len() > limit as u64 {
         return Err(CliError::ReadInput(path.display().to_string()));
     }
     let bytes = std::fs::read(path).map_err(|_| CliError::ReadInput(path.display().to_string()))?;
@@ -1559,23 +1602,81 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, CliError> {
 }
 
 fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError> {
-    let mut opts = OpenOptions::new();
-    if force {
-        opts.write(true).create(true).truncate(true);
-    } else {
+    if !force {
+        let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|_| CliError::WriteOutput(path.display().to_string()))?;
+        return file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| CliError::WriteOutput(path.display().to_string()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+
+    // Refuse to replace a symlink even with `--force`, and stage to a private `0600`
+    // sibling temp file before atomic rename so partial writes or `--input == --output`
+    // never corrupt the target or preserve loose permissions.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(CliError::WriteOutput(path.display().to_string()));
+        }
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|_| CliError::WriteOutput(path.display().to_string()))?;
-    file.write_all(bytes)
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("firmica-out");
+    let pid = std::process::id();
+    let mut nonce = [0u8; 8];
+    let _ = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| nonce.copy_from_slice(&(d.as_nanos() as u64).to_be_bytes()));
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0u32..32 {
+        let candidate = parent.join(format!(
+            ".{stem}.{pid}.{:016x}.{attempt}.tmp",
+            u64::from_be_bytes(nonce)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(f) = opts.open(&candidate) {
+            tmp_path = Some(candidate);
+            tmp_file = Some(f);
+            break;
+        }
+    }
+    let (tmp_path, mut file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => return Err(CliError::WriteOutput(path.display().to_string())),
+    };
+    if file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| CliError::WriteOutput(path.display().to_string()))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::WriteOutput(path.display().to_string()));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+        CliError::WriteOutput(path.display().to_string())
+    })
 }
 
 fn read_env_secret(var: &str) -> Result<SecretString, CliError> {

@@ -45,6 +45,12 @@ impl WebSocketBootstrap {
         if ports.is_empty() || ports.len() > 3 || ports.iter().any(|p| *p < 1024) {
             return Err(ParseError::Ports);
         }
+        // Match `from_request`: asynchronous protocol always uses at least version 4.1.
+        let version = if asynchronous && version.minor == 0 {
+            ProtocolVersion { major: 4, minor: 1 }
+        } else {
+            version
+        };
         Ok(Self {
             version,
             ports,

@@ -33,8 +33,8 @@ mod test_tls;
 pub use desktop::fuzzing;
 #[cfg(feature = "desktop")]
 pub use desktop::{
-    load_tls, validate_origin, Decision, PendingRequest, ProtocolError, Server, ServerConfig,
-    ServerControl, TransportError,
+    load_tls, load_tls_pem, validate_origin, Decision, PendingRequest, ProtocolError, Server,
+    ServerConfig, ServerControl, TransportError,
 };
 #[cfg(any(feature = "mobile", feature = "tsa"))]
 pub use firmica_net::{proxy, ProxyConfig, ProxyError};

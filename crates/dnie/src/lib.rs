@@ -50,7 +50,7 @@ pub use pace::{
     PaceInfo, PacePassword, PaceSecureChannel,
 };
 #[cfg(feature = "pcsc")]
-pub use pcsc_transport::PcscTransport;
+pub use pcsc_transport::{PcscTransaction, PcscTransport};
 pub use pkcs15::{
     discover_pkcs15_certificates, maybe_decompress_dnie_cert, parse_cdf, parse_odf, parse_prkdf,
     ChannelOps, OdfPaths, ParsedCertRef, ParsedPrk, Pkcs15CertEntry,

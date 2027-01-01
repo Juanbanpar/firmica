@@ -129,7 +129,13 @@ impl AppIdentity {
             return Err(Error::Directory);
         }
         for label in [&ca_common_name, &leaf_common_name, &nss_nickname] {
-            if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+            if label.is_empty()
+                || label.trim() != label.as_str()
+                || label.len() > 128
+                || label.starts_with('-')
+                || label.starts_with('/')
+                || label.chars().any(char::is_control)
+            {
                 return Err(Error::Invalid);
             }
         }

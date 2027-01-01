@@ -24,7 +24,7 @@ pub use text::{ExtractedText, TextLine};
 
 use hayro::{
     hayro_interpret::{InterpreterCache, InterpreterSettings, TransformExt},
-    hayro_syntax::{LoadPdfError, Pdf},
+    hayro_syntax::{DecryptionError, LoadPdfError, Pdf},
     vello_cpu::color::palette::css::WHITE,
     PixmapSettings, RenderCache, RenderSettings,
 };
@@ -146,11 +146,15 @@ impl Preview {
         let supplied_pw = password.filter(|pw| !pw.is_empty());
         let pdf = match supplied_pw {
             Some(pw) => Pdf::new_with_password(bytes, pw).map_err(|err| match err {
-                LoadPdfError::Decryption(_) => Error::InvalidPassword,
+                LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
+                    Error::InvalidPassword
+                }
                 _ => Error::InvalidPdf,
             })?,
             None => Pdf::new(bytes).map_err(|err| match err {
-                LoadPdfError::Decryption(_) => Error::PasswordRequired,
+                LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
+                    Error::PasswordRequired
+                }
                 _ => Error::InvalidPdf,
             })?,
         };
@@ -178,7 +182,9 @@ impl Preview {
     /// Render one-based `page_number` to a PNG-encoded [`RenderedPage`] with its longest
     /// pixel dimension capped at `max_dimension`.
     ///
-    /// Results are cached in a bounded LRU cache and share decoded fonts/glyphs across pages.
+    /// Rendered PNGs and extracted text are cached in bounded LRU caches. For multi-page
+    /// batch rendering sharing `hayro` font/glyph caches across pages, use [`Self::render_pages`]
+    /// or [`Self::render_pages_rgba`].
     pub fn render_page(
         &mut self,
         page_number: u32,
@@ -227,6 +233,98 @@ impl Preview {
         ))
     }
 
+    /// Extract accessible text lines and reading-order plain text for one-based `page_number`
+    /// without rasterizing the page bitmap, reusing the bounded text LRU cache.
+    pub fn extract_text(&mut self, page_number: u32) -> Result<Arc<ExtractedText>, Error> {
+        if let Some(hit) = self.text_cache.get(&page_number).cloned() {
+            self.touch_text(page_number);
+            return Ok(hit);
+        }
+        let index = usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
+            .map_err(|_| Error::InvalidPage(page_number))?;
+        let extracted = {
+            let page = self
+                .pdf
+                .pages()
+                .get(index)
+                .ok_or(Error::InvalidPage(page_number))?;
+            let interpreter_cache = InterpreterCache::new();
+            let interpreter_settings = InterpreterSettings::default();
+            Arc::new(text::extract_page_text(
+                page,
+                &interpreter_cache,
+                &interpreter_settings,
+            ))
+        };
+        self.insert_text(page_number, extracted.clone());
+        Ok(extracted)
+    }
+
+    /// Batch-render multiple one-based pages to PNG-encoded [`RenderedPage`]s while sharing
+    /// a single `hayro` [`RenderCache`] and [`InterpreterCache`] across every page in the batch.
+    pub fn render_pages(
+        &mut self,
+        pages: &[u32],
+        max_dimension: u32,
+    ) -> Result<Vec<RenderedPage>, Error> {
+        let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
+        let mut results = Vec::with_capacity(pages.len());
+        let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
+        let mut newly_rendered: Vec<((u32, u32), RenderedPage)> = Vec::new();
+        {
+            let all_pages = self.pdf.pages();
+            let render_cache = RenderCache::new();
+            let interpreter_cache = InterpreterCache::new();
+            let interpreter_settings = InterpreterSettings::default();
+            for &page_number in pages {
+                let key = (page_number, clamped_dim);
+                if let Some(hit) = self.cache.get(&key).cloned() {
+                    results.push(hit);
+                    continue;
+                }
+                let index =
+                    usize::try_from(page_number.checked_sub(1).ok_or(Error::InvalidPage(0))?)
+                        .map_err(|_| Error::InvalidPage(page_number))?;
+                let page = all_pages
+                    .get(index)
+                    .ok_or(Error::InvalidPage(page_number))?;
+                let cached = batch_text
+                    .get(&page_number)
+                    .or_else(|| self.text_cache.get(&page_number))
+                    .cloned();
+                let (pixmap, transform, text, was_new) = render_one_page(
+                    page,
+                    clamped_dim,
+                    &render_cache,
+                    &interpreter_cache,
+                    &interpreter_settings,
+                    cached,
+                )?;
+                if was_new {
+                    batch_text.insert(page_number, text.clone());
+                }
+                let rendered = RenderedPage {
+                    page: page_number,
+                    pages: self.pages,
+                    width: u32::from(pixmap.width()),
+                    height: u32::from(pixmap.height()),
+                    png: pixmap.into_png().map_err(|_| Error::Encode)?.into(),
+                    transform,
+                    text,
+                };
+                newly_rendered.push((key, rendered.clone()));
+                results.push(rendered);
+            }
+        }
+        for (page_number, extracted) in batch_text {
+            self.insert_text(page_number, extracted);
+        }
+        for (key, rendered) in newly_rendered {
+            self.insert(key, rendered);
+        }
+        Ok(results)
+    }
+
     /// Batch-render multiple one-based pages directly to raw RGBA8 pixels while sharing
     /// a single `hayro` [`RenderCache`] and [`InterpreterCache`] across every page in
     /// the batch (reusing decoded fonts, glyphs, and images across pages).
@@ -237,7 +335,7 @@ impl Preview {
     ) -> Result<Vec<RenderedRgbaPage>, Error> {
         let clamped_dim = max_dimension.clamp(MIN_ALLOWED_DIMENSION, MAX_ALLOWED_DIMENSION);
         let mut results = Vec::with_capacity(pages.len());
-        let mut newly_extracted: Vec<(u32, Arc<ExtractedText>)> = Vec::new();
+        let mut batch_text: HashMap<u32, Arc<ExtractedText>> = HashMap::new();
         {
             let all_pages = self.pdf.pages();
             let render_cache = RenderCache::new();
@@ -250,7 +348,10 @@ impl Preview {
                 let page = all_pages
                     .get(index)
                     .ok_or(Error::InvalidPage(page_number))?;
-                let cached = self.text_cache.get(&page_number).cloned();
+                let cached = batch_text
+                    .get(&page_number)
+                    .or_else(|| self.text_cache.get(&page_number))
+                    .cloned();
                 let (pixmap, transform, text, was_new) = render_one_page(
                     page,
                     clamped_dim,
@@ -260,7 +361,7 @@ impl Preview {
                     cached,
                 )?;
                 if was_new {
-                    newly_extracted.push((page_number, text.clone()));
+                    batch_text.insert(page_number, text.clone());
                 }
                 results.push(pixmap_to_rgba_page(
                     page_number,
@@ -271,7 +372,7 @@ impl Preview {
                 ));
             }
         }
-        for (page_number, extracted) in newly_extracted {
+        for (page_number, extracted) in batch_text {
             self.insert_text(page_number, extracted);
         }
         Ok(results)
@@ -357,16 +458,12 @@ fn pixmap_to_rgba_page(
     transform: [f64; 6],
     text: Arc<ExtractedText>,
 ) -> RenderedRgbaPage {
-    let mut rgba = Vec::with_capacity(pixmap.data().len() * 4);
-    for px in pixmap.data() {
-        rgba.extend_from_slice(&[px.r, px.g, px.b, px.a]);
-    }
     RenderedRgbaPage {
         page,
         pages,
         width: u32::from(pixmap.width()),
         height: u32::from(pixmap.height()),
-        rgba: rgba.into(),
+        rgba: Arc::<[u8]>::from(pixmap.data_as_u8_slice()),
         transform,
         text,
     }

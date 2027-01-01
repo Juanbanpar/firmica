@@ -119,7 +119,8 @@ test('unmodified AutoScript: URI → TLS WebSocket → headless peer → async p
       client.on('data',chunk => { response += chunk; if(response.includes('\r\n')) { client.destroy(); resolve(response.split('\r\n')[0]); } });
     });
     assert.match(await handshake('https://untrusted.invalid',`127.0.0.1:${port}`),/403/,'foreign origin is rejected by the transport listener');
-    assert.match(await handshake(origin,`localhost:${port}`),/403/,'unexpected Host is rejected');
+    assert.match(await handshake(origin,`evil.invalid:${port}`),/403/,'unexpected Host is rejected');
+    assert.match(await handshake(origin,`localhost:${port}`),/101/,'localhost Host is accepted for loopback TLS');
     const closeCode = await page.evaluate(endpoint => new Promise((resolve,reject) => {
       const ws = new WebSocket(endpoint);
       const timer = setTimeout(() => {ws.close(); reject(new Error('oversize response timed out'));},5000);

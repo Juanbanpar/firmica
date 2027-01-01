@@ -36,25 +36,33 @@ fn pooled_direct_client() -> Result<&'static Client, Error> {
     Ok(POOLED_DIRECT_CLIENT.get_or_init(|| built))
 }
 
+pub(super) fn build_proxied_client(proxy: &ProxyConfig) -> Result<Client, Error> {
+    let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| Error::Connection)?;
+    Client::builder()
+        .no_proxy()
+        .proxy(reqwest_proxy)
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .map_err(|_| Error::Connection)
+}
+
 pub(super) async fn exchange(
     endpoint: &Url,
     fields: &[(&str, &str)],
     maximum: usize,
     proxy: Option<&ProxyConfig>,
+    cached_proxied_client: Option<&Client>,
 ) -> Result<Vec<u8>, Error> {
     let host = endpoint.host_str().ok_or(Error::Endpoint)?;
     if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
-        let reqwest_proxy = proxy.to_reqwest_proxy().map_err(|_| Error::Connection)?;
-        let client = Client::builder()
-            .no_proxy()
-            .proxy(reqwest_proxy)
-            .https_only(true)
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()
-            .map_err(|_| Error::Connection)?;
+        if let Some(client) = cached_proxied_client {
+            return post(client, endpoint, fields, maximum).await;
+        }
+        let client = build_proxied_client(proxy)?;
         post(&client, endpoint, fields, maximum).await
     } else {
         let client = pooled_direct_client()?;

@@ -179,20 +179,29 @@ fn inspect_with_certutil(
         return TrustState::NotTrusted;
     }
     let stdout = String::from_utf8_lossy(&list.stdout);
-    let trusted = stdout.lines().any(|line| {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(nickname) else {
-            return false;
-        };
-        let flags = rest.trim();
-        let ssl_flags = flags.split(',').next().unwrap_or("");
-        ssl_flags.contains('C')
-    });
+    let trusted = certutil_list_has_ssl_ca_trust(&stdout, nickname);
     if trusted {
         TrustState::Trusted
     } else {
         TrustState::NotTrusted
     }
+}
+
+fn certutil_list_has_ssl_ca_trust(stdout: &str, nickname: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some((left, flags)) = trimmed.rsplit_once(char::is_whitespace) else {
+            return false;
+        };
+        if flags.matches(',').count() != 2 {
+            return false;
+        }
+        if left.trim() != nickname {
+            return false;
+        }
+        let ssl_flags = flags.split(',').next().unwrap_or("");
+        ssl_flags.contains('C')
+    })
 }
 
 /// Install a verified NameConstraints-locked CA PEM into a specific SQL NSS database
@@ -373,6 +382,28 @@ pub(super) fn remove_all(ca: &VerifiedCa, identity: &AppIdentity) -> Result<Trus
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certutil_list_matches_exact_nickname_without_prefix_collision() {
+        let output = "\
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Acme Corp                                                    u,u,u
+Acme                                                         ,,
+";
+        assert!(!certutil_list_has_ssl_ca_trust(output, "Acme"));
+
+        let trusted_output = "\
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Acme Corp                                                    u,u,u
+Acme                                                         C,,
+";
+        assert!(certutil_list_has_ssl_ca_trust(trusted_output, "Acme"));
+        assert!(!certutil_list_has_ssl_ca_trust(trusted_output, "Acme Corp"));
+    }
 
     #[test]
     fn detects_host_plus_installed_flatpak_and_snap_chromium_stores() {
