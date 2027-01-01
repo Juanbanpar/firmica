@@ -13,6 +13,6 @@ pub use firmica_engine::signing::{
     sign, sign_asic_e_multi_file, sign_asic_e_multi_file_with_timestamp, sign_at_with_pdf_password,
     sign_bytes, sign_with_timestamp, sign_with_timestamp_digest, template_fields_from_assessment,
     template_fields_from_der, template_fields_from_der_at, timestamp_pdf,
-    timestamp_pdf_with_digest, ApprovalError, ApprovedSignature, ExternalSignError,
-    PreparedExternalSignature, SigningReview,
+    timestamp_pdf_with_digest, timestamp_pdf_with_digest_and_password, ApprovalError,
+    ApprovedSignature, ExternalSignError, PreparedExternalSignature, SigningReview,
 };

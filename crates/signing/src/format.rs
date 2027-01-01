@@ -1456,6 +1456,7 @@ pub struct JadesFormatOptions {
     /// Compact JWS or Flattened JSON JWS serialization.
     pub serialization: JadesSerialization,
     /// When `true`, produce a detached JAdES signature (payload omitted per RFC 7515 Appendix F).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub detached: bool,
     /// Optional JWS `cty` content type (e.g. `"application/json"`).
     pub content_type: Option<String>,
@@ -1725,10 +1726,13 @@ impl Format {
                 (AsicContainerKind::Extended, AsicSignatureFormat::Cades) => "ASiC-E (CAdES)",
                 (AsicContainerKind::Extended, AsicSignatureFormat::Xades) => "ASiC-E (XAdES)",
             },
-            Self::Jades(options) => match options.serialization {
-                JadesSerialization::FlattenedJson => "JAdES (JSON)",
-                JadesSerialization::GeneralJson => "JAdES (General JSON)",
-                JadesSerialization::Compact => "JAdES (Compact)",
+            Self::Jades(options) => match (options.serialization, options.detached) {
+                (JadesSerialization::FlattenedJson, false) => "JAdES (JSON)",
+                (JadesSerialization::FlattenedJson, true) => "JAdES (JSON, detached)",
+                (JadesSerialization::GeneralJson, false) => "JAdES (General JSON)",
+                (JadesSerialization::GeneralJson, true) => "JAdES (General JSON, detached)",
+                (JadesSerialization::Compact, false) => "JAdES (Compact)",
+                (JadesSerialization::Compact, true) => "JAdES (Compact, detached)",
             },
             Self::Cbades(options) => {
                 if options.detached {

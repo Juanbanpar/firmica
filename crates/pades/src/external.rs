@@ -46,16 +46,22 @@ impl PreparedPdfSignature {
         {
             return Err(PadesError::Encoding);
         }
-        if end < start + 2 || self.prepared_pdf[start] != b'<' || self.prepared_pdf[end - 1] != b'>'
+        if end.checked_sub(start).is_none_or(|n| n <= 2)
+            || self.prepared_pdf[start] != b'<'
+            || self.prepared_pdf[end - 1] != b'>'
         {
             return Err(PadesError::Encoding);
         }
-        let hex_slot_len = end - start - 2;
+        let hex_slot = &self.prepared_pdf[start + 1..end - 1];
         let expected_hex = self
             .reserved_contents_bytes
             .checked_mul(2)
             .ok_or(PadesError::Encoding)?;
-        if hex_slot_len < expected_hex || !hex_slot_len.is_multiple_of(2) {
+        if self.reserved_contents_bytes == 0
+            || hex_slot.len() < expected_hex
+            || !hex_slot.len().is_multiple_of(2)
+            || !hex_slot.iter().all(|&b| b == b'0')
+        {
             return Err(PadesError::Encoding);
         }
         Ok(())
@@ -193,5 +199,25 @@ mod tests {
             reserved_contents_bytes: 8,
         };
         assert!(complete_external_sign(short_slot, &[0x30, 0x02, 0x05, 0x00]).is_err());
+
+        // Zero reserved_contents_bytes or empty `<>` slot must be rejected.
+        let zero_reserved = PreparedPdfSignature {
+            prepared_pdf: b"%PDF-1.4\n<>\n".to_vec(),
+            byte_range: [0, 9, 11, 1],
+            digest_algorithm: DigestAlgorithm::Sha256,
+            digest: vec![0u8; 32],
+            reserved_contents_bytes: 0,
+        };
+        assert!(zero_reserved.validate().is_err());
+
+        // Non-zero placeholder bytes in `/Contents` must be rejected by `validate()`.
+        let dirty_slot = PreparedPdfSignature {
+            prepared_pdf: b"%PDF-1.4\n<00AA>\n".to_vec(),
+            byte_range: [0, 9, 15, 1],
+            digest_algorithm: DigestAlgorithm::Sha256,
+            digest: vec![0u8; 32],
+            reserved_contents_bytes: 2,
+        };
+        assert!(dirty_slot.validate().is_err());
     }
 }

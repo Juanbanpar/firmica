@@ -292,6 +292,11 @@ impl TrustAnchorPool {
     }
 
     /// Parse and insert additional [`TrustAnchor`]s, skipping duplicates and invalid DER.
+    ///
+    /// If an identical DER certificate is already present without TSL qualification metadata
+    /// (`qualified_service_type.is_none()`), and the incoming anchor carries qualification
+    /// metadata, the existing entry is upgraded in place so Trusted List qualification is
+    /// never silently shadowed by a plain root anchor.
     pub fn extend<I>(&mut self, anchors: I)
     where
         I: IntoIterator<Item = TrustAnchor>,
@@ -302,7 +307,15 @@ impl TrustAnchorPool {
             {
                 continue;
             }
-            if self.by_cert_der.contains_key(&anchor.certificate_der) {
+            if let Some(&idx) = self.by_cert_der.get(&anchor.certificate_der) {
+                if self.entries[idx].0.qualified_service_type.is_none()
+                    && anchor.qualified_service_type.is_some()
+                {
+                    self.entries[idx].0.qualified_service_type = anchor.qualified_service_type;
+                    if anchor.label.is_some() {
+                        self.entries[idx].0.label = anchor.label;
+                    }
+                }
                 continue;
             }
             let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
@@ -315,6 +328,11 @@ impl TrustAnchorPool {
             self.by_cert_der.insert(anchor.certificate_der.clone(), idx);
             self.entries.push((anchor, cert));
         }
+    }
+
+    /// O(1) membership check by exact certificate DER bytes.
+    pub(crate) fn contains_cert_der(&self, der: &[u8]) -> bool {
+        self.by_cert_der.contains_key(der)
     }
 
     /// Iterate over all indexed [`TrustAnchor`] entries in this pool.
@@ -356,11 +374,25 @@ impl From<&[TrustAnchor]> for TrustAnchorPool {
 
 impl From<Vec<TrustAnchor>> for TrustAnchorPool {
     fn from(anchors: Vec<TrustAnchor>) -> Self {
-        Self::from_anchors(&anchors)
+        let mut pool = Self::default();
+        pool.extend(anchors);
+        pool
     }
 }
 
-impl TrustAnchorPool {}
+impl std::iter::Extend<TrustAnchor> for TrustAnchorPool {
+    fn extend<T: IntoIterator<Item = TrustAnchor>>(&mut self, iter: T) {
+        TrustAnchorPool::extend(self, iter);
+    }
+}
+
+impl std::iter::FromIterator<TrustAnchor> for TrustAnchorPool {
+    fn from_iter<T: IntoIterator<Item = TrustAnchor>>(iter: T) -> Self {
+        let mut pool = Self::default();
+        pool.extend(iter);
+        pool
+    }
+}
 
 /// Verify an X.509 certificate chain under an explicit [`ValidationModel`] (`Shell`, `Chain`,
 /// or `Hybrid`) using backtracking path building and full RFC 5280 path validation.

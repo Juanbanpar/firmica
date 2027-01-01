@@ -162,6 +162,13 @@ pub fn sign_detached_reader<R: std::io::Read>(
     ext: &CadesExtendedOptions,
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, CadesError> {
+    // Preflight certificate limits and algorithm support before hashing a large stream.
+    if !key.identity().within_limits() {
+        return Err(CadesError::InputTooLarge);
+    }
+    if SigningCapability::preferred_input(key.capabilities(), options.algorithm).is_none() {
+        return Err(SigningError::UnsupportedOperation.into());
+    }
     let digest_alg = options.algorithm.cms_digest();
     let (digest, _total) = digest_alg
         .digest_reader(reader, max_bytes)
@@ -382,23 +389,30 @@ fn cosign_inner(
         return Err(CadesError::InputTooLarge);
     }
     let digest_alg = options.algorithm.cms_digest();
-    let content_digest = match (&data.encap_content_info.econtent, detached_original) {
+    let (raw_content, content_digest) = match (&data.encap_content_info.econtent, detached_original)
+    {
         (Some(_), None) => {
             let content = extract_attached_content(&data)?;
             if content.len() > MAX_CONTENT_BYTES {
                 return Err(CadesError::InputTooLarge);
             }
-            digest_alg.digest(content)
+            (content, digest_alg.digest(content))
         }
         (None, Some(orig)) => {
             if orig.len() > MAX_CONTENT_BYTES {
                 return Err(CadesError::InputTooLarge);
             }
-            digest_alg.digest(orig)
+            (orig, digest_alg.digest(orig))
         }
         (Some(_), Some(_)) | (None, None) => return Err(CadesError::InvalidExistingSignature),
     };
-    verify_ext_content_timestamps(&ext.content_timestamps, digest_alg, &content_digest)?;
+    for tst_der in &ext.content_timestamps {
+        if crate::timestamp::verify_timestamp_token(tst_der, &[raw_content]).status
+            != firmica_signing::verification::Integrity::Valid
+        {
+            return Err(CadesError::InvalidExistingSignature);
+        }
+    }
     append_cosigner(key, &mut data, &content_digest, options, ext)
 }
 
@@ -466,6 +480,9 @@ pub fn countersign_signer(
     options: SigningOptions,
     ext: &CadesExtendedOptions,
 ) -> Result<(Vec<u8>, Vec<u8>), CadesError> {
+    if !ext.content_timestamps.is_empty() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
     let mut data = parse_existing_signed_data(existing)?;
     let mut infos: Vec<SignerInfo> = data.signer_infos.0.iter().cloned().collect();
     let target = infos
@@ -552,6 +569,9 @@ pub fn countersign_with_ext(
     target: CountersignTarget,
     ext: &CadesExtendedOptions,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), CadesError> {
+    if !ext.content_timestamps.is_empty() {
+        return Err(CadesError::InvalidExistingSignature);
+    }
     let mut data = parse_existing_signed_data(existing)?;
     let total_targets = count_countersign_targets(data.signer_infos.0.as_slice(), target, 0)?;
     if total_targets == 0 || total_targets > MAX_COUNTERSIGN_TARGETS {
@@ -746,9 +766,11 @@ pub fn sign_pdf_digest_extended(
     claimed_roles: &[String],
     ext: &CadesExtendedOptions,
 ) -> Result<Vec<u8>, CadesError> {
-    if digest.len() != algorithm.cms_digest().digest_len() {
+    let digest_alg = algorithm.cms_digest();
+    if digest.len() != digest_alg.digest_len() {
         return Err(SigningError::UnsupportedOperation.into());
     }
+    verify_ext_content_timestamps(&ext.content_timestamps, digest_alg, digest)?;
     encode(
         key,
         &[],

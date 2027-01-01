@@ -472,6 +472,7 @@ fn is_detached_format(format: &Format) -> bool {
     match format {
         Format::Cades(opts) => opts.mode == firmica_signing::format::ContentMode::Detached,
         Format::Xades(opts) => opts.mode == firmica_signing::format::XmlMode::Detached,
+        Format::Jades(opts) => opts.detached,
         Format::Cbades(opts) => opts.detached,
         _ => false,
     }
@@ -653,6 +654,8 @@ fn patch_pades_contents_signature(
     Ok(out)
 }
 
+const MAX_DER_PATCH_DEPTH: usize = 32;
+
 /// Replace the unique `OCTET STRING` (`0x04`) whose value equals `sentinel` inside a DER tree
 /// with `replacement`, re-encoding all enclosing TLV lengths cleanly.
 pub(crate) fn patch_der_octet_string(
@@ -660,7 +663,7 @@ pub(crate) fn patch_der_octet_string(
     sentinel: &[u8],
     replacement: &[u8],
 ) -> Result<Vec<u8>, ExternalSignError> {
-    let (out, count) = patch_der_node(der, sentinel, replacement)?;
+    let (out, count) = patch_der_node(der, sentinel, replacement, 0)?;
     match count {
         1 => Ok(out),
         _ => Err(ExternalSignError::PatchFailed),
@@ -671,7 +674,11 @@ fn patch_der_node(
     node: &[u8],
     sentinel: &[u8],
     replacement: &[u8],
+    depth: usize,
 ) -> Result<(Vec<u8>, usize), ExternalSignError> {
+    if depth >= MAX_DER_PATCH_DEPTH {
+        return Err(ExternalSignError::PatchFailed);
+    }
     let (tag, len, hdr) = parse_der_header(node).map_err(|()| ExternalSignError::PatchFailed)?;
     if hdr.checked_add(len) != Some(node.len()) {
         return Err(ExternalSignError::PatchFailed);
@@ -696,7 +703,8 @@ fn patch_der_node(
         if end > val.len() {
             return Err(ExternalSignError::PatchFailed);
         }
-        let (patched_child, hits) = patch_der_node(&val[cursor..end], sentinel, replacement)?;
+        let (patched_child, hits) =
+            patch_der_node(&val[cursor..end], sentinel, replacement, depth + 1)?;
         total_hits += hits;
         new_children.extend_from_slice(&patched_child);
         cursor = end;
@@ -830,10 +838,27 @@ fn find_xades_signature_id_for_sentinel(
     let sentinel_b64 = B64.encode(sentinel_sig);
     let pos = xml.find(&sentinel_b64)?;
     let prefix = &xml[..pos];
-    let sig_open = prefix
-        .rfind("<ds:Signature")
+    // Scan backward for the nearest `<ds:Signature` or `<Signature` element start tag,
+    // ensuring the next byte is XML whitespace or `>` so `<ds:SignatureValue` /
+    // `<ds:SignatureMethod` / `<ds:SignatureProperties` are never matched.
+    let find_last_sig_open = |tag: &str| -> Option<usize> {
+        let mut search_end = prefix.len();
+        while let Some(idx) = prefix[..search_end].rfind(tag) {
+            let after = idx + tag.len();
+            if prefix
+                .as_bytes()
+                .get(after)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+            {
+                return Some(idx);
+            }
+            search_end = idx;
+        }
+        None
+    };
+    let sig_open = find_last_sig_open("<ds:Signature")
         .into_iter()
-        .chain(prefix.rfind("<Signature"))
+        .chain(find_last_sig_open("<Signature"))
         .max()?;
     let tag_end = prefix[sig_open..].find('>')?;
     let open_tag = &prefix[sig_open..sig_open + tag_end];

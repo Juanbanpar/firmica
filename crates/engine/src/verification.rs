@@ -671,15 +671,9 @@ pub fn verify_with_trust_and_password(
             original,
             pdf_password,
         );
-        // Build the TrustAnchorPool once for all signatures without cloning `options`.
-        let owned_pool;
-        let pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
-            Some(p) => p,
-            None => {
-                owned_pool = TrustAnchorPool::from_anchors(&options.trust_anchors);
-                &owned_pool
-            }
-        };
+        // Build or merge the TrustAnchorPool once for all signatures without cloning `options`.
+        let mut owned_pool = None;
+        let pool = resolve_anchor_pool(options, &mut owned_pool);
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
                 sig.trust = evaluate_signature_trust_inner(
@@ -710,15 +704,24 @@ pub fn evaluate_signature_trust(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
 ) -> TrustEvaluation {
-    let owned_pool;
-    let pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
-        Some(p) => p,
-        None => {
-            owned_pool = TrustAnchorPool::from_anchors(&options.trust_anchors);
-            &owned_pool
-        }
-    };
+    let mut owned_pool = None;
+    let pool = resolve_anchor_pool(options, &mut owned_pool);
     evaluate_signature_trust_inner(signature, options, pool, &options.extra_certificates_der)
+}
+
+fn resolve_anchor_pool<'a>(
+    options: &'a TrustVerificationOptions,
+    owned_pool: &'a mut Option<TrustAnchorPool>,
+) -> &'a TrustAnchorPool {
+    match options.trust_anchor_pool.as_deref() {
+        Some(p) if options.trust_anchors.is_empty() => p,
+        Some(p) => {
+            let mut merged = p.clone();
+            merged.extend(options.trust_anchors.iter().cloned());
+            owned_pool.insert(merged)
+        }
+        None => owned_pool.insert(TrustAnchorPool::from_anchors(&options.trust_anchors)),
+    }
 }
 
 fn evaluate_signature_trust_inner(
@@ -734,11 +737,7 @@ fn evaluate_signature_trust_inner(
         return TrustEvaluation::default();
     };
 
-    let has_tsl_anchors = pool.has_qualified_anchors()
-        || options
-            .trust_anchors
-            .iter()
-            .any(|a| a.qualified_service_type.is_some());
+    let has_tsl_anchors = pool.has_qualified_anchors();
 
     let chain_res = verify_certificate_chain_with_pool(
         leaf_der,

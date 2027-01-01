@@ -1304,3 +1304,184 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     assert_eq!(vr_sigs.len(), 1);
     assert_eq!(vr_sigs[0].check.status, Integrity::Valid);
 }
+
+#[cfg(all(feature = "xades", feature = "jades", feature = "cades"))]
+#[test]
+fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
+    use firmica_engine::signing::{
+        sign_bytes, sign_bytes_with_timestamp_and_password, ApprovalError, ExternalSignError,
+        PreparedExternalSignature,
+    };
+    use firmica_engine::verification::{
+        verify_with_trust, QualifiedTrustStatus, TrustVerificationOptions,
+    };
+    use firmica_signing::format::{
+        ContentMode, Format, JadesSerialization, SignOperation, XadesOptions, XmlMode,
+    };
+    use firmica_signing::{SigningInput, SigningKey};
+    use firmica_validation::{TrustAnchorPool, SERVICE_TYPE_CA_QC};
+
+    let now = SystemTime::now();
+    let pki = TestPki::new(365);
+    let mut key = pki.software_key();
+    let alg = key.default_algorithm().unwrap();
+
+    // 1. XAdES countersignature external two-phase signing with RFC 3161 timestamp
+    //    must locate `<ds:Signature Id="...">` (not `<ds:SignatureValue Id="...">`).
+    let xml_doc = b"<root><item>hello</item></root>";
+    let base_xades = sign_bytes(
+        "doc.xml",
+        xml_doc,
+        &mut key,
+        alg,
+        Format::Xades(XadesOptions::new(XmlMode::Enveloped)),
+    )
+    .unwrap();
+    let mut cs_opts = XadesOptions::new(XmlMode::Enveloped);
+    cs_opts.operation = SignOperation::Countersign;
+    let cs_format = Format::Xades(cs_opts);
+    let prepared_cs = PreparedExternalSignature::prepare_at(
+        "doc.xml",
+        base_xades,
+        key.identity(),
+        alg,
+        cs_format,
+        now,
+        None,
+    )
+    .unwrap();
+    let cs_sig = key
+        .sign(alg, SigningInput::Message(prepared_cs.tbs_bytes().unwrap()))
+        .unwrap();
+    let ts_cs_xades = prepared_cs
+        .finalize_with_timestamp(&cs_sig.value, DigestAlgorithm::Sha256, 71, |tsq| {
+            Ok::<_, ExternalSignError>(pki.reply_rfc3161(tsq, now, 71))
+        })
+        .expect("XAdES countersign external finalize_with_timestamp must succeed");
+    let Verification::Signatures(cs_sigs) = verify(&ts_cs_xades, None) else {
+        panic!("expected verified XAdES signatures");
+    };
+    assert_eq!(cs_sigs.len(), 2);
+    assert!(cs_sigs.iter().all(|s| s.check.status == Integrity::Valid));
+    assert!(
+        cs_sigs.iter().any(|s| s.check.timestamp.is_some()),
+        "countersignature timestamp must be present"
+    );
+
+    // 2. `Format::jades_detached` in timestamped signing must omit payload bytes
+    //    and in two-phase external signing must verify cleanly with detached original.
+    let secret_payload = b"CONFIDENTIAL_DETACHED_PAYLOAD_MUST_NOT_APPEAR_IN_JWS";
+    let detached_fmt = Format::jades_detached(JadesSerialization::FlattenedJson);
+    assert!(detached_fmt.label().contains("detached"));
+    let jades_bt_detached = sign_bytes_with_timestamp_and_password(
+        "payload.bin",
+        secret_payload,
+        &mut key,
+        alg,
+        detached_fmt.clone(),
+        DigestAlgorithm::Sha256,
+        72,
+        None,
+        |tsq| Ok::<_, ApprovalError>(pki.reply_rfc3161(tsq, now, 72)),
+    )
+    .expect("detached JAdES-B-T must succeed");
+    let jades_str = std::str::from_utf8(&jades_bt_detached).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(jades_str).unwrap();
+    assert!(
+        parsed.get("payload").is_none() || parsed["payload"].as_str() == Some(""),
+        "detached JAdES-B-T must not embed raw payload: {jades_str}"
+    );
+    match verify(&jades_bt_detached, Some(secret_payload)) {
+        Verification::Signatures(sigs) => {
+            assert_eq!(sigs.len(), 1);
+            assert_eq!(sigs[0].check.status, Integrity::Valid);
+            assert!(sigs[0].check.timestamp.is_some());
+        }
+        other => panic!("expected valid detached JAdES-B-T, got {other:?}"),
+    }
+
+    // Two-phase external detached JAdES + timestamp
+    let prepared_jades = PreparedExternalSignature::prepare_at(
+        "payload.bin",
+        secret_payload.to_vec(),
+        key.identity(),
+        alg,
+        detached_fmt,
+        now,
+        None,
+    )
+    .unwrap();
+    let jades_raw_sig = key
+        .sign(
+            alg,
+            SigningInput::Message(prepared_jades.tbs_bytes().unwrap()),
+        )
+        .unwrap();
+    let ext_jades_bt = prepared_jades
+        .finalize_with_timestamp(&jades_raw_sig.value, DigestAlgorithm::Sha256, 73, |tsq| {
+            Ok::<_, ExternalSignError>(pki.reply_rfc3161(tsq, now, 73))
+        })
+        .expect("external detached JAdES finalize_with_timestamp must succeed");
+    match verify(&ext_jades_bt, Some(secret_payload)) {
+        Verification::Signatures(sigs) => {
+            assert_eq!(sigs[0].check.status, Integrity::Valid);
+            assert!(sigs[0].check.timestamp.is_some());
+        }
+        other => panic!("expected valid external detached JAdES-B-T, got {other:?}"),
+    }
+
+    // 3. `TrustAnchorPool::extend` must upgrade a plain root with TSL qualification metadata,
+    //    and `TrustVerificationOptions` must merge `trust_anchor_pool` + `trust_anchors`.
+    let plain_ca = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
+    let mut qualified_ca = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
+    qualified_ca.qualified_service_type = Some(SERVICE_TYPE_CA_QC.into());
+    qualified_ca.label = Some("Test QTSP".into());
+
+    let mut pool = TrustAnchorPool::from(vec![plain_ca.clone()]);
+    assert!(!pool.has_qualified_anchors());
+    pool.extend([qualified_ca.clone()]);
+    assert!(pool.has_qualified_anchors());
+    assert_eq!(pool.len(), 1);
+
+    let cms = sign_bytes(
+        "msg.bin",
+        b"trust-pool-merge-test",
+        &mut key,
+        alg,
+        Format::cades(ContentMode::Attached),
+    )
+    .unwrap();
+    let trust_opts = TrustVerificationOptions {
+        trust_anchors: vec![qualified_ca],
+        trust_anchor_pool: Some(std::sync::Arc::new(TrustAnchorPool::from(vec![plain_ca]))),
+        reference_time: now,
+        ..TrustVerificationOptions::default()
+    };
+    match verify_with_trust(&cms, None, &trust_opts) {
+        Verification::Signatures(sigs) => {
+            assert_eq!(
+                sigs[0].trust.qualified_trust,
+                QualifiedTrustStatus::GrantedCaQc {
+                    provider_label: Some("Test QTSP".into())
+                }
+            );
+        }
+        other => panic!("expected verified trust, got {other:?}"),
+    }
+
+    // 4. `DocumentValidationReport::validation_report_context()` propagates `validation_time`.
+    let empty_report = validate_document(
+        b"not a signature",
+        None,
+        &EtsiValidationPolicy {
+            validation_time: now,
+            ..EtsiValidationPolicy::default()
+        },
+    );
+    assert_eq!(
+        empty_report
+            .validation_report_context(None, None, None)
+            .validation_time,
+        Some(now)
+    );
+}

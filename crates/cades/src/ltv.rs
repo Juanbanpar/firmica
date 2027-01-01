@@ -947,7 +947,7 @@ pub(crate) fn decode_signed_data(bytes: &[u8]) -> Result<SignedData, CadesError>
 /// (`SignedData.certificates` plus any legacy CAdES-XL `certValues`), skipping
 /// timestamp and Evidence Record verification.
 pub fn extract_embedded_certificates(cades_der: &[u8]) -> Result<Vec<Vec<u8>>, VerificationError> {
-    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Unsupported)?;
+    let sd = decode_signed_data(cades_der).map_err(|_| VerificationError::Invalid)?;
     let mut certs = Vec::new();
     if let Some(cert_set) = &sd.certificates {
         for choice in cert_set.0.iter() {

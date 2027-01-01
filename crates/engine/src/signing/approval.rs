@@ -679,25 +679,48 @@ impl ApprovedSignature {
                         Err(())
                     }
                 };
-                let result = match options.serialization {
-                    JadesSerialization::GeneralJson => {
-                        firmica_jades::sign_general_json_with_timestamp(
+                let result = if options.detached {
+                    let kind = match options.serialization {
+                        JadesSerialization::GeneralJson => {
+                            firmica_jades::JadesSerializationKind::GeneralJson
+                        }
+                        JadesSerialization::FlattenedJson => {
+                            firmica_jades::JadesSerializationKind::FlattenedJson
+                        }
+                        JadesSerialization::Compact => return Err(ApprovalError::TimestampFailed),
+                    };
+                    firmica_jades::sign_detached_rfc7515_with_timestamp(
+                        key,
+                        &review.document,
+                        review.algorithm,
+                        &jades_opts,
+                        &firmica_jades::JadesExtendedOptions::default(),
+                        assessment.assessed_at(),
+                        true,
+                        kind,
+                        ts_cb,
+                    )
+                } else {
+                    match options.serialization {
+                        JadesSerialization::GeneralJson => {
+                            firmica_jades::sign_general_json_with_timestamp(
+                                key,
+                                &review.document,
+                                review.algorithm,
+                                &jades_opts,
+                                assessment.assessed_at(),
+                                ts_cb,
+                            )
+                        }
+                        _ => firmica_jades::sign_json_with_timestamp(
                             key,
                             &review.document,
                             review.algorithm,
                             &jades_opts,
                             assessment.assessed_at(),
                             ts_cb,
-                        )
+                        ),
                     }
-                    _ => firmica_jades::sign_json_with_timestamp(
-                        key,
-                        &review.document,
-                        review.algorithm,
-                        &jades_opts,
-                        assessment.assessed_at(),
-                        ts_cb,
-                    ),
                 };
                 if let Some(error) = tsa_error {
                     return Err(error);

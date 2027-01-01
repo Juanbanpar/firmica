@@ -276,7 +276,7 @@ pub fn extract_signature_details(
                 );
             }
         }
-        details.legacy = inspect_legacy_xades(xml, &doc, sig, &mut dummy_ltv);
+        details.legacy = inspect_legacy_xades(xml, &doc, parsed_xml.as_ref(), sig, &mut dummy_ltv);
         out.push(details);
     }
     Ok(out)
