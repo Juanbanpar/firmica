@@ -33,10 +33,11 @@ pub use encoding::{
     add_signature_timestamp, add_signature_timestamp_for_signature,
     all_data_objects_timestamp_input, cosign_detached_general_json, cosign_general_json,
     countersign_json, countersign_signature_at, sign_attached_unencoded_json, sign_compact,
-    sign_compact_bytes, sign_detached_http_headers_json, sign_detached_rfc7515, sign_detached_uri,
-    sign_detached_uri_hash_json, sign_detached_uri_hash_with_options, sign_general_json,
-    sign_general_json_with_timestamp, sign_json, sign_json_bytes, sign_json_with_timestamp,
-    sign_with_extended_options, JadesDetachedInput,
+    sign_compact_bytes, sign_detached_http_headers_json, sign_detached_rfc7515,
+    sign_detached_rfc7515_with_timestamp, sign_detached_uri, sign_detached_uri_hash_json,
+    sign_detached_uri_hash_with_options, sign_general_json, sign_general_json_with_timestamp,
+    sign_json, sign_json_bytes, sign_json_with_timestamp, sign_with_extended_options,
+    JadesDetachedInput,
 };
 pub use error::{JadesError, VerificationError};
 pub use header::{

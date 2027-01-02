@@ -220,7 +220,7 @@ fn make_eutl_policy(ca_der: Vec<u8>, at_time: SystemTime) -> EtsiValidationPolic
     let mut tsl = parse_trusted_list(tsl_xml.as_bytes()).unwrap();
     tsl.signature_verified = true;
     EtsiValidationPolicy {
-        trust_anchors: vec![anchor],
+        trust_anchors: anchor.into(),
         trusted_lists: vec![tsl],
         validation_time: at_time,
         require_revocation_check: false,

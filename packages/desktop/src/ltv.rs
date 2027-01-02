@@ -6,9 +6,10 @@
 //! exchanges run only when explicitly authorized by the caller.
 
 use firmica_core::verification::{
-    DocumentValidationReport, EtsiValidationPolicy, TrustAnchor, TrustedListSummary, Verification,
+    DocumentValidationReport, EtsiValidationPolicy, TrustAnchor, TrustAnchorPool,
+    TrustedListSummary, Verification,
 };
-use firmica_net::ltv as net_ltv;
+use firmica_net::{ltv as net_ltv, NetClient};
 use firmica_signing::DigestAlgorithm;
 use firmica_transport::ProxyConfig;
 
@@ -24,33 +25,15 @@ pub fn load_trust_anchors_and_tsls(
     net_ltv::load_trust_anchors_and_tsls(raw)
 }
 
-/// Run trust-chain, eIDAS TSL, and optional consent-gated online OCSP/CRL
-/// revocation checks on `document_bytes`.
-pub async fn check_document_trust(
-    document_bytes: Vec<u8>,
-    original_bytes: Option<Vec<u8>>,
-    trust_anchors: Vec<TrustAnchor>,
-    fetch_online_revocation: bool,
-    proxy: Option<ProxyConfig>,
-) -> Verification {
-    let (verification, _) = check_document_trust_with_etsi(
-        document_bytes,
-        original_bytes,
-        trust_anchors,
-        Vec::new(),
-        fetch_online_revocation,
-        proxy,
-    )
-    .await;
-    verification
-}
-
 /// Opt-in bounded AIA `caIssuers` intermediate certificate fetcher (max 4 hops, SSRF-hardened).
 pub async fn fetch_aia_intermediates(
     seed_certs_der: &[Vec<u8>],
     proxy: Option<ProxyConfig>,
 ) -> Vec<Vec<u8>> {
-    net_ltv::fetch_aia_intermediates(seed_certs_der, proxy.as_ref()).await
+    let Ok(client) = NetClient::for_proxy(proxy) else {
+        return Vec::new();
+    };
+    client.fetch_aia_intermediates(seed_certs_der).await
 }
 
 /// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
@@ -67,62 +50,23 @@ pub async fn check_document_trust_with_policy_and_er(
     fetch_aia: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    net_ltv::check_document_trust_with_policy_and_er(
-        &document_bytes,
-        original_bytes.as_deref(),
+    let opts = net_ltv::TrustCheckOptions {
+        original_bytes: original_bytes.as_deref(),
         external_evidence_records,
-        trust_anchors,
-        etsi_policy,
+        trust_anchors: trust_anchors.into(),
+        etsi_policy: std::borrow::Cow::Owned(etsi_policy),
         fetch_online_revocation,
         fetch_aia,
-        proxy.as_ref(),
-    )
-    .await
-}
-
-/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
-/// qualification, and optional consent-gated online OCSP/CRL revocation checks
-/// on `document_bytes` using the default ETSI validation policy.
-pub async fn check_document_trust_with_etsi(
-    document_bytes: Vec<u8>,
-    original_bytes: Option<Vec<u8>>,
-    trust_anchors: Vec<TrustAnchor>,
-    trusted_lists: Vec<TrustedListSummary>,
-    fetch_online_revocation: bool,
-    proxy: Option<ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    net_ltv::check_document_trust_with_etsi(
-        &document_bytes,
-        original_bytes.as_deref(),
-        trust_anchors,
-        trusted_lists,
-        fetch_online_revocation,
-        proxy.as_ref(),
-    )
-    .await
-}
-
-/// Run trust-chain, ETSI EN 319 102-1 / TS 119 172-4 validation, eIDAS TSL
-/// qualification, and optional consent-gated online OCSP/CRL revocation checks
-/// on `document_bytes` under an explicit [`EtsiValidationPolicy`].
-pub async fn check_document_trust_with_policy(
-    document_bytes: Vec<u8>,
-    original_bytes: Option<Vec<u8>>,
-    trust_anchors: Vec<TrustAnchor>,
-    etsi_policy: EtsiValidationPolicy,
-    fetch_online_revocation: bool,
-    proxy: Option<ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    net_ltv::check_document_trust_with_policy(
-        &document_bytes,
-        original_bytes.as_deref(),
-        trust_anchors,
-        etsi_policy,
-        fetch_online_revocation,
-        false,
-        proxy.as_ref(),
-    )
-    .await
+        ..Default::default()
+    };
+    if !fetch_online_revocation && !fetch_aia {
+        return net_ltv::check_document_trust_offline(&document_bytes, opts);
+    }
+    match NetClient::for_proxy(proxy) {
+        Ok(client) => client.check_document_trust(&document_bytes, opts).await,
+        // Never silently bypass a configured proxy or panic; fall back to pure offline evaluation.
+        Err(_) => net_ltv::check_document_trust_offline(&document_bytes, opts),
+    }
 }
 
 /// Upgrade a signed PAdES, CAdES, XAdES, ASiC-S/E, JAdES, or CB-AdES document to
@@ -139,16 +83,46 @@ pub async fn upgrade_document_ltv(
     tsa_digest: DigestAlgorithm,
     proxy: Option<ProxyConfig>,
 ) -> Result<Vec<u8>, LtvError> {
-    net_ltv::upgrade_document_ltv(
+    let client = NetClient::for_proxy(proxy).map_err(|_| LtvError::NetworkFailed)?;
+    let pool: TrustAnchorPool = trust_anchors.into();
+    upgrade_document_ltv_with_client(
+        &client,
         &document_bytes,
         original_bytes.as_deref(),
-        &trust_anchors,
+        &pool,
         fetch_online_revocation,
         tsa_url.as_deref(),
         tsa_digest,
-        proxy.as_ref(),
     )
     .await
+}
+
+/// Shared-client variant of [`upgrade_document_ltv`] for batch signing workflows,
+/// reusing a single pooled [`NetClient`] (including its `RevocationCache`) and
+/// pre-indexed [`TrustAnchorPool`] across documents.
+#[allow(clippy::too_many_arguments)]
+pub async fn upgrade_document_ltv_with_client(
+    client: &NetClient,
+    document_bytes: &[u8],
+    original_bytes: Option<&[u8]>,
+    trust_anchors: &TrustAnchorPool,
+    fetch_online_revocation: bool,
+    tsa_url: Option<&str>,
+    tsa_digest: DigestAlgorithm,
+) -> Result<Vec<u8>, LtvError> {
+    client
+        .upgrade_document_ltv(
+            document_bytes,
+            net_ltv::LtvUpgradeOptions {
+                original_bytes,
+                trust_anchors: trust_anchors.clone(),
+                fetch_online_revocation,
+                tsa_url,
+                tsa_digest,
+                pdf_password: None,
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -397,10 +371,13 @@ mod tests {
         .unwrap();
 
         // Offline trust check resolves leaf -> synthetic CA as Trusted.
-        let checked = check_document_trust(
+        let (checked, _) = check_document_trust_with_policy_and_er(
             pades_signed.clone(),
             None,
+            &[],
             vec![anchor.clone()],
+            EtsiValidationPolicy::default(),
+            false,
             false,
             None,
         )
@@ -495,5 +472,45 @@ mod tests {
             verify(&xades_ltv, None),
             Verification::Signatures(ref s) if s[0].check.status == Integrity::Valid
         ));
+    }
+
+    #[tokio::test]
+    async fn offline_trust_check_skips_network_even_with_proxy_configured() {
+        let mut key = SyntheticP256Key::generate();
+        let anchor = TrustAnchor::from_der(key.ca_der.clone()).unwrap();
+        let signed = SigningReview::prepare(
+            "doc.bin".into(),
+            b"offline trust check payload".to_vec(),
+            key.identity(),
+            key.capabilities(),
+            SignatureAlgorithm::EcdsaP256Sha256,
+            Format::cades(ContentMode::Attached),
+        )
+        .unwrap()
+        .approve()
+        .sign(&mut key)
+        .unwrap();
+
+        let proxy = ProxyConfig::new("http://127.0.0.1:1", Vec::new()).unwrap();
+        let (checked, report) = check_document_trust_with_policy_and_er(
+            signed,
+            None,
+            &[],
+            vec![anchor],
+            EtsiValidationPolicy::default(),
+            false,
+            false,
+            Some(proxy),
+        )
+        .await;
+        let Verification::Signatures(sigs) = checked else {
+            panic!("expected signatures");
+        };
+        assert_eq!(sigs[0].check.status, Integrity::Valid);
+        assert!(matches!(
+            sigs[0].trust.chain.as_ref(),
+            Some(firmica_validation::ChainStatus::Trusted { .. })
+        ));
+        assert_eq!(report.signatures.len(), 1);
     }
 }

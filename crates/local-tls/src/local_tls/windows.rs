@@ -296,10 +296,10 @@ pub(super) fn check_directory(path: &Path, private: bool) -> Result<(), Error> {
     check(&open(path, READ_CONTROL)?, true, private)
 }
 
-pub(super) fn prepare(base: &Path) -> Result<PathBuf, Error> {
+pub(super) fn prepare(base: &Path, dir_name: &str) -> Result<PathBuf, Error> {
     fs::create_dir_all(base)?;
     check_directory(base, false)?;
-    let parent = base.join(PROFILE_PARENT);
+    let parent = base.join(dir_name);
     let descriptor = User::current()?.descriptor(true)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -481,7 +481,8 @@ mod tests {
     fn foreign_read_access_and_unprotected_inheritance_are_rejected() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("config");
-        let profile = initialize(&base, Some("https://example.invalid")).unwrap();
+        let identity = AppIdentity::firmica();
+        let profile = initialize(&base, Some("https://example.invalid"), &identity).unwrap();
         for (sddl, protected) in [
             ("D:P(A;;FA;;;OW)(A;;FR;;;WD)", true),
             ("D:AI(A;;FA;;;OW)", false),
@@ -501,16 +502,16 @@ mod tests {
                 );
             }
             acl(&profile.key, &Allocation(descriptor), protected);
-            assert!(matches!(load(&base), Err(Error::Permissions)));
+            assert!(matches!(load(&base, &identity), Err(Error::Permissions)));
             acl(
                 &profile.key,
                 &User::current().unwrap().descriptor(false).unwrap(),
                 true,
             );
         }
-        assert!(load(&base).unwrap().is_some());
+        assert!(load(&base, &identity).unwrap().is_some());
         fs::write(&profile.key, vec![0; MAX_FILE_BYTES as usize + 1]).unwrap();
-        assert!(matches!(load(&base), Err(Error::Invalid)));
+        assert!(matches!(load(&base, &identity), Err(Error::Invalid)));
     }
 
     #[test]
@@ -520,8 +521,9 @@ mod tests {
         let cache = base.join("firmica");
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("cache-fixture"), b"existing renderer data").unwrap();
-        initialize(&base, Some("https://example.invalid")).unwrap();
-        assert!(load(&base).unwrap().is_some());
+        let identity = AppIdentity::firmica();
+        initialize(&base, Some("https://example.invalid"), &identity).unwrap();
+        assert!(load(&base, &identity).unwrap().is_some());
         assert_eq!(
             fs::read(cache.join("cache-fixture")).unwrap(),
             b"existing renderer data"
@@ -532,7 +534,8 @@ mod tests {
     fn directory_junctions_and_partial_profiles_fail_closed() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("config");
-        let profile = initialize(&base, Some("https://example.invalid")).unwrap();
+        let identity = AppIdentity::firmica();
+        let profile = initialize(&base, Some("https://example.invalid"), &identity).unwrap();
         let directory = base.join(PROFILE_PARENT).join("browser-tls");
         let saved = base.join(PROFILE_PARENT).join("saved");
         fs::rename(&directory, &saved).unwrap();
@@ -547,10 +550,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(matches!(load(&base), Err(Error::Permissions)));
+        assert!(matches!(load(&base, &identity), Err(Error::Permissions)));
         fs::remove_dir(&directory).unwrap();
         fs::rename(&saved, &directory).unwrap();
         fs::remove_file(&profile.certificate).unwrap();
-        assert!(load(&base).is_err());
+        assert!(load(&base, &identity).is_err());
     }
 }

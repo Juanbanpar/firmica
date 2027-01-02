@@ -12,9 +12,9 @@
 //!   `add_legacy_xades_archive_timestamp_v132`).
 
 use crate::{
-    canonical::{parse_c14n_node, subtree_at_with_spec, C14nSpec},
+    canonical::{parse_c14n_node, C14nSpec, ParsedXml},
     ltv::{
-        compute_archive_input_for_sig_spec, insert_into_unsigned_sig_props,
+        compute_archive_input_for_sig_spec_with_parsed, insert_into_unsigned_sig_props,
         last_top_level_signature, parse_xml, XadesValidationData, XADES141,
     },
     ExtractedTimestamp, XadesError, DS, EXC, XADES,
@@ -47,6 +47,7 @@ pub struct LegacyXadesInfo {
 pub(crate) fn inspect_legacy_xades(
     text: &str,
     doc: &Document<'_>,
+    parsed_xml: Option<&ParsedXml>,
     sig: Node<'_, '_>,
     out_data: &mut XadesValidationData,
 ) -> LegacyXadesInfo {
@@ -149,9 +150,16 @@ pub(crate) fn inspect_legacy_xades(
             || child.has_tag_name((XADES141, "SigAndRefsTimeStampV2"))
         {
             let spec = ts_c14n_spec(child);
-            if let Ok(target_bytes) =
-                compute_xades_x_input(text, doc, sig, usp, Some(child.id()), true, &spec)
-            {
+            if let Ok(target_bytes) = compute_xades_x_input(
+                text,
+                doc,
+                parsed_xml,
+                sig,
+                usp,
+                Some(child.id()),
+                true,
+                &spec,
+            ) {
                 for enc in child
                     .children()
                     .filter(|n| n.has_tag_name((XADES, "EncapsulatedTimeStamp")))
@@ -168,9 +176,16 @@ pub(crate) fn inspect_legacy_xades(
             || child.has_tag_name((XADES141, "RefsOnlyTimeStampV2"))
         {
             let spec = ts_c14n_spec(child);
-            if let Ok(target_bytes) =
-                compute_xades_x_input(text, doc, sig, usp, Some(child.id()), false, &spec)
-            {
+            if let Ok(target_bytes) = compute_xades_x_input(
+                text,
+                doc,
+                parsed_xml,
+                sig,
+                usp,
+                Some(child.id()),
+                false,
+                &spec,
+            ) {
                 for enc in child
                     .children()
                     .filter(|n| n.has_tag_name((XADES, "EncapsulatedTimeStamp")))
@@ -185,9 +200,14 @@ pub(crate) fn inspect_legacy_xades(
             }
         } else if child.has_tag_name((XADES, "ArchiveTimeStamp")) {
             let spec = ts_c14n_spec(child);
-            if let Ok(target_bytes) =
-                compute_archive_input_for_sig_spec(text, doc, sig, &spec, Some(child.id()))
-            {
+            if let Ok(target_bytes) = compute_archive_input_for_sig_spec_with_parsed(
+                text,
+                doc,
+                parsed_xml,
+                sig,
+                &spec,
+                Some(child.id()),
+            ) {
                 for enc in child
                     .children()
                     .filter(|n| n.has_tag_name((XADES, "EncapsulatedTimeStamp")))
@@ -212,15 +232,25 @@ fn ts_c14n_spec(node: Node<'_, '_>) -> C14nSpec {
         .unwrap_or_else(|| C14nSpec::new(C14nMode::Inclusive))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_xades_x_input(
     text: &str,
     doc: &Document<'_>,
+    parsed_xml: Option<&ParsedXml>,
     sig: Node<'_, '_>,
     usp: Node<'_, '_>,
     stop_before_id: Option<roxmltree::NodeId>,
     type1: bool,
     spec: &C14nSpec,
 ) -> Result<Vec<u8>, ()> {
+    let owned_parsed;
+    let parsed = match parsed_xml {
+        Some(p) => p,
+        None => {
+            owned_parsed = ParsedXml::parse(text).map_err(|_| ())?;
+            &owned_parsed
+        }
+    };
     let mut out = Vec::new();
     let append_node = |buf: &mut Vec<u8>, target: Node<'_, '_>| -> Result<(), ()> {
         let ns = target.tag_name().namespace().unwrap_or("");
@@ -234,7 +264,9 @@ fn compute_xades_x_input(
             })
             .position(|n| n.id() == target.id())
             .ok_or(())?;
-        let c14n = subtree_at_with_spec(text, ns, name, idx, spec).map_err(|_| ())?;
+        let c14n = parsed
+            .subtree_at_with_spec(ns, name, idx, spec)
+            .map_err(|_| ())?;
         buf.extend_from_slice(&c14n);
         Ok(())
     };
@@ -374,6 +406,7 @@ pub fn legacy_xades_x_timestamp_input(
     compute_xades_x_input(
         text,
         &doc,
+        None,
         sig,
         usp,
         None,

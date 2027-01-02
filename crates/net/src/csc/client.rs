@@ -14,7 +14,7 @@ use crate::{
         },
     },
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
@@ -66,13 +66,7 @@ pub fn validate_csc_base_url(raw: &str) -> Result<Url, CscError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(CscError::InvalidUrl);
             }
         }
@@ -93,6 +87,27 @@ pub struct CscClient {
 }
 
 impl CscClient {
+    /// Construct a CSC API v2 client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(
+        base_url: &str,
+        net_client: &crate::http::NetClient,
+    ) -> Result<Self, CscError> {
+        let mut parsed = validate_csc_base_url(base_url)?;
+        let trimmed = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&trimmed);
+        Ok(Self {
+            base_url: parsed,
+            proxy: net_client.proxy().cloned(),
+            direct_client: net_client
+                .public_https_direct_client()
+                .map_err(|()| CscError::Connection)?,
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(test)]
+            test_client: None,
+        })
+    }
+
     /// Construct a new CSC API v2 client bound to a validated public `https://` base URL
     /// (e.g. `"https://qtsp.example.eu"`).
     pub fn new(base_url: &str, proxy: Option<ProxyConfig>) -> Result<Self, CscError> {
@@ -104,6 +119,7 @@ impl CscClient {
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .https_only(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -118,6 +134,7 @@ impl CscClient {
                         .no_proxy()
                         .proxy(req_proxy)
                         .redirect(Policy::none())
+                        .retry(reqwest::retry::never())
                         .https_only(true)
                         .connect_timeout(CONNECT_TIMEOUT)
                         .read_timeout(READ_TIMEOUT)
@@ -148,10 +165,10 @@ impl CscClient {
         Url::parse(&joined).map_err(|_| CscError::InvalidUrl)
     }
 
-    fn client_for_url(&self, url: &Url) -> Client {
+    fn client_for_url(&self, url: &Url) -> Result<Client, CscError> {
         #[cfg(test)]
         if let Some(ref c) = self.test_client {
-            return c.clone();
+            return Ok(c.clone());
         }
 
         let use_proxy = self
@@ -159,11 +176,9 @@ impl CscClient {
             .as_ref()
             .is_some_and(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
         if use_proxy {
-            if let Some(ref c) = self.proxied_client {
-                return c.clone();
-            }
+            return self.proxied_client.clone().ok_or(CscError::Connection);
         }
-        self.direct_client.clone()
+        Ok(self.direct_client.clone())
     }
 
     async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -172,7 +187,7 @@ impl CscClient {
         bearer: Option<&SecretString>,
         body: &Req,
     ) -> Result<Resp, CscError> {
-        let client = self.client_for_url(&url);
+        let client = self.client_for_url(&url)?;
         let body_bytes = serde_json::to_vec(body).map_err(|_| CscError::InvalidResponse)?;
         let mut req = client
             .post(url)
@@ -192,7 +207,7 @@ impl CscClient {
         url: Url,
         params: &[(&str, String)],
     ) -> Result<Resp, CscError> {
-        let client = self.client_for_url(&url);
+        let client = self.client_for_url(&url)?;
         let encoded: String = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(params.iter().map(|(k, v)| (*k, v.as_str())))
             .finish();
@@ -458,12 +473,18 @@ async fn read_bounded_response(mut resp: reqwest::Response) -> Result<Vec<u8>, C
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_CSC_RESPONSE_BYTES)
+        .is_some_and(|len| len > MAX_CSC_RESPONSE_BYTES as u64)
     {
         return Err(CscError::InvalidResponse);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| CscError::Connection)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            CscError::Timeout
+        } else {
+            CscError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_CSC_RESPONSE_BYTES {
             return Err(CscError::InvalidResponse);
         }

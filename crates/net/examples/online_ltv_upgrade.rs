@@ -6,7 +6,10 @@
 #[cfg(feature = "ltv")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use firmica_net::ltv::{load_trust_anchors_and_tsls, upgrade_document_ltv};
+    use firmica_net::{
+        ltv::{load_trust_anchors_and_tsls, LtvUpgradeOptions},
+        NetClient,
+    };
     use firmica_signing::DigestAlgorithm;
 
     let args: Vec<String> = std::env::args().collect();
@@ -19,17 +22,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let doc = std::fs::read(&args[1])?;
-    let (anchors, _tsls) = load_trust_anchors_and_tsls(&std::fs::read(&args[2])?)?;
-    let upgraded = upgrade_document_ltv(
-        &doc,
-        None,
-        &anchors,
-        true,
-        Some(&args[3]),
-        DigestAlgorithm::Sha256,
-        None,
-    )
-    .await?;
+    let (mut anchors, tsls) = load_trust_anchors_and_tsls(&std::fs::read(&args[2])?)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
+    let client = NetClient::shared()?;
+    let upgraded = client
+        .upgrade_document_ltv(
+            &doc,
+            LtvUpgradeOptions {
+                trust_anchors: anchors.into(),
+                fetch_online_revocation: true,
+                tsa_url: Some(&args[3]),
+                tsa_digest: DigestAlgorithm::Sha256,
+                ..Default::default()
+            },
+        )
+        .await?;
     std::fs::write(&args[4], &upgraded)?;
     println!(
         "Upgraded {} -> {} ({} bytes)",

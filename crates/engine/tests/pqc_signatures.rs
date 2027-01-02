@@ -295,7 +295,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         let alg = fx.algorithm;
         let anchor = TrustAnchor::from_der(fx.ca_der.clone()).unwrap();
         let policy = EtsiValidationPolicy {
-            trust_anchors: vec![anchor.clone()],
+            trust_anchors: anchor.clone().into(),
             validation_time,
             require_revocation_check: false,
             ..Default::default()
@@ -310,7 +310,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         // 1. CAdES-B-B attached + ETSI validation
         let cades = sign(
             "payload.bin",
-            payload.to_vec(),
+            payload,
             &mut fx.key,
             alg,
             Format::Cades(CadesOptions::new(ContentMode::Attached)),
@@ -328,7 +328,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         // 2. PAdES-B-B
         let pades = sign(
             "doc.pdf",
-            pdf.clone(),
+            &pdf,
             &mut fx.key,
             alg,
             Format::Pades(PdfOptions::default()),
@@ -346,7 +346,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         // 3. XAdES-B-B enveloped
         let xades = sign(
             "doc.xml",
-            xml.to_vec(),
+            xml,
             &mut fx.key,
             alg,
             Format::Xades(XadesOptions::new(XmlMode::Enveloped)),
@@ -363,7 +363,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         // 4. JAdES-B-B (RFC 9964)
         let jades = sign(
             "payload.json",
-            payload.to_vec(),
+            payload,
             &mut fx.key,
             alg,
             Format::Jades(JadesFormatOptions::new(JadesSerialization::FlattenedJson)),
@@ -380,7 +380,7 @@ fn ml_dsa_44_65_87_round_trip_all_formats_and_etsi_validation() {
         // 5. ASiC-S (CAdES)
         let asic = sign(
             "payload.bin",
-            payload.to_vec(),
+            payload,
             &mut fx.key,
             alg,
             Format::Asic(AsicFormatOptions::new(
@@ -450,7 +450,7 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
         let alg = fx.algorithm;
         let anchor = TrustAnchor::from_der(fx.ca_der.clone()).unwrap();
         let policy = EtsiValidationPolicy {
-            trust_anchors: vec![anchor],
+            trust_anchors: anchor.into(),
             validation_time,
             require_revocation_check: false,
             ..Default::default()
@@ -459,7 +459,7 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
         // CAdES-B-B + full ETSI chain validation
         let cades = sign(
             "payload.bin",
-            payload.to_vec(),
+            payload,
             &mut fx.key,
             alg,
             Format::Cades(CadesOptions::new(ContentMode::Attached)),
@@ -476,7 +476,7 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
         // PAdES-B-B (17 KiB SLH-DSA signature fits cleanly in PDF /Contents)
         let pades = sign(
             "doc.pdf",
-            pdf.clone(),
+            &pdf,
             &mut fx.key,
             alg,
             Format::Pades(PdfOptions::default()),
@@ -493,7 +493,7 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
         // JAdES-B-B + tamper detection
         let mut jades = sign(
             "payload.json",
-            payload.to_vec(),
+            payload,
             &mut fx.key,
             alg,
             Format::Jades(JadesFormatOptions::new(JadesSerialization::FlattenedJson)),
@@ -518,6 +518,32 @@ fn slh_dsa_sha2_and_shake_round_trip_and_tamper_detection() {
             }
             Verification::Invalid => {}
             other => panic!("expected tampered SLH-DSA JAdES to fail, got {other:?}"),
+        }
+
+        // Two-phase PreparedExternalSignature round-trip with PQC (SLH-DSA / ML-DSA)
+        let ext_prep = firmica_engine::signing::PreparedExternalSignature::prepare_at(
+            "doc.bin",
+            payload.to_vec(),
+            fx.key.identity(),
+            alg,
+            Format::cades(ContentMode::Attached),
+            validation_time,
+            None,
+        )
+        .expect("PQC PreparedExternalSignature::prepare_at must succeed");
+        let tbs = ext_prep
+            .tbs_bytes()
+            .expect("message-only PQC must expose tbs_bytes");
+        let raw_sig = fx.key.sign(alg, SigningInput::Message(tbs)).unwrap();
+        let ext_signed = ext_prep
+            .finalize(&raw_sig.value)
+            .expect("PQC PreparedExternalSignature::finalize must succeed");
+        match verify(&ext_signed, None) {
+            Verification::Signatures(signatures) => {
+                assert_eq!(signatures[0].check.status, Integrity::Valid);
+                assert_eq!(signatures[0].check.algorithm, Some(alg));
+            }
+            other => panic!("unexpected PQC external signature verify result: {other:?}"),
         }
 
         // Crypto policy toggle check

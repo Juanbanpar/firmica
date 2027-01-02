@@ -662,6 +662,56 @@ pub fn sign_detached_rfc7515(
     )
 }
 
+/// Sign a detached payload per RFC 7515 Appendix F as **JAdES-B-T** (Flattened or General
+/// JSON Serialization with omitted `payload`), embedding a verified RFC 3161 `TimeStampToken`
+/// as a `sigTst` component in `header.etsiU`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_detached_rfc7515_with_timestamp<F, E>(
+    key: &mut dyn SigningKey,
+    payload: &[u8],
+    algorithm: SignatureAlgorithm,
+    options: &JadesOptions,
+    ext: &JadesExtendedOptions,
+    signing_time: SystemTime,
+    b64_encode: bool,
+    serialization: JadesSerializationKind,
+    timestamp_fn: F,
+) -> Result<String, JadesError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+{
+    if serialization == JadesSerializationKind::Compact {
+        return Err(JadesError::InvalidOptions);
+    }
+    let (protected_b64, signature_b64) = sign_detached_input_parts(
+        key,
+        JadesDetachedInput::RawPayload {
+            payload,
+            b64_encode,
+        },
+        algorithm,
+        options,
+        ext,
+        signing_time,
+    )?;
+    let token_der =
+        timestamp_fn(signature_b64.as_bytes()).map_err(|_| JadesError::InvalidTimestamp)?;
+    verify_sig_timestamp(&token_der, signature_b64.as_bytes())?;
+
+    let mut header = Map::new();
+    header.insert(
+        "etsiU".into(),
+        Value::Array(vec![build_sig_tst_entry(&token_der)?]),
+    );
+    serialize_jws(
+        protected_b64,
+        String::new(),
+        Some(header),
+        signature_b64,
+        serialization,
+    )
+}
+
 /// Sign one or more HTTP headers as a **JAdES-B-B** Flattened JSON Serialization
 /// using ETSI TS 119 182-1 §5.2.8.3.3 `sigD` (`HttpHeaders`) and RFC 7797 `b64: false`
 /// unencoded detached payload.

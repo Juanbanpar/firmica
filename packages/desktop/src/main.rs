@@ -402,7 +402,7 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                     tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths))
                         .await
                         .unwrap_or_default();
-                if !loaded.0.is_empty() {
+                if !loaded.0.is_empty() || !loaded.1.is_empty() {
                     loaded
                 } else {
                     let Some(file) = views::file_dialog()
@@ -468,14 +468,14 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
             })
             .await
             .unwrap_or_default();
-            policy.trust_anchors = anchors.clone();
+            policy.trust_anchors = anchors.into();
             policy.trusted_lists = trusted_lists;
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
                 &[],
-                anchors,
+                Vec::new(),
                 policy,
                 req.fetch_online_revocation,
                 auto_aia,
@@ -593,7 +593,6 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             else {
                 return ui::TrustCheckOutcome::Failed;
             };
-            let anchors = ms_tsl.anchors.clone();
             let mut policy = req
                 .policy_xml
                 .as_deref()
@@ -607,14 +606,13 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             })
             .await
             .unwrap_or_default();
-            policy.trust_anchors = anchors.clone();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
                 &[],
-                anchors,
+                Vec::new(),
                 policy,
                 req.fetch_online_revocation,
                 auto_aia,
@@ -640,17 +638,19 @@ fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
         {
             let cfg = signing_config::load().unwrap_or_default();
             let proxy = cfg.active_proxy();
-            let probe =
-                match firmica_net::probe_website_qwac(&req.website_url, proxy.as_ref()).await {
-                    Ok(p) => p,
-                    Err(firmica_net::QwacFetchError::InvalidUrl) => {
-                        return ui::QwacProbeOutcome::InvalidUrl;
-                    }
-                    Err(firmica_net::QwacFetchError::NonPublicAddress) => {
-                        return ui::QwacProbeOutcome::NonPublicAddress;
-                    }
-                    Err(_) => return ui::QwacProbeOutcome::Failed,
-                };
+            let Ok(client) = firmica_net::NetClient::for_proxy(proxy) else {
+                return ui::QwacProbeOutcome::Failed;
+            };
+            let probe = match client.probe_website_qwac(&req.website_url).await {
+                Ok(p) => p,
+                Err(firmica_net::QwacFetchError::InvalidUrl) => {
+                    return ui::QwacProbeOutcome::InvalidUrl;
+                }
+                Err(firmica_net::QwacFetchError::NonPublicAddress) => {
+                    return ui::QwacProbeOutcome::NonPublicAddress;
+                }
+                Err(_) => return ui::QwacProbeOutcome::Failed,
+            };
             let mut policy = firmica_core::verification::EtsiValidationPolicy {
                 require_revocation_check: cfg.eidas2.qwac_require_revocation,
                 ..firmica_core::verification::EtsiValidationPolicy::default()
@@ -664,7 +664,7 @@ fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
             .unwrap_or_default();
             if let Some(ref raw_trust) = req.trust_material {
                 if let Ok((anchors, tsls)) = ltv::load_trust_anchors_and_tsls(raw_trust) {
-                    policy.trust_anchors = anchors;
+                    policy.trust_anchors = anchors.into();
                     policy.trusted_lists = tsls;
                 }
             } else if !cfg.verification.trusted_anchor_paths.is_empty() {
@@ -673,7 +673,7 @@ fn verification_probe_qwac(req: ui::QwacProbeRequest) -> ui::QwacProbeResult {
                     tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths))
                         .await
                         .unwrap_or_default();
-                policy.trust_anchors = anchors;
+                policy.trust_anchors = anchors.into();
                 policy.trusted_lists = tsls;
             }
             let input = firmica_core::verification::QwacValidationInput {
@@ -707,9 +707,13 @@ fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult 
             let anchors = if req.fetch_online_revocation {
                 let persisted = if !cfg.verification.trusted_anchor_paths.is_empty() {
                     let paths = cfg.verification.trusted_anchor_paths.clone();
-                    tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths).0)
-                        .await
-                        .unwrap_or_default()
+                    tokio::task::spawn_blocking(move || {
+                        let (mut a, t) = load_persisted_trust_material(&paths);
+                        a.extend(t.into_iter().flat_map(|tsl| tsl.anchors));
+                        a
+                    })
+                    .await
+                    .unwrap_or_default()
                 } else {
                     Vec::new()
                 };

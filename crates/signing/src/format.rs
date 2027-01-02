@@ -1198,6 +1198,12 @@ impl PdfOptions {
         self
     }
 
+    /// Attach a structured signature production place.
+    pub fn with_production_place(mut self, place: SignatureProductionPlace) -> Self {
+        self.production_place = Some(place);
+        self
+    }
+
     /// Set the PDF `/ContactInfo` metadata entry.
     pub fn with_contact_info(mut self, contact_info: impl Into<String>) -> Self {
         self.contact_info = Some(contact_info.into());
@@ -1447,8 +1453,10 @@ pub enum JadesSerialization {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct JadesFormatOptions {
-    /// Compact JWS or Flattened JSON JWS serialization.
+    /// Compact JWS, Flattened JSON JWS, or General JSON JWS serialization.
     pub serialization: JadesSerialization,
+    /// When `true`, produce a detached JAdES signature (payload omitted per RFC 7515 Appendix F).
+    pub detached: bool,
     /// Optional JWS `cty` content type (e.g. `"application/json"`).
     pub content_type: Option<String>,
     /// Optional explicit signature policy (`sigPId`).
@@ -1462,10 +1470,17 @@ impl JadesFormatOptions {
     pub const fn new(serialization: JadesSerialization) -> Self {
         Self {
             serialization,
+            detached: false,
             content_type: None,
             policy: None,
             production_place: None,
         }
+    }
+
+    /// Enable or disable detached payload mode (RFC 7515 Appendix F).
+    pub const fn with_detached(mut self, detached: bool) -> Self {
+        self.detached = detached;
+        self
     }
 
     /// Set the JWS `cty` content type header.
@@ -1564,7 +1579,53 @@ impl From<XmlMode> for Format {
     }
 }
 
+impl From<CadesOptions> for Format {
+    fn from(options: CadesOptions) -> Self {
+        Self::Cades(options)
+    }
+}
+
+impl From<PdfOptions> for Format {
+    fn from(options: PdfOptions) -> Self {
+        Self::Pades(options)
+    }
+}
+
+impl From<XadesOptions> for Format {
+    fn from(options: XadesOptions) -> Self {
+        Self::Xades(options)
+    }
+}
+
+impl From<AsicFormatOptions> for Format {
+    fn from(options: AsicFormatOptions) -> Self {
+        Self::Asic(options)
+    }
+}
+
+impl From<JadesFormatOptions> for Format {
+    fn from(options: JadesFormatOptions) -> Self {
+        Self::Jades(options)
+    }
+}
+
+impl From<CbadesFormatOptions> for Format {
+    fn from(options: CbadesFormatOptions) -> Self {
+        Self::Cbades(options)
+    }
+}
+
 impl Format {
+    /// Construct a default PAdES (PDF) format.
+    pub fn pades() -> Self {
+        Self::Pades(PdfOptions::default())
+    }
+
+    /// Construct a Spanish FacturaE XAdES enveloped format.
+    pub fn facturae() -> Self {
+        Self::Xades(XadesOptions::facturae())
+    }
+
     /// Construct a plain CAdES format with no policy or claimed roles.
     pub const fn cades(mode: ContentMode) -> Self {
         Self::Cades(CadesOptions::new(mode))
@@ -1583,6 +1644,11 @@ impl Format {
     /// Construct a JAdES signature format.
     pub const fn jades(serialization: JadesSerialization) -> Self {
         Self::Jades(JadesFormatOptions::new(serialization))
+    }
+
+    /// Construct a detached JAdES signature format (RFC 7515 Appendix F).
+    pub const fn jades_detached(serialization: JadesSerialization) -> Self {
+        Self::Jades(JadesFormatOptions::new(serialization).with_detached(true))
     }
 
     /// Construct a CB-AdES (COSE/CBOR) signature format.
@@ -1613,13 +1679,15 @@ impl Format {
         }
     }
 
-    /// Claimed XAdES/FacturaE/JAdES/CB-AdES signing production place, if any.
+    /// Claimed signing production place across CAdES, PAdES, XAdES, JAdES, and CB-AdES, if any.
     pub fn production_place(&self) -> Option<&SignatureProductionPlace> {
         match self {
+            Self::Cades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
+            Self::Pades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Xades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Jades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
             Self::Cbades(options) => options.production_place.as_ref().filter(|p| !p.is_empty()),
-            Self::Cades(_) | Self::Pades(_) | Self::Asic(_) => None,
+            Self::Asic(_) => None,
         }
     }
 
@@ -1657,10 +1725,13 @@ impl Format {
                 (AsicContainerKind::Extended, AsicSignatureFormat::Cades) => "ASiC-E (CAdES)",
                 (AsicContainerKind::Extended, AsicSignatureFormat::Xades) => "ASiC-E (XAdES)",
             },
-            Self::Jades(options) => match options.serialization {
-                JadesSerialization::FlattenedJson => "JAdES (JSON)",
-                JadesSerialization::GeneralJson => "JAdES (General JSON)",
-                JadesSerialization::Compact => "JAdES (Compact)",
+            Self::Jades(options) => match (options.serialization, options.detached) {
+                (JadesSerialization::FlattenedJson, false) => "JAdES (JSON)",
+                (JadesSerialization::FlattenedJson, true) => "JAdES (JSON, detached)",
+                (JadesSerialization::GeneralJson, false) => "JAdES (General JSON)",
+                (JadesSerialization::GeneralJson, true) => "JAdES (General JSON, detached)",
+                (JadesSerialization::Compact, false) => "JAdES (Compact)",
+                (JadesSerialization::Compact, true) => "JAdES (Compact, detached)",
             },
             Self::Cbades(options) => {
                 if options.detached {

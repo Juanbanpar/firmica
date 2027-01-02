@@ -367,7 +367,7 @@ fn parses_and_enforces_complete_eu_dss_constraint_xml_schema() {
 
     let mut policy = parsed.policy;
     policy.validation_time = now;
-    policy.trust_anchors = vec![TrustAnchor::from_der(ca_der).unwrap()];
+    policy.trust_anchors = TrustAnchor::from_der(ca_der).unwrap().into();
 
     let base_check = SignatureCheck {
         subject: Some("CN=Ana Signer, O=Firmica Org, C=ES".into()),
@@ -581,7 +581,7 @@ fn standalone_validators_and_all_etsi_and_dss_reports_xml_and_json() {
 
     let policy = EtsiValidationPolicy {
         validation_time: now,
-        trust_anchors: vec![TrustAnchor::from_der(ca_der).unwrap()],
+        trust_anchors: TrustAnchor::from_der(ca_der).unwrap().into(),
         trusted_lists: vec![tsl.clone()],
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()

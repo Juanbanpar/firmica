@@ -100,6 +100,7 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
             continue;
         }
         validate_entry_name(&name, false, false).map_err(|_| AsicError::InvalidContainer)?;
+        let compression = entry.compression();
 
         let remaining = MAX_DECOMPRESSED_TOTAL_BYTES.saturating_sub(total_decompressed);
         let mut buf = Vec::new();
@@ -115,13 +116,7 @@ pub(crate) fn read_container(bytes: &[u8]) -> Result<ParsedContainer, AsicError>
 
         // ETSI EN 319 162-1 §4.2.1: if `mimetype` exists, it MUST be entry 0 and Stored.
         if name == "mimetype" {
-            if idx != 0 {
-                return Err(AsicError::InvalidContainer);
-            }
-            let entry_meta = archive
-                .by_index(0)
-                .map_err(|_| AsicError::InvalidContainer)?;
-            if entry_meta.compression() != CompressionMethod::Stored {
+            if idx != 0 || compression != CompressionMethod::Stored {
                 return Err(AsicError::InvalidContainer);
             }
             let mime = std::str::from_utf8(&buf).map_err(|_| AsicError::InvalidContainer)?;

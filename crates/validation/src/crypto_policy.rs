@@ -13,7 +13,6 @@ use der::{
 use firmica_signing::{DigestAlgorithm, SignatureAlgorithm};
 use std::time::SystemTime;
 use x509_cert::{
-    crl::CertificateList,
     spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned},
     Certificate,
 };
@@ -582,11 +581,15 @@ impl CryptoValidationPolicy {
     }
 
     /// Evaluate a DER-encoded CRL's issuer signature algorithm against this crypto policy.
+    ///
+    /// Uses O(1) DER TLV skipping over `tbsCertList` so multi-megabyte CRLs with
+    /// tens of thousands of revoked serials are never decoded just to inspect
+    /// `CertificateList.signatureAlgorithm`.
     pub fn check_crl_crypto(&self, crl_der: &[u8], at_time: SystemTime) -> CryptoAlgorithmStatus {
-        let Ok(crl) = CertificateList::from_der(crl_der) else {
+        let Some(sig_alg) = extract_crl_signature_algorithm(crl_der) else {
             return CryptoAlgorithmStatus::Rejected("malformed CRL".into());
         };
-        self.check_x509_signature_algorithm(&crl.signature_algorithm, at_time)
+        self.check_x509_signature_algorithm(&sig_alg, at_time)
     }
 
     /// Evaluate a DER-encoded RFC 6960 `OCSPResponse`'s signature algorithm against this crypto policy.
@@ -621,6 +624,10 @@ impl CryptoValidationPolicy {
         }
         CryptoAlgorithmStatus::Accepted
     }
+}
+
+fn extract_crl_signature_algorithm(crl_der: &[u8]) -> Option<AlgorithmIdentifierOwned> {
+    crate::revocation::peek_crl_outer_header(crl_der).map(|(alg, _)| alg)
 }
 
 fn ecdsa_curve_bits(alg: SignatureAlgorithm) -> Option<u32> {

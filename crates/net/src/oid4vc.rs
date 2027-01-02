@@ -8,7 +8,7 @@
 
 use crate::{
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use firmica_eaa::{
@@ -106,13 +106,7 @@ pub fn validate_oid4vc_url(raw: &str) -> Result<Url, Oid4vcNetError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(Oid4vcNetError::InvalidUrl);
             }
         }
@@ -138,12 +132,25 @@ impl Default for Oid4vcClient {
 }
 
 impl Oid4vcClient {
+    /// Construct an OpenID4VC client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(net_client: &crate::http::NetClient) -> Self {
+        Self {
+            proxy: net_client.proxy().cloned(),
+            direct_client: net_client.public_https_direct_client().ok(),
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(test)]
+            test_client: None,
+        }
+    }
+
     /// Construct a new OpenID4VC client using an optional explicit [`ProxyConfig`].
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
         let direct_client = Client::builder()
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .https_only(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -156,6 +163,7 @@ impl Oid4vcClient {
                 .no_proxy()
                 .proxy(req_proxy)
                 .redirect(Policy::none())
+                .retry(reqwest::retry::never())
                 .https_only(true)
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
@@ -187,7 +195,7 @@ impl Oid4vcClient {
             return self
                 .proxied_client
                 .clone()
-                .ok_or(Oid4vcNetError::InvalidUrl);
+                .ok_or(Oid4vcNetError::Connection);
         }
         self.direct_client.clone().ok_or(Oid4vcNetError::Connection)
     }
@@ -369,81 +377,6 @@ impl Oid4vcClient {
     }
 }
 
-/// Fetch and validate a by-reference OpenID4VCI [`CredentialOffer`] from a public `https://` URL.
-pub async fn fetch_credential_offer(
-    credential_offer_uri: &str,
-    proxy: Option<&ProxyConfig>,
-) -> Result<CredentialOffer, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .fetch_credential_offer(credential_offer_uri)
-        .await
-}
-
-/// Fetch and validate OpenID4VCI [`CredentialIssuerMetadata`] from
-/// `/.well-known/openid-credential-issuer` per RFC 8414 / OID4VCI §11.2.2.
-pub async fn fetch_issuer_metadata(
-    credential_issuer: &str,
-    proxy: Option<&ProxyConfig>,
-) -> Result<CredentialIssuerMetadata, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .fetch_issuer_metadata(credential_issuer)
-        .await
-}
-
-/// Request a fresh `c_nonce` from an issuer's public `https://` `nonce_endpoint`.
-pub async fn request_c_nonce(
-    nonce_endpoint: &str,
-    proxy: Option<&ProxyConfig>,
-) -> Result<NonceResponse, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .request_c_nonce(nonce_endpoint)
-        .await
-}
-
-/// Submit an OpenID4VCI [`CredentialRequest`] to a public `https://` `credential_endpoint`.
-pub async fn request_credential(
-    credential_endpoint: &str,
-    access_token: &SecretString,
-    request: &CredentialRequest,
-    proxy: Option<&ProxyConfig>,
-) -> Result<CredentialResponse, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .request_credential(credential_endpoint, access_token, request)
-        .await
-}
-
-/// Fetch and verify an OpenID4VP Request Object (`oauth-authz-req+jwt` or JSON) from
-/// `request_uri`, enforcing `expected_client_id` and per-scheme cryptographic binding.
-pub async fn fetch_vp_request_object(
-    request_uri: &str,
-    expected_client_id: &str,
-    method: Option<&str>,
-    wallet_metadata: Option<&Value>,
-    fallback_verifier_cert_der: Option<&[u8]>,
-    proxy: Option<&ProxyConfig>,
-) -> Result<VerifiedVpRequestObject, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .fetch_vp_request_object(
-            request_uri,
-            expected_client_id,
-            method,
-            wallet_metadata,
-            fallback_verifier_cert_der,
-        )
-        .await
-}
-
-/// Submit an OpenID4VP [`VpTokenResponse`] via `direct_post` to a public `https://` `response_uri`.
-pub async fn post_vp_response(
-    response_uri: &str,
-    response: &VpTokenResponse,
-    proxy: Option<&ProxyConfig>,
-) -> Result<VpDirectPostResult, Oid4vcNetError> {
-    Oid4vcClient::new(proxy.cloned())
-        .post_vp_response(response_uri, response)
-        .await
-}
-
 fn map_reqwest_err(e: reqwest::Error) -> Oid4vcNetError {
     if is_non_public_ip_error(&e) {
         Oid4vcNetError::NonPublicAddress
@@ -468,12 +401,18 @@ async fn read_bounded_response(
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_OID4VC_RESPONSE_BYTES)
+        .is_some_and(|len| len > MAX_OID4VC_RESPONSE_BYTES as u64)
     {
         return Err(Oid4vcNetError::InvalidResponse);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| Oid4vcNetError::Connection)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            Oid4vcNetError::Timeout
+        } else {
+            Oid4vcNetError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_OID4VC_RESPONSE_BYTES {
             return Err(Oid4vcNetError::InvalidResponse);
         }

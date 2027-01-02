@@ -22,7 +22,12 @@ eaa = ["dep:firmica-eaa", "cbades"]
 validation = ["dep:base64", "firmica-validation/full", "firmica-signing/verification"]
 software-key = ["firmica-signing/software-key"]
 pkcs12 = ["firmica-signing/pkcs12"]
-serde = ["dep:serde", "firmica-signing/serde", "firmica-validation/serde"]
+serde = [
+    "dep:serde",
+    "firmica-pades?/serde",
+    "firmica-signing/serde",
+    "firmica-validation/serde",
+]
 
 [dependencies]
 firmica-signing.workspace = true

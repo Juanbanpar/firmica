@@ -19,7 +19,7 @@ ui = { workspace = true, optional = true, features = ["local-signing"] }
 firmica-core = { workspace = true, optional = true }
 firmica-dnie.workspace = true
 firmica-engine = { workspace = true, optional = true }
-firmica-net = { workspace = true, optional = true }
+firmica-net = { workspace = true, features = ["tsa", "revocation", "tsl", "lote", "qwac", "status-list", "csc", "oid4vc", "triphase", "ltv"], optional = true }
 firmica-protocol = { workspace = true, optional = true }
 firmica-signing = { workspace = true, features = ["verification"] }
 firmica-validation.workspace = true
@@ -64,7 +64,7 @@ security-framework-sys.workspace = true
 [dev-dependencies]
 firmica-core = { workspace = true, features = ["signing"] }
 firmica-engine.workspace = true
-firmica-net.workspace = true
+firmica-net = { workspace = true, features = ["tsa", "revocation", "tsl", "lote", "qwac", "status-list", "csc", "oid4vc", "triphase", "ltv"] }
 firmica-protocol = { workspace = true, features = ["mobile"] }
 firmica-transport = { workspace = true, features = ["mobile", "tsa"] }
 tempfile.workspace = true

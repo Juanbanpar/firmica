@@ -93,7 +93,7 @@ fn eaa_qualification_covers_pid_pubeaa_qeaa_revoked_and_dss_report_export() {
 
     let policy = EtsiValidationPolicy {
         require_revocation_check: false,
-        trust_anchors: vec![TrustAnchor::from_der(issuer_cert.clone()).unwrap()],
+        trust_anchors: TrustAnchor::from_der(issuer_cert.clone()).unwrap().into(),
         ..Default::default()
     };
 

@@ -35,6 +35,16 @@ pub trait ApduTransport {
     fn transmit_raw(&mut self, apdu: &[u8]) -> Result<Vec<u8>, DnieError>;
 }
 
+impl<T: ApduTransport + ?Sized> ApduTransport for &mut T {
+    fn atr(&self) -> &[u8] {
+        (**self).atr()
+    }
+
+    fn transmit_raw(&mut self, apdu: &[u8]) -> Result<Vec<u8>, DnieError> {
+        (**self).transmit_raw(apdu)
+    }
+}
+
 /// Transmit one Command APDU without plaintext `61 XX` chaining (used by Secure Messaging
 /// channels whose own `61 XX` loop issues SM-protected `GET RESPONSE`). Still retries `6C XX`.
 pub fn transmit_single(

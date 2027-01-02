@@ -54,11 +54,9 @@ fn evaluate_signature_trust_distinguishes_trusted_tsl_anchor_and_untrusted_root(
     anchor.qualified_service_type = Some(SERVICE_TYPE_CA_QC.into());
 
     let trusted_opts = TrustVerificationOptions {
-        trust_anchors: vec![anchor],
-        extra_certificates_der: Vec::new(),
-        ocsp_responses_der: Vec::new(),
-        crls_der: Vec::new(),
+        trust_anchors: anchor.into(),
         reference_time,
+        ..TrustVerificationOptions::default()
     };
     let trusted = evaluate_signature_trust(&sig, &trusted_opts);
     assert!(matches!(
@@ -73,11 +71,8 @@ fn evaluate_signature_trust_distinguishes_trusted_tsl_anchor_and_untrusted_root(
     );
 
     let untrusted_opts = TrustVerificationOptions {
-        trust_anchors: Vec::new(),
-        extra_certificates_der: Vec::new(),
-        ocsp_responses_der: Vec::new(),
-        crls_der: Vec::new(),
         reference_time,
+        ..TrustVerificationOptions::default()
     };
     let untrusted = evaluate_signature_trust(&sig, &untrusted_opts);
     assert_eq!(

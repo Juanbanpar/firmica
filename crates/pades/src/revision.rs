@@ -2,11 +2,11 @@ use crate::{
     appearance::{self, add_font, add_rubric_image, normalized_rotate},
     byte_range::{embed, embed_doc_timestamp},
     external::resolve_reserved_bytes,
-    font::LoadedTrueTypeFont,
     pdfa::{inspect_pdfa_document, PdfAProfile},
     preflight::{
         appended_page_media_box, dictionary_value, find_signature_field, has_field_name,
-        parse_for_timestamp_with_password, parse_with_password, resolve_placements, resolve_rotate,
+        parse_for_timestamp_with_password, parse_with_password_and_font, resolve_placements,
+        resolve_rotate,
     },
     PadesError, PdfFieldLock, PdfOptions, MAX_SIGNATURE_BYTES,
 };
@@ -116,40 +116,8 @@ where
     timestamp_pdf_with_digest_and_password(pdf, DigestAlgorithm::Sha256, nonce, None, exchange_tsa)
 }
 
-/// Password-aware variant of [`timestamp_pdf`].
-pub fn timestamp_pdf_with_password<F>(
-    pdf: &[u8],
-    nonce: u64,
-    password: Option<&SecretString>,
-    exchange_tsa: F,
-) -> Result<Vec<u8>, PadesError>
-where
-    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
-{
-    timestamp_pdf_with_digest_and_password(
-        pdf,
-        DigestAlgorithm::Sha256,
-        nonce,
-        password,
-        exchange_tsa,
-    )
-}
-
-/// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
-/// for the RFC 3161 `TimeStampReq` message imprint digest.
-pub fn timestamp_pdf_with_digest<F>(
-    pdf: &[u8],
-    digest_alg: DigestAlgorithm,
-    nonce: u64,
-    exchange_tsa: F,
-) -> Result<Vec<u8>, PadesError>
-where
-    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
-{
-    timestamp_pdf_with_digest_and_password(pdf, digest_alg, nonce, None, exchange_tsa)
-}
-
-/// Password-aware variant of [`timestamp_pdf_with_digest`].
+/// Crypto-agile, password-aware variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or
+/// SHA-512 for the RFC 3161 `TimeStampReq` message imprint digest and optional PDF passwords.
 pub fn timestamp_pdf_with_digest_and_password<F>(
     pdf: &[u8],
     digest_alg: DigestAlgorithm,
@@ -268,7 +236,7 @@ where
             .set(b"Encrypt", Object::Reference(encrypt_id));
     }
 
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(pdf.len() + reserve * 2 + 16 * 1024);
     update
         .save_to(&mut output)
         .map_err(|_| PadesError::Encoding)?;
@@ -313,27 +281,15 @@ where
         .as_ref()
         .and_then(|s| s.policy_document.as_ref())
         .map_or(0, Vec::len);
-    let mut default_reserve = std::iter::once(&identity.certificate_der)
+    let default_reserve = std::iter::once(&identity.certificate_der)
         .chain(&identity.additional_certificates)
         .map(Vec::len)
         .sum::<usize>()
         + extra_reserve
         + policy_store_extra;
-    // ISO 19005-2/-3 §6.1.13 (PDF/A-2 and PDF/A-3) caps PDF string objects at 32,767 bytes
-    // (ISO 19005-1 §6.1.12 caps at 65,535 bytes). Keep automatic /Contents reservations within
-    // 32,767 bytes on PDF/A-1/2/3 inputs so signed PDF/A files stay veraPDF-compliant.
-    if options.reserved_contents_bytes.is_none()
-        && crate::pdfa::inspect_pdfa_with_password(pdf, password)
-            .ok()
-            .flatten()
-            .is_some_and(|p| p.part <= 3)
-    {
-        default_reserve = default_reserve.min(32_767);
-    }
-    let reserve = resolve_reserved_bytes(options.reserved_contents_bytes, default_reserve)?;
 
-    let (output, sig_obj_num) =
-        prepare_signature_revision(pdf, options, signing_time, reserve, password)?;
+    let (output, sig_obj_num, reserve) =
+        prepare_signature_revision(pdf, options, signing_time, default_reserve, password)?;
     let ext = CadesExtendedOptions {
         commitments: options.commitments.clone(),
         production_place: options.production_place.clone(),
@@ -354,17 +310,28 @@ where
     )
 }
 
-/// Build an incremental PDF signature revision with zero-padded `/Contents` of `reserve` bytes
-/// and return `(prepared_pdf_bytes, signature_object_number)`.
+/// Build an incremental PDF signature revision with zero-padded `/Contents` and return
+/// `(prepared_pdf_bytes, signature_object_number, reserved_contents_bytes)`.
+///
+/// Parses the input PDF and any embedded TrueType font exactly once, automatically
+/// capping unconfigured `/Contents` reservations at 32,767 bytes for PDF/A-1/2/3 inputs
+/// per ISO 19005-2/-3 §6.1.13.
 pub(crate) fn prepare_signature_revision(
     pdf: &[u8],
     options: &PdfOptions,
     signing_time: SystemTime,
-    reserve: usize,
+    mut default_reserve: usize,
     password: Option<&SecretString>,
-) -> Result<(Vec<u8>, u32), PadesError> {
-    let mut doc = parse_with_password(pdf, options, password)?;
+) -> Result<(Vec<u8>, u32, usize), PadesError> {
+    let (mut doc, loaded_ttf) = parse_with_password_and_font(pdf, options, password)?;
     let pdfa = inspect_pdfa_document(&doc);
+    // ISO 19005-2/-3 §6.1.13 (PDF/A-2 and PDF/A-3) caps PDF string objects at 32,767 bytes
+    // (ISO 19005-1 §6.1.12 caps at 65,535 bytes). Keep automatic /Contents reservations within
+    // 32,767 bytes on PDF/A-1/2/3 inputs so signed PDF/A files stay veraPDF-compliant.
+    if options.reserved_contents_bytes.is_none() && pdfa.as_ref().is_some_and(|p| p.part <= 3) {
+        default_reserve = default_reserve.min(32_767);
+    }
+    let reserve = resolve_reserved_bytes(options.reserved_contents_bytes, default_reserve)?;
     let forbid_transparency = pdfa.as_ref().is_some_and(PdfAProfile::forbids_transparency);
     let forbid_version_bump = pdfa.as_ref().is_some_and(PdfAProfile::forbids_version_bump);
 
@@ -550,15 +517,6 @@ pub(crate) fn prepare_signature_revision(
     let (font, loaded_ttf, rubric) = match &options.appearance {
         Some(appearance) => {
             let new = &mut update.new_document;
-            let loaded_ttf = if !appearance.text.trim().is_empty() {
-                appearance
-                    .embedded_font
-                    .as_ref()
-                    .map(|f| LoadedTrueTypeFont::parse_for_text(f, &appearance.text))
-                    .transpose()?
-            } else {
-                None
-            };
             let font = if !appearance.text.trim().is_empty() {
                 if let Some(ttf) = &loaded_ttf {
                     Some(ttf.embed_in_pdf(new)?)
@@ -799,14 +757,14 @@ pub(crate) fn prepare_signature_revision(
             .set(b"Encrypt", Object::Reference(encrypt_id));
     }
 
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(pdf.len() + reserve * 2 + 16 * 1024);
     update
         .save_to(&mut output)
         .map_err(|_| PadesError::Encoding)?;
     if output.len() > MAX_SIGNATURE_BYTES {
         return Err(PadesError::InputTooLarge);
     }
-    Ok((output, sig.0))
+    Ok((output, sig.0, reserve))
 }
 
 /// Append a new blank page directly under the root `/Pages` tree node in an incremental update.

@@ -53,7 +53,7 @@ software-key-core = [
 # Full pure-Rust PKCS#8 software key (including Brainpool, Ed448, PQC, and opt-in legacy DSA).
 software-key = ["software-key-core", "brainpool", "ed448", "pqc", "legacy-crypto"]
 pkcs12 = [
-    "software-key-core",
+    "software-key",
     "dep:aes",
     "dep:cbc",
     "dep:hmac",

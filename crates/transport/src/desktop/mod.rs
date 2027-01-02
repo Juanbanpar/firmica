@@ -11,7 +11,7 @@ mod types;
 mod wire;
 
 pub use server::{Server, ServerControl};
-pub use tls::{load_tls, validate_origin};
+pub use tls::{load_tls, load_tls_pem, validate_origin};
 pub use tokio_rustls::rustls::ServerConfig;
 pub use types::{Decision, PendingRequest, TransportError};
 pub use wire::ProtocolError;

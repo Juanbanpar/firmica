@@ -18,27 +18,32 @@ use firmica_engine::{
     ltv::load_trust_anchors,
     parse_lote, parse_trusted_list, parse_validation_policy_xml, parse_verified_lote_with_policy,
     sign_tls_certificate_binding,
-    signing::{sign_at_with_pdf_password, sign_with_timestamp_digest, ApprovalError},
-    validate_certificate, validate_document_with_evidence_records,
-    validate_evidence_record_standalone, validate_qwac, validate_timestamp_token,
-    verification::{verify, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES},
+    signing::{
+        sign_at, sign_detached_cades_reader, sign_detached_cades_reader_with_timestamp,
+        sign_with_timestamp, ApprovalError,
+    },
+    validate_certificate, validate_document_with_options, validate_evidence_record_standalone,
+    validate_qwac, validate_timestamp_token,
+    verification::{
+        verify_detached_cades_reader, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+    },
     verify_vp_request_with_trust, AttestationStatus, CertificateIdentity, DigestAlgorithm,
-    DssReportContext, EaaFormat, EaaQualificationInput, EtsiValidationPolicy, LoTEAnalysisRecord,
-    LoTEVerificationPolicy, PdfAFlavor, QwacValidationInput, ReportExportOptions,
-    SignatureAlgorithm, SigningKey, SoftwareKey, TrustAnchor, TrustedListSummary,
-    ValidationIndication, VpVerifierTrustInput, MAX_LOTE_BYTES,
+    DocumentValidationOptions, DssReportContext, EaaFormat, EaaQualificationInput,
+    EtsiValidationPolicy, LoTEAnalysisRecord, LoTEVerificationPolicy, PdfAFlavor,
+    QwacValidationInput, ReportExportOptions, SignatureAlgorithm, SigningKey, SoftwareKey,
+    TrustAnchor, TrustedListSummary, ValidationIndication, VpVerifierTrustInput, MAX_LOTE_BYTES,
 };
 use firmica_net::{
     ltv::{
-        check_document_trust_with_policy_and_er, load_trust_anchors_and_tsls, random_tsa_nonce,
-        upgrade_document_ltv_with_pdf_password,
+        check_document_trust_offline, load_trust_anchors_and_tsls, random_tsa_nonce,
+        LtvUpgradeOptions, TrustCheckOptions,
     },
-    probe_website_qwac, request_timestamp_blocking_with_proxy, validate_tsa_url, ProxyConfig,
+    validate_tsa_url, NetClient, ProxyConfig,
 };
 use firmica_signing::{
     format::{
-        AsicContainerKind, AsicSignatureFormat, ContentMode, Format, JadesSerialization,
-        PdfOptions, XadesOptions, XmlMode,
+        Appearance, AsicContainerKind, AsicSignatureFormat, CadesOptions, ContentMode, Format,
+        JadesSerialization, PdfOptions, SignatureTemplate, XadesOptions, XmlMode,
     },
     pkcs12::parse_pkcs12,
 };
@@ -72,7 +77,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Sign a document using a pure-Rust PKCS#12 or PKCS#8 key.
-    Sign(SignArgs),
+    Sign(Box<SignArgs>),
     /// Verify a signed document (offline by default; opt-in trust/revocation/ETSI reports).
     Verify(VerifyArgs),
     /// Upgrade a valid signed document to B-LT or B-LTA.
@@ -162,9 +167,12 @@ pub enum CliFormat {
 pub struct SignArgs {
     /// Path to the input document to sign.
     pub input: PathBuf,
-    /// Destination path for the signed output (refuses to overwrite existing files).
+    /// Destination path for the signed output (refuses to overwrite existing files unless `--force`).
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Overwrite an existing output file instead of failing closed.
+    #[arg(long)]
+    pub force: bool,
     /// PKCS#12 (`.p12`/`.pfx`) keystore path.
     #[arg(long)]
     pub pkcs12: Option<PathBuf>,
@@ -183,6 +191,12 @@ pub struct SignArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Signature format.
     #[arg(long, value_enum, default_value_t = CliFormat::Auto)]
     pub format: CliFormat,
@@ -198,6 +212,24 @@ pub struct SignArgs {
     /// Optional environment variable holding the PDF open password for encrypted PDFs.
     #[arg(long)]
     pub pdf_password_env: Option<String>,
+    /// Optional PAdES `/Reason` dictionary metadata.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Optional PAdES `/Location` dictionary metadata.
+    #[arg(long)]
+    pub location: Option<String>,
+    /// Optional PAdES `/ContactInfo` dictionary metadata.
+    #[arg(long)]
+    pub contact_info: Option<String>,
+    /// Optional 1-based page number for a visible PAdES signature (defaults to 1 when `--visible-rect` or `--visible-text` is set).
+    #[arg(long)]
+    pub visible_page: Option<u32>,
+    /// Optional visible PAdES signature rectangle in PDF user-space points (`x0,y0,x1,y1`, e.g. `36,36,240,108`).
+    #[arg(long)]
+    pub visible_rect: Option<String>,
+    /// Optional visible PAdES signature text label (defaults to standard signer/date template when visible placement is requested).
+    #[arg(long)]
+    pub visible_text: Option<String>,
 }
 
 /// Arguments for `firmica-cli verify`.
@@ -232,6 +264,9 @@ pub struct VerifyArgs {
     /// Emit ETSI TS 119 102-2 ValidationReport XML.
     #[arg(long)]
     pub etsi_xml: bool,
+    /// Optional environment variable holding the PDF open password for encrypted PDFs.
+    #[arg(long)]
+    pub pdf_password_env: Option<String>,
 }
 
 /// Arguments for `firmica-cli upgrade-ltv`.
@@ -239,9 +274,12 @@ pub struct VerifyArgs {
 pub struct UpgradeLtvArgs {
     /// Signed input document path.
     pub input: PathBuf,
-    /// Destination path for the upgraded document (refuses to overwrite existing files).
+    /// Destination path for the upgraded document (refuses to overwrite existing files unless `--force`).
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Overwrite an existing output file instead of failing closed.
+    #[arg(long)]
+    pub force: bool,
     /// Original content path for detached signatures.
     #[arg(long)]
     pub original: Option<PathBuf>,
@@ -366,9 +404,12 @@ pub struct CreateQwac2BindingArgs {
     /// Path to one or more PEM/DER TLS server certificates to bind (repeatable).
     #[arg(long = "tls-cert", required = true)]
     pub tls_certs: Vec<PathBuf>,
-    /// Output path for the Compact JAdES `TLS-Certificate-Binding-v1` JWS (refuses to overwrite).
+    /// Output path for the Compact JAdES `TLS-Certificate-Binding-v1` JWS (refuses to overwrite unless `--force`).
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Overwrite an existing output file instead of failing closed.
+    #[arg(long)]
+    pub force: bool,
     /// PKCS#12 (`.p12`/`.pfx`) 2-QWAC signing keystore path.
     #[arg(long)]
     pub pkcs12: Option<PathBuf>,
@@ -387,6 +428,12 @@ pub struct CreateQwac2BindingArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Binding validity duration in seconds (default: 86400 = 24 hours).
     #[arg(long, default_value_t = 86_400)]
     pub ttl_secs: u64,
@@ -397,9 +444,12 @@ pub struct CreateQwac2BindingArgs {
 pub struct SignCbadesArgs {
     /// Input payload file to sign as CB-AdES (`COSE_Sign1`).
     pub input: PathBuf,
-    /// Output path for the CB-AdES `.cbor` / `.cose` file (refuses to overwrite).
+    /// Output path for the CB-AdES `.cbor` / `.cose` file (refuses to overwrite unless `--force`).
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Overwrite an existing output file instead of failing closed.
+    #[arg(long)]
+    pub force: bool,
     /// PKCS#12 (`.p12`/`.pfx`) signing keystore path.
     #[arg(long)]
     pub pkcs12: Option<PathBuf>,
@@ -418,6 +468,12 @@ pub struct SignCbadesArgs {
     /// Explicitly authorize an empty PKCS#12 passphrase.
     #[arg(long)]
     pub empty_password: bool,
+    /// Optional PKCS#12 friendlyName/alias to select when a bundle holds multiple identities.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Optional 0-based identity index to select when a PKCS#12 bundle holds multiple identities.
+    #[arg(long)]
+    pub key_index: Option<usize>,
     /// Produce a detached CB-AdES signature (payload omitted from `COSE_Sign1`).
     #[arg(long)]
     pub detached: bool,
@@ -427,7 +483,7 @@ pub struct SignCbadesArgs {
 /// process exit code (`0` for pass, `1` for validation failure).
 pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
     match cli.command {
-        Command::Sign(args) => run_sign(args),
+        Command::Sign(args) => run_sign(*args),
         Command::Verify(args) => run_verify(args).await,
         Command::UpgradeLtv(args) => run_upgrade_ltv(args).await,
         Command::VerifyCert(args) => run_verify_cert(args),
@@ -443,6 +499,7 @@ pub async fn run(cli: Cli) -> Result<(String, i32), CliError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_software_key(
     pkcs12: Option<&Path>,
     pkcs8: Option<&Path>,
@@ -450,17 +507,45 @@ fn load_software_key(
     password_env: Option<&str>,
     password_stdin: bool,
     empty_password: bool,
+    alias: Option<&str>,
+    key_index: Option<usize>,
 ) -> Result<SoftwareKey, CliError> {
+    if alias.is_some() && key_index.is_some() {
+        return Err(CliError::InvalidArguments(
+            "--alias and --key-index cannot be combined".into(),
+        ));
+    }
     if let Some(p12_path) = pkcs12 {
         let p12_bytes = read_bounded(p12_path, MAX_INPUT_BYTES)?;
         let password = read_password(password_env, password_stdin, empty_password)?;
-        parse_pkcs12(&p12_bytes, password.expose_secret())
-            .map_err(|e| CliError::Operation(format!("PKCS#12 unlock failed: {e}")))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))
-            .map(|entry| entry.key)
+        let entries = parse_pkcs12(&p12_bytes, password.expose_secret())
+            .map_err(|e| CliError::Operation(format!("PKCS#12 unlock failed: {e}")))?;
+        let selected = if let Some(target_alias) = alias {
+            entries
+                .into_iter()
+                .find(|e| e.alias.as_deref() == Some(target_alias))
+                .ok_or_else(|| {
+                    CliError::InvalidArguments(format!(
+                        "no PKCS#12 identity with alias '{target_alias}'"
+                    ))
+                })?
+        } else if let Some(idx) = key_index {
+            entries.into_iter().nth(idx).ok_or_else(|| {
+                CliError::InvalidArguments(format!("PKCS#12 identity index {idx} out of range"))
+            })?
+        } else {
+            entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| CliError::Operation("no signing identity found in PKCS#12".into()))?
+        };
+        Ok(selected.key)
     } else if let (Some(key_path), Some(cert_path)) = (pkcs8, cert) {
+        if alias.is_some() || key_index.is_some() {
+            return Err(CliError::InvalidArguments(
+                "--alias and --key-index are only valid with --pkcs12".into(),
+            ));
+        }
         let key_raw = Zeroizing::new(read_bounded(key_path, 64 * 1024)?);
         let key_der = decode_pkcs8_pem_or_der(&key_raw)?;
         let cert_raw = read_bounded(cert_path, 512 * 1024)?;
@@ -485,13 +570,12 @@ fn load_software_key(
 }
 
 fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
-    let doc_bytes = read_bounded(&args.input, MAX_INPUT_BYTES)?;
-    let doc_name = args
-        .input
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document")
-        .to_owned();
+    let has_pades_opts = args.reason.is_some()
+        || args.location.is_some()
+        || args.contact_info.is_some()
+        || args.visible_page.is_some()
+        || args.visible_rect.is_some()
+        || args.visible_text.is_some();
 
     let mut key = load_software_key(
         args.pkcs12.as_deref(),
@@ -500,6 +584,8 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
 
     let algorithm = if let Some(ref alg_str) = args.algorithm {
@@ -510,12 +596,6 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             .ok_or_else(|| CliError::Operation("key advertises no signing algorithms".into()))?
     };
 
-    let format = resolve_cli_format(args.format, &doc_bytes)?;
-    let pdf_password = args
-        .pdf_password_env
-        .as_deref()
-        .map(read_env_secret)
-        .transpose()?;
     let proxy = args
         .proxy
         .as_deref()
@@ -523,38 +603,125 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
         .transpose()
         .map_err(|e| CliError::InvalidArguments(format!("invalid proxy URL: {e}")))?;
 
+    // Stream detached CAdES directly from disk in O(1) RAM so files larger than
+    // the 16 MiB in-memory limit sign cleanly without buffering the payload.
+    if args.format == CliFormat::CadesDetached {
+        if has_pades_opts {
+            return Err(CliError::InvalidArguments(
+                "PAdES metadata/visible signature flags are only supported for PDF/PAdES signing"
+                    .into(),
+            ));
+        }
+        let meta = std::fs::metadata(&args.input)
+            .map_err(|_| CliError::ReadInput(args.input.display().to_string()))?;
+        if !meta.is_file() {
+            return Err(CliError::ReadInput(args.input.display().to_string()));
+        }
+        let file = std::fs::File::open(&args.input)
+            .map_err(|_| CliError::ReadInput(args.input.display().to_string()))?;
+        let mut reader = io::BufReader::new(file);
+        let cades_opts = CadesOptions::new(ContentMode::Detached);
+        let signed = if let Some(ref tsa_str) = args.tsa_url {
+            let endpoint = validate_tsa_url(tsa_str)
+                .map_err(|e| CliError::InvalidArguments(format!("invalid TSA URL: {e}")))?;
+            let nonce = random_tsa_nonce().map_err(|e| CliError::Operation(e.to_string()))?;
+            let client = NetClient::for_proxy(proxy)
+                .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+            sign_detached_cades_reader_with_timestamp(
+                &mut reader,
+                &mut key,
+                algorithm,
+                cades_opts,
+                DigestAlgorithm::Sha256,
+                nonce,
+                None,
+                |req_der| {
+                    client
+                        .request_timestamp_blocking(&endpoint, req_der)
+                        .map_err(|_| ApprovalError::TimestampFailed)
+                },
+            )
+            .map_err(|e| CliError::Operation(e.to_string()))?
+        } else {
+            sign_detached_cades_reader(&mut reader, &mut key, algorithm, cades_opts, None)
+                .map_err(|e| CliError::Operation(e.to_string()))?
+        };
+        // Close the input handle before writing so Windows allows `--input == --output --force`.
+        drop(reader);
+        write_private(&args.output, &signed, args.force)?;
+        let out = json!({
+            "status": "signed",
+            "output": args.output.display().to_string(),
+            "bytes": signed.len(),
+            "algorithm": algorithm.as_config_id(),
+            "streamed": true,
+        });
+        return Ok((serde_json::to_string_pretty(&out).unwrap_or_default(), 0));
+    }
+
+    let doc_bytes = read_bounded(&args.input, MAX_INPUT_BYTES)?;
+    let doc_name = args
+        .input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document")
+        .to_owned();
+
+    let mut format = resolve_cli_format(args.format, &doc_bytes)?;
+    if has_pades_opts {
+        match &mut format {
+            Format::Pades(ref mut opts) => apply_pades_cli_options(opts, &args)?,
+            _ => {
+                return Err(CliError::InvalidArguments(
+                    "PAdES metadata/visible signature flags are only supported for PDF/PAdES signing"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    let pdf_password = args
+        .pdf_password_env
+        .as_deref()
+        .map(read_env_secret)
+        .transpose()?;
+
     let signed = if let Some(ref tsa_str) = args.tsa_url {
         let endpoint = validate_tsa_url(tsa_str)
             .map_err(|e| CliError::InvalidArguments(format!("invalid TSA URL: {e}")))?;
         let nonce = random_tsa_nonce().map_err(|e| CliError::Operation(e.to_string()))?;
-        sign_with_timestamp_digest(
-            doc_name,
-            doc_bytes,
+        let client = NetClient::for_proxy(proxy)
+            .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+        sign_with_timestamp(
+            &doc_name,
+            &doc_bytes,
             &mut key,
             algorithm,
             format,
             DigestAlgorithm::Sha256,
             nonce,
+            pdf_password.as_ref(),
             |req_der| {
-                request_timestamp_blocking_with_proxy(&endpoint, req_der, proxy.as_ref())
+                client
+                    .request_timestamp_blocking(&endpoint, req_der)
                     .map_err(|_| ApprovalError::TimestampFailed)
             },
         )
         .map_err(|e| CliError::Operation(e.to_string()))?
     } else {
-        sign_at_with_pdf_password(
-            doc_name,
-            doc_bytes,
+        sign_at(
+            &doc_name,
+            &doc_bytes,
             &mut key,
             algorithm,
             format,
             firmica_validation::current_time(),
-            pdf_password,
+            pdf_password.as_ref(),
         )
         .map_err(|e| CliError::Operation(e.to_string()))?
     };
 
-    write_private_new(&args.output, &signed)?;
+    write_private(&args.output, &signed, args.force)?;
     let out = json!({
         "status": "signed",
         "output": args.output.display().to_string(),
@@ -564,12 +731,79 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
     Ok((serde_json::to_string_pretty(&out).unwrap_or_default(), 0))
 }
 
+fn apply_pades_cli_options(opts: &mut PdfOptions, args: &SignArgs) -> Result<(), CliError> {
+    if let Some(ref reason) = args.reason {
+        opts.reason = Some(reason.clone());
+    }
+    if let Some(ref location) = args.location {
+        opts.location = Some(location.clone());
+    }
+    if let Some(ref contact) = args.contact_info {
+        opts.contact_info = Some(contact.clone());
+    }
+    if args.visible_page.is_some() || args.visible_rect.is_some() || args.visible_text.is_some() {
+        let page = args.visible_page.unwrap_or(1);
+        if page == 0 {
+            return Err(CliError::InvalidArguments(
+                "--visible-page must be >= 1".into(),
+            ));
+        }
+        let rect = match args.visible_rect.as_deref() {
+            Some(raw) => parse_visible_rect(raw)?,
+            None => [36.0, 36.0, 240.0, 108.0],
+        };
+        let mut appearance = match args.visible_text.as_deref() {
+            Some(text) => Appearance::single(page, rect, text.replace("\\n", "\n")),
+            None => {
+                let mut app = Appearance::single(page, rect, String::new());
+                app.template = Some(SignatureTemplate {
+                    body: SignatureTemplate::default_body(false).to_owned(),
+                    spanish: false,
+                });
+                app
+            }
+        };
+        if appearance.text.is_empty() && appearance.template.is_none() {
+            appearance.text = "Signed".to_owned();
+        }
+        opts.appearance = Some(appearance);
+    }
+    Ok(())
+}
+
+fn parse_visible_rect(raw: &str) -> Result<[f32; 4], CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(CliError::InvalidArguments(
+            "--visible-rect must be four comma-separated numbers: x0,y0,x1,y1".into(),
+        ));
+    }
+    let mut vals = [0.0_f32; 4];
+    for (slot, part) in vals.iter_mut().zip(parts) {
+        let v: f32 = part.parse().map_err(|_| {
+            CliError::InvalidArguments(format!("invalid --visible-rect coordinate: {part}"))
+        })?;
+        if !v.is_finite() {
+            return Err(CliError::InvalidArguments(
+                "--visible-rect coordinates must be finite numbers".into(),
+            ));
+        }
+        *slot = v;
+    }
+    if vals[2] <= vals[0] || vals[3] <= vals[1] {
+        return Err(CliError::InvalidArguments(
+            "--visible-rect requires x1 > x0 and y1 > y0".into(),
+        ));
+    }
+    Ok(vals)
+}
+
 async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
     let doc_bytes = read_bounded(&args.input, MAX_SIGNED_DOCUMENT_BYTES)?;
-    let orig_bytes = args
-        .original
+    let pdf_password = args
+        .pdf_password_env
         .as_deref()
-        .map(|p| read_bounded(p, MAX_ORIGINAL_BYTES))
+        .map(read_env_secret)
         .transpose()?;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let mut policy = if let Some(ref policy_path) = args.policy {
@@ -598,32 +832,72 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
         .transpose()
         .map_err(|e| CliError::InvalidArguments(format!("invalid proxy URL: {e}")))?;
 
-    let (verification, report) = if anchors.is_empty()
-        && policy.trusted_lists.is_empty()
-        && !args.check_revocation
-        && !args.aia_fetch
-        && er_refs.is_empty()
-    {
-        let v = verify(&doc_bytes, orig_bytes.as_deref());
-        let r = validate_document_with_evidence_records(
+    let stream_large_original = match args.original.as_deref() {
+        Some(orig_path) => {
+            let meta = std::fs::metadata(orig_path)
+                .map_err(|_| CliError::ReadInput(orig_path.display().to_string()))?;
+            if !meta.is_file() {
+                return Err(CliError::ReadInput(orig_path.display().to_string()));
+            }
+            meta.len() > MAX_ORIGINAL_BYTES as u64
+        }
+        None => false,
+    };
+
+    let (verification, report) = if stream_large_original {
+        if args.check_revocation || args.aia_fetch {
+            return Err(CliError::InvalidArguments(
+                "online revocation/AIA checks are not supported with streamed detached originals larger than 16 MiB"
+                    .into(),
+            ));
+        }
+        if !er_refs.is_empty() {
+            return Err(CliError::InvalidArguments(
+                "--evidence-record is not supported with streamed detached originals larger than 16 MiB"
+                    .into(),
+            ));
+        }
+        let orig_path = args.original.as_deref().expect("checked Some");
+        let file = std::fs::File::open(orig_path)
+            .map_err(|_| CliError::ReadInput(orig_path.display().to_string()))?;
+        let mut reader = io::BufReader::new(file);
+        let verification = verify_detached_cades_reader(&doc_bytes, &mut reader, None);
+        policy.trust_anchors.extend(anchors);
+        let report = validate_document_with_options(
             &doc_bytes,
-            orig_bytes.as_deref(),
-            &[],
+            None,
             &policy,
+            &DocumentValidationOptions {
+                validation_time: Some(firmica_validation::current_time()),
+                preverified: Some(&verification),
+                ..DocumentValidationOptions::default()
+            },
         );
-        (v, r)
+        (verification, report)
     } else {
-        check_document_trust_with_policy_and_er(
-            &doc_bytes,
-            orig_bytes.as_deref(),
-            &er_refs,
-            anchors,
-            policy,
-            args.check_revocation,
-            args.aia_fetch,
-            proxy.as_ref(),
-        )
-        .await
+        let orig_bytes = args
+            .original
+            .as_deref()
+            .map(|p| read_bounded(p, MAX_ORIGINAL_BYTES))
+            .transpose()?;
+
+        let trust_opts = TrustCheckOptions {
+            original_bytes: orig_bytes.as_deref(),
+            external_evidence_records: &er_refs,
+            trust_anchors: anchors.into(),
+            etsi_policy: std::borrow::Cow::Owned(policy),
+            fetch_online_revocation: args.check_revocation,
+            fetch_aia: args.aia_fetch,
+            pdf_password,
+            ..Default::default()
+        };
+        if !args.check_revocation && !args.aia_fetch {
+            check_document_trust_offline(&doc_bytes, trust_opts)
+        } else {
+            let client = NetClient::for_proxy(proxy)
+                .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+            client.check_document_trust(&doc_bytes, trust_opts).await
+        }
     };
 
     let all_passed = !report.signatures.is_empty()
@@ -632,7 +906,13 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             .iter()
             .all(|s| s.indication == ValidationIndication::TotalPassed);
     let crypto_valid = matches!(&verification, Verification::Signatures(s) if !s.is_empty() && s.iter().all(|sig| sig.check.status == firmica_engine::Integrity::Valid));
-    let exit_code = if all_passed || (args.trust_anchor.is_empty() && crypto_valid) {
+    let exit_code = if all_passed
+        || (args.trust_anchor.is_empty()
+            && args.policy.is_none()
+            && !args.check_revocation
+            && args.evidence_record.is_empty()
+            && crypto_valid)
+    {
         0
     } else {
         1
@@ -678,7 +958,8 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
         .as_deref()
         .map(|p| read_bounded(p, MAX_ORIGINAL_BYTES))
         .transpose()?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let proxy = args
         .proxy
         .as_deref()
@@ -691,20 +972,24 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
         .map(read_env_secret)
         .transpose()?;
 
-    let upgraded = upgrade_document_ltv_with_pdf_password(
-        &doc_bytes,
-        orig_bytes.as_deref(),
-        &anchors,
-        args.fetch_revocation,
-        args.tsa_url.as_deref(),
-        DigestAlgorithm::Sha256,
-        proxy.as_ref(),
-        pdf_password,
-    )
-    .await
-    .map_err(|e| CliError::Operation(e.to_string()))?;
+    let client = NetClient::for_proxy(proxy)
+        .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+    let upgraded = client
+        .upgrade_document_ltv(
+            &doc_bytes,
+            LtvUpgradeOptions {
+                original_bytes: orig_bytes.as_deref(),
+                trust_anchors: anchors.into(),
+                fetch_online_revocation: args.fetch_revocation,
+                tsa_url: args.tsa_url.as_deref(),
+                tsa_digest: DigestAlgorithm::Sha256,
+                pdf_password,
+            },
+        )
+        .await
+        .map_err(|e| CliError::Operation(e.to_string()))?;
 
-    write_private_new(&args.output, &upgraded)?;
+    write_private(&args.output, &upgraded, args.force)?;
     let out = json!({
         "status": "upgraded",
         "output": args.output.display().to_string(),
@@ -723,7 +1008,7 @@ fn run_verify_cert(args: VerifyCertArgs) -> Result<(String, i32), CliError> {
         .certificate_der;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -741,7 +1026,7 @@ fn run_verify_timestamp(args: VerifyTimestampArgs) -> Result<(String, i32), CliE
     let data = read_bounded(&args.data, MAX_INPUT_BYTES)?;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -762,7 +1047,7 @@ fn run_verify_er(args: VerifyErArgs) -> Result<(String, i32), CliError> {
     let data = read_bounded(&args.data, MAX_INPUT_BYTES)?;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -781,7 +1066,8 @@ fn run_verify_er(args: VerifyErArgs) -> Result<(String, i32), CliError> {
 
 fn run_verify_lote(args: VerifyLoteArgs) -> Result<(String, i32), CliError> {
     let raw = read_bounded(&args.input, MAX_LOTE_BYTES)?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let now = firmica_validation::current_time();
     let summary = if anchors.is_empty() {
         parse_lote(&raw).map_err(|e| CliError::Operation(e.to_string()))?
@@ -808,7 +1094,10 @@ async fn run_verify_qwac(args: VerifyQwacArgs) -> Result<(String, i32), CliError
         .map(|u| ProxyConfig::new(u, Vec::new()))
         .transpose()
         .map_err(|e| CliError::InvalidArguments(format!("invalid proxy URL: {e}")))?;
-    let probe = probe_website_qwac(&args.url, proxy.as_ref())
+    let client = NetClient::for_proxy(proxy)
+        .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+    let probe = client
+        .probe_website_qwac(&args.url)
         .await
         .map_err(|e| CliError::Operation(e.to_string()))?;
     let input = QwacValidationInput {
@@ -819,7 +1108,7 @@ async fn run_verify_qwac(args: VerifyQwacArgs) -> Result<(String, i32), CliError
         ..QwacValidationInput::default()
     };
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -836,7 +1125,7 @@ fn run_verify_eaa(args: VerifyEaaArgs) -> Result<(String, i32), CliError> {
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let now = firmica_validation::current_time();
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls.clone(),
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -939,9 +1228,10 @@ fn run_verify_eaa(args: VerifyEaaArgs) -> Result<(String, i32), CliError> {
 fn run_verify_oid4vp(args: VerifyOid4vpArgs) -> Result<(String, i32), CliError> {
     let raw = String::from_utf8(read_bounded(&args.request_object, MAX_INPUT_BYTES)?)
         .map_err(|_| CliError::InvalidArguments("Request Object must be UTF-8".into()))?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let trust = VpVerifierTrustInput {
-        trust_anchors: &anchors,
+        trust_anchors: anchors.into(),
         require_revocation_check: args.require_revocation,
         ..VpVerifierTrustInput::default()
     };
@@ -1003,6 +1293,8 @@ fn run_create_qwac2_binding(args: CreateQwac2BindingArgs) -> Result<(String, i32
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
     let alg = key
         .default_algorithm()
@@ -1019,7 +1311,7 @@ fn run_create_qwac2_binding(args: CreateQwac2BindingArgs) -> Result<(String, i32
         None,
     )
     .map_err(|e| CliError::Operation(format!("2-QWAC binding failed: {e:?}")))?;
-    write_private_new(&args.output, jws.as_bytes())?;
+    write_private(&args.output, jws.as_bytes(), args.force)?;
     let out = serde_json::to_string_pretty(&json!({
         "status": "created",
         "output": args.output.display().to_string(),
@@ -1039,6 +1331,8 @@ fn run_sign_cbades(args: SignCbadesArgs) -> Result<(String, i32), CliError> {
         args.password_env.as_deref(),
         args.password_stdin,
         args.empty_password,
+        args.alias.as_deref(),
+        args.key_index,
     )?;
     let alg = key
         .default_algorithm()
@@ -1055,7 +1349,7 @@ fn run_sign_cbades(args: SignCbadesArgs) -> Result<(String, i32), CliError> {
         firmica_validation::current_time(),
     )
     .map_err(|e| CliError::Operation(format!("CB-AdES signing failed: {e}")))?;
-    write_private_new(&args.output, &signed)?;
+    write_private(&args.output, &signed, args.force)?;
     let out = serde_json::to_string_pretty(&json!({
         "status": "signed",
         "format": if args.detached { "cbades-detached" } else { "cbades-attached" },
@@ -1126,7 +1420,6 @@ pub mod helpers {
         for p in tsls {
             let bytes = read_bounded(p, MAX_INPUT_BYTES)?;
             if let Ok(tsl) = parse_trusted_list(&bytes) {
-                policy.trust_anchors.extend(tsl.anchors.clone());
                 policy.trusted_lists.push(tsl);
             }
         }
@@ -1284,7 +1577,6 @@ fn load_anchors_and_tsls_from_paths(
         if raw.trim_ascii_start().starts_with(b"<") {
             let summary = parse_trusted_list(&raw)
                 .map_err(|e| CliError::Operation(format!("invalid TSL {}: {e}", path.display())))?;
-            anchors.extend(summary.anchors.clone());
             tsls.push(summary);
         } else {
             let (a, t) = load_trust_anchors_and_tsls(&raw).map_err(|e| {
@@ -1310,7 +1602,7 @@ fn decode_pkcs8_pem_or_der(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliError> {
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, CliError> {
     let meta =
         std::fs::metadata(path).map_err(|_| CliError::ReadInput(path.display().to_string()))?;
-    if !meta.is_file() || meta.len() as usize > limit {
+    if !meta.is_file() || meta.len() > limit as u64 {
         return Err(CliError::ReadInput(path.display().to_string()));
     }
     let bytes = std::fs::read(path).map_err(|_| CliError::ReadInput(path.display().to_string()))?;
@@ -1320,20 +1612,85 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
-fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+fn write_private(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError> {
+    if !force {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|_| CliError::WriteOutput(path.display().to_string()))?;
+        if file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(CliError::WriteOutput(path.display().to_string()));
+        }
+        return Ok(());
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|_| CliError::WriteOutput(path.display().to_string()))?;
-    file.write_all(bytes)
+
+    // Refuse to replace symlinks, directories, FIFOs, sockets, or device nodes even with
+    // `--force`, and stage to a short private `0600` sibling temp file before atomic rename
+    // so long output filenames never hit ENAMETOOLONG and partial writes never corrupt target.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return Err(CliError::WriteOutput(path.display().to_string()));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let mut nonce = [0u8; 8];
+    let _ = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| nonce.copy_from_slice(&(d.as_nanos() as u64).to_be_bytes()));
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0u32..32 {
+        let candidate = parent.join(format!(
+            ".firmica.{pid}.{:016x}.{attempt}.tmp",
+            u64::from_be_bytes(nonce)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(f) = opts.open(&candidate) {
+            tmp_path = Some(candidate);
+            tmp_file = Some(f);
+            break;
+        }
+    }
+    let (tmp_path, mut file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => return Err(CliError::WriteOutput(path.display().to_string())),
+    };
+    if file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| CliError::WriteOutput(path.display().to_string()))
+        .is_err()
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::WriteOutput(path.display().to_string()));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+        CliError::WriteOutput(path.display().to_string())
+    })
 }
 
 fn read_env_secret(var: &str) -> Result<SecretString, CliError> {
@@ -1353,6 +1710,13 @@ fn read_password(
     from_stdin: bool,
     allow_empty: bool,
 ) -> Result<SecretString, CliError> {
+    let selected =
+        usize::from(env_var.is_some()) + usize::from(from_stdin) + usize::from(allow_empty);
+    if selected > 1 {
+        return Err(CliError::InvalidArguments(
+            "specify at most one of --password-env, --password-stdin, or --empty-password".into(),
+        ));
+    }
     if let Some(var) = env_var {
         return read_env_secret(var);
     }

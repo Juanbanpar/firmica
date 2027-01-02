@@ -1087,7 +1087,7 @@ fn ers_poe_chain_renewal_and_revocation_freshness_in_etsi_engine() {
     let anchor = TrustAnchor::from_der(ca_der.clone()).unwrap();
     let policy = EtsiValidationPolicy {
         validation_time: now,
-        trust_anchors: vec![anchor.clone()],
+        trust_anchors: anchor.clone().into(),
         require_revocation_check: true,
         ..Default::default()
     };
@@ -1167,7 +1167,7 @@ fn ers_poe_chain_renewal_and_revocation_freshness_in_etsi_engine() {
     );
     let strict_policy = EtsiValidationPolicy {
         validation_time: t_2021 + Duration::from_secs(3600),
-        trust_anchors: vec![anchor],
+        trust_anchors: anchor.into(),
         require_revocation_check: true,
         require_revocation_after_best_signature_time: true,
         tsa_revocation_level: ConstraintLevel::Fail,

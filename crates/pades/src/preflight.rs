@@ -296,6 +296,14 @@ pub(super) fn parse_with_password(
     options: &PdfOptions,
     password: Option<&SecretString>,
 ) -> Result<Document, PadesError> {
+    parse_with_password_and_font(pdf, options, password).map(|(doc, _)| doc)
+}
+
+pub(super) fn parse_with_password_and_font(
+    pdf: &[u8],
+    options: &PdfOptions,
+    password: Option<&SecretString>,
+) -> Result<(Document, Option<LoadedTrueTypeFont>), PadesError> {
     let doc = load_pdf_document(pdf, password)?;
     if let Some(state) = doc.encryption_state.as_ref() {
         let is_owner = password.is_some_and(|pw| is_owner_password_authenticated(&doc, state, pw));
@@ -393,10 +401,14 @@ pub(super) fn parse_with_password(
     if !options.deferred_pages.is_empty() && options.appearance.is_none() {
         return Err(PadesError::InvalidAppearance);
     }
+    let mut loaded_ttf: Option<LoadedTrueTypeFont> = None;
     if let Some(appearance) = &options.appearance {
         if let Some(font_data) = &appearance.embedded_font {
             if !appearance.text.trim().is_empty() {
-                LoadedTrueTypeFont::parse_for_text(font_data, &appearance.text)?;
+                loaded_ttf = Some(LoadedTrueTypeFont::parse_for_text(
+                    font_data,
+                    &appearance.text,
+                )?);
             } else if !font_data.is_valid() {
                 return Err(PadesError::InvalidAppearance);
             }
@@ -486,7 +498,7 @@ pub(super) fn parse_with_password(
         }
     }
 
-    Ok(doc)
+    Ok((doc, loaded_ttf))
 }
 
 pub(crate) fn validate_rect_in_page(

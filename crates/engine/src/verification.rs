@@ -5,14 +5,14 @@ use firmica_signing::{
     verification::{Integrity, SignatureCheck},
 };
 use firmica_validation::{
-    assess_document_signing, verify_certificate_chain, verify_crl, verify_ocsp_response,
+    assess_document_signing, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
     Restriction,
 };
 use std::time::SystemTime;
 
 pub use firmica_validation::{
     parse_trusted_list, ChainStatus, RevocationSource, RevocationStatus, TrustAnchor,
-    TrustedListSummary, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+    TrustAnchorPool, TrustedListSummary, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
 };
 
 /// Largest signed document accepted by the verifier (26 MiB).
@@ -179,11 +179,30 @@ pub struct TrustEvaluation {
     pub qualified_trust: QualifiedTrustStatus,
 }
 
+/// Optional settings for [`verify_with_options`].
+#[derive(Clone, Debug)]
+pub struct VerifyOptions<'a> {
+    /// Reference timestamp for evaluating leaf-certificate validity (defaults to `current_time()`).
+    pub reference_time: SystemTime,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<&'a secrecy::SecretString>,
+}
+
+impl Default for VerifyOptions<'_> {
+    fn default() -> Self {
+        Self {
+            reference_time: firmica_validation::current_time(),
+            pdf_password: None,
+        }
+    }
+}
+
 /// Caller-supplied offline trust anchors and revocation evidence for [`verify_with_trust`].
 #[derive(Clone, Debug)]
 pub struct TrustVerificationOptions {
-    /// Explicit trust anchors (from PEM/DER bundles or [`parse_trusted_list`]).
-    pub trust_anchors: Vec<TrustAnchor>,
+    /// Pre-parsed, cheaply cloneable trust anchor pool (from PEM/DER bundles or
+    /// [`parse_trusted_list`]).
+    pub trust_anchors: TrustAnchorPool,
     /// Optional additional intermediate CA DER certificates.
     pub extra_certificates_der: Vec<Vec<u8>>,
     /// Optional DER-encoded RFC 6960 `OCSPResponse` blobs to verify against the chain.
@@ -192,16 +211,19 @@ pub struct TrustVerificationOptions {
     pub crls_der: Vec<Vec<u8>>,
     /// Reference timestamp for certificate validity and revocation freshness checks.
     pub reference_time: SystemTime,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<secrecy::SecretString>,
 }
 
 impl Default for TrustVerificationOptions {
     fn default() -> Self {
         Self {
-            trust_anchors: Vec::new(),
+            trust_anchors: TrustAnchorPool::new(),
             extra_certificates_der: Vec::new(),
             ocsp_responses_der: Vec::new(),
             crls_der: Vec::new(),
             reference_time: firmica_validation::current_time(),
+            pdf_password: None,
         }
     }
 }
@@ -257,7 +279,7 @@ pub enum Verification {
 /// when supplied, is used only for detached CMS. No files, network or platform
 /// certificate stores are accessed.
 pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
-    verify_at(bytes, original, firmica_validation::current_time())
+    verify_with_options(bytes, original, &VerifyOptions::default())
 }
 
 /// Stream-verify a detached CAdES CMS signature against an arbitrarily large original
@@ -317,13 +339,20 @@ pub fn verify_detached_cades_reader_at<R: std::io::Read>(
     }
 }
 
-/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
-pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
-    let _ = (now, original);
+/// Inspect the selected bytes by format with explicit [`VerifyOptions`] (deterministic
+/// `reference_time` and optional `pdf_password` for encrypted PDFs).
+pub fn verify_with_options(
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    options: &VerifyOptions<'_>,
+) -> Verification {
+    let now = options.reference_time;
+    let pdf_password = options.pdf_password;
+    let _ = (now, original, pdf_password);
 
     #[cfg(feature = "pades")]
     if bytes.starts_with(b"%PDF-") {
-        return match firmica_pades::verify(bytes) {
+        return match firmica_pades::verify_with_password(bytes, pdf_password) {
             Ok(signatures) if signatures.is_empty() => Verification::Unsigned,
             Ok(signatures) => Verification::Signatures(
                 signatures
@@ -608,41 +637,48 @@ pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Veri
     Verification::Unsupported
 }
 
-/// Inspect `bytes` offline and additionally evaluate certificate chains, optional
-/// OCSP/CRL evidence, and optional ETSI TS 119 612 Trusted List anchors from `options`.
+/// Inspect `bytes` offline and evaluate certificate-chain trust, optional OCSP/CRL revocation,
+/// and eIDAS Trusted List qualification against `options` (including optional `pdf_password`).
 ///
-/// Performs no network I/O or OS trust-store access; callers must supply any trust
-/// anchors or revocation responses explicitly in `options`.
-/// Inspect `bytes` and evaluate certificate-chain trust, optional OCSP/CRL revocation,
-/// and eIDAS Trusted List qualification against `options`.
-///
-/// Automatically extracts embedded intermediate certificates from the signed document
+/// Parses and verifies the document **once**, then merges embedded intermediate certificates
 /// (e.g. PDF `/DSS`, CMS `SignedData.certificates`, XAdES `CertificateValues`, JAdES
-/// `x5c`/`xVals`, CB-AdES `x5chain`/`valData`) and merges them with
-/// `options.extra_certificates_der`. For full ETSI EN 319 102-1 policy validation
-/// (including `constraint.xml`, timestamps, POE, and standardized reports), prefer
-/// [`crate::validate_document`].
+/// `x5c`/`xVals`, CB-AdES `x5chain`/`valData`) with `options.extra_certificates_der`.
+/// For full ETSI EN 319 102-1 policy validation (including `constraint.xml`, timestamps,
+/// POE, and standardized reports), prefer [`crate::validate_document`].
 pub fn verify_with_trust(
     bytes: &[u8],
     original: Option<&[u8]>,
     options: &TrustVerificationOptions,
 ) -> Verification {
-    let mut outcome = verify_at(bytes, original, options.reference_time);
+    let mut outcome = verify_with_options(
+        bytes,
+        original,
+        &VerifyOptions {
+            reference_time: options.reference_time,
+            pdf_password: options.pdf_password.as_ref(),
+        },
+    );
     if let Verification::Signatures(ref mut signatures) = outcome {
-        let embedded = crate::etsi_validation::extract_embedded_certificates(bytes, original);
+        let embedded = crate::etsi_validation::extract_embedded_certificates_for_verified(
+            signatures,
+            bytes,
+            original,
+            options.pdf_password.as_ref(),
+        );
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust(sig, options);
+                sig.trust =
+                    evaluate_signature_trust_inner(sig, options, &options.extra_certificates_der);
             }
         } else {
-            let mut merged = options.clone();
+            let mut extra_certs = options.extra_certificates_der.clone();
             for cert in embedded {
-                if !merged.extra_certificates_der.contains(&cert) {
-                    merged.extra_certificates_der.push(cert);
+                if !extra_certs.contains(&cert) {
+                    extra_certs.push(cert);
                 }
             }
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust(sig, &merged);
+                sig.trust = evaluate_signature_trust_inner(sig, options, &extra_certs);
             }
         }
     }
@@ -655,6 +691,14 @@ pub fn evaluate_signature_trust(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
 ) -> TrustEvaluation {
+    evaluate_signature_trust_inner(signature, options, &options.extra_certificates_der)
+}
+
+fn evaluate_signature_trust_inner(
+    signature: &DocumentSignature,
+    options: &TrustVerificationOptions,
+    extra_certificates_der: &[Vec<u8>],
+) -> TrustEvaluation {
     if signature.check.status != Integrity::Valid {
         return TrustEvaluation::default();
     }
@@ -662,16 +706,15 @@ pub fn evaluate_signature_trust(
         return TrustEvaluation::default();
     };
 
-    let has_tsl_anchors = options
-        .trust_anchors
-        .iter()
-        .any(|a| a.qualified_service_type.is_some());
+    let pool = &options.trust_anchors;
+    let has_tsl_anchors = pool.has_qualified_anchors();
 
-    let chain_res = verify_certificate_chain(
+    let chain_res = verify_certificate_chain_with_pool(
         leaf_der,
-        &options.extra_certificates_der,
-        &options.trust_anchors,
+        extra_certificates_der,
+        pool,
         options.reference_time,
+        firmica_validation::ValidationModel::Shell,
     );
 
     let qualified_trust = if let Some(anchor) = &chain_res.matched_anchor {
@@ -699,7 +742,7 @@ pub fn evaluate_signature_trust(
             for ocsp in &options.ocsp_responses_der {
                 let st = verify_ocsp_response(ocsp, leaf_der, issuer_der, options.reference_time);
                 match &st {
-                    RevocationStatus::Revoked { .. } => {
+                    RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                         best = Some(st);
                         break;
                     }
@@ -715,12 +758,16 @@ pub fn evaluate_signature_trust(
             }
             if !matches!(
                 best,
-                Some(RevocationStatus::Revoked { .. } | RevocationStatus::Good { .. })
+                Some(
+                    RevocationStatus::Revoked { .. }
+                        | RevocationStatus::OnHold { .. }
+                        | RevocationStatus::Good { .. }
+                )
             ) {
                 for crl in &options.crls_der {
                     let st = verify_crl(crl, leaf_der, issuer_der, options.reference_time);
                     match &st {
-                        RevocationStatus::Revoked { .. } => {
+                        RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                             best = Some(st);
                             break;
                         }

@@ -1,10 +1,14 @@
 //! Optional PC/SC smart-card [`ApduTransport`] adapter (enabled via `features = ["pcsc"]`).
 //!
 //! Works directly against system `pcscd` (Linux/macOS) or WinSCard (Windows) without
-//! OpenSC or PKCS#11 middleware.
+//! OpenSC or PKCS#11 middleware. Reuses a single internal receive buffer across APDU
+//! exchanges and supports exclusive PC/SC card transactions (`begin_transaction`) so
+//! concurrent processes cannot reset CWA-14890 or PACE Secure Messaging counters.
 
 use crate::{ApduTransport, DnieError};
-use pcsc::{Card, Context, Disposition, Error as PcscError, Protocols, Scope, ShareMode};
+use pcsc::{
+    Card, Context, Disposition, Error as PcscError, Protocols, Scope, ShareMode, Transaction,
+};
 use std::ffi::CString;
 
 /// Maximum response APDU buffer (64 KiB + 2 status bytes).
@@ -14,20 +18,42 @@ const MAX_APDU_RESP: usize = 65538;
 pub struct PcscTransport {
     card: Option<Card>,
     atr: Vec<u8>,
+    rx_buf: Vec<u8>,
+}
+
+/// Exclusive PC/SC card transaction (`SCardBeginTransaction` / `SCardEndTransaction`)
+/// implementing [`ApduTransport`] so multi-APDU Secure Messaging sessions run atomically.
+pub struct PcscTransaction<'a> {
+    tx: Transaction<'a>,
+    atr: &'a [u8],
+    rx_buf: &'a mut Vec<u8>,
 }
 
 impl PcscTransport {
     /// Enumerate all connected PC/SC reader names, returning `Ok(vec![])` gracefully if
-    /// `pcscd` / WinSCard is stopped or no readers are attached.
+    /// `pcscd` / WinSCard is stopped or no readers are attached, and returning `Err` on
+    /// unexpected PC/SC subsystem errors.
     pub fn list_readers() -> Result<Vec<String>, DnieError> {
         let ctx = match Context::establish(Scope::User) {
             Ok(c) => c,
-            Err(_) => return Ok(Vec::new()),
+            Err(PcscError::NoService | PcscError::ServiceStopped) => return Ok(Vec::new()),
+            Err(err) => return Err(map_pcsc_error(err)),
         };
-        let mut names_buf = [0u8; 4096];
+        let len = match ctx.list_readers_len() {
+            Ok(0) => return Ok(Vec::new()),
+            Ok(n) => n,
+            Err(
+                PcscError::NoReadersAvailable | PcscError::NoService | PcscError::ServiceStopped,
+            ) => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(map_pcsc_error(err)),
+        };
+        let mut names_buf = vec![0u8; len];
         let readers = match ctx.list_readers(&mut names_buf) {
             Ok(r) => r,
-            Err(_) => return Ok(Vec::new()),
+            Err(PcscError::NoReadersAvailable) => return Ok(Vec::new()),
+            Err(err) => return Err(map_pcsc_error(err)),
         };
         Ok(readers
             .filter_map(|cstr| cstr.to_str().ok().map(ToOwned::to_owned))
@@ -59,7 +85,22 @@ impl PcscTransport {
         Ok(Some(Self {
             card: Some(card),
             atr,
+            rx_buf: vec![0u8; MAX_APDU_RESP],
         }))
+    }
+
+    /// Begin an exclusive PC/SC card transaction (`SCardBeginTransaction`) guarding a
+    /// multi-APDU CWA-14890 or PACE Secure Messaging sequence against interleaving.
+    ///
+    /// Dropping the returned [`PcscTransaction`] ends the transaction with `LeaveCard`.
+    pub fn begin_transaction(&mut self) -> Result<PcscTransaction<'_>, DnieError> {
+        let card = self.card.as_mut().ok_or(DnieError::TokenRemoved)?;
+        let tx = card.transaction().map_err(map_pcsc_error)?;
+        Ok(PcscTransaction {
+            tx,
+            atr: &self.atr,
+            rx_buf: &mut self.rx_buf,
+        })
     }
 }
 
@@ -78,8 +119,23 @@ impl ApduTransport for PcscTransport {
 
     fn transmit_raw(&mut self, apdu: &[u8]) -> Result<Vec<u8>, DnieError> {
         let card = self.card.as_ref().ok_or(DnieError::TokenRemoved)?;
-        let mut buf = vec![0u8; MAX_APDU_RESP];
-        let resp = card.transmit(apdu, &mut buf).map_err(map_pcsc_error)?;
+        let resp = card
+            .transmit(apdu, &mut self.rx_buf)
+            .map_err(map_pcsc_error)?;
+        Ok(resp.to_vec())
+    }
+}
+
+impl ApduTransport for PcscTransaction<'_> {
+    fn atr(&self) -> &[u8] {
+        self.atr
+    }
+
+    fn transmit_raw(&mut self, apdu: &[u8]) -> Result<Vec<u8>, DnieError> {
+        let resp = self
+            .tx
+            .transmit(apdu, self.rx_buf)
+            .map_err(map_pcsc_error)?;
         Ok(resp.to_vec())
     }
 }

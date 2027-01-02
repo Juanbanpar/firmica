@@ -525,12 +525,10 @@ impl Prepared {
                         if inactive() {
                             return Err(ApprovalError::TimestampFailed);
                         }
-                        firmica_transport::tsa::request_timestamp_blocking_with_proxy(
-                            endpoint,
-                            request_der,
-                            self.proxy.as_ref(),
-                        )
-                        .map_err(|_| ApprovalError::TimestampFailed)
+                        firmica_transport::NetClient::for_proxy(self.proxy.clone())
+                            .map_err(|_| ApprovalError::TimestampFailed)?
+                            .request_timestamp_blocking(endpoint, request_der)
+                            .map_err(|_| ApprovalError::TimestampFailed)
                     },
                 )
                 .map_err(Error::Approval),
@@ -858,6 +856,16 @@ impl Prepared {
             },
             None => None,
         };
+        let tsa_client = match tsa_endpoint.as_ref() {
+            Some(_) => match firmica_transport::NetClient::for_proxy(self.proxy.clone()) {
+                Ok(client) => Some(client),
+                Err(_) => {
+                    session.close_if_active(&inactive)?;
+                    return Err(Error::Timestamp);
+                }
+            },
+            None => None,
+        };
         let result = if cancelled() {
             Err(Error::Cancelled)
         } else {
@@ -872,9 +880,11 @@ impl Prepared {
                     });
                     break;
                 }
-                let signed = if let Some(endpoint) = tsa_endpoint.as_ref() {
+                let signed = if let (Some(endpoint), Some(client)) =
+                    (tsa_endpoint.as_ref(), tsa_client.as_ref())
+                {
                     match random_tsa_nonce() {
-                        Ok(nonce) => review.approve().sign_with_timestamp_digest(
+                        Ok(nonce) => review.approve().sign_with_timestamp(
                             &mut session.cancellable_with(inactive),
                             self.tsa_digest,
                             nonce,
@@ -882,12 +892,9 @@ impl Prepared {
                                 if inactive() {
                                     return Err(ApprovalError::TimestampFailed);
                                 }
-                                firmica_transport::tsa::request_timestamp_blocking_with_proxy(
-                                    endpoint,
-                                    request_der,
-                                    self.proxy.as_ref(),
-                                )
-                                .map_err(|_| ApprovalError::TimestampFailed)
+                                client
+                                    .request_timestamp_blocking(endpoint, request_der)
+                                    .map_err(|_| ApprovalError::TimestampFailed)
                             },
                         ),
                         Err(error) => {
@@ -978,26 +985,20 @@ pub fn timestamp_pdf_and_save(
     let tsa_digest = cfg.crypto_agility_policy().tsa_digest;
     let proxy = cfg.active_proxy();
     let nonce = random_tsa_nonce()?;
-    let stamped = firmica_core::signing::timestamp_pdf_with_digest(
-        pdf_bytes,
-        tsa_digest,
-        nonce,
-        |request_der| {
+    let stamped =
+        firmica_core::signing::timestamp_pdf(pdf_bytes, tsa_digest, nonce, None, |request_der| {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ApprovalError::TimestampFailed);
             }
-            firmica_transport::tsa::request_timestamp_blocking_with_proxy(
-                &endpoint,
-                request_der,
-                proxy.as_ref(),
-            )
-            .map_err(|_| ApprovalError::TimestampFailed)
-        },
-    )
-    .map_err(|error| match error {
-        ApprovalError::TimestampFailed => Error::Timestamp,
-        other => Error::Approval(other),
-    })?;
+            firmica_transport::NetClient::for_proxy(proxy.clone())
+                .map_err(|_| ApprovalError::TimestampFailed)?
+                .request_timestamp_blocking(&endpoint, request_der)
+                .map_err(|_| ApprovalError::TimestampFailed)
+        })
+        .map_err(|error| match error {
+            ApprovalError::TimestampFailed => Error::Timestamp,
+            other => Error::Approval(other),
+        })?;
     if cancelled.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }

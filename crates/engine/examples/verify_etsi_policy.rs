@@ -34,7 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if trust_raw.trim_ascii_start().starts_with(b"<") {
         let tsl = parse_trusted_list(&trust_raw)?;
-        policy.trust_anchors.extend(tsl.anchors.clone());
         policy.trusted_lists.push(tsl);
     } else {
         policy.trust_anchors.extend(load_trust_anchors(&trust_raw)?);

@@ -4,9 +4,10 @@
 //!   explicit origin allowlisting, session verification, and request deadlines.
 //! - `mobile` feature: HTTPS retrieval and delivery against user-approved
 //!   intermediate storage/retrieval servlets.
-//! - `tsa` feature: re-exports `firmica_net::tsa`, `firmica_net::revocation`,
-//!   `firmica_net::tsl`, and `firmica_net::proxy` for explicit-consent RFC 3161 timestamping,
-//!   OCSP/CRL fetches, and EU LOTL/TSL synchronization.
+//! - `tsa` feature: re-exports `firmica_net::NetClient`, `NetClientBuilder`, `NetClientError`,
+//!   `RevocationCache`, `firmica_net::tsa`, `firmica_net::revocation`, `firmica_net::tsl`, and
+//!   `firmica_net::proxy` for explicit-consent RFC 3161 timestamping, OCSP/CRL fetches, and
+//!   EU LOTL/TSL synchronization.
 //!
 //! # Example
 //! ```
@@ -33,10 +34,12 @@ mod test_tls;
 pub use desktop::fuzzing;
 #[cfg(feature = "desktop")]
 pub use desktop::{
-    load_tls, validate_origin, Decision, PendingRequest, ProtocolError, Server, ServerConfig,
-    ServerControl, TransportError,
+    load_tls, load_tls_pem, validate_origin, Decision, PendingRequest, ProtocolError, Server,
+    ServerConfig, ServerControl, TransportError,
 };
 #[cfg(any(feature = "mobile", feature = "tsa"))]
 pub use firmica_net::{proxy, ProxyConfig, ProxyError};
 #[cfg(feature = "tsa")]
-pub use firmica_net::{revocation, tsa, tsl};
+pub use firmica_net::{
+    revocation, tsa, tsl, NetClient, NetClientBuilder, NetClientError, RevocationCache,
+};

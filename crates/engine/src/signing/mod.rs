@@ -2,7 +2,7 @@
 //!
 //! Interactive applications should use [`SigningReview::prepare`] and display the
 //! frozen review details before calling [`SigningReview::approve`]. Non-interactive
-//! server and CLI pipelines may call [`sign`] or [`sign_with_timestamp_digest`]
+//! server and CLI pipelines may call [`sign`], [`sign_at`], or [`sign_with_timestamp`]
 //! directly, which enforce the exact same local certificate restrictions and limits.
 
 mod approval;
@@ -15,14 +15,14 @@ mod review;
 pub use approval::sign_asic_e_multi_file;
 #[cfg(all(feature = "asic", feature = "cades"))]
 pub use approval::sign_asic_e_multi_file_with_timestamp;
-pub use approval::{
-    sign, sign_at_with_pdf_password, sign_bytes, sign_slice_at_with_pdf_password,
-    sign_with_timestamp, sign_with_timestamp_digest, ApprovedSignature,
-};
-#[cfg(feature = "cades")]
-pub use approval::{sign_detached_cades_reader, sign_detached_cades_reader_at};
 #[cfg(feature = "pades")]
-pub use approval::{timestamp_pdf, timestamp_pdf_with_digest};
+pub use approval::timestamp_pdf;
+pub use approval::{sign, sign_at, sign_at_with_timestamp, sign_with_timestamp, ApprovedSignature};
+#[cfg(feature = "cades")]
+pub use approval::{
+    sign_detached_cades_reader, sign_detached_cades_reader_at,
+    sign_detached_cades_reader_at_with_timestamp, sign_detached_cades_reader_with_timestamp,
+};
 pub use error::ApprovalError;
 #[cfg(feature = "validation")]
 pub use external::{ExternalSignError, PreparedExternalSignature};

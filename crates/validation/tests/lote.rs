@@ -111,7 +111,7 @@ fn verifies_signed_json_lote_and_matches_service_history_intervals() {
             "SchemeOperatorName": [{"lang": "en", "value": "Ministry of Digital Transformation"}],
             "SchemeName": [{"lang": "en", "value": "Spanish PID Providers LoTE"}],
             "ListIssueDateTime": "2026-01-01T00:00:00Z",
-            "NextUpdate": "2027-01-01T00:00:00Z"
+            "NextUpdate": "2099-01-01T00:00:00Z"
         },
         "TrustedEntitiesList": [
             {
@@ -183,7 +183,7 @@ fn verifies_signed_json_lote_and_matches_service_history_intervals() {
     );
 
     // Expired NextUpdate is rejected when enforce_next_update=true.
-    let past_next_update = parse_iso8601_time("2027-06-01T00:00:00Z").unwrap();
+    let past_next_update = parse_iso8601_time("2099-06-01T00:00:00Z").unwrap();
     assert!(matches!(
         parse_verified_lote(&signed_jws, std::slice::from_ref(&anchor), past_next_update),
         Err(LoTEError::Expired)
@@ -250,7 +250,7 @@ fn verifies_signed_xml_lote_and_lolote_pointers() {
     <SchemeTerritory>ES</SchemeTerritory>
     <SchemeOperatorName><Name xml:lang="en">Spain eID Authority</Name></SchemeOperatorName>
     <ListIssueDateTime>2026-01-01T00:00:00Z</ListIssueDateTime>
-    <NextUpdate><dateTime>2027-01-01T00:00:00Z</dateTime></NextUpdate>
+    <NextUpdate><dateTime>2099-01-01T00:00:00Z</dateTime></NextUpdate>
   </ListAndSchemeInformation>
   <TrustedEntitiesList>
     <TrustedEntity>
@@ -285,7 +285,7 @@ fn verifies_signed_xml_lote_and_lolote_pointers() {
             "LoTEType": LOTE_TYPE_EU_PUB_EAA_PROVIDERS,
             "SchemeTerritory": "EU",
             "ListIssueDateTime": "2026-01-01T00:00:00Z",
-            "NextUpdate": "2027-01-01T00:00:00Z",
+            "NextUpdate": "2099-01-01T00:00:00Z",
             "PointersToOtherLoTE": [
                 {
                     "LoTELocation": "https://lote.gob.es/pubeaa.xml",

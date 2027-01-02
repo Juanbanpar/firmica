@@ -77,16 +77,11 @@ pub enum VerificationError {
 /// No certificate trust is inferred.
 pub fn verify(encoded: &[u8], original: Option<&[u8]>) -> Result<Verification, VerificationError> {
     let data = decode(encoded, false)?;
-    let attached;
-    let content = match &data.encap_content_info.econtent {
-        Some(content) => {
-            attached = content
-                .decode_as::<der::asn1::OctetStringRef<'_>>()
-                .map_err(|_| VerificationError::Invalid)?
-                .as_bytes()
-                .to_vec();
-            attached.as_slice()
-        }
+    let content: &[u8] = match &data.encap_content_info.econtent {
+        Some(content) => content
+            .decode_as::<der::asn1::OctetStringRef<'_>>()
+            .map_err(|_| VerificationError::Invalid)?
+            .as_bytes(),
         None => {
             let Some(original) = original else {
                 return Ok(Verification::NeedsOriginal);
@@ -186,12 +181,12 @@ pub fn extract_signature_details(
     original: Option<&[u8]>,
 ) -> Result<Vec<CadesSignatureDetails>, VerificationError> {
     let data = decode(encoded, false)?;
-    let attached: Option<Vec<u8>> = data.encap_content_info.econtent.as_ref().and_then(|c| {
-        c.decode_as::<der::asn1::OctetStringRef<'_>>()
-            .ok()
-            .map(|o| o.as_bytes().to_vec())
-    });
-    let content_ref = attached.as_deref().or(original);
+    let attached = data
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .and_then(|c| c.decode_as::<der::asn1::OctetStringRef<'_>>().ok());
+    let content_ref = attached.as_ref().map(|o| o.as_bytes()).or(original);
     let mut results = Vec::with_capacity(data.signer_infos.0.len());
     let mut dummy_ltv = CadesValidationData::default();
     for signer in data.signer_infos.0.iter() {

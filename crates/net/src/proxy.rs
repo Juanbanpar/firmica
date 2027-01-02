@@ -177,8 +177,9 @@ impl ProxyConfig {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn to_reqwest_proxy(&self) -> Result<reqwest::Proxy, ProxyError> {
+    /// Convert this explicit proxy configuration into a [`reqwest::Proxy`] covering
+    /// both HTTP and HTTPS traffic, preserving percent-decoded Basic auth credentials.
+    pub fn to_reqwest_proxy(&self) -> Result<reqwest::Proxy, ProxyError> {
         let mut base = self.url.clone();
         let username = (!self.url.username().is_empty())
             .then(|| percent_decode_utf8(self.url.username()))

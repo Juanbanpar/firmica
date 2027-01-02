@@ -12,9 +12,9 @@ use firmica_eaa::oid4vp::{
 use firmica_eaa::EaaError;
 use firmica_signing::certificate_fingerprint;
 use firmica_validation::{
-    assess_document_signing, verify_certificate_chain, verify_crl_detailed,
+    assess_document_signing, verify_certificate_chain_with_pool, verify_crl_detailed,
     verify_ocsp_response_detailed, ChainStatus, RevocationCheckOptions, RevocationStatus,
-    TrustAnchor, ValidationIndication,
+    TrustAnchorPool, ValidationIndication, ValidationModel,
 };
 use std::time::SystemTime;
 
@@ -22,9 +22,9 @@ use std::time::SystemTime;
 /// verifier's `x5c` certificate chain.
 #[derive(Clone, Debug)]
 pub struct VpVerifierTrustInput<'a> {
-    /// Trusted CA / eIDAS LoTE WRPAC anchors. An empty slice never yields a trusted
-    /// chain (`ValidationIndication::Indeterminate` at best).
-    pub trust_anchors: &'a [TrustAnchor],
+    /// Pre-parsed trusted CA / eIDAS LoTE WRPAC anchor pool. An empty pool never yields
+    /// a trusted chain (`ValidationIndication::Indeterminate` at best).
+    pub trust_anchors: TrustAnchorPool,
     /// Optional additional intermediate CA certificates (DER) beyond those in `x5c[1..]`.
     pub extra_intermediates: &'a [Vec<u8>],
     /// Optional offline DER OCSP responses covering the verifier leaf certificate.
@@ -41,7 +41,7 @@ pub struct VpVerifierTrustInput<'a> {
 impl Default for VpVerifierTrustInput<'_> {
     fn default() -> Self {
         Self {
-            trust_anchors: &[],
+            trust_anchors: TrustAnchorPool::new(),
             extra_intermediates: &[],
             ocsp_responses: &[],
             crls: &[],
@@ -182,11 +182,12 @@ pub fn verify_vp_request_with_trust(
             let mut intermediates: Vec<Vec<u8>> = chain.iter().skip(1).cloned().collect();
             intermediates.extend(trust.extra_intermediates.iter().cloned());
 
-            let chain_res = verify_certificate_chain(
+            let chain_res = verify_certificate_chain_with_pool(
                 leaf_der,
                 &intermediates,
-                trust.trust_anchors,
+                &trust.trust_anchors,
                 trust.validation_time,
+                ValidationModel::Shell,
             );
             checks_performed.push("RFC 5280 certificate path validation performed".into());
 
@@ -329,7 +330,7 @@ fn evaluate_revocation(
     };
     let options = RevocationCheckOptions {
         extra_certs_der: intermediates.to_vec(),
-        trust_anchors: trust.trust_anchors.to_vec(),
+        trust_anchors: trust.trust_anchors.clone(),
         ..RevocationCheckOptions::default()
     };
 
@@ -354,7 +355,11 @@ fn evaluate_revocation(
             RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                 return Some(details.status);
             }
-            RevocationStatus::Good { .. } if best.is_none() => best = Some(details.status),
+            RevocationStatus::Good { .. }
+                if !matches!(best, Some(RevocationStatus::Good { .. })) =>
+            {
+                best = Some(details.status);
+            }
             other if best.is_none() => best = Some(other),
             _ => {}
         }
@@ -576,7 +581,7 @@ mod tests {
         let leaf_der = leaf_cert.to_der().unwrap();
         let client_id = "x509_san_dns:verifier.example.eu";
         let jwt = sign_vp_request(&leaf_key, &[leaf_der.clone(), ca_der.clone()], client_id);
-        let anchor = TrustAnchor::from_der(ca_der.clone()).unwrap();
+        let anchor = firmica_validation::TrustAnchor::from_der(ca_der.clone()).unwrap();
         let now = SystemTime::now() + Duration::from_secs(5);
 
         // 1. Trusted chain + Good CRL => Passed
@@ -586,10 +591,10 @@ mod tests {
             client_id,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: std::slice::from_ref(&anchor),
+                trust_anchors: anchor.clone().into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
-                crls: &[good_crl],
+                crls: std::slice::from_ref(&good_crl),
                 validation_time: now,
                 require_revocation_check: true,
             },
@@ -605,6 +610,27 @@ mod tests {
             Some(RevocationStatus::Good { .. })
         ));
 
+        // 1b. Invalid OCSP + Good CRL => Good CRL overrides earlier invalid OCSP.
+        let (_, report) = verify_vp_request_with_trust(
+            &jwt,
+            client_id,
+            None,
+            &VpVerifierTrustInput {
+                trust_anchors: anchor.clone().into(),
+                extra_intermediates: &[],
+                ocsp_responses: &[b"not-valid-ocsp".to_vec()],
+                crls: &[good_crl],
+                validation_time: now,
+                require_revocation_check: true,
+            },
+        )
+        .expect("good CRL overrides invalid OCSP");
+        assert_eq!(report.indication, ValidationIndication::TotalPassed);
+        assert!(matches!(
+            report.revocation_status,
+            Some(RevocationStatus::Good { .. })
+        ));
+
         // 2. Trusted chain + Revoked CRL => Failed
         let revoked_crl = build_crl_der(&ca_key, &ca_cert, Some(42));
         let (_, report) = verify_vp_request_with_trust(
@@ -612,7 +638,7 @@ mod tests {
             client_id,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: std::slice::from_ref(&anchor),
+                trust_anchors: anchor.clone().into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
                 crls: &[revoked_crl],
@@ -628,13 +654,14 @@ mod tests {
         ));
 
         // 3. Wrong trust anchor => Failed
-        let other_anchor = TrustAnchor::from_der(other_ca_cert.to_der().unwrap()).unwrap();
+        let other_anchor =
+            firmica_validation::TrustAnchor::from_der(other_ca_cert.to_der().unwrap()).unwrap();
         let (_, report) = verify_vp_request_with_trust(
             &jwt,
             client_id,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: &[other_anchor],
+                trust_anchors: other_anchor.into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
                 crls: &[],
@@ -655,7 +682,7 @@ mod tests {
             client_id,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: &[],
+                trust_anchors: TrustAnchorPool::new(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
                 crls: &[],
@@ -672,7 +699,7 @@ mod tests {
             client_id,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: std::slice::from_ref(&anchor),
+                trust_anchors: anchor.clone().into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
                 crls: &[],
@@ -694,7 +721,7 @@ mod tests {
             &hash_cid,
             None,
             &VpVerifierTrustInput {
-                trust_anchors: &[anchor],
+                trust_anchors: anchor.into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
                 crls: &[],

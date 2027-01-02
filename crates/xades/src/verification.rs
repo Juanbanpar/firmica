@@ -173,6 +173,7 @@ pub fn extract_signature_details(
         }
     }
     top_level_ranges.sort_by_key(|r| r.start);
+    let parsed_xml = canonical::ParsedXml::parse(xml).ok();
 
     let mut out = Vec::with_capacity(signatures.len());
     let mut dummy_ltv = XadesValidationData::default();
@@ -255,6 +256,7 @@ pub fn extract_signature_details(
                     // Extract AllDataObjectsTimeStamp and IndividualDataObjectsTimeStamp
                     extract_content_timestamps(
                         xml,
+                        parsed_xml.as_ref(),
                         sig,
                         sdop,
                         &ids,
@@ -265,11 +267,16 @@ pub fn extract_signature_details(
                 }
             }
             if let Ok(sig_val_node) = child(sig, DS, "SignatureValue") {
-                details.signature_timestamps =
-                    extract_all_signature_timestamps(xml, qp, sig_val_node, &sig_values);
+                details.signature_timestamps = extract_all_signature_timestamps(
+                    xml,
+                    parsed_xml.as_ref(),
+                    qp,
+                    sig_val_node,
+                    &sig_values,
+                );
             }
         }
-        details.legacy = inspect_legacy_xades(xml, &doc, sig, &mut dummy_ltv);
+        details.legacy = inspect_legacy_xades(xml, &doc, parsed_xml.as_ref(), sig, &mut dummy_ltv);
         out.push(details);
     }
     Ok(out)
@@ -365,11 +372,13 @@ fn verify_all_inner(
             return Err(VerificationError::Unsupported);
         }
     }
+    let parsed_xml = canonical::ParsedXml::parse(xml).ok();
     let mut results = Vec::with_capacity(signatures.len());
     for signature in signatures {
         let parent_sig = countersign_parent(signature);
         let checked = check(
             xml,
+            parsed_xml.as_ref(),
             signature,
             parent_sig,
             &ids,
@@ -404,6 +413,7 @@ fn strip_ranges(xml: &str, sorted_ranges: &[std::ops::Range<usize>]) -> String {
 #[allow(clippy::too_many_arguments)]
 fn check<'a, 'i>(
     xml: &str,
+    parsed_xml: Option<&canonical::ParsedXml<'_>>,
     signature: Node<'a, 'i>,
     parent_sig: Option<Node<'a, 'i>>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
@@ -591,9 +601,13 @@ fn check<'a, 'i>(
         .iter()
         .position(|&id| id == properties.id())
         .ok_or(Integrity::Unsupported)?;
-    let props =
-        canonical::subtree_at_with_spec(xml, XADES, "SignedProperties", props_idx, &props_c14n)
-            .map_err(|_| Integrity::Unsupported)?;
+    let props = match parsed_xml {
+        Some(p) => p.subtree_at_with_spec(XADES, "SignedProperties", props_idx, &props_c14n),
+        None => {
+            canonical::subtree_at_with_spec(xml, XADES, "SignedProperties", props_idx, &props_c14n)
+        }
+    }
+    .map_err(|_| Integrity::Unsupported)?;
     verify_digest(props_ref, &props)?;
 
     if let Some(ki_ref) = key_info_ref {
@@ -602,8 +616,11 @@ fn check<'a, 'i>(
             .iter()
             .position(|&id| id == key_info.id())
             .ok_or(Integrity::Unsupported)?;
-        let ki_bytes = canonical::subtree_at_with_spec(xml, DS, "KeyInfo", ki_idx, &ki_c14n)
-            .map_err(|_| Integrity::Unsupported)?;
+        let ki_bytes = match parsed_xml {
+            Some(p) => p.subtree_at_with_spec(DS, "KeyInfo", ki_idx, &ki_c14n),
+            None => canonical::subtree_at_with_spec(xml, DS, "KeyInfo", ki_idx, &ki_c14n),
+        }
+        .map_err(|_| Integrity::Unsupported)?;
         verify_digest(ki_ref, &ki_bytes)?;
     }
 
@@ -625,14 +642,19 @@ fn check<'a, 'i>(
             .iter()
             .position(|&id| id == parent_sig_val.id())
             .ok_or(Integrity::Unsupported)?;
-        let content =
-            canonical::subtree_at_with_spec(xml, DS, "SignatureValue", val_idx, &target_c14n)
-                .map_err(|_| Integrity::Unsupported)?;
+        let content = match parsed_xml {
+            Some(p) => p.subtree_at_with_spec(DS, "SignatureValue", val_idx, &target_c14n),
+            None => {
+                canonical::subtree_at_with_spec(xml, DS, "SignatureValue", val_idx, &target_c14n)
+            }
+        }
+        .map_err(|_| Integrity::Unsupported)?;
         verify_digest(document_ref, &content)?;
     } else {
         for document_ref in &data_refs {
             let content = resolve_reference_bytes(
                 xml,
+                parsed_xml,
                 signature,
                 *document_ref,
                 ids,
@@ -657,6 +679,7 @@ fn check<'a, 'i>(
                 for inner_ref in inner_refs {
                     let inner_bytes = resolve_reference_bytes(
                         xml,
+                        parsed_xml,
                         signature,
                         inner_ref,
                         ids,
@@ -738,9 +761,11 @@ fn check<'a, 'i>(
         .iter()
         .position(|&id| id == info.id())
         .ok_or(Integrity::Unsupported)?;
-    let info_bytes =
-        canonical::subtree_at_with_spec(xml, DS, "SignedInfo", info_idx, &signed_info_c14n)
-            .map_err(|_| Integrity::Unsupported)?;
+    let info_bytes = match parsed_xml {
+        Some(p) => p.subtree_at_with_spec(DS, "SignedInfo", info_idx, &signed_info_c14n),
+        None => canonical::subtree_at_with_spec(xml, DS, "SignedInfo", info_idx, &signed_info_c14n),
+    }
+    .map_err(|_| Integrity::Unsupported)?;
     let mut result = match algorithm {
         VerifierAlgorithm::Standard(alg) => {
             check_signature(&certificate, alg, &info_bytes, &value, true)
@@ -784,9 +809,10 @@ fn check<'a, 'i>(
         result.policy = extract_policy(signed);
         result.claimed_roles = extract_roles(signed);
         result.production_place = extract_production_place(signed);
-        timestamp = extract_all_signature_timestamps(xml, qualifying, sig_val_node, sig_values)
-            .into_iter()
-            .next();
+        timestamp =
+            extract_all_signature_timestamps(xml, parsed_xml, qualifying, sig_val_node, sig_values)
+                .into_iter()
+                .next();
     }
     Ok((result, timestamp))
 }
@@ -817,6 +843,7 @@ fn verify_issuer_serial_v2(der_bytes: &[u8], cert: &Certificate) -> Result<(), I
 /// standard internally detached `#id`, `<ds:Manifest>`, and externally detached URI modes.
 fn resolve_reference_bytes<'a, 'i>(
     xml: &str,
+    parsed_xml: Option<&canonical::ParsedXml<'_>>,
     signature: Node<'a, 'i>,
     reference: Node<'a, 'i>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
@@ -881,7 +908,11 @@ fn resolve_reference_bytes<'a, 'i>(
             return decode_text(target);
         }
         let c14n = optional_single_c14n_transform(reference)?;
-        return canonical::subtree_by_id_with_spec(xml, id, &c14n).map_err(|_| Integrity::Invalid);
+        return match parsed_xml {
+            Some(p) => p.subtree_by_id_with_spec(id, &c14n),
+            None => canonical::subtree_by_id_with_spec(xml, id, &c14n),
+        }
+        .map_err(|_| Integrity::Invalid);
     }
 
     // 3. Externally detached reference (resolved strictly from caller-supplied `external_documents`, never network/disk!)
@@ -918,6 +949,7 @@ fn is_single_base64_transform(reference: Node<'_, '_>) -> Result<bool, Integrity
 
 fn extract_all_signature_timestamps(
     xml: &str,
+    parsed_xml: Option<&canonical::ParsedXml<'_>>,
     qualifying: Node<'_, '_>,
     sig_val_node: Node<'_, '_>,
     sig_values: &[roxmltree::NodeId],
@@ -944,9 +976,10 @@ fn extract_all_signature_timestamps(
         } else {
             C14nSpec::new(C14nMode::Inclusive)
         };
-        let Ok(target_bytes) =
-            canonical::subtree_at_with_spec(xml, DS, "SignatureValue", val_idx, &ts_c14n)
-        else {
+        let Ok(target_bytes) = (match parsed_xml {
+            Some(p) => p.subtree_at_with_spec(DS, "SignatureValue", val_idx, &ts_c14n),
+            None => canonical::subtree_at_with_spec(xml, DS, "SignatureValue", val_idx, &ts_c14n),
+        }) else {
             continue;
         };
         for enc in ts_node
@@ -964,8 +997,10 @@ fn extract_all_signature_timestamps(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_content_timestamps<'a, 'i>(
     xml: &str,
+    parsed_xml: Option<&canonical::ParsedXml<'_>>,
     signature: Node<'a, 'i>,
     sdop: Node<'a, 'i>,
     ids: &BTreeMap<&str, Node<'a, 'i>>,
@@ -990,6 +1025,7 @@ fn extract_content_timestamps<'a, 'i>(
             data_refs.iter().all(|r| {
                 if let Ok(bytes) = resolve_reference_bytes(
                     xml,
+                    parsed_xml,
                     signature,
                     *r,
                     ids,
@@ -1022,6 +1058,7 @@ fn extract_content_timestamps<'a, 'i>(
                     };
                     if let Ok(bytes) = resolve_reference_bytes(
                         xml,
+                        parsed_xml,
                         signature,
                         *matched_ref,
                         ids,

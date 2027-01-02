@@ -316,12 +316,6 @@ pub fn derive_mrz_key_seed(
     Ok(out)
 }
 
-/// Probe `EF.CardAccess` (`FID 01 1C`) pre-PACE and detect if the card advertises a
-/// supported PACE-ECDH-GM suite, returning the selected curve.
-pub fn probe_card_access(transport: &mut dyn ApduTransport) -> Option<PaceCurve> {
-    probe_card_access_info(transport).map(|info| info.curve)
-}
-
 /// Probe `EF.CardAccess` (`FID 01 1C`) pre-PACE and return the preferred supported
 /// PACE-ECDH-GM cipher and domain parameter curve.
 pub fn probe_card_access_info(transport: &mut dyn ApduTransport) -> Option<PaceInfo> {
@@ -408,11 +402,6 @@ pub fn parse_ef_card_access_info(der: &[u8]) -> Option<PaceInfo> {
     .find(|c| der.windows(3).any(|w| w == [0x02, 0x01, c.parameter_id()]))
     .unwrap_or(PaceCurve::BrainpoolP256r1);
     Some(PaceInfo { cipher, curve })
-}
-
-/// Parse `EF.CardAccess` DER `SecurityInfos` for supported PACE-ECDH-GM curves.
-pub fn parse_ef_card_access(der: &[u8]) -> Option<PaceCurve> {
-    parse_ef_card_access_info(der).map(|info| info.curve)
 }
 
 #[derive(Clone)]
@@ -1187,7 +1176,6 @@ mod tests {
             0x31, 0x14, 0x30, 0x12, 0x06, 0x0A, 0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04,
             0x02, 0x02, 0x02, 0x01, 0x02, 0x02, 0x01, 0x0D,
         ];
-        assert_eq!(parse_ef_card_access(&bp), Some(PaceCurve::BrainpoolP256r1));
         assert_eq!(
             parse_ef_card_access_info(&bp),
             Some(PaceInfo {
@@ -1198,8 +1186,11 @@ mod tests {
 
         let mut p256 = bp;
         *p256.last_mut().unwrap() = 0x0C;
-        assert_eq!(parse_ef_card_access(&p256), Some(PaceCurve::NistP256));
-        assert_eq!(parse_ef_card_access(&[0x31, 0x00]), None);
+        assert_eq!(
+            parse_ef_card_access_info(&p256).map(|info| info.curve),
+            Some(PaceCurve::NistP256)
+        );
+        assert_eq!(parse_ef_card_access_info(&[0x31, 0x00]), None);
 
         // Multi-entry EF.CardAccess advertising AES-128+bp256r1, AES-192+secp384r1, AES-256+bp384r1
         let make_seq = |oid: &[u8], param_id: u8| {

@@ -241,7 +241,7 @@ try {
     let raw_reply = B64
         .decode(res.response_b64.as_bytes())
         .map_err(|_| WebUsbError::Protocol("invalid base64 CCID reply".to_owned()))?;
-    let parsed = CcidFramer::decode_response(&raw_reply, power_on_seq)
+    let parsed = CcidFramer::decode_response(&raw_reply, 0, power_on_seq)
         .map_err(|e| WebUsbError::Protocol(format!("CCID decode error: {e}")))?;
     if parsed.icc_status == CcidIccStatus::NoIccPresent {
         return Err(WebUsbError::Protocol("no smart card in slot".to_owned()));

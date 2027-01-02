@@ -24,12 +24,13 @@ use clap::{Args, ValueEnum};
 use firmica_core::verification::{
     self, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
     format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
-    parse_verified_trusted_list, validate_certificate, validate_document_with_evidence_records,
+    parse_verified_trusted_list, validate_certificate, validate_document_with_options,
     validate_evidence_record_standalone, validate_timestamp_token, ChainStatus, DocumentSignature,
-    DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
-    PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
-    TrustVerificationOptions, ValidationIndication, ValidationModel, ValidationReportContext,
-    ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+    DocumentValidationOptions, DocumentValidationReport, DssReportContext, EtsiSignatureValidation,
+    EtsiValidationPolicy, PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions,
+    RevocationStatus, TrustVerificationOptions, ValidationIndication, ValidationModel,
+    ValidationReportContext, ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES,
+    MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
@@ -664,7 +665,6 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         if summary.anchors.is_empty() {
             return Err(CliError::InvalidTrustAnchor);
         }
-        anchors.extend(summary.anchors.clone());
         trusted_lists.push(summary);
     }
 
@@ -750,7 +750,6 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         if ms_tsl.anchors.is_empty() {
             return Err(CliError::InvalidTrustAnchor);
         }
-        anchors.extend(ms_tsl.anchors.clone());
         trusted_lists.push(ms_tsl);
     }
 
@@ -767,7 +766,9 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
     if let Some(model) = args.validation_model {
         base_etsi_policy.validation_model = model.into();
     }
-    base_etsi_policy.trust_anchors = anchors.clone();
+    let now = SystemTime::now();
+    base_etsi_policy.validation_time = now;
+    base_etsi_policy.trust_anchors = anchors.into();
     base_etsi_policy.trusted_lists = trusted_lists.clone();
 
     let mut external_er_blobs: Vec<Vec<u8>> = Vec::with_capacity(args.evidence_records.len());
@@ -776,7 +777,8 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
     }
     let external_er_slices: Vec<&[u8]> = external_er_blobs.iter().map(Vec::as_slice).collect();
 
-    let anchors_loaded = anchors.len();
+    let effective_pool = base_etsi_policy.effective_anchor_pool_at(now, now);
+    let anchors_loaded = effective_pool.len();
     let (result, etsi_report) = if args.check_revocation || args.aia_fetch {
         let proxy = signing_config::load().ok().and_then(|c| c.active_proxy());
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -784,36 +786,37 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             .build()
             .map_err(|_| CliError::Runtime)?;
         rt.block_on(ltv::check_document_trust_with_policy_and_er(
-            doc_bytes.clone(),
-            original_bytes.clone(),
+            doc_bytes,
+            original_bytes,
             &external_er_slices,
-            anchors,
+            Vec::new(),
             base_etsi_policy.clone(),
             args.check_revocation,
             args.aia_fetch,
             proxy,
         ))
     } else {
-        let now = SystemTime::now();
-        base_etsi_policy.validation_time = now;
-        let etsi = validate_document_with_evidence_records(
-            &doc_bytes,
-            original_bytes.as_deref(),
-            &external_er_slices,
-            &base_etsi_policy,
-        );
-        let verification = if !anchors.is_empty() {
+        let verification = if !effective_pool.is_empty() {
             let opts = TrustVerificationOptions {
-                trust_anchors: anchors,
-                extra_certificates_der: Vec::new(),
-                ocsp_responses_der: Vec::new(),
-                crls_der: Vec::new(),
+                trust_anchors: effective_pool,
                 reference_time: now,
+                ..TrustVerificationOptions::default()
             };
             verification::verify_with_trust(&doc_bytes, original_bytes.as_deref(), &opts)
         } else {
             verification::verify(&doc_bytes, original_bytes.as_deref())
         };
+        let etsi = validate_document_with_options(
+            &doc_bytes,
+            original_bytes.as_deref(),
+            &base_etsi_policy,
+            &DocumentValidationOptions {
+                external_evidence_records: &external_er_slices,
+                validation_time: Some(now),
+                preverified: Some(&verification),
+                ..DocumentValidationOptions::default()
+            },
+        );
         (verification, etsi)
     };
 
@@ -1012,7 +1015,6 @@ fn load_standalone_policy(
         } else {
             parse_trusted_list(&raw).map_err(|_| CliError::InvalidTrustAnchor)?
         };
-        anchors.extend(summary.anchors.clone());
         trusted_lists.push(summary);
     }
     let mut policy = match policy_path {
@@ -1029,7 +1031,7 @@ fn load_standalone_policy(
         policy.validation_model = m.into();
     }
     policy.validation_time = SystemTime::now();
-    policy.trust_anchors = anchors;
+    policy.trust_anchors = anchors.into();
     policy.trusted_lists = trusted_lists;
     Ok(policy)
 }

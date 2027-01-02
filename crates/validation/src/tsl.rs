@@ -399,6 +399,7 @@ impl TrustedListSummary {
     /// (including historical services that were later withdrawn after `at_time`).
     pub fn anchors_at(&self, at_time: SystemTime) -> Vec<TrustAnchor> {
         let mut anchors = Vec::new();
+        let mut seen = std::collections::HashSet::<&[u8]>::new();
         for svc in &self.services {
             let Some(interval) = svc.interval_at(at_time) else {
                 continue;
@@ -407,10 +408,7 @@ impl TrustedListSummary {
                 continue;
             }
             for der in &svc.certificates_der {
-                if anchors
-                    .iter()
-                    .any(|a: &TrustAnchor| &a.certificate_der == der)
-                {
+                if !seen.insert(der.as_slice()) {
                     continue;
                 }
                 if let Some(mut anchor) = TrustAnchor::from_der(der.clone()) {

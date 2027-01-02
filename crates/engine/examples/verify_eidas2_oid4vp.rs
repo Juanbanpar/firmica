@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request_jwt = std::fs::read_to_string(&args[1])?;
     let anchors = load_trust_anchors(&std::fs::read(&args[3])?)?;
     let trust = VpVerifierTrustInput {
-        trust_anchors: &anchors,
+        trust_anchors: anchors.into(),
         ..VpVerifierTrustInput::default()
     };
 

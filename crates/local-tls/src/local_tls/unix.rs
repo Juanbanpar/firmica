@@ -124,13 +124,13 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn prepare(base: &Path) -> Result<PathBuf, Error> {
+pub(super) fn prepare(base: &Path, dir_name: &str) -> Result<PathBuf, Error> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(base)?;
     check_directory(base, false)?;
-    let parent = base.join(PROFILE_PARENT);
+    let parent = base.join(dir_name);
     match fs::DirBuilder::new().mode(0o700).create(&parent) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

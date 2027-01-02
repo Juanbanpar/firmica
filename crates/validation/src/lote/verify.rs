@@ -489,8 +489,3 @@ fn escape_xml(s: &str) -> String {
     }
     out
 }
-
-#[allow(dead_code)]
-fn _use_encode_trait(_: &Certificate) -> Option<Vec<u8>> {
-    None
-}

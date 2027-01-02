@@ -119,6 +119,27 @@ impl CertificateStore {
     }
 }
 
+/// Owned components returned by [`SignRequest::into_parts`].
+/// No `Debug` implementation so document contents never leak into logs.
+pub struct SignRequestParts {
+    /// Requested signing operation (`sign`, `cosign`, or `countersign`).
+    pub operation: SignOperation,
+    /// Exact inline document bytes.
+    pub document: Vec<u8>,
+    /// Signing algorithm fixed by the browser request.
+    pub algorithm: SignatureAlgorithm,
+    /// Format, placement and appearance fixed by the request.
+    pub format: Format,
+    /// Browser-requested store family.
+    pub store: CertificateStore,
+    /// Optional AutoFirma certificate selection filters.
+    pub filters: CertificateFilters,
+    /// Whether the browser asked to remember the certificate choice (`sticky=true`).
+    pub sticky: bool,
+    /// Whether the browser asked to clear any remembered certificate choice (`resetsticky=true`).
+    pub reset_sticky: bool,
+}
+
 /// A decoded document and fixed signing choices. No paths, URLs or credentials.
 /// No Debug implementation: document contents must not enter diagnostics.
 pub struct SignRequest {
@@ -363,6 +384,20 @@ impl SignRequest {
     /// Consumes the request, moving its document into the frozen approval workflow.
     pub fn into_document(self) -> Vec<u8> {
         self.document
+    }
+
+    /// Consumes the request and moves out all fields (avoiding cloning `document` or `format`).
+    pub fn into_parts(self) -> SignRequestParts {
+        SignRequestParts {
+            operation: self.operation,
+            document: self.document,
+            algorithm: self.algorithm,
+            format: self.format,
+            store: self.store,
+            filters: self.filters,
+            sticky: self.sticky,
+            reset_sticky: self.reset_sticky,
+        }
     }
 
     #[cfg(feature = "mobile")]

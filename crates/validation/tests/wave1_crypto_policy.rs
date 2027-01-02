@@ -244,11 +244,12 @@ fn etsi_engine_rejects_sha1_signed_crl_under_modern_crypto_policy() {
     );
 
     let policy = EtsiValidationPolicy {
-        trust_anchors: vec![TrustAnchor {
+        trust_anchors: TrustAnchor {
             certificate_der: ca_der.clone(),
             label: Some("Wave1 CA".into()),
             qualified_service_type: None,
-        }],
+        }
+        .into(),
         require_revocation_check: true,
         ..Default::default()
     };

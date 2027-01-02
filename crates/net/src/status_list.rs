@@ -3,28 +3,23 @@
 //!
 //! Callers must obtain explicit user consent before fetching any remote status list URI.
 //! Enforces `https://`, blocks credentials/fragments/non-public IPs/DNS rebinding, disables
-//! HTTP redirects and ambient environment proxies, honors explicit [`ProxyConfig`], caps
+//! HTTP redirects and ambient environment proxies, honors explicit [`crate::ProxyConfig`], caps
 //! response size to [`MAX_STATUS_LIST_DOWNLOAD_BYTES`], and cryptographically verifies the
 //! downloaded list via [`firmica_eaa::verify_status_list`].
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
-use firmica_eaa::{verify_status_list, EaaError, TokenStatusList, MAX_EAA_INPUT_BYTES};
-use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
+use crate::{
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
 };
+use firmica_eaa::{EaaError, MAX_EAA_INPUT_BYTES};
+use reqwest::{header::ACCEPT, Client, StatusCode};
+use std::net::IpAddr;
 use url::{Host, Url};
 
 /// Maximum accepted Token Status List URL length.
 pub const MAX_STATUS_LIST_URL_LEN: usize = 1024;
 /// Maximum accepted Token Status List download size (8 MiB).
 pub const MAX_STATUS_LIST_DOWNLOAD_BYTES: usize = MAX_EAA_INPUT_BYTES;
-
-const MAX_ADDRESSES: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Static errors from Token Status List URL validation, bounded HTTPS fetching, or verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -42,7 +37,10 @@ pub enum StatusListFetchError {
     /// TCP/TLS connection failed.
     #[error("Token Status List connection failed")]
     Connection,
-    /// Non-200 HTTP status, redirect, empty body, or oversized response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("Token Status List endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or oversized response.
     #[error("Token Status List endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// Signature, structure, or zip-bomb verification failed.
@@ -78,13 +76,7 @@ pub fn validate_status_list_url(raw: &str) -> Result<Url, StatusListFetchError> 
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(StatusListFetchError::InvalidUrl);
             }
         }
@@ -92,43 +84,10 @@ pub fn validate_status_list_url(raw: &str) -> Result<Url, StatusListFetchError> 
     Ok(url)
 }
 
-/// Download raw Token Status List bytes from a public `https://` endpoint with SSRF protection.
-pub async fn fetch_status_list_bytes(
-    raw_url: &str,
-    proxy: Option<&ProxyConfig>,
+pub(crate) async fn fetch_status_list_with_client(
+    client: &Client,
+    url: Url,
 ) -> Result<Vec<u8>, StatusListFetchError> {
-    let url = validate_status_list_url(raw_url)?;
-    let use_proxy = proxy.filter(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
-
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .https_only(true)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT);
-
-    if let Some(cfg) = use_proxy {
-        let req_proxy = cfg
-            .to_reqwest_proxy()
-            .map_err(|_| StatusListFetchError::InvalidUrl)?;
-        builder = builder.proxy(req_proxy);
-    } else if let Some(Host::Domain(domain)) = url.host() {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| StatusListFetchError::Connection)?
-            .take(MAX_ADDRESSES)
-            .collect();
-        if addrs.is_empty() || addrs.iter().any(|addr| !is_public(addr.ip())) {
-            return Err(StatusListFetchError::NonPublicAddress);
-        }
-        builder = builder.resolve_to_addrs(domain, &addrs);
-    }
-
-    let client = builder
-        .build()
-        .map_err(|_| StatusListFetchError::Connection)?;
     let mut resp = client
         .get(url)
         .header(
@@ -138,7 +97,9 @@ pub async fn fetch_status_list_bytes(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
+            if is_non_public_ip_error(&e) {
+                StatusListFetchError::NonPublicAddress
+            } else if e.is_timeout() {
                 StatusListFetchError::Timeout
             } else {
                 StatusListFetchError::Connection
@@ -146,21 +107,23 @@ pub async fn fetch_status_list_bytes(
         })?;
 
     if resp.status() != StatusCode::OK {
-        return Err(StatusListFetchError::InvalidResponse);
+        return Err(StatusListFetchError::HttpStatus(resp.status().as_u16()));
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_STATUS_LIST_DOWNLOAD_BYTES)
+        .is_some_and(|len| len > MAX_STATUS_LIST_DOWNLOAD_BYTES as u64)
     {
         return Err(StatusListFetchError::InvalidResponse);
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| StatusListFetchError::Connection)?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            StatusListFetchError::Timeout
+        } else {
+            StatusListFetchError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_STATUS_LIST_DOWNLOAD_BYTES {
             return Err(StatusListFetchError::InvalidResponse);
         }
@@ -170,26 +133,4 @@ pub async fn fetch_status_list_bytes(
         return Err(StatusListFetchError::InvalidResponse);
     }
     Ok(body)
-}
-
-/// Download and cryptographically verify an IETF Token Status List (JWT or CWT).
-pub async fn fetch_verified_status_list(
-    raw_url: &str,
-    fallback_issuer_cert_der: Option<&[u8]>,
-    proxy: Option<&ProxyConfig>,
-) -> Result<TokenStatusList, StatusListFetchError> {
-    let bytes = fetch_status_list_bytes(raw_url, proxy).await?;
-    verify_status_list(&bytes, fallback_issuer_cert_der).map_err(Into::into)
-}
-
-/// Blocking wrapper for [`fetch_verified_status_list`].
-pub fn fetch_verified_status_list_blocking(
-    raw_url: &str,
-    fallback_issuer_cert_der: Option<&[u8]>,
-    proxy: Option<&ProxyConfig>,
-) -> Result<TokenStatusList, StatusListFetchError> {
-    crate::blocking::block_on_safe(
-        fetch_verified_status_list(raw_url, fallback_issuer_cert_der, proxy),
-        || StatusListFetchError::Connection,
-    )
 }

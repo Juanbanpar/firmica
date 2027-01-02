@@ -8,28 +8,36 @@
 //! - Rejects non-HTTPS URLs by default (`allow_http: false`); `allow_http: true` may be
 //!   enabled for Member State TSL pointers that still serve XML over plain HTTP because
 //!   every downloaded TSL is cryptographically verified via XMLDSig before acceptance or caching.
-//! - Resolves DNS up front, verifies every IP is globally routable ([`crate::is_public_ip`]),
-//!   pins connections to resolved addresses when not using an explicit [`ProxyConfig`],
-//!   disables HTTP redirects and ambient environment proxies, and bounds downloads to 16 MiB.
+//! - Enforces globally routable IP resolution via [`crate::PublicIpResolver`] when not
+//!   using an explicit [`ProxyConfig`], disables HTTP redirects and ambient environment
+//!   proxies, and bounds downloads to 16 MiB.
 //! - Cache entries are always re-verified cryptographically via
 //!   [`firmica_validation::parse_verified_trusted_list_with_policy`] on read so a tampered or
 //!   expired cache file is never trusted.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    http::NetClient,
+    proxy::ProxyConfig,
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 use firmica_validation::{
     parse_verified_trusted_list_with_policy, TrustAnchor, TrustedListSummary, TslError,
     TslVerificationPolicy, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
-use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
+use reqwest::{header::ACCEPT, Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write as _,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
 };
 use url::{Host, Url};
+
+static TSL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Official European Commission EU List of Trusted Lists (LOTL) XML endpoint.
 pub const EU_LOTL_URL: &str = "https://ec.europa.eu/tools/lotl/eu-lotl.xml";
@@ -42,11 +50,6 @@ pub const MAX_TSL_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of ETSI TS 119 612 pivot-LOTL hops followed during OJ certificate rotation.
 pub const MAX_PIVOT_HOPS: usize = 32;
-
-const MAX_ADDRESSES: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options controlling SSRF-hardened TSL/LOTL fetching and verification.
 #[derive(Clone, Debug, Default)]
@@ -76,7 +79,10 @@ pub enum TslFetchError {
     /// TCP or TLS connection failed.
     #[error("TSL connection failed")]
     Connection,
-    /// Non-200 status, redirect, empty body, or response exceeding [`MAX_TSL_DOWNLOAD_BYTES`].
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("TSL endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or response exceeding [`MAX_TSL_DOWNLOAD_BYTES`].
     #[error("TSL endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// XML parsing, XMLDSig verification, signer trust, or `NextUpdate` check failed.
@@ -126,15 +132,7 @@ pub fn validate_tsl_url(raw: &str, allow_http: bool) -> Result<Url, TslFetchErro
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(TslFetchError::InvalidUrl);
             }
         }
@@ -142,75 +140,22 @@ pub fn validate_tsl_url(raw: &str, allow_http: bool) -> Result<Url, TslFetchErro
     Ok(url)
 }
 
-/// Download raw TSL/LOTL XML bytes from a validated public URL with SSRF protection
-/// and a strict 16 MiB bound. Does **not** verify XMLDSig; prefer [`fetch_verified_trusted_list`].
-pub async fn fetch_tsl_xml(
-    endpoint: &Url,
-    options: &TslFetchOptions,
-) -> Result<Vec<u8>, TslFetchError> {
-    let endpoint = validate_tsl_url(endpoint.as_str(), options.allow_http)?;
-    let client = build_tsl_client(&endpoint, options.proxy.as_ref()).await?;
-    get_tsl_xml(&client, &endpoint).await
-}
-
-/// Download an ETSI TS 119 612 Trusted List or EU LOTL XML document and cryptographically
-/// verify its enveloped XMLDSig signature against `trusted_signers` at `at_time`.
-///
-/// Returns `(verified_summary, raw_xml_bytes)` only when XMLDSig verification, signer
-/// authorization, and policy checks (`NextUpdate`) succeed.
-pub async fn fetch_verified_trusted_list(
+async fn fetch_verified_with_client(
+    client: &NetClient,
     endpoint: &Url,
     trusted_signers: &[TrustAnchor],
     at_time: SystemTime,
     options: &TslFetchOptions,
 ) -> Result<(TrustedListSummary, Vec<u8>), TslFetchError> {
-    let xml = fetch_tsl_xml(endpoint, options).await?;
-    let summary = parse_verified_trusted_list_with_policy(
-        &xml,
-        trusted_signers,
-        at_time,
-        &options.verification_policy,
-    )?;
-    Ok((summary, xml))
-}
-
-/// Perform a verified two-step **EU LOTL → Member State TSL** download:
-/// 1. Download and XMLDSig-verify the EU LOTL against caller-pinned `lotl_signers` (OJ pivot certs).
-/// 2. Locate `territory` (e.g. `"ES"`) in `PointersToOtherTSL` and extract its endorsed signing certificates.
-/// 3. Download and XMLDSig-verify that Member State's TSL against the LOTL-endorsed signing certificates.
-///
-/// Returns `(verified_lotl_summary, verified_member_state_summary)`.
-pub async fn fetch_member_state_tsl_via_lotl(
-    lotl_url: &Url,
-    lotl_signers: &[TrustAnchor],
-    territory: &str,
-    at_time: SystemTime,
-    options: &TslFetchOptions,
-) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
-    let (lotl, _) = fetch_verified_trusted_list(lotl_url, lotl_signers, at_time, options).await?;
-    let ptr = lotl
-        .pointer_for_territory(territory)
-        .ok_or(TslFetchError::TerritoryNotFound)?;
-    if ptr.signing_certificates.is_empty() {
-        return Err(TslFetchError::Verification(TslError::UntrustedSigner));
-    }
-    let ms_url = validate_tsl_url(&ptr.tsl_location, options.allow_http)?;
-    let (ms_tsl, _) =
-        fetch_verified_trusted_list(&ms_url, &ptr.signing_certificates, at_time, options).await?;
-    Ok((lotl, ms_tsl))
-}
-
-/// Blocking wrapper around [`fetch_verified_trusted_list`].
-pub fn fetch_verified_trusted_list_blocking(
-    endpoint: &Url,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &TslFetchOptions,
-) -> Result<(TrustedListSummary, Vec<u8>), TslFetchError> {
-    crate::blocking::block_on_safe(
-        fetch_verified_trusted_list(endpoint, trusted_signers, at_time, options),
-        || TslFetchError::Connection,
-    )
+    client
+        .fetch_verified_trusted_list(
+            endpoint,
+            trusted_signers,
+            at_time,
+            options.allow_http,
+            &options.verification_policy,
+        )
+        .await
 }
 
 /// Private-permission, `NextUpdate`-aware disk cache for signed ETSI TS 119 612 Trusted Lists.
@@ -274,7 +219,17 @@ impl TslDiskCache {
         }
         create_private_dir(&self.dir)?;
         let final_path = self.cache_path(url);
-        let tmp_path = final_path.with_extension("xml.tmp");
+        let uniq = TSL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.{}-{}.tmp",
+            final_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tsl.xml"),
+            std::process::id(),
+            uniq
+        );
+        let tmp_path = self.dir.join(tmp_name);
         write_private_file(&tmp_path, xml_bytes)?;
         fs::rename(&tmp_path, &final_path).map_err(|_| {
             let _ = fs::remove_file(&tmp_path);
@@ -291,13 +246,27 @@ impl TslDiskCache {
         at_time: SystemTime,
         options: &TslFetchOptions,
     ) -> Result<TrustedListSummary, TslFetchError> {
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
+        self.load_or_fetch_verified_with_client(&client, url, trusted_signers, at_time, options)
+            .await
+    }
+
+    async fn load_or_fetch_verified_with_client(
+        &self,
+        client: &NetClient,
+        url: &Url,
+        trusted_signers: &[TrustAnchor],
+        at_time: SystemTime,
+        options: &TslFetchOptions,
+    ) -> Result<TrustedListSummary, TslFetchError> {
         if let Some(cached) =
             self.get_verified(url, trusted_signers, at_time, &options.verification_policy)
         {
             return Ok(cached);
         }
         let (summary, xml) =
-            fetch_verified_trusted_list(url, trusted_signers, at_time, options).await?;
+            fetch_verified_with_client(client, url, trusted_signers, at_time, options).await?;
         self.store(url, &xml)?;
         Ok(summary)
     }
@@ -314,8 +283,30 @@ impl TslDiskCache {
         at_time: SystemTime,
         options: &TslFetchOptions,
     ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
+        self.load_or_fetch_member_state_via_lotl_with_client(
+            &client,
+            lotl_url,
+            lotl_signers,
+            territory,
+            at_time,
+            options,
+        )
+        .await
+    }
+
+    async fn load_or_fetch_member_state_via_lotl_with_client(
+        &self,
+        client: &NetClient,
+        lotl_url: &Url,
+        lotl_signers: &[TrustAnchor],
+        territory: &str,
+        at_time: SystemTime,
+        options: &TslFetchOptions,
+    ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
         let lotl = self
-            .load_or_fetch_verified(lotl_url, lotl_signers, at_time, options)
+            .load_or_fetch_verified_with_client(client, lotl_url, lotl_signers, at_time, options)
             .await?;
         let ptr = lotl
             .pointer_for_territory(territory)
@@ -325,7 +316,13 @@ impl TslDiskCache {
         }
         let ms_url = validate_tsl_url(&ptr.tsl_location, options.allow_http)?;
         let ms_tsl = self
-            .load_or_fetch_verified(&ms_url, &ptr.signing_certificates, at_time, options)
+            .load_or_fetch_verified_with_client(
+                client,
+                &ms_url,
+                &ptr.signing_certificates,
+                at_time,
+                options,
+            )
             .await?;
         Ok((lotl, ms_tsl))
     }
@@ -378,18 +375,27 @@ impl TslDiskCache {
         if pivot_urls.len() > MAX_PIVOT_HOPS || initial_signers.is_empty() {
             return Err(TslFetchError::Verification(TslError::UntrustedSigner));
         }
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
         let mut active_signers: Vec<TrustAnchor> = initial_signers.to_vec();
         let mut pivot_opts = options.clone();
         pivot_opts.verification_policy.enforce_next_update = false;
 
         for pivot_url in pivot_urls {
             let pivot_summary = self
-                .load_or_fetch_verified(pivot_url, &active_signers, at_time, &pivot_opts)
+                .load_or_fetch_verified_with_client(
+                    &client,
+                    pivot_url,
+                    &active_signers,
+                    at_time,
+                    &pivot_opts,
+                )
                 .await?;
             active_signers = extract_next_lotl_signers(&pivot_summary)?;
         }
 
-        self.load_or_fetch_member_state_via_lotl(
+        self.load_or_fetch_member_state_via_lotl_with_client(
+            &client,
             lotl_url,
             &active_signers,
             territory,
@@ -564,6 +570,17 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
         };
     }
 
+    let client = match NetClient::for_proxy(config.fetch_options.proxy.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            lotl_info.error = Some(TslFetchError::Connection);
+            return TlValidationJobSummary {
+                lotl: lotl_info,
+                trusted_lists: Vec::new(),
+            };
+        }
+    };
+
     // 1. Traverse any configured OJ pivot URLs first.
     let mut active_signers = config.lotl_signers.clone();
     let mut pivot_opts = config.fetch_options.clone();
@@ -573,7 +590,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
         let pivot_res = match &config.cache {
             Some(cache) => {
                 cache
-                    .load_or_fetch_verified(
+                    .load_or_fetch_verified_with_client(
+                        &client,
                         pivot_url,
                         &active_signers,
                         config.validation_time,
@@ -581,7 +599,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     )
                     .await
             }
-            None => fetch_verified_trusted_list(
+            None => fetch_verified_with_client(
+                &client,
                 pivot_url,
                 &active_signers,
                 config.validation_time,
@@ -609,7 +628,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
     let lotl_res = match &config.cache {
         Some(cache) => {
             cache
-                .load_or_fetch_verified(
+                .load_or_fetch_verified_with_client(
+                    &client,
                     &config.lotl_url,
                     &active_signers,
                     config.validation_time,
@@ -617,7 +637,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                 )
                 .await
         }
-        None => fetch_verified_trusted_list(
+        None => fetch_verified_with_client(
+            &client,
             &config.lotl_url,
             &active_signers,
             config.validation_time,
@@ -670,6 +691,7 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
 
     for ptr in target_pointers {
         let sem = semaphore.clone();
+        let client = client.clone();
         let cache = config.cache.clone();
         let fetch_options = config.fetch_options.clone();
         let validation_time = config.validation_time;
@@ -717,16 +739,25 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     from_cache = true;
                     Ok(hit)
                 } else {
-                    c.load_or_fetch_verified(
+                    match fetch_verified_with_client(
+                        &client,
                         &url,
                         &ptr.signing_certificates,
                         validation_time,
                         &fetch_options,
                     )
                     .await
+                    {
+                        Ok((summary, xml)) => {
+                            let _ = c.store(&url, &xml);
+                            Ok(summary)
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             } else {
-                fetch_verified_trusted_list(
+                fetch_verified_with_client(
+                    &client,
                     &url,
                     &ptr.signing_certificates,
                     validation_time,
@@ -801,60 +832,7 @@ fn extract_next_lotl_signers(
     Ok(next_ptr.signing_certificates.clone())
 }
 
-async fn build_tsl_client(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Client, TslFetchError> {
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
-        .pool_max_idle_per_host(0);
-
-    let host_str = endpoint.host_str().unwrap_or_default();
-    let use_proxy = proxy.filter(|cfg| !cfg.bypasses_host(host_str));
-
-    if let Some(cfg) = use_proxy {
-        let req_proxy = cfg
-            .to_reqwest_proxy()
-            .map_err(|_| TslFetchError::Connection)?;
-        builder = builder.proxy(req_proxy);
-    } else {
-        let addrs = resolve_public_addresses(endpoint).await?;
-        if let Some(Host::Domain(domain)) = endpoint.host() {
-            builder = builder.resolve_to_addrs(domain, &addrs);
-        }
-    }
-
-    builder.build().map_err(|_| TslFetchError::Connection)
-}
-
-async fn resolve_public_addresses(endpoint: &Url) -> Result<Vec<SocketAddr>, TslFetchError> {
-    let host = endpoint.host().ok_or(TslFetchError::InvalidUrl)?;
-    let port = endpoint
-        .port_or_known_default()
-        .ok_or(TslFetchError::InvalidUrl)?;
-    let addrs: Vec<SocketAddr> = match host {
-        Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        Host::Domain(domain) => tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| TslFetchError::Connection)?
-            .take(MAX_ADDRESSES + 1)
-            .collect(),
-    };
-    if addrs.is_empty() || addrs.len() > MAX_ADDRESSES {
-        return Err(TslFetchError::NonPublicAddress);
-    }
-    if addrs.iter().any(|addr| !is_public(addr.ip())) {
-        return Err(TslFetchError::NonPublicAddress);
-    }
-    Ok(addrs)
-}
-
-async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetchError> {
+pub(crate) async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetchError> {
     let mut response = client
         .get(endpoint.clone())
         .header(
@@ -865,7 +843,7 @@ async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetc
         .await
         .map_err(classify_error)?;
     if response.status() != StatusCode::OK {
-        return Err(TslFetchError::InvalidResponse);
+        return Err(TslFetchError::HttpStatus(response.status().as_u16()));
     }
     if response
         .content_length()
@@ -891,7 +869,9 @@ async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetc
 }
 
 fn classify_error(err: reqwest::Error) -> TslFetchError {
-    if err.is_timeout() {
+    if is_non_public_ip_error(&err) {
+        TslFetchError::NonPublicAddress
+    } else if err.is_timeout() {
         TslFetchError::Timeout
     } else {
         TslFetchError::Connection
@@ -950,6 +930,8 @@ mod tests {
         sign::Signer,
         x509::{extension::BasicConstraints, X509Builder, X509NameBuilder},
     };
+    use reqwest::redirect::Policy;
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1120,10 +1102,10 @@ mod tests {
         let fetched = get_tsl_xml(&client, &url).await.unwrap();
         assert_eq!(fetched, signed_tsl);
 
-        // Redirect fails closed.
+        // Redirect fails closed with structured HTTP status.
         assert_eq!(
             get_tsl_xml(&client, &url).await,
-            Err(TslFetchError::InvalidResponse)
+            Err(TslFetchError::HttpStatus(302))
         );
         server.await.unwrap();
 

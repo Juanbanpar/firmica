@@ -4,7 +4,7 @@
 //! per ETSI EN 319 132-1 §5.3–§5.5.
 
 use crate::{
-    canonical::{document_with_spec, parse_c14n_node, subtree_at_with_spec, C14nSpec},
+    canonical::{document_with_spec, parse_c14n_node, C14nSpec, ParsedXml},
     legacy::inspect_legacy_xades,
     markup::escape_xml,
     ExtractedTimestamp, VerificationError, XadesError, BASE64, DS, ENVELOPED, EXC,
@@ -318,11 +318,12 @@ fn extract_validation_data_inner(
         (!bytes.is_empty()).then_some(bytes)
     };
 
+    let parsed_xml = ParsedXml::parse(text).ok();
     for sig in doc
         .descendants()
         .filter(|n| n.has_tag_name((DS, "Signature")))
     {
-        let legacy = inspect_legacy_xades(text, &doc, sig, &mut data);
+        let legacy = inspect_legacy_xades(text, &doc, parsed_xml.as_ref(), sig, &mut data);
         for node in sig.descendants().filter(Node::is_element) {
             if node.has_tag_name((XADES, "EncapsulatedX509Certificate"))
                 || (include_key_info_certs && node.has_tag_name((DS, "X509Certificate")))
@@ -357,9 +358,15 @@ fn extract_validation_data_inner(
                     Some(cm) => parse_c14n_node(cm).ok_or(VerificationError::Unsupported)?,
                     None => C14nSpec::new(C14nMode::Inclusive),
                 };
-                let target_bytes =
-                    compute_archive_input_for_sig_spec(text, &doc, sig, &spec, Some(node.id()))
-                        .map_err(|_| VerificationError::Invalid)?;
+                let target_bytes = compute_archive_input_for_sig_spec_with_parsed(
+                    text,
+                    &doc,
+                    parsed_xml.as_ref(),
+                    sig,
+                    &spec,
+                    Some(node.id()),
+                )
+                .map_err(|_| VerificationError::Invalid)?;
                 let mut found_enc = false;
                 for enc in node
                     .children()
@@ -390,9 +397,29 @@ pub(crate) fn compute_archive_input_for_sig_spec(
     c14n_spec: &C14nSpec,
     stop_before_archive_id: Option<roxmltree::NodeId>,
 ) -> Result<Vec<u8>, ()> {
-    let parts = collect_signature_components_for_sig_spec(
+    compute_archive_input_for_sig_spec_with_parsed(
         text,
         doc,
+        None,
+        sig,
+        c14n_spec,
+        stop_before_archive_id,
+    )
+}
+
+/// Variant of [`compute_archive_input_for_sig_spec`] reusing an already-parsed [`ParsedXml`] DOM.
+pub(crate) fn compute_archive_input_for_sig_spec_with_parsed(
+    text: &str,
+    doc: &Document<'_>,
+    parsed_xml: Option<&ParsedXml>,
+    sig: Node<'_, '_>,
+    c14n_spec: &C14nSpec,
+    stop_before_archive_id: Option<roxmltree::NodeId>,
+) -> Result<Vec<u8>, ()> {
+    let parts = collect_signature_components_for_sig_spec_with_parsed(
+        text,
+        doc,
+        parsed_xml,
         sig,
         c14n_spec,
         stop_before_archive_id,
@@ -415,6 +442,32 @@ pub(crate) fn collect_signature_components_for_sig_spec(
     c14n_spec: &C14nSpec,
     stop_before_unsigned_prop_id: Option<roxmltree::NodeId>,
 ) -> Result<Vec<Vec<u8>>, ()> {
+    collect_signature_components_for_sig_spec_with_parsed(
+        text,
+        doc,
+        None,
+        sig,
+        c14n_spec,
+        stop_before_unsigned_prop_id,
+    )
+}
+
+fn collect_signature_components_for_sig_spec_with_parsed(
+    text: &str,
+    doc: &Document<'_>,
+    parsed_xml: Option<&ParsedXml>,
+    sig: Node<'_, '_>,
+    c14n_spec: &C14nSpec,
+    stop_before_unsigned_prop_id: Option<roxmltree::NodeId>,
+) -> Result<Vec<Vec<u8>>, ()> {
+    let owned_parsed;
+    let parsed = match parsed_xml {
+        Some(p) => p,
+        None => {
+            owned_parsed = ParsedXml::parse(text).map_err(|_| ())?;
+            &owned_parsed
+        }
+    };
     let mut ids: BTreeMap<&str, Node<'_, '_>> = BTreeMap::new();
     let mut top_level_sig_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for node in doc.descendants().filter(Node::is_element) {
@@ -449,7 +502,9 @@ pub(crate) fn collect_signature_components_for_sig_spec(
                 })
                 .position(|n| n.id() == target.id())
                 .ok_or(())?;
-            let c14n = subtree_at_with_spec(text, ns, name, idx, spec).map_err(|_| ())?;
+            let c14n = parsed
+                .subtree_at_with_spec(ns, name, idx, spec)
+                .map_err(|_| ())?;
             out.extend_from_slice(&c14n);
             Ok(())
         };

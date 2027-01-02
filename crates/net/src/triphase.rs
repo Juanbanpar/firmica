@@ -13,7 +13,7 @@
 
 use crate::{
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use base64::{
@@ -159,15 +159,7 @@ pub fn validate_triphase_url(raw: &str) -> Result<Url, TriphaseError> {
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(TriphaseError::InvalidUrl);
             }
         }
@@ -523,10 +515,23 @@ impl Default for TriphaseBatchClient {
 }
 
 impl TriphaseBatchClient {
+    /// Construct a triphase batch client sharing a preconfigured [`crate::NetClient`]
+    /// (reusing its connection pool, custom root CAs, timeouts, and proxy).
+    pub fn with_net_client(net_client: &crate::http::NetClient) -> Self {
+        Self {
+            proxy: net_client.proxy().cloned(),
+            direct_client: net_client.public_https_direct_client().ok(),
+            proxied_client: net_client.https_proxied_client().cloned(),
+            #[cfg(any(test, feature = "test-loopback"))]
+            allow_loopback_http: false,
+        }
+    }
+
     /// Construct a production SSRF-hardened client (requires public `https://` endpoints).
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
         let direct_client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .https_only(true)
@@ -536,9 +541,10 @@ impl TriphaseBatchClient {
             .build()
             .ok();
         let proxied_client = proxy.as_ref().and_then(|cfg| {
-            let reqwest_proxy = reqwest::Proxy::all(cfg.url().as_str()).ok()?;
+            let reqwest_proxy = cfg.to_reqwest_proxy().ok()?;
             Client::builder()
                 .redirect(Policy::none())
+                .retry(reqwest::retry::never())
                 .no_proxy()
                 .proxy(reqwest_proxy)
                 .https_only(true)
@@ -562,6 +568,7 @@ impl TriphaseBatchClient {
     pub fn new_loopback_for_tests() -> Self {
         let direct_client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -686,13 +693,19 @@ impl TriphaseBatchClient {
         }
         if resp
             .content_length()
-            .is_some_and(|len| len as usize > MAX_TRIPHASE_RESPONSE_BYTES)
+            .is_some_and(|len| len > MAX_TRIPHASE_RESPONSE_BYTES as u64)
         {
             return Err(TriphaseError::HttpResponse);
         }
         let mut resp = resp;
         let mut out = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| TriphaseError::Connection)? {
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                TriphaseError::Timeout
+            } else {
+                TriphaseError::Connection
+            }
+        })? {
             if out.len().saturating_add(chunk.len()) > MAX_TRIPHASE_RESPONSE_BYTES {
                 return Err(TriphaseError::HttpResponse);
             }

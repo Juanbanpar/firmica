@@ -61,8 +61,9 @@ pub use assessment::{
 };
 #[cfg(feature = "full")]
 pub use chain::{
-    verify_certificate_chain, verify_certificate_chain_with_model, ChainStatus, ChainVerification,
-    TrustAnchor, ValidationModel,
+    verify_certificate_chain, verify_certificate_chain_with_model,
+    verify_certificate_chain_with_pool, ChainStatus, ChainVerification, TrustAnchor,
+    TrustAnchorPool, ValidationModel,
 };
 #[cfg(feature = "full")]
 pub use crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy, RsaKeySizeRule};
@@ -89,10 +90,11 @@ pub use eaa::{
 };
 #[cfg(feature = "full")]
 pub use etsi_engine::{
-    validate_signature_etsi, BuildingBlockResult, ConstraintLevel, EtsiSignatureValidation,
-    EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind, ProofOfExistence,
-    SignatureValidationInput, TimestampValidationInput, TimestampValidationResult,
-    ValidationConstraintLevels, ValidationIndication, ValidationSubIndication,
+    validate_signature_etsi, validate_signature_etsi_at, BuildingBlockResult, ConstraintLevel,
+    EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
+    ProofOfExistence, SignatureValidationInput, TimestampValidationInput,
+    TimestampValidationResult, ValidationConstraintLevels, ValidationIndication,
+    ValidationSubIndication,
 };
 #[cfg(feature = "full")]
 pub use lote::{
@@ -147,9 +149,10 @@ pub use report::{
 };
 #[cfg(feature = "full")]
 pub use revocation::{
-    build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce, verify_crl,
-    verify_crl_detailed, verify_ocsp_response, verify_ocsp_response_detailed,
-    RevocationCheckOptions, RevocationDetails, RevocationError, RevocationSource, RevocationStatus,
+    build_ocsp_request, build_ocsp_request_sha1, build_ocsp_request_with_nonce,
+    peek_crl_cache_next_update, peek_ocsp_cache_next_update, verify_crl, verify_crl_detailed,
+    verify_ocsp_response, verify_ocsp_response_detailed, RevocationCheckOptions, RevocationDetails,
+    RevocationError, RevocationSource, RevocationStatus,
 };
 pub use time::current_time;
 pub use time::{format_iso8601_time, parse_iso8601_time};
@@ -171,7 +174,8 @@ pub use tsl_sig::{
 };
 #[cfg(feature = "full")]
 pub use validators::{
-    validate_certificate_etsi, validate_evidence_record_etsi, validate_timestamp_etsi,
+    validate_certificate_etsi, validate_certificate_etsi_at, validate_evidence_record_etsi,
+    validate_evidence_record_etsi_at, validate_timestamp_etsi, validate_timestamp_etsi_at,
     CertificateValidationInput, CertificateValidationReport, StandaloneEvidenceRecordInput,
     StandaloneEvidenceRecordReport, StandaloneTimestampValidationInput,
     StandaloneTimestampValidationReport,

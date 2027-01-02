@@ -11,14 +11,15 @@
 
 use crate::{
     chain::{
-        extract_ski_key_id, is_valid_at, oid_to_digest, verify_cert_link, verify_certificate_chain,
-        verify_x509_signature, ChainStatus, TrustAnchor,
+        extract_ski_key_id, is_valid_at, oid_to_digest, verify_cert_link,
+        verify_certificate_chain_with_pool, verify_x509_signature, ChainStatus, TrustAnchor,
+        TrustAnchorPool, ValidationModel,
     },
     time::format_iso8601_time,
 };
 use der::{
     asn1::{BitString, GeneralizedTime, ObjectIdentifier, OctetString},
-    Any, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
+    Any, AnyRef, Decode, Encode, Reader, Sequence, SliceReader, Tag, Tagged,
 };
 use firmica_signing::{limits::MAX_CERTIFICATE_BYTES, DigestAlgorithm};
 use sha1::{Digest as _, Sha1};
@@ -115,8 +116,9 @@ pub enum RevocationStatus {
 pub struct RevocationCheckOptions {
     /// Additional intermediate certificates used to verify multi-hop OCSP responder chains.
     pub extra_certs_der: Vec<Vec<u8>>,
-    /// Trusted anchors (including TSL `OCSP/QC` or `CRL/QC` anchors) for responder/indirect CRL trust.
-    pub trust_anchors: Vec<TrustAnchor>,
+    /// Pre-parsed trusted anchors (including TSL `OCSP/QC` or `CRL/QC` anchors) for responder
+    /// and indirect CRL trust.
+    pub trust_anchors: TrustAnchorPool,
     /// Expected RFC 6960 `id-pkix-ocsp-nonce` bytes; mismatch invalidates the OCSP response.
     pub expected_nonce: Option<Vec<u8>>,
     /// When `true`, require Common PKI `id-isismtt-at-certHash` (`1.3.36.8.3.13`) to be present
@@ -400,42 +402,71 @@ pub fn verify_crl_detailed(
     at_time: SystemTime,
     options: &RevocationCheckOptions,
 ) -> RevocationDetails {
+    verify_crl_detailed_at_times(crl_der, cert_der, issuer_der, &[at_time], options)
+        .into_iter()
+        .next()
+        .map_or_else(RevocationDetails::invalid, |(_, details)| details)
+}
+
+/// Parse and cryptographically verify a base CRL (and its matching serial entry) **once**,
+/// then evaluate its validity window and optional delta CRLs across every instant in `times`.
+///
+/// Avoids redundant multi-MiB DER parses and RSA/ECDSA CRL signature verifications when
+/// ETSI EN 319 102-1 probes revocation across multiple control times (validation time,
+/// Best Signature Time, and POE instants).
+pub(crate) fn verify_crl_detailed_at_times(
+    crl_der: &[u8],
+    cert_der: &[u8],
+    issuer_der: &[u8],
+    times: &[SystemTime],
+    options: &RevocationCheckOptions,
+) -> Vec<(SystemTime, RevocationDetails)> {
+    let invalid_all = || {
+        times
+            .iter()
+            .copied()
+            .map(|t| (t, RevocationDetails::invalid()))
+            .collect()
+    };
+    if times.is_empty() {
+        return Vec::new();
+    }
     if crl_der.is_empty()
         || crl_der.len() > MAX_CRL_BYTES
         || cert_der.len() > MAX_CERTIFICATE_BYTES
         || issuer_der.len() > MAX_CERTIFICATE_BYTES
     {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
     let (Ok(crl), Ok(cert), Ok(cert_issuer)) = (
         CertificateList::from_der(crl_der),
         Certificate::from_der(cert_der),
         Certificate::from_der(issuer_der),
     ) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
     // Parse CRL extensions and fail closed on unrecognized critical extensions.
     let Ok(crl_exts) = parse_crl_extensions(&crl) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
     // Reject standalone delta CRLs used directly as a base CRL (they only apply via options.delta_crls_der).
     if crl_exts.delta_crl_indicator.is_some() {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
 
     // Partitioned CRL checks (`IssuingDistributionPoint`, RFC 5280 §5.2.5).
     if let Some(idp) = &crl_exts.idp {
         if idp.only_contains_attribute_certs {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
         let target_is_ca = cert_is_ca(&cert);
         if idp.only_contains_user_certs && target_is_ca {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
         if idp.only_contains_ca_certs && !target_is_ca {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
     }
     let is_indirect_crl = crl_exts.idp.as_ref().is_some_and(|i| i.indirect_crl);
@@ -447,59 +478,54 @@ pub fn verify_crl_detailed(
         } else if is_indirect_crl {
             match find_indirect_crl_signer(&crl, options) {
                 Some(pair) => pair,
-                None => return RevocationDetails::invalid(),
+                None => return invalid_all(),
             }
         } else {
-            return RevocationDetails::invalid();
+            return invalid_all();
         };
 
     if !issuer_allows_crl_sign(&crl_signer) {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
     // Check AKI keyIdentifier against CRL signer's SKI when both are present.
     if let (Some(crl_aki), Some(signer_ski)) =
         (&crl_exts.aki_key_id, extract_ski_key_id(&crl_signer))
     {
         if crl_aki != &signer_ski {
-            return RevocationDetails::invalid();
+            return invalid_all();
         }
     }
 
     let Ok(tbs_der) = crl.tbs_cert_list.to_der() else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
     let Some(sig_bytes) = crl.signature.as_bytes() else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
     if verify_x509_signature(&crl_signer, &crl.signature_algorithm, &tbs_der, sig_bytes).is_err() {
-        return RevocationDetails::invalid();
+        return invalid_all();
     }
 
     let this_update = crl.tbs_cert_list.this_update.to_system_time();
-    if at_time + CLOCK_SKEW < this_update {
-        return RevocationDetails::invalid();
-    }
     let next_update_time = crl.tbs_cert_list.next_update.map(|t| t.to_system_time());
-    if let Some(next_up) = next_update_time {
-        if at_time > next_up + CLOCK_SKEW {
-            return RevocationDetails::invalid();
-        }
-    }
 
-    // Look up entry in the base CRL (respecting sticky `certificateIssuer` for indirect CRLs).
-    let Ok(mut matched_entry) = find_crl_entry(
+    // Look up entry in the base CRL ONCE (respecting sticky `certificateIssuer` for indirect CRLs).
+    let Ok(base_matched_entry) = find_crl_entry(
         &crl,
         &cert.tbs_certificate.serial_number,
         &cert_issuer.tbs_certificate.subject,
         is_indirect_crl,
     ) else {
-        return RevocationDetails::invalid();
+        return invalid_all();
     };
 
-    let mut effective_this_update = this_update;
-    let mut effective_next_update = next_update_time;
-
-    // Merge any matching RFC 5280 §5.2.4 delta CRLs supplied in `options.delta_crls_der`.
+    // Pre-verify any applicable RFC 5280 §5.2.4 delta CRLs ONCE across all probe times.
+    struct VerifiedDelta {
+        this_update: SystemTime,
+        next_update: Option<SystemTime>,
+        matched_entry: Option<(SystemTime, Option<String>)>,
+    }
+    let mut verified_deltas: Vec<VerifiedDelta> = Vec::new();
     if let Some(base_num) = &crl_exts.crl_number {
         for delta_der in &options.delta_crls_der {
             if delta_der.is_empty() || delta_der.len() > MAX_CRL_BYTES {
@@ -543,19 +569,6 @@ pub fn verify_crl_detailed(
             {
                 continue;
             }
-            let d_this = delta_crl.tbs_cert_list.this_update.to_system_time();
-            if at_time + CLOCK_SKEW < d_this {
-                continue;
-            }
-            let d_next = delta_crl
-                .tbs_cert_list
-                .next_update
-                .map(|t| t.to_system_time());
-            if let Some(dn) = d_next {
-                if at_time > dn + CLOCK_SKEW {
-                    continue;
-                }
-            }
             let delta_indirect = delta_exts.idp.as_ref().is_some_and(|i| i.indirect_crl);
             let Ok(delta_match) = find_crl_entry(
                 &delta_crl,
@@ -565,54 +578,95 @@ pub fn verify_crl_detailed(
             ) else {
                 continue;
             };
-            if d_this >= effective_this_update {
-                effective_this_update = d_this;
-                effective_next_update = d_next.or(effective_next_update);
+            verified_deltas.push(VerifiedDelta {
+                this_update: delta_crl.tbs_cert_list.this_update.to_system_time(),
+                next_update: delta_crl
+                    .tbs_cert_list
+                    .next_update
+                    .map(|t| t.to_system_time()),
+                matched_entry: delta_match,
+            });
+        }
+    }
+
+    let mut results = Vec::with_capacity(times.len());
+    for &at_time in times {
+        if at_time + CLOCK_SKEW < this_update {
+            results.push((at_time, RevocationDetails::invalid()));
+            continue;
+        }
+        if let Some(next_up) = next_update_time {
+            if at_time > next_up + CLOCK_SKEW {
+                results.push((at_time, RevocationDetails::invalid()));
+                continue;
             }
-            if let Some((rev_time, reason)) = delta_match {
+        }
+
+        let mut matched_entry = base_matched_entry.clone();
+        let mut effective_this_update = this_update;
+        let mut effective_next_update = next_update_time;
+
+        for delta in &verified_deltas {
+            if at_time + CLOCK_SKEW < delta.this_update {
+                continue;
+            }
+            if let Some(dn) = delta.next_update {
+                if at_time > dn + CLOCK_SKEW {
+                    continue;
+                }
+            }
+            if delta.this_update >= effective_this_update {
+                effective_this_update = delta.this_update;
+                effective_next_update = delta.next_update.or(effective_next_update);
+            }
+            if let Some((rev_time, ref reason)) = delta.matched_entry {
                 if reason.as_deref() == Some("removeFromCRL") {
                     matched_entry = None;
                 } else {
-                    matched_entry = Some((rev_time, reason));
+                    matched_entry = Some((rev_time, reason.clone()));
                 }
             }
         }
-    }
 
-    let status = match matched_entry {
-        Some((rev_time, reason)) if reason.as_deref() == Some("certificateHold") => {
-            RevocationStatus::OnHold {
+        let status = match matched_entry {
+            Some((rev_time, reason)) if reason.as_deref() == Some("certificateHold") => {
+                RevocationStatus::OnHold {
+                    source: RevocationSource::Crl,
+                    revocation_time: format_iso8601_time(rev_time),
+                }
+            }
+            Some((rev_time, reason)) => RevocationStatus::Revoked {
                 source: RevocationSource::Crl,
                 revocation_time: format_iso8601_time(rev_time),
-            }
-        }
-        Some((rev_time, reason)) => RevocationStatus::Revoked {
-            source: RevocationSource::Crl,
-            revocation_time: format_iso8601_time(rev_time),
-            reason,
-        },
-        None => RevocationStatus::Good {
-            source: RevocationSource::Crl,
-            this_update: Some(format_iso8601_time(effective_this_update)),
-            next_update: effective_next_update.map(format_iso8601_time),
-        },
-    };
+                reason,
+            },
+            None => RevocationStatus::Good {
+                source: RevocationSource::Crl,
+                this_update: Some(format_iso8601_time(effective_this_update)),
+                next_update: effective_next_update.map(format_iso8601_time),
+            },
+        };
 
-    RevocationDetails {
-        status,
-        produced_at: Some(effective_this_update),
-        this_update: Some(effective_this_update),
-        next_update: effective_next_update,
-        archive_cutoff: None,
-        expired_certs_on_crl: crl_exts.expired_certs_on_crl,
-        crl_number: crl_exts.crl_number,
-        is_delta_crl: false,
-        is_indirect_crl,
-        responder_has_ocsp_nocheck: false,
-        cert_hash_matched: None,
-        nonce_matched: None,
-        responder_cert_der: Some(crl_signer_der),
+        results.push((
+            at_time,
+            RevocationDetails {
+                status,
+                produced_at: Some(effective_this_update),
+                this_update: Some(effective_this_update),
+                next_update: effective_next_update,
+                archive_cutoff: None,
+                expired_certs_on_crl: crl_exts.expired_certs_on_crl,
+                crl_number: crl_exts.crl_number.clone(),
+                is_delta_crl: false,
+                is_indirect_crl,
+                responder_has_ocsp_nocheck: false,
+                cert_hash_matched: None,
+                nonce_matched: None,
+                responder_cert_der: Some(crl_signer_der.clone()),
+            },
+        ));
     }
+    results
 }
 
 /// Cryptographically verify a DER-encoded RFC 6960 `OCSPResponse` against `issuer_der`
@@ -704,41 +758,53 @@ fn verify_ocsp_inner(
         if responder_matches_cert(&resp_data.responder_id, &issuer) {
             (issuer.clone(), issuer_der.to_vec(), false, None)
         } else {
+            let mut seen_candidates: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
             let mut candidate_certs: Vec<(Vec<u8>, Certificate)> = Vec::new();
+            let mut all_intermediates: Vec<Vec<u8>> = Vec::new();
             for (raw, c) in &basic.embedded_certs {
-                candidate_certs.push((raw.clone(), c.clone()));
+                if seen_candidates.insert(raw.clone()) {
+                    all_intermediates.push(raw.clone());
+                    candidate_certs.push((raw.clone(), c.clone()));
+                }
             }
             for raw in &options.extra_certs_der {
                 if let Ok(c) = Certificate::from_der(raw) {
-                    if !candidate_certs.iter().any(|(d, _)| d == raw) {
+                    if seen_candidates.insert(raw.clone()) {
+                        all_intermediates.push(raw.clone());
                         candidate_certs.push((raw.clone(), c));
                     }
                 }
             }
-            for anchor in &options.trust_anchors {
-                if let Ok(c) = Certificate::from_der(&anchor.certificate_der) {
-                    if !candidate_certs
-                        .iter()
-                        .any(|(d, _)| d == &anchor.certificate_der)
-                    {
-                        candidate_certs.push((anchor.certificate_der.clone(), c));
+            all_intermediates.push(issuer_der.to_vec());
+
+            // Query pre-parsed TrustAnchorPool in O(1) for ByName or zero-reparse scan for ByKey
+            // without cloning thousands of non-matching TSL anchors into `all_intermediates`.
+            match &resp_data.responder_id {
+                ResponderId::ByName(name) => {
+                    if let Ok(name_der) = name.to_der() {
+                        for (anchor, cert) in options.trust_anchors.find_by_subject_der(&name_der) {
+                            if seen_candidates.insert(anchor.certificate_der.clone()) {
+                                candidate_certs
+                                    .push((anchor.certificate_der.clone(), cert.clone()));
+                            }
+                        }
+                    }
+                }
+                ResponderId::ByKey(_) => {
+                    for (anchor, cert) in options.trust_anchors.iter_parsed() {
+                        if responder_matches_cert(&resp_data.responder_id, cert)
+                            && seen_candidates.insert(anchor.certificate_der.clone())
+                        {
+                            candidate_certs.push((anchor.certificate_der.clone(), cert.clone()));
+                        }
                     }
                 }
             }
 
-            let mut all_intermediates: Vec<Vec<u8>> =
-                candidate_certs.iter().map(|(d, _)| d.clone()).collect();
-            all_intermediates.push(issuer_der.to_vec());
-
-            let mut responder_anchors = options.trust_anchors.clone();
-            if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
-                if !responder_anchors
-                    .iter()
-                    .any(|a| a.certificate_der == iss_anchor.certificate_der)
-                {
-                    responder_anchors.push(iss_anchor);
-                }
-            }
+            // Lazily extend the delegated responder anchor pool with `issuer_der` only if direct
+            // link verification against `issuer` fails.
+            let mut responder_pool: Option<TrustAnchorPool> = None;
 
             let found = candidate_certs.into_iter().find_map(|(raw, cand)| {
                 if !responder_matches_cert(&resp_data.responder_id, &cand) {
@@ -749,21 +815,26 @@ fn verify_ocsp_inner(
                 }
                 // Direct TSL OCSP/QC pinned anchor may omit EKU in rare legacy profiles,
                 // otherwise delegated responders must carry id-kp-OCSPSigning.
-                let is_pinned_anchor = options
-                    .trust_anchors
-                    .iter()
-                    .any(|a| a.certificate_der == raw);
+                let is_pinned_anchor = options.trust_anchors.contains_cert_der(&raw);
                 if !is_pinned_anchor && !has_ocsp_signing_eku(&cand) {
                     return None;
                 }
                 if verify_cert_link(&cand, &issuer).is_ok() {
                     return Some((cand, raw, true, Some(issuer_der.to_vec())));
                 }
-                let chain = verify_certificate_chain(
+                let pool = responder_pool.get_or_insert_with(|| {
+                    let mut p = options.trust_anchors.clone();
+                    if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
+                        p.push(iss_anchor);
+                    }
+                    p
+                });
+                let chain = verify_certificate_chain_with_pool(
                     &raw,
                     &all_intermediates,
-                    &responder_anchors,
+                    pool,
                     responder_check_time,
+                    ValidationModel::Shell,
                 );
                 if matches!(chain.status, ChainStatus::Trusted { .. }) {
                     return Some((cand, raw, true, chain.issuer_der));
@@ -1026,19 +1097,24 @@ fn find_indirect_crl_signer(
     crl: &CertificateList,
     options: &RevocationCheckOptions,
 ) -> Option<(Certificate, Vec<u8>)> {
-    let mut candidates: Vec<Vec<u8>> = options.trusted_crl_issuers_der.clone();
-    for a in &options.trust_anchors {
-        if !candidates.contains(&a.certificate_der) {
-            candidates.push(a.certificate_der.clone());
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    for raw in &options.trusted_crl_issuers_der {
+        if !seen.insert(raw.as_slice()) {
+            continue;
+        }
+        if let Ok(cert) = Certificate::from_der(raw) {
+            if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer
+                && issuer_allows_crl_sign(&cert)
+            {
+                return Some((cert, raw.clone()));
+            }
         }
     }
-    for raw in candidates {
-        let Ok(cert) = Certificate::from_der(&raw) else {
-            continue;
-        };
-        if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer && issuer_allows_crl_sign(&cert)
-        {
-            return Some((cert, raw));
+    if let Ok(issuer_der) = crl.tbs_cert_list.issuer.to_der() {
+        for (anchor, cert) in options.trust_anchors.find_by_subject_der(&issuer_der) {
+            if seen.insert(anchor.certificate_der.as_slice()) && issuer_allows_crl_sign(cert) {
+                return Some((cert.clone(), anchor.certificate_der.clone()));
+            }
         }
     }
     None
@@ -1518,6 +1594,147 @@ fn cert_id_matches(
     let expected_key_hash = alg.digest(issuer_key_bytes);
     cert_id.issuer_name_hash.as_bytes() == expected_name_hash.as_slice()
         && cert_id.issuer_key_hash.as_bytes() == expected_key_hash.as_slice()
+}
+
+/// Lightweight pre-cache inspection of a DER RFC 6960 `OCSPResponse`.
+///
+/// Returns `Some(earliest_next_update)` **only** when the outer `responseStatus` is
+/// `successful (0)` and a well-formed `BasicOCSPResponse` with at least one non-`Unknown`
+/// `SingleResponse` is present (rejecting `tryLater`, `internalError`, `malformedRequest`,
+/// transient `unknown` replies, or garbage HTTP 200 payloads so they never poison a cache).
+pub fn peek_ocsp_cache_next_update(ocsp_der: &[u8]) -> Option<Option<SystemTime>> {
+    if ocsp_der.is_empty() || ocsp_der.len() > MAX_OCSP_BYTES {
+        return None;
+    }
+    let basic_der = extract_basic_ocsp_bytes(ocsp_der).ok()?;
+    let basic = parse_basic_ocsp(&basic_der).ok()?;
+    let resp_data = parse_response_data(&basic.tbs_raw).ok()?;
+    if resp_data.single_responses.is_empty() {
+        return None;
+    }
+    let mut earliest: Option<SystemTime> = None;
+    for sr in &resp_data.single_responses {
+        if matches!(sr.status, ParsedOcspCertStatus::Unknown) {
+            return None;
+        }
+        if let Some(nu) = sr.next_update {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(nu),
+                None => nu,
+            });
+        }
+    }
+    Some(earliest)
+}
+
+/// Lightweight O(1) pre-cache inspection of a DER RFC 5280 `CertificateList` (CRL).
+///
+/// Validates outer `CertificateList` framing and extracts `tbsCertList.nextUpdate`
+/// without decoding the `revokedCertificates` list. Returns `Some(next_update)` on
+/// structurally valid CRL DER, or `None` on malformed/garbage payloads.
+pub fn peek_crl_cache_next_update(crl_der: &[u8]) -> Option<Option<SystemTime>> {
+    peek_crl_outer_header(crl_der).map(|(_, next_update)| next_update)
+}
+
+/// Strict O(1) RFC 5280 `CertificateList` outer & `TBSCertList` header parser shared by
+/// [`peek_crl_cache_next_update`] and `crypto_policy::check_crl_crypto`.
+///
+/// Validates `MAX_CRL_BYTES`, strict `BIT STRING` encoding for `signatureValue`,
+/// `signature` `AlgorithmIdentifier`, `issuer` `Name`, and `thisUpdate` `Time` (rejecting
+/// X.509 certificates, empty `tbsCertList`, and malformed `BIT STRING`s) without decoding
+/// `revokedCertificates`.
+pub(crate) fn peek_crl_outer_header(
+    crl_der: &[u8],
+) -> Option<(AlgorithmIdentifierOwned, Option<SystemTime>)> {
+    if crl_der.is_empty() || crl_der.len() > MAX_CRL_BYTES {
+        return None;
+    }
+    let mut outer = SliceReader::new(crl_der).ok()?;
+    let parsed = outer
+        .sequence(|seq| {
+            let tbs = AnyRef::decode(seq)?;
+            if tbs.tag() != Tag::Sequence {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::Sequence),
+                        actual: tbs.tag(),
+                    },
+                    seq.position(),
+                ));
+            }
+            let sig_alg = AlgorithmIdentifierOwned::decode(seq)?;
+            let _sig_val = der::asn1::BitStringRef::decode(seq)?;
+            if !seq.is_finished() {
+                return Err(der::Error::new(
+                    der::ErrorKind::TrailingData {
+                        decoded: seq.position(),
+                        remaining: seq.remaining_len(),
+                    },
+                    seq.position(),
+                ));
+            }
+            let mut tr = SliceReader::new(tbs.value())?;
+            let mut is_v2 = false;
+            if tr.peek_tag()? == Tag::Integer {
+                // RFC 5280 §5.1.2.1: optional version must be v2(1).
+                let ver = AnyRef::decode(&mut tr)?;
+                if ver.value() != [1] {
+                    return Err(der::Error::new(
+                        der::ErrorKind::Value { tag: Tag::Integer },
+                        tr.position(),
+                    ));
+                }
+                is_v2 = true;
+            }
+            // Both v1 and v2 CRLs carry a full RFC 5280 `AlgorithmIdentifier` here.
+            let _tbs_sig = AlgorithmIdentifierOwned::decode(&mut tr)?;
+            let issuer = AnyRef::decode(&mut tr)?;
+            if issuer.tag() != Tag::Sequence {
+                return Err(der::Error::new(
+                    der::ErrorKind::TagUnexpected {
+                        expected: Some(Tag::Sequence),
+                        actual: issuer.tag(),
+                    },
+                    tr.position(),
+                ));
+            }
+            let _this_update = x509_cert::time::Time::decode(&mut tr)?;
+            let nu = if let Ok(tag) = tr.peek_tag() {
+                if tag == Tag::UtcTime || tag == Tag::GeneralizedTime {
+                    Some(x509_cert::time::Time::decode(&mut tr)?.to_system_time())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // O(1) structural tail check: skip optional `revokedCertificates` (SEQUENCE)
+            // and v2-only `crlExtensions` ([0] EXPLICIT) without descending, then require EOF.
+            if let Ok(Tag::Sequence) = tr.peek_tag() {
+                let _revoked = AnyRef::decode(&mut tr)?;
+            }
+            if is_v2 {
+                if let Ok(Tag::ContextSpecific {
+                    number: der::TagNumber::N0,
+                    constructed: true,
+                }) = tr.peek_tag()
+                {
+                    let _exts = AnyRef::decode(&mut tr)?;
+                }
+            }
+            if !tr.is_finished() {
+                return Err(der::Error::new(
+                    der::ErrorKind::TrailingData {
+                        decoded: tr.position(),
+                        remaining: tr.remaining_len(),
+                    },
+                    tr.position(),
+                ));
+            }
+            Ok((sig_alg, nu))
+        })
+        .ok()?;
+    outer.is_finished().then_some(parsed)
 }
 
 fn parse_crl_reason(der_bytes: &[u8]) -> Option<String> {

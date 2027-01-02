@@ -249,15 +249,9 @@ pub fn validate_eaa_qualification(
     let mut cert_policy = policy.clone();
     cert_policy.validation_time = validation_time;
     for lote in input.lotes {
-        for anchor in lote.active_trust_anchors_at(check_time) {
-            if !cert_policy
-                .trust_anchors
-                .iter()
-                .any(|a| a.certificate_der == anchor.certificate_der)
-            {
-                cert_policy.trust_anchors.push(anchor);
-            }
-        }
+        cert_policy
+            .trust_anchors
+            .extend(lote.active_trust_anchors_at(check_time));
     }
     let cert_report = validate_certificate_etsi(
         &CertificateValidationInput {

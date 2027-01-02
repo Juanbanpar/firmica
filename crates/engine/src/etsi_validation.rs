@@ -15,7 +15,7 @@ use firmica_validation::{
     export_dss_simple_report_xml, export_etsi_validation_report_json,
     export_etsi_validation_report_with_context_json,
     export_etsi_validation_report_with_context_xml, export_etsi_validation_report_xml,
-    validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi,
+    validate_certificate_etsi, validate_evidence_record_etsi, validate_signature_etsi_at,
     CertificateValidationInput, CertificateValidationReport, DssReportContext,
     EtsiSignatureValidation, EtsiValidationPolicy, EvidenceRecordValidationInput, PoeKind,
     ReportError, ReportExportOptions, SignatureValidationInput, StandaloneEvidenceRecordInput,
@@ -28,6 +28,20 @@ use firmica_validation::{
 };
 use std::time::SystemTime;
 
+/// Raw DER validation evidence extracted from a signed container (and any caller-supplied
+/// policy extras) during document validation, ready to feed into [`ValidationReportContext`]
+/// for full ETSI TS 119 102-2 `<vr:SignatureValidationObjects>` serialization.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CollectedValidationEvidence {
+    /// DER-encoded X.509 certificates extracted from the container.
+    pub certificates_der: Vec<Vec<u8>>,
+    /// DER-encoded RFC 5280 CRLs extracted from the container.
+    pub crls_der: Vec<Vec<u8>>,
+    /// DER-encoded RFC 6960 OCSP responses extracted from the container.
+    pub ocsps_der: Vec<Vec<u8>>,
+}
+
 /// Complete ETSI EN 319 102-1 offline validation report for a document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -38,6 +52,8 @@ pub struct DocumentValidationReport {
     pub validation_time: SystemTime,
     /// Per-signature ETSI EN 319 102-1 + TS 119 172-4 validation results.
     pub signatures: Vec<EtsiSignatureValidation>,
+    /// Embedded certificates, CRLs, and OCSP responses extracted from the container.
+    pub evidence: CollectedValidationEvidence,
     /// True when the input is a valid unsigned PDF or XML document.
     pub unsigned: bool,
     /// True when the input is a detached signature requiring the original document bytes.
@@ -47,6 +63,25 @@ pub struct DocumentValidationReport {
 }
 
 impl DocumentValidationReport {
+    /// Build a [`ValidationReportContext`] pre-populated with this report's extracted
+    /// CRL and OCSP DER blobs (merged with optional policy extras) for exporting full
+    /// ETSI TS 119 102-2 `<vr:SignatureValidationObjects>`.
+    pub fn validation_report_context(
+        &self,
+        document_name: Option<String>,
+        document_sha256: Option<[u8; 32]>,
+        policy_identifier: Option<String>,
+    ) -> ValidationReportContext {
+        ValidationReportContext {
+            document_name,
+            document_sha256,
+            policy_identifier,
+            validation_time: Some(self.validation_time),
+            crls_der: self.evidence.crls_der.clone(),
+            ocsps_der: self.evidence.ocsps_der.clone(),
+            ..ValidationReportContext::default()
+        }
+    }
     /// Look up the [`EtsiSignatureValidation`] corresponding to raw index `raw_idx`
     /// in a [`Verification::Signatures`] slice, correctly accounting for skipped
     /// PDF `/DocTimeStamp` entries (which return `None`).
@@ -209,19 +244,65 @@ pub fn extract_embedded_certificates(bytes: &[u8], original: Option<&[u8]>) -> V
     let Verification::Signatures(sigs) = verify(bytes, original) else {
         return Vec::new();
     };
+    extract_embedded_certificates_for_verified(&sigs, bytes, original, None)
+}
+
+/// Extract all embedded DER X.509 certificates reusing an already-computed
+/// [`DocumentSignature`] slice without re-verifying timestamps or Evidence Records.
+pub fn extract_embedded_certificates_for_verified(
+    sigs: &[DocumentSignature],
+    bytes: &[u8],
+    original: Option<&[u8]>,
+    pdf_password: Option<&secrecy::SecretString>,
+) -> Vec<Vec<u8>> {
+    let _ = (bytes, original, pdf_password);
     let Some(format) = sigs.first().map(|s| s.format) else {
         return Vec::new();
     };
-    let mut certs = extract_container_evidence(format, bytes, original).certificates;
+    let mut certs = match format {
+        #[cfg(feature = "cades")]
+        SignatureFormat::Cades => {
+            firmica_cades::extract_embedded_certificates(bytes).unwrap_or_default()
+        }
+        #[cfg(feature = "pades")]
+        SignatureFormat::Pades => firmica_pades::extract_dss_with_password(bytes, pdf_password)
+            .map(|dss| dss.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "xades")]
+        SignatureFormat::Xades => firmica_xades::extract_validation_data(bytes)
+            .map(|(data, _)| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "jades")]
+        SignatureFormat::Jades => firmica_jades::extract_validation_data(bytes)
+            .map(|(data, _)| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "cbades")]
+        SignatureFormat::Cbades => firmica_cbades::extract_validation_data(bytes, original)
+            .map(|data| data.certificates)
+            .unwrap_or_default(),
+        #[cfg(feature = "asic")]
+        SignatureFormat::AsicS | SignatureFormat::AsicE => {
+            firmica_asic::extract_validation_data(bytes)
+                .map(|(data, _)| data.certificates)
+                .unwrap_or_default()
+        }
+        #[allow(unreachable_patterns)]
+        _ => Vec::new(),
+    };
     for sig in sigs {
-        if let Some(cert_der) = sig.check.certificate_der {
-            if !certs.contains(&cert_der) {
-                certs.push(cert_der);
+        if let Some(cert_der) = &sig.check.certificate_der {
+            if !certs.contains(cert_der) {
+                certs.push(cert_der.clone());
             }
         }
-        if let Some(ts_cert) = sig.check.timestamp.and_then(|t| t.certificate_der) {
-            if !certs.contains(&ts_cert) {
-                certs.push(ts_cert);
+        if let Some(ts_cert) = sig
+            .check
+            .timestamp
+            .as_ref()
+            .and_then(|t| t.certificate_der.as_ref())
+        {
+            if !certs.contains(ts_cert) {
+                certs.push(ts_cert.clone());
             }
         }
     }
@@ -315,6 +396,22 @@ fn decode_single_cert_der(raw: &[u8]) -> Option<Vec<u8>> {
         .map(|a| a.certificate_der)
 }
 
+/// Optional inputs for [`validate_document_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct DocumentValidationOptions<'a> {
+    /// Optional external detached RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Records
+    /// integrated as Proofs of Existence (POEs).
+    pub external_evidence_records: &'a [&'a [u8]],
+    /// Explicit validation reference instant overriding `policy.validation_time` without
+    /// cloning or mutating a shared [`EtsiValidationPolicy`].
+    pub validation_time: Option<SystemTime>,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<&'a secrecy::SecretString>,
+    /// Optional pre-computed [`Verification`] outcome to reuse without cryptographically
+    /// re-verifying the document container.
+    pub preverified: Option<&'a Verification>,
+}
+
 /// Validate a signed document offline according to **ETSI EN 319 102-1**,
 /// **ETSI TS 119 312**, and **ETSI TS 119 172-4**.
 ///
@@ -330,28 +427,51 @@ pub fn validate_document(
     original: Option<&[u8]>,
     policy: &EtsiValidationPolicy,
 ) -> DocumentValidationReport {
-    validate_document_with_evidence_records(bytes, original, &[], policy)
+    validate_document_with_options(
+        bytes,
+        original,
+        policy,
+        &DocumentValidationOptions::default(),
+    )
 }
 
-/// Validate a signed document offline according to **ETSI EN 319 102-1**, **ETSI TS 119 312**,
-/// and **ETSI TS 119 172-4**, integrating both embedded AND caller-supplied external detached
-/// RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Records as Proofs of Existence (POEs).
-pub fn validate_document_with_evidence_records(
+/// Full-featured offline document validation accepting [`DocumentValidationOptions`]
+/// (external Evidence Records, explicit `validation_time` override without cloning
+/// `policy`, optional PDF password, and optional pre-computed [`Verification`]).
+pub fn validate_document_with_options(
     bytes: &[u8],
     original: Option<&[u8]>,
-    external_evidence_records: &[&[u8]],
     policy: &EtsiValidationPolicy,
+    options: &DocumentValidationOptions<'_>,
 ) -> DocumentValidationReport {
+    let validation_time = options.validation_time.unwrap_or(policy.validation_time);
+    let pdf_password = options.pdf_password;
+    let external_evidence_records = options.external_evidence_records;
+    let owned_verification;
+    let verification: &Verification = match options.preverified {
+        Some(v) => v,
+        None => {
+            owned_verification = crate::verification::verify_with_options(
+                bytes,
+                original,
+                &crate::verification::VerifyOptions {
+                    reference_time: validation_time,
+                    pdf_password,
+                },
+            );
+            &owned_verification
+        }
+    };
     let mut report = DocumentValidationReport {
         format: None,
-        validation_time: policy.validation_time,
+        validation_time,
         signatures: Vec::new(),
+        evidence: CollectedValidationEvidence::default(),
         unsigned: false,
         needs_original: false,
         invalid_or_unsupported: false,
     };
 
-    let verification = verify(bytes, original);
     let sigs = match verification {
         Verification::Unsigned => {
             report.unsigned = true;
@@ -365,15 +485,20 @@ pub fn validate_document_with_evidence_records(
             report.invalid_or_unsupported = true;
             return report;
         }
-        Verification::Signatures(sigs) => sigs,
+        Verification::Signatures(sigs) => sigs.as_slice(),
     };
 
     let format = sigs.first().map(|s| s.format);
     report.format = format;
 
     let evidence = format
-        .map(|fmt| extract_container_evidence(fmt, bytes, original))
+        .map(|fmt| extract_container_evidence(fmt, bytes, original, pdf_password))
         .unwrap_or_default();
+    report.evidence = CollectedValidationEvidence {
+        certificates_der: evidence.certificates.clone(),
+        crls_der: evidence.crls.clone(),
+        ocsps_der: evidence.ocsps.clone(),
+    };
 
     // Verify any external detached RFC 4998 / RFC 6283 Evidence Records covering `bytes`
     // (and `original`, if detached) and convert them into ETSI EN 319 102-1 POE inputs.
@@ -415,7 +540,7 @@ pub fn validate_document_with_evidence_records(
         .collect();
 
     let mut sig_ordinal = 0usize;
-    for (idx, doc_sig) in sigs.into_iter().enumerate() {
+    for (idx, doc_sig) in sigs.iter().enumerate() {
         if doc_sig.check.is_document_timestamp {
             continue;
         }
@@ -469,7 +594,7 @@ pub fn validate_document_with_evidence_records(
 
         let input = SignatureValidationInput {
             format_label: doc_sig.format.label().to_owned(),
-            check: doc_sig.check,
+            check: doc_sig.check.clone(),
             embedded_certificates_der: evidence.certificates.clone(),
             embedded_crls_der: evidence.crls.clone(),
             embedded_ocsps_der: evidence.ocsps.clone(),
@@ -481,7 +606,7 @@ pub fn validate_document_with_evidence_records(
 
         report
             .signatures
-            .push(validate_signature_etsi(&input, policy));
+            .push(validate_signature_etsi_at(&input, policy, validation_time));
     }
 
     report
@@ -514,8 +639,9 @@ fn extract_container_evidence(
     format: SignatureFormat,
     bytes: &[u8],
     original: Option<&[u8]>,
+    pdf_password: Option<&secrecy::SecretString>,
 ) -> ExtractedContainerEvidence {
-    let _ = (bytes, original);
+    let _ = (bytes, original, pdf_password);
     let embedded_evidence_records = extract_embedded_ers_inputs(bytes, original);
     let mut ev = match format {
         #[cfg(feature = "cades")]
@@ -555,7 +681,7 @@ fn extract_container_evidence(
                 .unwrap_or_default()
         }
         #[cfg(feature = "pades")]
-        SignatureFormat::Pades => firmica_pades::extract_dss(bytes)
+        SignatureFormat::Pades => firmica_pades::extract_dss_with_password(bytes, pdf_password)
             .map(|dss| ExtractedContainerEvidence {
                 certificates: dss.certificates,
                 crls: dss.crls,
@@ -687,18 +813,18 @@ fn extract_container_evidence(
                     for c in details
                         .certificate_chain_der
                         .into_iter()
-                        .chain(details.validation_data.certificates_der)
+                        .chain(details.validation_data.certificates)
                     {
                         if !certificates.contains(&c) {
                             certificates.push(c);
                         }
                     }
-                    for crl in details.validation_data.crls_der {
+                    for crl in details.validation_data.crls {
                         if !crls.contains(&crl) {
                             crls.push(crl);
                         }
                     }
-                    for ocsp in details.validation_data.ocsps_der {
+                    for ocsp in details.validation_data.ocsps {
                         if !ocsps.contains(&ocsp) {
                             ocsps.push(ocsp);
                         }

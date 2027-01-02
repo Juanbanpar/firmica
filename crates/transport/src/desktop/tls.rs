@@ -14,6 +14,26 @@ pub fn load_tls(
     let certificates =
         CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key)?;
+    build_server_config(certificates, key)
+}
+
+/// Loads a caller-provided certificate chain and matching PKCS#8/PKCS#1/SEC1 key
+/// directly from in-memory PEM slices (useful for embedders loading key material
+/// from memory or secret stores without temporary files).
+pub fn load_tls_pem(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let certificates =
+        CertificateDer::pem_slice_iter(certificate_pem).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)?;
+    build_server_config(certificates, key)
+}
+
+fn build_server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     #[allow(deprecated)]
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),

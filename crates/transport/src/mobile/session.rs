@@ -49,6 +49,7 @@ pub struct MobileSession {
     cancelled: CancellationToken,
     delivery: Mutex<DeliveryState>,
     proxy: Option<ProxyConfig>,
+    proxied_client: Option<reqwest::Client>,
 }
 
 enum DeliveryState {
@@ -80,6 +81,7 @@ impl MobileSession {
             cancelled: CancellationToken::new(),
             delivery: Mutex::new(DeliveryState::Awaiting),
             proxy: None,
+            proxied_client: None,
         };
         session.check_active()?;
         Ok(session)
@@ -88,6 +90,9 @@ impl MobileSession {
     /// Attach an explicit user-configured HTTP/HTTPS proxy for this session's
     /// outbound servlet requests. Never reads ambient environment variables.
     pub fn with_proxy(mut self, proxy: Option<ProxyConfig>) -> Self {
+        self.proxied_client = proxy
+            .as_ref()
+            .and_then(|cfg| network::build_proxied_client(cfg).ok());
         self.proxy = proxy;
         self
     }
@@ -135,6 +140,7 @@ impl MobileSession {
                 &fields,
                 MAX_RETRIEVAL_BYTES,
                 self.proxy.as_ref(),
+                self.proxied_client.as_ref(),
             )
             .await?;
             let invocation = Arc::clone(&self.invocation);
@@ -166,6 +172,7 @@ impl MobileSession {
                 &fields,
                 MAX_ACKNOWLEDGEMENT_BYTES,
                 self.proxy.as_ref(),
+                self.proxied_client.as_ref(),
             )
             .await?;
             match response.as_slice() {

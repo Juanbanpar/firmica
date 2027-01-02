@@ -82,6 +82,56 @@ pub(crate) fn digest(algorithm: DigestAlgorithm, data: &[u8]) -> String {
     B64.encode(algorithm.digest(data))
 }
 
+/// Pre-parsed `uppsala::Document` reused across multiple C14N operations on the same
+/// XML document, avoiding repeated full DOM parses during multi-signature verification.
+pub(crate) struct ParsedXml<'a> {
+    doc: bergshamra_xml::uppsala::Document<'a>,
+}
+
+impl<'a> ParsedXml<'a> {
+    pub(crate) fn parse(xml: &'a str) -> Result<Self, XadesError> {
+        let doc = bergshamra_xml::uppsala::parse(xml).map_err(|_| XadesError::Encoding)?;
+        Ok(Self { doc })
+    }
+
+    pub(crate) fn subtree_at_with_spec(
+        &self,
+        ns: &str,
+        name: &str,
+        index: usize,
+        spec: &C14nSpec,
+    ) -> Result<Vec<u8>, XadesError> {
+        let elements = XmlDocument::find_elements(&self.doc, ns, name);
+        let &target = elements.get(index).ok_or(XadesError::Encoding)?;
+        let nodes = subtree_node_set(target, &self.doc, spec.mode);
+        canonicalize_doc(&self.doc, spec.mode, Some(&nodes), &spec.inclusive_prefixes)
+            .map_err(|_| XadesError::Encoding)
+    }
+
+    pub(crate) fn subtree_by_id_with_spec(
+        &self,
+        target_id: &str,
+        spec: &C14nSpec,
+    ) -> Result<Vec<u8>, XadesError> {
+        let mut found = None;
+        for node_id in self.doc.descendants(self.doc.root()) {
+            if let Some(elem) = self.doc.element(node_id) {
+                if elem.attributes.iter().any(|attr| {
+                    matches!(attr.name.local_name.as_ref(), "Id" | "ID" | "id")
+                        && attr.value.as_ref() == target_id
+                }) && found.replace(node_id).is_some()
+                {
+                    return Err(XadesError::InvalidXml);
+                }
+            }
+        }
+        let target = found.ok_or(XadesError::InvalidXml)?;
+        let nodes = subtree_node_set(target, &self.doc, spec.mode);
+        canonicalize_doc(&self.doc, spec.mode, Some(&nodes), &spec.inclusive_prefixes)
+            .map_err(|_| XadesError::Encoding)
+    }
+}
+
 pub(crate) fn subtree_with_spec(
     xml: &str,
     ns: &str,
@@ -115,12 +165,7 @@ pub(crate) fn subtree_at_with_spec(
     index: usize,
     spec: &C14nSpec,
 ) -> Result<Vec<u8>, XadesError> {
-    let doc = bergshamra_xml::uppsala::parse(xml).map_err(|_| XadesError::Encoding)?;
-    let elements = XmlDocument::find_elements(&doc, ns, name);
-    let &target = elements.get(index).ok_or(XadesError::Encoding)?;
-    let nodes = subtree_node_set(target, &doc, spec.mode);
-    canonicalize_doc(&doc, spec.mode, Some(&nodes), &spec.inclusive_prefixes)
-        .map_err(|_| XadesError::Encoding)
+    ParsedXml::parse(xml)?.subtree_at_with_spec(ns, name, index, spec)
 }
 
 /// Canonicalize a single XML element located by its `Id` / `ID` / `id` attribute.
@@ -129,23 +174,7 @@ pub(crate) fn subtree_by_id_with_spec(
     target_id: &str,
     spec: &C14nSpec,
 ) -> Result<Vec<u8>, XadesError> {
-    let doc = bergshamra_xml::uppsala::parse(xml).map_err(|_| XadesError::Encoding)?;
-    let mut found = None;
-    for node_id in doc.descendants(doc.root()) {
-        if let Some(elem) = doc.element(node_id) {
-            if elem.attributes.iter().any(|attr| {
-                matches!(attr.name.local_name.as_ref(), "Id" | "ID" | "id")
-                    && attr.value.as_ref() == target_id
-            }) && found.replace(node_id).is_some()
-            {
-                return Err(XadesError::InvalidXml);
-            }
-        }
-    }
-    let target = found.ok_or(XadesError::InvalidXml)?;
-    let nodes = subtree_node_set(target, &doc, spec.mode);
-    canonicalize_doc(&doc, spec.mode, Some(&nodes), &spec.inclusive_prefixes)
-        .map_err(|_| XadesError::Encoding)
+    ParsedXml::parse(xml)?.subtree_by_id_with_spec(target_id, spec)
 }
 
 /// Bounded XPath Filter 2.0 step (`intersect`, `union`, `subtract`) over a safe element selector.

@@ -7,9 +7,9 @@
 //! `flate2`, `x509-cert`, and pure-Rust FIPS 46-3 DES/3DES/Retail MAC) with zero
 //! C/OpenSSL or PC/SC dependencies.
 //!
-//! Enable the optional `cwa14890` feature to include CEN CWA-14890 contact Spanish
+//! The `cwa14890` feature is enabled by default to include CEN CWA-14890 contact Spanish
 //! DNIe and FNMT CERES 4.30+ mutual authentication and 2-key 3DES-CBC / Retail MAC
-//! Secure Messaging.
+//! Secure Messaging (disable default features for a minimal NFC-only PACE build).
 //!
 //! # Example
 //! ```
@@ -22,6 +22,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "ccid")]
+pub mod ccid_transport;
 #[cfg(feature = "cwa14890")]
 pub mod cwa14890;
 #[cfg(feature = "cwa14890")]
@@ -39,18 +41,20 @@ pub mod pkcs15;
 pub mod session;
 pub mod transport;
 
+#[cfg(feature = "ccid")]
+pub use ccid_transport::CcidApduTransport;
 pub use error::DnieError;
 pub use pace::{
-    derive_mrz_key_seed, icao_check_digit, parse_ef_card_access, parse_ef_card_access_all,
-    parse_ef_card_access_info, probe_card_access, probe_card_access_info, PaceCipher, PaceCurve,
-    PaceInfo, PacePassword, PaceSecureChannel,
+    derive_mrz_key_seed, icao_check_digit, parse_ef_card_access_all, parse_ef_card_access_info,
+    probe_card_access_info, PaceCipher, PaceCurve, PaceInfo, PacePassword, PaceSecureChannel,
 };
 #[cfg(feature = "pcsc")]
-pub use pcsc_transport::PcscTransport;
+pub use pcsc_transport::{PcscTransaction, PcscTransport};
 pub use pkcs15::{
     discover_pkcs15_certificates, maybe_decompress_dnie_cert, parse_cdf, parse_odf, parse_prkdf,
     ChannelOps, OdfPaths, ParsedCertRef, ParsedPrk, Pkcs15CertEntry,
 };
+pub use secrecy::SecretString;
 pub use session::{
     ceres_version, discover_on_transport, is_ceres_430_atr, is_dnie_atr,
     open_signing_key_on_transport, CardProtocol, DiscoveredCard, DiscoveredCertificate,

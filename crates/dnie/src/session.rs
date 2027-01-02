@@ -57,6 +57,9 @@ pub struct DiscoveredCertificate {
     pub requires_consent: bool,
     /// Uncompressed X.509 DER certificate bytes.
     pub der: Vec<u8>,
+    /// Precomputed SHA-256 fingerprint of [`Self::der`], directly passable to
+    /// [`open_signing_key_on_transport`].
+    pub cert_sha256: [u8; 32],
 }
 
 /// One reader/session with an identified DNIe / ISO 7816-4 card and its readable certificates.
@@ -203,11 +206,15 @@ pub fn discover_on_transport<T: ApduTransport>(
                         pin_retries_left: retries,
                         certificates: entries
                             .into_iter()
-                            .map(|e| DiscoveredCertificate {
-                                label: e.label,
-                                key_ref: e.key_ref,
-                                requires_consent: e.requires_consent,
-                                der: e.der,
+                            .map(|e| {
+                                let cert_sha256: [u8; 32] = Sha256::digest(&e.der).into();
+                                DiscoveredCertificate {
+                                    label: e.label,
+                                    key_ref: e.key_ref,
+                                    requires_consent: e.requires_consent,
+                                    der: e.der,
+                                    cert_sha256,
+                                }
                             })
                             .collect(),
                     });
@@ -240,11 +247,15 @@ pub fn discover_on_transport<T: ApduTransport>(
                         pin_retries_left: retries,
                         certificates: entries
                             .into_iter()
-                            .map(|e| DiscoveredCertificate {
-                                label: e.label,
-                                key_ref: e.key_ref,
-                                requires_consent: e.requires_consent,
-                                der: e.der,
+                            .map(|e| {
+                                let cert_sha256: [u8; 32] = Sha256::digest(&e.der).into();
+                                DiscoveredCertificate {
+                                    label: e.label,
+                                    key_ref: e.key_ref,
+                                    requires_consent: e.requires_consent,
+                                    der: e.der,
+                                    cert_sha256,
+                                }
                             })
                             .collect(),
                     });
@@ -274,11 +285,15 @@ pub fn discover_on_transport<T: ApduTransport>(
                     pin_retries_left: retries,
                     certificates: entries
                         .into_iter()
-                        .map(|e| DiscoveredCertificate {
-                            label: e.label,
-                            key_ref: e.key_ref,
-                            requires_consent: e.requires_consent,
-                            der: e.der,
+                        .map(|e| {
+                            let cert_sha256: [u8; 32] = Sha256::digest(&e.der).into();
+                            DiscoveredCertificate {
+                                label: e.label,
+                                key_ref: e.key_ref,
+                                requires_consent: e.requires_consent,
+                                der: e.der,
+                                cert_sha256,
+                            }
                         })
                         .collect(),
                 });
@@ -306,6 +321,19 @@ pub struct DnieSigningKey<T: ApduTransport> {
 }
 
 impl<T: ApduTransport> DnieSigningKey<T> {
+    /// Attach additional intermediate CA certificates (for example `AC DNIE 004/005/006`)
+    /// so CAdES/PAdES/XAdES/JAdES/CB-AdES encoders embed the complete signing chain.
+    pub fn with_additional_certificates(mut self, certs: Vec<Vec<u8>>) -> Self {
+        self.identity.additional_certificates = certs;
+        self
+    }
+
+    /// Consume this signing key and return its underlying [`ApduTransport`] (for example
+    /// to call `CcidApduTransport::power_off` or reuse a session without reconnecting).
+    pub fn into_transport(self) -> T {
+        self.channel.transport
+    }
+
     fn verify_pin_now(&mut self) -> Result<(), DnieError> {
         let pin_bytes = self.pin.expose_secret().as_bytes();
         let resp = self

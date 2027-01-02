@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use firmica_engine::{
         format::{Format, PdfOptions},
         pkcs12::parse_pkcs12,
-        signing::sign_bytes,
+        signing::sign,
         verification::{verify, Verification},
         SigningKey,
     };
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_algorithm()
         .ok_or("no supported signing algorithm for this key")?;
     let pdf_bytes = std::fs::read(&args[3])?;
-    let signed = sign_bytes(
+    let signed = sign(
         &args[3],
         &pdf_bytes,
         &mut entry.key,

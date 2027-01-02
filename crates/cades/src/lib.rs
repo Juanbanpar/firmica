@@ -60,10 +60,11 @@ mod verification;
 use der::asn1::ObjectIdentifier;
 
 pub use encoding::{
-    cosign, cosign_detached, cosign_detached_with_signature_value, cosign_with_signature_value,
-    countersign, countersign_signer, countersign_with_signature_values, countersign_with_target,
-    preflight_cosign, preflight_countersign, sign, sign_detached_digest, sign_detached_reader,
-    sign_pdf_digest, sign_pdf_digest_extended, sign_pdf_digest_with_options,
+    cosign, cosign_detached, cosign_detached_digest, cosign_detached_reader,
+    cosign_detached_with_signature_value, cosign_with_ext, cosign_with_signature_value,
+    countersign, countersign_signer, countersign_with_ext, countersign_with_signature_values,
+    countersign_with_target, preflight_cosign, preflight_countersign, sign, sign_detached_digest,
+    sign_detached_reader, sign_pdf_digest, sign_pdf_digest_extended, sign_pdf_digest_with_options,
     sign_with_extended_options, sign_with_location, CadesExtendedOptions, SigningOptions,
 };
 pub use error::CadesError;
@@ -75,9 +76,10 @@ pub use firmica_signing::limits::{MAX_CERTIFICATES, MAX_CERTIFICATE_BYTES, MAX_C
 pub use ltv::{
     add_archive_timestamp_v3, add_archive_timestamp_v3_for_signer, add_signature_policy_store,
     add_validation_data, build_archive_timestamp_v3_input,
-    build_archive_timestamp_v3_input_for_signer, extract_all_timestamps, extract_validation_data,
-    extract_validation_data_per_signer, inspect_ltv, CadesLtvSummary, CadesPolicyStoreInput,
-    CadesSignerTimestamps, CadesValidationData,
+    build_archive_timestamp_v3_input_for_signer, extract_all_timestamps,
+    extract_embedded_certificates, extract_validation_data, extract_validation_data_per_signer,
+    inspect_ltv, CadesLtvSummary, CadesPolicyStoreInput, CadesSignerTimestamps,
+    CadesValidationData,
 };
 
 /// Consistent format-crate alias for [`SigningOptions`].

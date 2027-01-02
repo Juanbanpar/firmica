@@ -87,7 +87,7 @@ pub struct DssSummary {
 /// signature that does not already have a `/VRI` entry (preserving prior signatures' `/VRI`
 /// dictionaries across multi-signature and LTA renewal updates per ETSI EN 319 142-1 §5.4.2.2
 /// and ISO 32000-2 §12.8.4.3).
-/// Composing this with [`crate::timestamp_pdf_with_digest`] produces a PAdES-B-LTA PDF.
+/// Composing this with [`crate::timestamp_pdf_with_digest_and_password`] produces a PAdES-B-LTA PDF.
 pub fn add_dss(pdf: &[u8], validation: &ValidationData) -> Result<Vec<u8>, PadesError> {
     add_dss_inner(pdf, validation, None, None)
 }

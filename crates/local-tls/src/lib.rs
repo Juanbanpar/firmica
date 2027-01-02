@@ -34,3 +34,5 @@ pub mod nss_config;
 /// macOS extended-ACL rejection helper for private files and directories.
 #[cfg(target_os = "macos")]
 pub mod private_fs;
+
+pub use local_tls::{validate_origin, AppIdentity};

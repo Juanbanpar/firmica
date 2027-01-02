@@ -16,7 +16,8 @@ use firmica_signing::{
     DigestAlgorithm, SignatureAlgorithm,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
     time::SystemTime,
 };
 use x509_cert::{
@@ -237,12 +238,287 @@ pub fn verify_certificate_chain(
     )
 }
 
+#[derive(Clone, Debug, Default)]
+struct TrustAnchorPoolInner {
+    entries: Vec<(TrustAnchor, Certificate)>,
+    by_subject_der: HashMap<Vec<u8>, Vec<usize>>,
+    by_cert_der: HashMap<Vec<u8>, usize>,
+}
+
+impl TrustAnchorPoolInner {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            by_subject_der: HashMap::with_capacity(cap),
+            by_cert_der: HashMap::with_capacity(cap),
+        }
+    }
+}
+
+/// Pre-parsed, subject-indexed, cheaply cloneable (`Arc`-backed) pool of [`TrustAnchor`]
+/// certificates for high-throughput certificate chain validation without repeatedly
+/// DER-parsing thousands of TSL anchors.
+///
+/// Empty pools perform zero heap allocation. Cloning a `TrustAnchorPool` is O(1).
+/// Mutating methods ([`Self::push`], [`Self::extend`]) use copy-on-write (`Arc::make_mut`)
+/// so shared pools can be reused safely across requests without unnecessary copies.
+#[derive(Clone, Debug, Default)]
+pub struct TrustAnchorPool {
+    inner: Option<Arc<TrustAnchorPoolInner>>,
+}
+
+impl TrustAnchorPool {
+    /// Construct an empty [`TrustAnchorPool`] without allocating.
+    pub const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    /// Parse and index all valid certificates in `trust_anchors` once in O(N).
+    ///
+    /// Performs zero heap allocation when `trust_anchors` is empty or contains no valid DER
+    /// certificates, and preserves TSL qualification metadata on duplicate DER certificates
+    /// via [`Self::extend`].
+    pub fn from_anchors(trust_anchors: &[TrustAnchor]) -> Self {
+        let mut pool = Self::new();
+        pool.extend(trust_anchors.iter().cloned());
+        pool
+    }
+
+    /// Build a pool from all granted anchors across one or more Trusted Lists at `at_time`.
+    pub fn from_trusted_lists(
+        trusted_lists: &[crate::TrustedListSummary],
+        at_time: SystemTime,
+    ) -> Self {
+        let mut pool = Self::new();
+        for tsl in trusted_lists {
+            pool.extend(tsl.anchors_at(at_time));
+        }
+        pool
+    }
+
+    /// Parse and insert a single [`TrustAnchor`], skipping duplicates and invalid DER.
+    pub fn push(&mut self, anchor: TrustAnchor) {
+        self.extend(std::iter::once(anchor));
+    }
+
+    /// Parse and insert additional [`TrustAnchor`]s, skipping duplicates and invalid DER.
+    ///
+    /// If an identical DER certificate is already present without TSL qualification metadata
+    /// (`qualified_service_type.is_none()`), and the incoming anchor carries qualification
+    /// metadata, the existing entry is upgraded in place so Trusted List qualification is
+    /// never silently shadowed by a plain root anchor.
+    pub fn extend<I>(&mut self, anchors: I)
+    where
+        I: IntoIterator<Item = TrustAnchor>,
+    {
+        let iter = anchors.into_iter();
+        let (lower_hint, _) = iter.size_hint();
+        for anchor in iter {
+            if anchor.certificate_der.is_empty()
+                || anchor.certificate_der.len() > MAX_CERTIFICATE_BYTES
+            {
+                continue;
+            }
+            if let Some(existing_inner) = self.inner.as_deref() {
+                if let Some(&idx) = existing_inner.by_cert_der.get(&anchor.certificate_der) {
+                    let existing = &existing_inner.entries[idx].0;
+                    let upgrade_qual = existing.qualified_service_type.is_none()
+                        && anchor.qualified_service_type.is_some();
+                    let upgrade_label = existing.label.is_none() && anchor.label.is_some();
+                    if upgrade_qual || upgrade_label {
+                        let inner = Arc::make_mut(
+                            self.inner
+                                .get_or_insert_with(|| Arc::new(TrustAnchorPoolInner::default())),
+                        );
+                        if upgrade_qual {
+                            inner.entries[idx].0.qualified_service_type =
+                                anchor.qualified_service_type;
+                            if anchor.label.is_some() {
+                                inner.entries[idx].0.label = anchor.label;
+                            }
+                        } else if upgrade_label {
+                            inner.entries[idx].0.label = anchor.label;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
+                continue;
+            };
+            let arc = self.inner.get_or_insert_with(|| {
+                Arc::new(TrustAnchorPoolInner::with_capacity(lower_hint.max(1)))
+            });
+            let inner = Arc::make_mut(arc);
+            let idx = inner.entries.len();
+            if let Ok(subj_der) = cert.tbs_certificate.subject.to_der() {
+                inner.by_subject_der.entry(subj_der).or_default().push(idx);
+            }
+            inner
+                .by_cert_der
+                .insert(anchor.certificate_der.clone(), idx);
+            inner.entries.push((anchor, cert));
+        }
+    }
+
+    /// O(1) membership check by exact certificate DER bytes.
+    pub(crate) fn contains_cert_der(&self, der: &[u8]) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.by_cert_der.contains_key(der))
+    }
+
+    /// O(1) lookup of all pre-parsed `(TrustAnchor, Certificate)` entries matching `subject_der`.
+    pub(crate) fn find_by_subject_der<'a>(
+        &'a self,
+        subject_der: &[u8],
+    ) -> impl Iterator<Item = (&'a TrustAnchor, &'a Certificate)> {
+        self.inner
+            .as_deref()
+            .and_then(|inner| {
+                inner
+                    .by_subject_der
+                    .get(subject_der)
+                    .map(|indices| (inner, indices))
+            })
+            .into_iter()
+            .flat_map(|(inner, indices)| {
+                indices
+                    .iter()
+                    .map(move |&idx| (&inner.entries[idx].0, &inner.entries[idx].1))
+            })
+    }
+
+    /// Iterate over all pre-parsed `(TrustAnchor, Certificate)` entries without re-parsing DER.
+    pub(crate) fn iter_parsed(&self) -> impl Iterator<Item = (&TrustAnchor, &Certificate)> {
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice.iter().map(|(anchor, cert)| (anchor, cert))
+    }
+
+    /// Iterate over all indexed [`TrustAnchor`] entries in this pool.
+    pub fn iter(&self) -> impl Iterator<Item = &TrustAnchor> {
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice.iter().map(|(anchor, _)| anchor)
+    }
+
+    /// Collect all indexed [`TrustAnchor`] entries into a `Vec`.
+    pub fn anchors(&self) -> Vec<TrustAnchor> {
+        self.iter().cloned().collect()
+    }
+
+    /// Returns `true` if any anchor in the pool carries an ETSI TS 119 612 `qualified_service_type`.
+    pub fn has_qualified_anchors(&self) -> bool {
+        self.iter()
+            .any(|anchor| anchor.qualified_service_type.is_some())
+    }
+
+    /// Number of indexed valid trust anchors.
+    pub fn len(&self) -> usize {
+        self.inner.as_deref().map_or(0, |inner| inner.entries.len())
+    }
+
+    /// Returns `true` if the pool contains no valid trust anchors.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<'a> IntoIterator for &'a TrustAnchorPool {
+    type Item = &'a TrustAnchor;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (TrustAnchor, Certificate)>,
+        fn(&'a (TrustAnchor, Certificate)) -> &'a TrustAnchor,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn project(entry: &(TrustAnchor, Certificate)) -> &TrustAnchor {
+            &entry.0
+        }
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice
+            .iter()
+            .map(project as fn(&'a (TrustAnchor, Certificate)) -> &'a TrustAnchor)
+    }
+}
+
+impl From<TrustAnchor> for TrustAnchorPool {
+    fn from(anchor: TrustAnchor) -> Self {
+        let mut pool = Self::new();
+        pool.push(anchor);
+        pool
+    }
+}
+
+impl<const N: usize> From<[TrustAnchor; N]> for TrustAnchorPool {
+    fn from(anchors: [TrustAnchor; N]) -> Self {
+        if N == 0 {
+            return Self::new();
+        }
+        let mut pool = Self::new();
+        pool.extend(anchors);
+        pool
+    }
+}
+
+impl From<&[TrustAnchor]> for TrustAnchorPool {
+    fn from(anchors: &[TrustAnchor]) -> Self {
+        Self::from_anchors(anchors)
+    }
+}
+
+impl From<Vec<TrustAnchor>> for TrustAnchorPool {
+    fn from(anchors: Vec<TrustAnchor>) -> Self {
+        if anchors.is_empty() {
+            return Self::new();
+        }
+        let mut pool = Self::new();
+        pool.extend(anchors);
+        pool
+    }
+}
+
+impl std::iter::Extend<TrustAnchor> for TrustAnchorPool {
+    fn extend<T: IntoIterator<Item = TrustAnchor>>(&mut self, iter: T) {
+        TrustAnchorPool::extend(self, iter);
+    }
+}
+
+impl std::iter::FromIterator<TrustAnchor> for TrustAnchorPool {
+    fn from_iter<T: IntoIterator<Item = TrustAnchor>>(iter: T) -> Self {
+        let mut pool = Self::new();
+        pool.extend(iter);
+        pool
+    }
+}
+
 /// Verify an X.509 certificate chain under an explicit [`ValidationModel`] (`Shell`, `Chain`,
 /// or `Hybrid`) using backtracking path building and full RFC 5280 path validation.
 pub fn verify_certificate_chain_with_model(
     leaf_der: &[u8],
     intermediates_der: &[Vec<u8>],
     trust_anchors: &[TrustAnchor],
+    at_time: SystemTime,
+    model: ValidationModel,
+) -> ChainVerification {
+    let pool = TrustAnchorPool::from_anchors(trust_anchors);
+    verify_certificate_chain_with_pool(leaf_der, intermediates_der, &pool, at_time, model)
+}
+
+/// High-throughput variant of [`verify_certificate_chain_with_model`] reusing a pre-parsed,
+/// subject-indexed [`TrustAnchorPool`] across multiple signatures or timestamps.
+pub fn verify_certificate_chain_with_pool(
+    leaf_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    pool: &TrustAnchorPool,
     at_time: SystemTime,
     model: ValidationModel,
 ) -> ChainVerification {
@@ -259,39 +535,34 @@ pub fn verify_certificate_chain_with_model(
         return invalid(ChainStatus::InvalidCertificate);
     };
 
-    let parsed_anchors: Vec<(&TrustAnchor, Certificate)> = trust_anchors
-        .iter()
-        .filter(|a| a.certificate_der.len() <= MAX_CERTIFICATE_BYTES)
-        .filter_map(|a| Some((a, Certificate::from_der(&a.certificate_der).ok()?)))
-        .collect();
+    if !is_valid_at(&leaf, at_time) {
+        return invalid(ChainStatus::ExpiredOrNotYetValid);
+    }
+
+    // Direct trust anchor match (O(1) hash lookup).
+    if let Some(inner) = pool.inner.as_deref() {
+        if let Some(&idx) = inner.by_cert_der.get(leaf_der) {
+            let (anchor, cert) = &inner.entries[idx];
+            return ChainVerification {
+                status: ChainStatus::Trusted {
+                    anchor_subject: cert.tbs_certificate.subject.to_string(),
+                    chain_len: 1,
+                },
+                issuer_der: Some(anchor.certificate_der.clone()),
+                matched_anchor: Some(anchor.clone()),
+                verified_chain_der: vec![leaf_der.to_vec()],
+            };
+        }
+    }
+
     let parsed_intermediates: Vec<(&[u8], Certificate)> = intermediates_der
         .iter()
         .filter(|d| !d.is_empty() && d.len() <= MAX_CERTIFICATE_BYTES)
         .filter_map(|d| Some((d.as_slice(), Certificate::from_der(d).ok()?)))
         .collect();
 
-    if !is_valid_at(&leaf, at_time) {
-        return invalid(ChainStatus::ExpiredOrNotYetValid);
-    }
-
-    // Direct trust anchor match (e.g. pinned leaf or trusted self-signed certificate).
-    if let Some((anchor, cert)) = parsed_anchors
-        .iter()
-        .find(|(a, _)| a.certificate_der.as_slice() == leaf_der)
-    {
-        return ChainVerification {
-            status: ChainStatus::Trusted {
-                anchor_subject: cert.tbs_certificate.subject.to_string(),
-                chain_len: 1,
-            },
-            issuer_der: Some(anchor.certificate_der.clone()),
-            matched_anchor: Some((*anchor).clone()),
-            verified_chain_der: vec![leaf_der.to_vec()],
-        };
-    }
-
     let mut ctx = SearchContext {
-        anchors: &parsed_anchors,
+        pool,
         intermediates: &parsed_intermediates,
         at_time,
         model,
@@ -312,7 +583,7 @@ pub fn verify_certificate_chain_with_model(
 }
 
 struct SearchContext<'a> {
-    anchors: &'a [(&'a TrustAnchor, Certificate)],
+    pool: &'a TrustAnchorPool,
     intermediates: &'a [(&'a [u8], Certificate)],
     at_time: SystemTime,
     model: ValidationModel,
@@ -379,8 +650,20 @@ fn dfs_build_path(
     let current = path.last().unwrap().1.clone();
     let check_t = issuer_check_time(&current, ctx.at_time, ctx.model);
 
-    // 1. Try all matching trust anchors first (ordered by SKI==AKI match).
-    let anchor_candidates = rank_candidates(&current, ctx.anchors.iter().map(|(a, c)| (*a, c)));
+    // 1. Try all matching trust anchors first via O(1) subject-name lookup (ordered by SKI==AKI match).
+    let issuer_der_key = current.tbs_certificate.issuer.to_der().ok();
+    let anchor_candidates = match (ctx.pool.inner.as_deref(), issuer_der_key.as_deref()) {
+        (Some(inner), Some(key)) => {
+            let indexed_slice: &[usize] = inner.by_subject_der.get(key).map_or(&[], Vec::as_slice);
+            rank_candidates(
+                &current,
+                indexed_slice
+                    .iter()
+                    .map(|&idx| (&inner.entries[idx].0, &inner.entries[idx].1)),
+            )
+        }
+        _ => Vec::new(),
+    };
     for (anchor, anchor_cert) in anchor_candidates {
         match verify_cert_link(&current, anchor_cert) {
             Ok(()) => {}

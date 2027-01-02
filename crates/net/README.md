@@ -8,7 +8,7 @@ All protocol modules are enabled by default and can be trimmed individually via 
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `tsa` | yes | RFC 3161 HTTPS TSA exchange (`request_timestamp*`, `validate_tsa_url`) — minimal dependency footprint |
+| `tsa` | yes | RFC 3161 HTTPS TSA exchange (`NetClient::request_timestamp*`, `validate_tsa_url`) — minimal dependency footprint |
 | `revocation` | yes | RFC 6960 OCSP POST/GET, RFC 5280 CRL, and AIA `caIssuers` fetching |
 | `tsl` | yes | ETSI TS 119 612 EU LOTL / Member State TSL downloading, OJ pivot discovery, `TLValidationJob`, and private disk cache |
 | `lote` | yes | ETSI TS 119 602 / 605 List of Trusted Entities (LoTE / LoLoTE) loader, job runner, and disk cache |
@@ -17,7 +17,9 @@ All protocol modules are enabled by default and can be trimmed individually via 
 | `csc` | yes | CSC API v2.0.0.2 / ETSI TS 119 432 OAuth2 PKCE+PAR+RAR client + cross-platform `RemoteCscSigningKey` (`SigningKey`) |
 | `oid4vc` | yes | OpenID4VCI / OpenID4VP 1.0 SSRF-hardened `Oid4vcClient` |
 | `triphase` | yes | AutoFirma HTTPS remote JSON/XML triphase batch client (`TriphaseBatchClient`) |
-| `ltv` | yes | Shared async online trust (AIA + OCSP/CRL + TSA cert revocation) and B-LT/B-LTA upgrade orchestrator (`firmica_net::ltv`) |
+| `ltv` | yes | Shared async online trust (`TrustCheckOptions`) and B-LT/B-LTA upgrade (`LtvUpgradeOptions`) orchestrator (`firmica_net::ltv`) |
+
+All network operations run through a pooled `NetClient` — obtain the process-wide shared client via `NetClient::shared()`, a proxy-aware client via `NetClient::for_proxy(proxy)`, or customize timeouts, explicit `ProxyConfig`, extra root CAs, and bounded in-memory TTL `RevocationCache` via `NetClient::builder()`.
 
 Select only what you need (for example, RFC 3161 TSA only):
 
@@ -48,19 +50,19 @@ assert_eq!(ocsp_url.scheme(), "http");
 
 ```rust,no_run
 use firmica_engine::{
+    format::Format,
     signing::{sign_with_timestamp, ApprovalError},
-    Format, SignatureAlgorithm, SigningKey,
+    DigestAlgorithm, SignatureAlgorithm, SigningKey,
 };
-use firmica_net::{
-    ltv::random_tsa_nonce, request_timestamp_blocking_with_proxy, validate_tsa_url,
-};
+use firmica_net::{ltv::random_tsa_nonce, validate_tsa_url, NetClient};
 
 fn sign_pdf_with_tsa(
-    pdf_bytes: Vec<u8>,
+    pdf_bytes: &[u8],
     key: &mut dyn SigningKey,
     algorithm: SignatureAlgorithm,
     format: Format,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let client = NetClient::shared()?;
     let endpoint = validate_tsa_url("https://tsa.example.org/tsr")?;
     let nonce = random_tsa_nonce()?;
     let signed = sign_with_timestamp(
@@ -69,9 +71,12 @@ fn sign_pdf_with_tsa(
         key,
         algorithm,
         format,
+        DigestAlgorithm::Sha256,
         nonce,
+        None,
         |request_der| {
-            request_timestamp_blocking_with_proxy(&endpoint, request_der, None)
+            client
+                .request_timestamp_blocking(&endpoint, request_der)
                 .map_err(|_| ApprovalError::TimestampFailed)
         },
     )?;

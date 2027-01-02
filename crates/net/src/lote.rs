@@ -12,21 +12,32 @@
 //! - Always cryptographically re-verifies every downloaded or cached LoTE via
 //!   [`firmica_validation::parse_verified_lote_with_policy`] before accepting or returning it.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public};
+use crate::{
+    http::NetClient,
+    proxy::ProxyConfig,
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 use firmica_validation::{
     parse_verified_lote_with_policy, LoTEError, LoTESummary, LoTEVerificationPolicy, TrustAnchor,
     MAX_LOTE_BYTES,
 };
-use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
+use reqwest::{header::ACCEPT, Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write as _,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::SystemTime,
 };
 use url::{Host, Url};
+
+static LOTE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum accepted LoTE / LoLoTE URL length.
 pub const MAX_LOTE_URL_LEN: usize = 1024;
@@ -37,10 +48,7 @@ pub const MAX_LOTE_DOWNLOAD_BYTES: usize = MAX_LOTE_BYTES;
 /// Maximum number of child LoTEs fetched during one [`run_lote_validation_job`].
 pub const MAX_JOB_POINTERS: usize = 64;
 
-const MAX_ADDRESSES: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_JOB_CONCURRENCY: usize = 4;
 
 /// Options controlling SSRF-hardened LoTE/LoLoTE downloading and verification.
 #[derive(Clone, Debug, Default)]
@@ -67,7 +75,10 @@ pub enum LoTEFetchError {
     /// TCP or TLS connection failed.
     #[error("LoTE connection failed")]
     Connection,
-    /// Non-200 HTTP status, redirect, empty body, or oversized response.
+    /// Endpoint returned a non-200 HTTP status code.
+    #[error("LoTE endpoint returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// Redirect, empty body, or oversized response.
     #[error("LoTE endpoint returned an invalid or oversized response")]
     InvalidResponse,
     /// Parsing, JAdES/XAdES signature verification, signer trust, or `NextUpdate` check failed.
@@ -106,64 +117,12 @@ pub fn validate_lote_url(raw: &str) -> Result<Url, LoTEFetchError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(LoTEFetchError::InvalidUrl);
             }
         }
     }
     Ok(url)
-}
-
-/// Download raw signed LoTE bytes from a validated public `https://` URL.
-pub async fn fetch_lote_bytes(
-    raw_url: &str,
-    options: &LoTEFetchOptions,
-) -> Result<Vec<u8>, LoTEFetchError> {
-    let url = validate_lote_url(raw_url)?;
-    let host = url.host_str().ok_or(LoTEFetchError::InvalidUrl)?;
-    let port = url
-        .port_or_known_default()
-        .ok_or(LoTEFetchError::InvalidUrl)?;
-
-    let client = build_client(host, port, options.proxy.as_ref()).await?;
-    fetch_with_client(&client, url).await
-}
-
-/// Download **and** cryptographically verify a signed JSON or XML LoTE/LoLoTE from a public
-/// `https://` endpoint against `trusted_signers` at `at_time`.
-pub async fn fetch_verified_lote(
-    raw_url: &str,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &LoTEFetchOptions,
-) -> Result<LoTESummary, LoTEFetchError> {
-    let bytes = fetch_lote_bytes(raw_url, options).await?;
-    parse_verified_lote_with_policy(
-        &bytes,
-        trusted_signers,
-        at_time,
-        &options.verification_policy,
-    )
-    .map_err(LoTEFetchError::Verification)
-}
-
-/// Blocking convenience wrapper around [`fetch_verified_lote`].
-pub fn fetch_verified_lote_blocking(
-    raw_url: &str,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &LoTEFetchOptions,
-) -> Result<LoTESummary, LoTEFetchError> {
-    crate::blocking::block_on_safe(
-        fetch_verified_lote(raw_url, trusted_signers, at_time, options),
-        || LoTEFetchError::Connection,
-    )
 }
 
 /// Private, `NextUpdate`-aware disk cache for signed ETSI TS 119 602 LoTE/LoLoTE documents.
@@ -207,6 +166,14 @@ impl LoTEDiskCache {
         policy: &LoTEVerificationPolicy,
     ) -> Result<Option<LoTESummary>, LoTEFetchError> {
         let path = self.cache_path(url);
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(LoTEFetchError::CacheIo),
+        };
+        if !meta.is_file() || meta.len() > MAX_LOTE_DOWNLOAD_BYTES as u64 {
+            return Ok(None);
+        }
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -235,17 +202,39 @@ impl LoTEDiskCache {
             let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
         }
         let target = self.cache_path(url);
-        let tmp = target.with_extension("lote.tmp");
-        let mut file = fs::File::create(&tmp).map_err(|_| LoTEFetchError::CacheIo)?;
+        let uniq = LOTE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.{}-{}.tmp",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lote"),
+            std::process::id(),
+            uniq
+        );
+        let tmp = self.dir.join(tmp_name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        file.write_all(raw_bytes)
+        let mut file = opts.open(&tmp).map_err(|_| LoTEFetchError::CacheIo)?;
+        if file
+            .write_all(raw_bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|_| LoTEFetchError::CacheIo)?;
-        fs::rename(&tmp, &target).map_err(|_| LoTEFetchError::CacheIo)?;
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(LoTEFetchError::CacheIo);
+        }
+        drop(file);
+        fs::rename(&tmp, &target).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            LoTEFetchError::CacheIo
+        })?;
         Ok(summary)
     }
 }
@@ -312,7 +301,23 @@ pub async fn run_lote_validation_job(
     config: &LoTEValidationJobConfig,
     at_time: SystemTime,
 ) -> LoTEValidationJobSummary {
+    let client = match NetClient::for_proxy(config.fetch_options.proxy.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            return LoTEValidationJobSummary {
+                root: LoTEJobItem {
+                    url: config.root_url.clone(),
+                    summary: None,
+                    error: Some(LoTEFetchError::Connection),
+                    from_cache: false,
+                },
+                children: Vec::new(),
+            };
+        }
+    };
+
     let root = fetch_one_with_cache(
+        &client,
         &config.root_url,
         &config.root_signers,
         at_time,
@@ -323,6 +328,8 @@ pub async fn run_lote_validation_job(
 
     let mut children = Vec::new();
     if let Some(ref root_summary) = root.summary {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(DEFAULT_JOB_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
         for ptr in root_summary.other_pointers.iter().take(MAX_JOB_POINTERS) {
             if let Some(ref filter) = config.territories {
                 let matches_territory = ptr
@@ -333,25 +340,32 @@ pub async fn run_lote_validation_job(
                     continue;
                 }
             }
+            let location = ptr.location.clone();
             let signers = ptr.signer_trust_anchors();
-            let item = if signers.is_empty() {
-                LoTEJobItem {
-                    url: ptr.location.clone(),
-                    summary: None,
-                    error: Some(LoTEFetchError::Verification(LoTEError::UntrustedSigner)),
-                    from_cache: false,
+            let cache = config.cache.clone();
+            let options = config.fetch_options.clone();
+            let sem = semaphore.clone();
+            let c = client.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                if signers.is_empty() {
+                    LoTEJobItem {
+                        url: location,
+                        summary: None,
+                        error: Some(LoTEFetchError::Verification(LoTEError::UntrustedSigner)),
+                        from_cache: false,
+                    }
+                } else {
+                    fetch_one_with_cache(&c, &location, &signers, at_time, cache.as_ref(), &options)
+                        .await
                 }
-            } else {
-                fetch_one_with_cache(
-                    &ptr.location,
-                    &signers,
-                    at_time,
-                    config.cache.as_ref(),
-                    &config.fetch_options,
-                )
-                .await
-            };
-            children.push(item);
+            });
+        }
+        children.reserve(join_set.len());
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(item) = res {
+                children.push(item);
+            }
         }
     }
 
@@ -359,6 +373,7 @@ pub async fn run_lote_validation_job(
 }
 
 async fn fetch_one_with_cache(
+    client: &NetClient,
     url: &str,
     signers: &[TrustAnchor],
     at_time: SystemTime,
@@ -377,7 +392,7 @@ async fn fetch_one_with_cache(
             };
         }
     }
-    match fetch_lote_bytes(url, options).await {
+    match client.fetch_lote_bytes(url).await {
         Ok(raw) => {
             let verified = if let Some(c) = cache {
                 c.store_verified(url, &raw, signers, at_time, &options.verification_policy)
@@ -414,42 +429,10 @@ async fn fetch_one_with_cache(
     }
 }
 
-async fn build_client(
-    host: &str,
-    port: u16,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Client, LoTEFetchError> {
-    let mut builder = Client::builder()
-        .redirect(Policy::none())
-        .no_proxy()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT);
-
-    if let Some(proxy_cfg) = proxy.filter(|p| !p.bypasses_host(host)) {
-        let reqwest_proxy = proxy_cfg
-            .to_reqwest_proxy()
-            .map_err(|_| LoTEFetchError::Connection)?;
-        builder = builder.proxy(reqwest_proxy);
-    } else {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| LoTEFetchError::Connection)?
-            .take(MAX_ADDRESSES + 1)
-            .collect();
-        if addrs.is_empty() || addrs.len() > MAX_ADDRESSES {
-            return Err(LoTEFetchError::NonPublicAddress);
-        }
-        if addrs.iter().any(|a| !is_public(a.ip())) {
-            return Err(LoTEFetchError::NonPublicAddress);
-        }
-        builder = builder.resolve_to_addrs(host, &addrs);
-    }
-
-    builder.build().map_err(|_| LoTEFetchError::Connection)
-}
-
-async fn fetch_with_client(client: &Client, url: Url) -> Result<Vec<u8>, LoTEFetchError> {
+pub(crate) async fn fetch_with_client(
+    client: &Client,
+    url: Url,
+) -> Result<Vec<u8>, LoTEFetchError> {
     let mut response = client
         .get(url)
         .header(
@@ -459,18 +442,20 @@ async fn fetch_with_client(client: &Client, url: Url) -> Result<Vec<u8>, LoTEFet
         .send()
         .await
         .map_err(|err| {
-            if err.is_timeout() {
+            if is_non_public_ip_error(&err) {
+                LoTEFetchError::NonPublicAddress
+            } else if err.is_timeout() {
                 LoTEFetchError::Timeout
             } else {
                 LoTEFetchError::Connection
             }
         })?;
     if response.status() != StatusCode::OK {
-        return Err(LoTEFetchError::InvalidResponse);
+        return Err(LoTEFetchError::HttpStatus(response.status().as_u16()));
     }
     if response
         .content_length()
-        .is_some_and(|len| len as usize > MAX_LOTE_DOWNLOAD_BYTES)
+        .is_some_and(|len| len > MAX_LOTE_DOWNLOAD_BYTES as u64)
     {
         return Err(LoTEFetchError::InvalidResponse);
     }
