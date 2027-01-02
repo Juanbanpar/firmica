@@ -228,22 +228,27 @@ fn approved_signature_produces_verified_cades_pades_and_xades_t_with_openssl_tsa
 
         let signed = review
             .approve()
-            .sign_with_timestamp(&mut signer, nonce, |req_der| {
-                // Verify raw document bytes are never leaked in the TSA query.
-                assert!(
-                    !req_der.windows(raw_bytes.len()).any(|w| w == raw_bytes),
-                    "TSA query must contain only signature hash, never document bytes"
-                );
-                if captured_first_query.is_none() {
-                    captured_first_query = Some(req_der.to_vec());
-                }
-                Ok(openssl_tsa_reply(
-                    tmp.path(),
-                    &tsa_cert_pem,
-                    &tsa_key_pem,
-                    req_der,
-                ))
-            })
+            .sign_with_timestamp(
+                &mut signer,
+                firmica_signing::DigestAlgorithm::Sha256,
+                nonce,
+                |req_der| {
+                    // Verify raw document bytes are never leaked in the TSA query.
+                    assert!(
+                        !req_der.windows(raw_bytes.len()).any(|w| w == raw_bytes),
+                        "TSA query must contain only signature hash, never document bytes"
+                    );
+                    if captured_first_query.is_none() {
+                        captured_first_query = Some(req_der.to_vec());
+                    }
+                    Ok(openssl_tsa_reply(
+                        tmp.path(),
+                        &tsa_cert_pem,
+                        &tsa_key_pem,
+                        req_der,
+                    ))
+                },
+            )
             .unwrap();
 
         let Verification::Signatures(signatures) = verify(&signed, None) else {
@@ -286,15 +291,20 @@ fn approved_signature_produces_verified_cades_pades_and_xades_t_with_openssl_tsa
     let replayed_query = captured_first_query.expect("captured query");
     let err = review
         .approve()
-        .sign_with_timestamp(&mut signer, 0x1111_2222, |_req_der| {
-            // Replay a valid TSA reply bound to a different signature and nonce.
-            Ok(openssl_tsa_reply(
-                tmp.path(),
-                &tsa_cert_pem,
-                &tsa_key_pem,
-                &replayed_query,
-            ))
-        })
+        .sign_with_timestamp(
+            &mut signer,
+            firmica_signing::DigestAlgorithm::Sha256,
+            0x1111_2222,
+            |_req_der| {
+                // Replay a valid TSA reply bound to a different signature and nonce.
+                Ok(openssl_tsa_reply(
+                    tmp.path(),
+                    &tsa_cert_pem,
+                    &tsa_key_pem,
+                    &replayed_query,
+                ))
+            },
+        )
         .unwrap_err();
     assert_eq!(err, ApprovalError::TimestampFailed);
 }
@@ -307,18 +317,24 @@ fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
     let pdf_bytes = include_bytes!("../../../tests/fixtures/documents/document.pdf");
 
     // 1. Standalone RFC 3161 Document Timestamp on an unsigned PDF.
-    let stamped_unsigned = firmica_core::signing::timestamp_pdf(pdf_bytes, 0xBEEF_0001, |req| {
-        assert!(
-            !req.windows(b"%PDF-".len()).any(|w| w == b"%PDF-"),
-            "TSA query must contain only the SHA-256 ByteRange digest, never PDF bytes"
-        );
-        Ok(openssl_tsa_reply(
-            tmp.path(),
-            &tsa_cert_pem,
-            &tsa_key_pem,
-            req,
-        ))
-    })
+    let stamped_unsigned = firmica_core::signing::timestamp_pdf(
+        pdf_bytes,
+        firmica_signing::DigestAlgorithm::Sha256,
+        0xBEEF_0001,
+        None,
+        |req| {
+            assert!(
+                !req.windows(b"%PDF-".len()).any(|w| w == b"%PDF-"),
+                "TSA query must contain only the SHA-256 ByteRange digest, never PDF bytes"
+            );
+            Ok(openssl_tsa_reply(
+                tmp.path(),
+                &tsa_cert_pem,
+                &tsa_key_pem,
+                req,
+            ))
+        },
+    )
     .unwrap();
     assert!(stamped_unsigned.starts_with(pdf_bytes));
 
@@ -350,14 +366,20 @@ fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
     .unwrap();
     let signed_pdf = review.approve().sign(&mut signer).unwrap();
 
-    let stamped_signed = firmica_core::signing::timestamp_pdf(&signed_pdf, 0xBEEF_0002, |req| {
-        Ok(openssl_tsa_reply(
-            tmp.path(),
-            &tsa_cert_pem,
-            &tsa_key_pem,
-            req,
-        ))
-    })
+    let stamped_signed = firmica_core::signing::timestamp_pdf(
+        &signed_pdf,
+        firmica_signing::DigestAlgorithm::Sha256,
+        0xBEEF_0002,
+        None,
+        |req| {
+            Ok(openssl_tsa_reply(
+                tmp.path(),
+                &tsa_cert_pem,
+                &tsa_key_pem,
+                req,
+            ))
+        },
+    )
     .unwrap();
     assert!(stamped_signed.starts_with(&signed_pdf));
 
@@ -402,7 +424,14 @@ fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
 
     // 4. Zero nonce fails closed immediately.
     assert_eq!(
-        firmica_core::signing::timestamp_pdf(pdf_bytes, 0, |_| Ok(Vec::new())).unwrap_err(),
+        firmica_core::signing::timestamp_pdf(
+            pdf_bytes,
+            firmica_signing::DigestAlgorithm::Sha256,
+            0,
+            None,
+            |_| Ok(Vec::new())
+        )
+        .unwrap_err(),
         ApprovalError::TimestampFailed
     );
 
@@ -414,10 +443,11 @@ fn standalone_pdf_doc_timestamp_works_on_unsigned_and_signed_pdfs() {
     .into_iter()
     .enumerate()
     {
-        let stamped_agile = firmica_core::signing::timestamp_pdf_with_digest(
+        let stamped_agile = firmica_core::signing::timestamp_pdf(
             pdf_bytes,
             digest_alg,
             0xA611_0001 + idx as u64,
+            None,
             |req| {
                 Ok(openssl_tsa_reply(
                     tmp.path(),

@@ -132,8 +132,7 @@ pub fn validate_lote_url(raw: &str) -> Result<Url, LoTEFetchError> {
     Ok(url)
 }
 
-/// Download raw signed LoTE bytes from a validated public `https://` URL.
-pub async fn fetch_lote_bytes(
+async fn fetch_lote_bytes(
     raw_url: &str,
     options: &LoTEFetchOptions,
 ) -> Result<Vec<u8>, LoTEFetchError> {
@@ -160,37 +159,6 @@ pub async fn fetch_lote_bytes(
         let client = pooled_tsl_direct_client(true).map_err(|()| LoTEFetchError::Connection)?;
         fetch_with_client(client, url).await
     }
-}
-
-/// Download **and** cryptographically verify a signed JSON or XML LoTE/LoLoTE from a public
-/// `https://` endpoint against `trusted_signers` at `at_time`.
-pub async fn fetch_verified_lote(
-    raw_url: &str,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &LoTEFetchOptions,
-) -> Result<LoTESummary, LoTEFetchError> {
-    let bytes = fetch_lote_bytes(raw_url, options).await?;
-    parse_verified_lote_with_policy(
-        &bytes,
-        trusted_signers,
-        at_time,
-        &options.verification_policy,
-    )
-    .map_err(LoTEFetchError::Verification)
-}
-
-/// Blocking convenience wrapper around [`fetch_verified_lote`].
-pub fn fetch_verified_lote_blocking(
-    raw_url: &str,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &LoTEFetchOptions,
-) -> Result<LoTESummary, LoTEFetchError> {
-    crate::blocking::block_on_safe(
-        fetch_verified_lote(raw_url, trusted_signers, at_time, options),
-        || LoTEFetchError::Connection,
-    )
 }
 
 /// Private, `NextUpdate`-aware disk cache for signed ETSI TS 119 602 LoTE/LoLoTE documents.

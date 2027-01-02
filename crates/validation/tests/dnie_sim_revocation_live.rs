@@ -201,11 +201,12 @@ fn etsi_validation_tracks_live_dnie_sim_ocsp_and_crl_revoke_unrevoke_lifecycle()
     // trust anchors), anchor on the issuing Sub-CA so leaf revocation drives the full verdict.
     let policy = EtsiValidationPolicy {
         validation_time: now,
-        trust_anchors: vec![TrustAnchor {
+        trust_anchors: TrustAnchor {
             certificate_der: sub_ca_der.clone(),
             label: Some("AC DNIE 001 TEST".to_owned()),
             qualified_service_type: None,
-        }],
+        }
+        .into(),
         require_revocation_check: true,
         ..EtsiValidationPolicy::default()
     };

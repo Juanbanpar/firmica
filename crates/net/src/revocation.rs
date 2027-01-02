@@ -9,19 +9,22 @@
 //!   rejecting embedded credentials, fragments, control chars, private/loopback literal IPs,
 //!   and `.local`/`.internal`/`.localhost` domains.
 //! - Resolves DNS up front, verifies every resolved IP is globally routable ([`crate::is_public_ip`]),
-//!   and pins connections to those addresses when not tunneling through an explicit [`ProxyConfig`].
+//!   and pins connections to those addresses when not tunneling through an explicit [`crate::ProxyConfig`].
 //! - Disables HTTP redirects, retries, and ambient environment proxies.
 //! - Bounds OCSP requests (16 KiB), OCSP responses (64 KiB), and CRL downloads (8 MiB).
 
-use crate::{proxy::ProxyConfig, public_ip::is_public, resolver::is_non_public_ip_error};
+use crate::{public_ip::is_public, resolver::is_non_public_ip_error};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+#[cfg(test)]
+use reqwest::redirect::Policy;
 use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
-    redirect::Policy,
     Client, StatusCode,
 };
-use std::{net::IpAddr, time::Duration};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::time::Duration;
 use url::{Host, Url};
 
 /// Maximum accepted length of a configured OCSP or CRL endpoint URL.
@@ -41,15 +44,14 @@ pub const MAX_AIA_CERTIFICATES: usize = 32;
 
 const OID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 
+#[cfg(test)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MIME_OCSP_REQUEST: &str = "application/ocsp-request";
 const MIME_OCSP_RESPONSE: &str = "application/ocsp-response";
-
-fn pooled_direct_client() -> Result<&'static Client, RevocationError> {
-    crate::http::pooled_direct_client(false).map_err(|()| RevocationError::Connection)
-}
 
 /// Static failures from opt-in OCSP/CRL URL validation or network exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -122,108 +124,6 @@ pub fn validate_revocation_url(raw: &str) -> Result<Url, RevocationError> {
     Ok(url)
 }
 
-/// POST an RFC 6960 DER `OCSPRequest` directly to a validated public OCSP responder URL.
-pub async fn fetch_ocsp(endpoint: &Url, request_der: &[u8]) -> Result<Vec<u8>, RevocationError> {
-    fetch_ocsp_with_proxy(endpoint, request_der, None).await
-}
-
-/// POST an RFC 6960 DER `OCSPRequest` to a validated public OCSP responder URL,
-/// optionally routing through an explicit [`ProxyConfig`].
-pub async fn fetch_ocsp_with_proxy(
-    endpoint: &Url,
-    request_der: &[u8],
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    let endpoint = validate_revocation_url(endpoint.as_str())?;
-    if request_der.is_empty() || request_der.len() > MAX_OCSP_REQUEST_BYTES {
-        return Err(RevocationError::RequestTooLarge);
-    }
-    let client = build_client(&endpoint, proxy).await?;
-    post_ocsp(&client, &endpoint, request_der).await
-}
-
-/// Blocking wrapper around [`fetch_ocsp`] for synchronous callers.
-pub fn fetch_ocsp_blocking(endpoint: &Url, request_der: &[u8]) -> Result<Vec<u8>, RevocationError> {
-    fetch_ocsp_blocking_with_proxy(endpoint, request_der, None)
-}
-
-/// Blocking wrapper around [`fetch_ocsp_with_proxy`] for synchronous callers.
-pub fn fetch_ocsp_blocking_with_proxy(
-    endpoint: &Url,
-    request_der: &[u8],
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    run_blocking(fetch_ocsp_with_proxy(endpoint, request_der, proxy))
-}
-
-/// GET an RFC 5280 DER CRL (`CertificateList`) directly from a validated public CRL
-/// distribution point URL.
-pub async fn fetch_crl(endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
-    fetch_crl_with_proxy(endpoint, None).await
-}
-
-/// GET an RFC 5280 DER CRL (`CertificateList`) from a validated public CRL distribution
-/// point URL, optionally routing through an explicit [`ProxyConfig`].
-pub async fn fetch_crl_with_proxy(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    let endpoint = validate_revocation_url(endpoint.as_str())?;
-    let client = build_client(&endpoint, proxy).await?;
-    get_crl(&client, &endpoint).await
-}
-
-/// Blocking wrapper around [`fetch_crl`] for synchronous callers.
-pub fn fetch_crl_blocking(endpoint: &Url) -> Result<Vec<u8>, RevocationError> {
-    fetch_crl_blocking_with_proxy(endpoint, None)
-}
-
-/// Blocking wrapper around [`fetch_crl_with_proxy`] for synchronous callers.
-pub fn fetch_crl_blocking_with_proxy(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    run_blocking(fetch_crl_with_proxy(endpoint, proxy))
-}
-
-/// Send an RFC 6960 Appendix A.1.1 HTTP **GET** OCSP request (`<endpoint>/<url-encoded-base64-der>`)
-/// directly to a validated public OCSP responder URL.
-pub async fn fetch_ocsp_get(
-    endpoint: &Url,
-    request_der: &[u8],
-) -> Result<Vec<u8>, RevocationError> {
-    fetch_ocsp_get_with_proxy(endpoint, request_der, None).await
-}
-
-/// Send an RFC 6960 Appendix A.1.1 HTTP **GET** OCSP request, optionally via [`ProxyConfig`].
-pub async fn fetch_ocsp_get_with_proxy(
-    endpoint: &Url,
-    request_der: &[u8],
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    let endpoint = validate_revocation_url(endpoint.as_str())?;
-    let full_url = build_ocsp_get_url(&endpoint, request_der)?;
-    let client = build_client(&full_url, proxy).await?;
-    get_ocsp(&client, &full_url).await
-}
-
-/// Blocking wrapper around [`fetch_ocsp_get`].
-pub fn fetch_ocsp_get_blocking(
-    endpoint: &Url,
-    request_der: &[u8],
-) -> Result<Vec<u8>, RevocationError> {
-    fetch_ocsp_get_blocking_with_proxy(endpoint, request_der, None)
-}
-
-/// Blocking wrapper around [`fetch_ocsp_get_with_proxy`].
-pub fn fetch_ocsp_get_blocking_with_proxy(
-    endpoint: &Url,
-    request_der: &[u8],
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, RevocationError> {
-    run_blocking(fetch_ocsp_get_with_proxy(endpoint, request_der, proxy))
-}
-
 /// Build the RFC 6960 Appendix A.1.1 HTTP GET OCSP URL by appending percent-encoded
 /// standard Base64 DER to `endpoint`.
 pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, RevocationError> {
@@ -243,41 +143,6 @@ pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, Rev
     let base = endpoint.as_str().trim_end_matches('/');
     let combined = format!("{base}/{encoded}");
     validate_revocation_url(&combined)
-}
-
-/// Fetch intermediate CA certificates from a validated public X.509 AIA `caIssuers` URL.
-///
-/// Supports single DER certificates (`.cer`/`.crt`), PEM bundles, and PKCS#7 certs-only
-/// DER bundles (`.p7c`, `ContentInfo { SignedData { certificates } }`), bounded to
-/// [`MAX_AIA_RESPONSE_BYTES`] and [`MAX_AIA_CERTIFICATES`].
-pub async fn fetch_aia_certificates(endpoint: &Url) -> Result<Vec<Vec<u8>>, RevocationError> {
-    fetch_aia_certificates_with_proxy(endpoint, None).await
-}
-
-/// Proxy-aware variant of [`fetch_aia_certificates`].
-pub async fn fetch_aia_certificates_with_proxy(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<Vec<u8>>, RevocationError> {
-    let endpoint = validate_revocation_url(endpoint.as_str())?;
-    let client = build_client(&endpoint, proxy).await?;
-    let body = get_aia(&client, &endpoint).await?;
-    decode_aia_certificates(&body)
-}
-
-/// Blocking wrapper around [`fetch_aia_certificates`].
-pub fn fetch_aia_certificates_blocking(endpoint: &Url) -> Result<Vec<Vec<u8>>, RevocationError> {
-    fetch_aia_certificates_blocking_with_proxy(endpoint, None)
-}
-
-/// Blocking wrapper around [`fetch_aia_certificates_with_proxy`].
-pub fn fetch_aia_certificates_blocking_with_proxy(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<Vec<u8>>, RevocationError> {
-    crate::blocking::block_on_safe(fetch_aia_certificates_with_proxy(endpoint, proxy), || {
-        RevocationError::Connection
-    })
 }
 
 /// Decode one or more X.509 DER certificates from an AIA `caIssuers` payload
@@ -372,13 +237,6 @@ fn extract_pkcs7_certificates(der_bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(certs)
 }
 
-fn run_blocking<F>(future: F) -> Result<Vec<u8>, RevocationError>
-where
-    F: std::future::Future<Output = Result<Vec<u8>, RevocationError>> + Send,
-{
-    crate::blocking::block_on_safe(future, || RevocationError::Connection)
-}
-
 pub(crate) async fn post_ocsp(
     client: &Client,
     endpoint: &Url,
@@ -428,6 +286,7 @@ pub(crate) async fn get_aia(client: &Client, endpoint: &Url) -> Result<Vec<u8>, 
     read_bounded_response(&mut response, MAX_AIA_RESPONSE_BYTES).await
 }
 
+#[cfg(test)]
 fn base_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
@@ -436,23 +295,6 @@ fn base_client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
-}
-
-async fn build_client(
-    endpoint: &Url,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Client, RevocationError> {
-    let host = endpoint.host_str().ok_or(RevocationError::InvalidUrl)?;
-    if let Some(proxy) = proxy.filter(|cfg| !cfg.bypasses_host(host)) {
-        let reqwest_proxy = proxy
-            .to_reqwest_proxy()
-            .map_err(|_| RevocationError::Connection)?;
-        return base_client_builder()
-            .proxy(reqwest_proxy)
-            .build()
-            .map_err(|_| RevocationError::Connection);
-    }
-    Ok(pooled_direct_client()?.clone())
 }
 
 async fn read_bounded_response(
@@ -682,12 +524,10 @@ mod tests {
             reader.get_mut().shutdown().await.unwrap();
         });
 
-        let proxy_cfg = ProxyConfig::new(&format!("http://{proxy_addr}"), vec![]).unwrap();
+        let proxy_cfg = crate::ProxyConfig::new(&format!("http://{proxy_addr}"), vec![]).unwrap();
+        let net_client = crate::NetClient::with_proxy(Some(proxy_cfg)).unwrap();
         let url = Url::parse("http://crl.example.org/ca.crl").unwrap();
-        assert_eq!(
-            fetch_crl_with_proxy(&url, Some(&proxy_cfg)).await.unwrap(),
-            crl_bytes
-        );
+        assert_eq!(net_client.fetch_crl(&url).await.unwrap(), crl_bytes);
         proxy_task.await.unwrap();
     }
 }

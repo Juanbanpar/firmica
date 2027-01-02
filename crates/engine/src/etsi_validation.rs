@@ -397,6 +397,22 @@ fn decode_single_cert_der(raw: &[u8]) -> Option<Vec<u8>> {
         .map(|a| a.certificate_der)
 }
 
+/// Optional inputs for [`validate_document_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct DocumentValidationOptions<'a> {
+    /// Optional external detached RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Records
+    /// integrated as Proofs of Existence (POEs).
+    pub external_evidence_records: &'a [&'a [u8]],
+    /// Explicit validation reference instant overriding `policy.validation_time` without
+    /// cloning or mutating a shared [`EtsiValidationPolicy`].
+    pub validation_time: Option<SystemTime>,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<&'a secrecy::SecretString>,
+    /// Optional pre-computed [`Verification`] outcome to reuse without cryptographically
+    /// re-verifying the document container.
+    pub preverified: Option<Verification>,
+}
+
 /// Validate a signed document offline according to **ETSI EN 319 102-1**,
 /// **ETSI TS 119 312**, and **ETSI TS 119 172-4**.
 ///
@@ -412,102 +428,37 @@ pub fn validate_document(
     original: Option<&[u8]>,
     policy: &EtsiValidationPolicy,
 ) -> DocumentValidationReport {
-    validate_document_with_evidence_records_at(
+    validate_document_with_options(
         bytes,
         original,
-        &[],
         policy,
-        policy.validation_time,
-        None,
+        &DocumentValidationOptions::default(),
     )
 }
 
-/// Validate a signed document at an explicit `validation_time` without mutating or
-/// cloning a shared [`EtsiValidationPolicy`] (e.g. a server holding 27+ loaded TSLs).
-pub fn validate_document_at(
+/// Full-featured offline document validation accepting [`DocumentValidationOptions`]
+/// (external Evidence Records, explicit `validation_time` override without cloning
+/// `policy`, optional PDF password, and optional pre-computed [`Verification`]).
+pub fn validate_document_with_options(
     bytes: &[u8],
     original: Option<&[u8]>,
     policy: &EtsiValidationPolicy,
-    validation_time: SystemTime,
+    options: &DocumentValidationOptions<'_>,
 ) -> DocumentValidationReport {
-    validate_document_with_evidence_records_at(bytes, original, &[], policy, validation_time, None)
-}
-
-/// Password-aware variant of [`validate_document`] supporting user-password-encrypted PDFs.
-pub fn validate_document_with_password(
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    policy: &EtsiValidationPolicy,
-    pdf_password: Option<&secrecy::SecretString>,
-) -> DocumentValidationReport {
-    validate_document_with_evidence_records_at(
-        bytes,
-        original,
-        &[],
-        policy,
-        policy.validation_time,
-        pdf_password,
-    )
-}
-
-/// Validate a signed document offline according to **ETSI EN 319 102-1**, **ETSI TS 119 312**,
-/// and **ETSI TS 119 172-4**, integrating both embedded AND caller-supplied external detached
-/// RFC 4998 (ASN.1) or RFC 6283 (XMLERS) Evidence Records as Proofs of Existence (POEs).
-pub fn validate_document_with_evidence_records(
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    external_evidence_records: &[&[u8]],
-    policy: &EtsiValidationPolicy,
-) -> DocumentValidationReport {
-    validate_document_with_evidence_records_at(
-        bytes,
-        original,
-        external_evidence_records,
-        policy,
-        policy.validation_time,
-        None,
-    )
-}
-
-/// Full-featured offline document validation accepting an explicit `validation_time`,
-/// external detached Evidence Records, and an optional PDF password.
-pub fn validate_document_with_evidence_records_at(
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    external_evidence_records: &[&[u8]],
-    policy: &EtsiValidationPolicy,
-    validation_time: SystemTime,
-    pdf_password: Option<&secrecy::SecretString>,
-) -> DocumentValidationReport {
-    let verification = crate::verification::verify_at_with_password(
-        bytes,
-        original,
-        validation_time,
-        pdf_password,
-    );
-    validate_verified_document(
-        verification,
-        bytes,
-        original,
-        external_evidence_records,
-        policy,
-        validation_time,
-        pdf_password,
-    )
-}
-
-/// Run ETSI EN 319 102-1 document validation reusing an already-computed [`Verification`]
-/// so callers that also inspect raw [`DocumentSignature`]s (such as `firmica-net::ltv`)
-/// verify the document cryptographically only once.
-pub fn validate_verified_document(
-    verification: Verification,
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    external_evidence_records: &[&[u8]],
-    policy: &EtsiValidationPolicy,
-    validation_time: SystemTime,
-    pdf_password: Option<&secrecy::SecretString>,
-) -> DocumentValidationReport {
+    let validation_time = options.validation_time.unwrap_or(policy.validation_time);
+    let pdf_password = options.pdf_password;
+    let external_evidence_records = options.external_evidence_records;
+    let verification = match &options.preverified {
+        Some(v) => v.clone(),
+        None => crate::verification::verify_with_options(
+            bytes,
+            original,
+            &crate::verification::VerifyOptions {
+                reference_time: validation_time,
+                pdf_password,
+            },
+        ),
+    };
     let mut report = DocumentValidationReport {
         format: None,
         validation_time,

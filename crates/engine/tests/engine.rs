@@ -121,7 +121,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
     let (mut key, ca_der) = synthetic_p256_key();
     let anchors = load_trust_anchors(&ca_der).unwrap();
     let trust_opts = TrustVerificationOptions {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         ..TrustVerificationOptions::default()
     };
 
@@ -130,7 +130,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         let fmt = detect_format(PDF).unwrap();
         let signed = sign(
             "document.pdf",
-            PDF.to_vec(),
+            PDF,
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             fmt,
@@ -168,7 +168,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
             firmica_engine::format::Format::cades(firmica_engine::format::ContentMode::Attached);
         let signed = sign(
             "payload.bin",
-            b"engine cades test".to_vec(),
+            b"engine cades test",
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             fmt,
@@ -191,7 +191,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         let fmt = detect_format(xml).unwrap();
         let signed = sign(
             "doc.xml",
-            xml.to_vec(),
+            xml,
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             fmt,
@@ -209,7 +209,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         use firmica_engine::format::{AsicContainerKind, AsicSignatureFormat, Format};
         let signed = sign(
             "note.txt",
-            b"engine asic test".to_vec(),
+            b"engine asic test",
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             Format::asic(AsicContainerKind::Simple, AsicSignatureFormat::Cades),
@@ -227,7 +227,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         use firmica_engine::format::{Format, JadesSerialization};
         let signed = sign(
             "payload.json",
-            br#"{"ok":true}"#.to_vec(),
+            br#"{"ok":true}"#,
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             Format::jades(JadesSerialization::FlattenedJson),
@@ -245,7 +245,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         use firmica_engine::format::Format;
         let signed = sign(
             "payload.bin",
-            b"engine cbades test".to_vec(),
+            b"engine cbades test",
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             Format::cbades(false),
@@ -264,7 +264,7 @@ fn programmatic_sign_verify_trust_and_offline_ltv_round_trip() {
         use firmica_engine::format::{Format, JadesSerialization};
         let err = sign(
             "payload.json",
-            b"{}".to_vec(),
+            b"{}",
             &mut key,
             SignatureAlgorithm::EcdsaP256Sha256,
             Format::jades(JadesSerialization::Compact),

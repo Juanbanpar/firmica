@@ -39,4 +39,6 @@ pub use desktop::{
 #[cfg(any(feature = "mobile", feature = "tsa"))]
 pub use firmica_net::{proxy, ProxyConfig, ProxyError};
 #[cfg(feature = "tsa")]
-pub use firmica_net::{revocation, tsa, tsl};
+pub use firmica_net::{
+    revocation, tsa, tsl, NetClient, NetClientBuilder, NetClientError, RevocationCache,
+};

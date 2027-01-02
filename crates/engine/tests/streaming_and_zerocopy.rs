@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cades", feature = "validation", feature = "software-key"))]
 
 use firmica_engine::{
-    signing::{sign_bytes, sign_detached_cades_reader},
+    signing::{sign, sign_detached_cades_reader},
     verification::{verify, verify_detached_cades_reader, Verification},
     CertificateIdentity, Integrity, SignatureAlgorithm, SigningKey, SoftwareKey,
 };
@@ -79,8 +79,8 @@ fn sign_bytes_zero_copy_round_trip() {
     let mut key = synthetic_key();
     let payload = b"zero-copy engine signing payload";
     let alg = key.default_algorithm().unwrap();
-    let signed = sign_bytes("hello.bin", payload, &mut key, alg, ContentMode::Attached)
-        .expect("sign_bytes should succeed");
+    let signed = sign("hello.bin", payload, &mut key, alg, ContentMode::Attached)
+        .expect("sign should succeed");
     match verify(&signed, None) {
         Verification::Signatures(sigs) => {
             assert_eq!(sigs.len(), 1);

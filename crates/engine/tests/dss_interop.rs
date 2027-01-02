@@ -615,7 +615,9 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     let material = pki.validation_material();
     let etsi_policy = EtsiValidationPolicy {
         validation_time: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
-        trust_anchors: vec![TrustAnchor::from_der(pki.ca_cert_der.clone()).unwrap()],
+        trust_anchors: TrustAnchor::from_der(pki.ca_cert_der.clone())
+            .unwrap()
+            .into(),
         ..EtsiValidationPolicy::default()
     };
     let mut manifest_lines: Vec<String> = Vec::new();
@@ -689,7 +691,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     // ── 1. CAdES (B-B attached/detached, B-T, B-LT, B-LTA attached & detached) ──
     let cades_bb_att = sign(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::cades(ContentMode::Attached),
@@ -707,7 +709,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let cades_bb_det = sign(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::cades(ContentMode::Detached),
@@ -725,11 +727,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let cades_bt_att = sign_with_timestamp(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::cades(ContentMode::Attached),
+        DigestAlgorithm::Sha256,
         100,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -775,11 +779,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let cades_bt_det = sign_with_timestamp(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::cades(ContentMode::Detached),
+        DigestAlgorithm::Sha256,
         101,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -811,7 +817,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     // ── 2. PAdES (B-B, B-T, B-LT /DSS, B-LTA /DocTimeStamp) ──
     let pades_bb = sign(
         "document.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut signer,
         alg,
         Format::Pades(PdfOptions::default()),
@@ -829,11 +835,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_bt = sign_with_timestamp(
         "document.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut signer,
         alg,
         Format::Pades(PdfOptions::default()),
+        DigestAlgorithm::Sha256,
         200,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -879,7 +887,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_certified = sign(
         "document.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut signer,
         alg,
         Format::Pades(PdfOptions {
@@ -901,7 +909,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     // ── 3. XAdES (Enveloped B/T/LT/LTA, Enveloping LTA, FacturaE 3.1) ──
     let xades_bb_env = sign(
         "doc.xml",
-        XML_DOC.to_vec(),
+        XML_DOC,
         &mut signer,
         alg,
         Format::xades(XmlMode::Enveloped),
@@ -919,11 +927,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let xades_bt_env = sign_with_timestamp(
         "doc.xml",
-        XML_DOC.to_vec(),
+        XML_DOC,
         &mut signer,
         alg,
         Format::xades(XmlMode::Enveloped),
+        DigestAlgorithm::Sha256,
         300,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -969,11 +979,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let xades_bt_enveloping = sign_with_timestamp(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::xades(XmlMode::Enveloping),
+        DigestAlgorithm::Sha256,
         301,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -1005,7 +1017,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let facturae_signed = sign(
         "invoice.xml",
-        FACTURAE_DOC.to_vec(),
+        FACTURAE_DOC,
         &mut signer,
         alg,
         Format::Xades(XadesOptions::facturae()),
@@ -1062,7 +1074,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         let nonce_base = 500 + (idx as u64) * 10;
         let asic_bb = sign(
             "payload.bin",
-            BINARY_DOC.to_vec(),
+            BINARY_DOC,
             &mut signer,
             alg,
             Format::asic(kind, sig_kind),
@@ -1080,11 +1092,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
         let asic_bt = sign_with_timestamp(
             "payload.bin",
-            BINARY_DOC.to_vec(),
+            BINARY_DOC,
             &mut signer,
             alg,
             Format::asic(kind, sig_kind),
+            DigestAlgorithm::Sha256,
             nonce_base,
+            None,
             |req| {
                 pki.issue_rfc3161_reply(req)
                     .map_err(|_| ApprovalError::TimestampFailed)
@@ -1137,7 +1151,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     // ── 5. JAdES (Compact B-B, Flattened JSON B-B, Flattened JSON B-T) ──
     let jades_compact = sign(
         "payload.json",
-        JSON_DOC.to_vec(),
+        JSON_DOC,
         &mut signer,
         alg,
         Format::Jades(
@@ -1158,7 +1172,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let jades_json = sign(
         "payload.json",
-        JSON_DOC.to_vec(),
+        JSON_DOC,
         &mut signer,
         alg,
         Format::Jades(
@@ -1179,14 +1193,16 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let jades_bt = sign_with_timestamp(
         "payload.json",
-        JSON_DOC.to_vec(),
+        JSON_DOC,
         &mut signer,
         alg,
         Format::Jades(
             JadesFormatOptions::new(JadesSerialization::FlattenedJson)
                 .with_content_type("application/json"),
         ),
+        DigestAlgorithm::Sha256,
         400,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -1494,11 +1510,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let asice_bt_for_er = sign_with_timestamp(
         "doc.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+        DigestAlgorithm::Sha256,
         7004,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -1548,7 +1566,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     // ── 9. JAdES General JSON (co-sign + B-LTA) & PAdES FieldMDP / Lock ──
     let jades_gen_1 = sign(
         "payload.json",
-        JSON_DOC.to_vec(),
+        JSON_DOC,
         &mut signer,
         alg,
         Format::jades(JadesSerialization::GeneralJson),
@@ -1571,11 +1589,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let jades_gen_bt = sign_with_timestamp(
         "payload.json",
-        JSON_DOC.to_vec(),
+        JSON_DOC,
         &mut signer,
         alg,
         Format::jades(JadesSerialization::GeneralJson),
+        DigestAlgorithm::Sha256,
         8001,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -1598,7 +1618,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_fieldmdp_all = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut signer,
         alg,
         Format::Pades(PdfOptions {
@@ -1616,7 +1636,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_fieldmdp_inc = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut signer,
         alg,
         Format::Pades(PdfOptions {
@@ -1704,7 +1724,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     ] {
         let c = sign(
             "doc.bin",
-            BINARY_DOC.to_vec(),
+            BINARY_DOC,
             &mut rsa_key,
             a,
             Format::cades(ContentMode::Attached),
@@ -1723,7 +1743,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         );
         let x = sign(
             "doc.xml",
-            XML_DOC.to_vec(),
+            XML_DOC,
             &mut rsa_key,
             a,
             Format::xades(XmlMode::Enveloped),
@@ -1742,7 +1762,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         );
         let p = sign(
             "doc.pdf",
-            PDF.to_vec(),
+            PDF,
             &mut rsa_key,
             a,
             Format::Pades(PdfOptions::default()),
@@ -1780,7 +1800,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         };
         let c = sign(
             "doc.bin",
-            BINARY_DOC.to_vec(),
+            BINARY_DOC,
             key,
             a,
             Format::cades(ContentMode::Attached),
@@ -1799,7 +1819,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         );
         let x = sign(
             "doc.xml",
-            XML_DOC.to_vec(),
+            XML_DOC,
             key,
             a,
             Format::xades(XmlMode::Enveloped),
@@ -1816,14 +1836,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
             "",
             1,
         );
-        let p = sign(
-            "doc.pdf",
-            PDF.to_vec(),
-            key,
-            a,
-            Format::Pades(PdfOptions::default()),
-        )
-        .unwrap();
+        let p = sign("doc.pdf", PDF, key, a, Format::Pades(PdfOptions::default())).unwrap();
         record_simple(
             &format!("alg-pades-{tag}"),
             &format!("alg-pades-{tag}.pdf"),
@@ -1884,7 +1897,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     ] {
         let s = sign(
             "doc",
-            payload.to_vec(),
+            payload,
             &mut ed25519_key,
             SignatureAlgorithm::Ed25519,
             fmt.clone(),
@@ -1934,7 +1947,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     ] {
         let s = sign(
             "doc",
-            payload.to_vec(),
+            payload,
             &mut ed448_key,
             SignatureAlgorithm::Ed448,
             fmt,
@@ -1969,7 +1982,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         };
         let c = sign(
             "doc.bin",
-            BINARY_DOC.to_vec(),
+            BINARY_DOC,
             key,
             a,
             Format::cades(ContentMode::Attached),
@@ -1988,7 +2001,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
         );
         let x = sign(
             "doc.xml",
-            XML_DOC.to_vec(),
+            XML_DOC,
             key,
             a,
             Format::xades(XmlMode::Enveloped),
@@ -2005,14 +2018,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
             "",
             1,
         );
-        let p = sign(
-            "doc.pdf",
-            PDF.to_vec(),
-            key,
-            a,
-            Format::Pades(PdfOptions::default()),
-        )
-        .unwrap();
+        let p = sign("doc.pdf", PDF, key, a, Format::Pades(PdfOptions::default())).unwrap();
         record_simple(
             &format!("alg-pades-{tag}"),
             &format!("alg-pades-{tag}.pdf"),
@@ -2150,11 +2156,13 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let asice_bt_ocsp = sign_with_timestamp(
         "payload.bin",
-        BINARY_DOC.to_vec(),
+        BINARY_DOC,
         &mut signer,
         alg,
         Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),
+        DigestAlgorithm::Sha256,
         9105,
+        None,
         |req| {
             pki.issue_rfc3161_reply(req)
                 .map_err(|_| ApprovalError::TimestampFailed)
@@ -2436,7 +2444,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_cosign = sign(
         "document.pdf",
-        pades_bb.clone(),
+        &pades_bb,
         &mut rsa_key,
         SignatureAlgorithm::RsaPkcs1v15Sha256,
         Format::Pades(PdfOptions::default()),
@@ -2929,7 +2937,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     if let Some(ref font_bytes) = ttf_bytes {
         let pades_ttf = sign(
             "doc.pdf",
-            PDF.to_vec(),
+            PDF,
             &mut signer,
             alg,
             Format::Pades(PdfOptions {
@@ -2996,7 +3004,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
     .unwrap();
     let pades_existing_field = sign(
         "doc.pdf",
-        pdf_with_field,
+        &pdf_with_field,
         &mut signer,
         alg,
         Format::Pades(PdfOptions {
@@ -3019,7 +3027,7 @@ fn eu_dss_6_5_2_cross_validates_all_firmica_formats_and_lta_profiles() {
 
     let pades_legacy_pkcs7 = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut rsa_key,
         SignatureAlgorithm::RsaPkcs1v15Sha256,
         Format::Pades(PdfOptions {
@@ -3202,7 +3210,9 @@ fn firmica_cross_validates_eu_dss_6_5_2_generated_signatures() {
     );
     let mut etsi_policy = parsed_xml_policy.policy;
     etsi_policy.validation_time = SystemTime::now() + Duration::from_secs(60);
-    etsi_policy.trust_anchors = vec![TrustAnchor::from_der(pki.ca_cert_der.clone()).unwrap()];
+    etsi_policy.trust_anchors = TrustAnchor::from_der(pki.ca_cert_der.clone())
+        .unwrap()
+        .into();
 
     let mut verified_count = 0usize;
     let mut failures = Vec::new();
@@ -4051,7 +4061,7 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
     );
     let signed_xml_lote = sign(
         "lote.xml",
-        xml_lote_unsigned.into_bytes(),
+        xml_lote_unsigned.as_bytes(),
         &mut signer,
         alg,
         Format::xades(XmlMode::Enveloped),
@@ -4120,7 +4130,7 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
     // PAdES-signed PDF/A-2b must remain compliant under BOTH Firmica AND veraPDF!
     let pdfa_2b_signed = sign(
         "pdfa2b.pdf",
-        pdfa_2b,
+        &pdfa_2b,
         &mut signer,
         alg,
         Format::Pades(PdfOptions::default()),
@@ -4213,7 +4223,9 @@ fn bidirectional_eu_dss_6_5_2_eidas2_and_pdfa_interop() {
 
     let etsi_policy = EtsiValidationPolicy {
         validation_time: SystemTime::now() + Duration::from_secs(60),
-        trust_anchors: vec![TrustAnchor::from_der(pki.ca_cert_der.clone()).unwrap()],
+        trust_anchors: TrustAnchor::from_der(pki.ca_cert_der.clone())
+            .unwrap()
+            .into(),
         ..EtsiValidationPolicy::default()
     };
 

@@ -1043,7 +1043,6 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
         verify_ocsp_response_detailed, CryptoAlgorithmStatus, CryptoValidationPolicy,
         RevocationCheckOptions, TrustAnchorPool,
     };
-    use std::sync::Arc;
 
     let ca_key = rsa_key();
     let pinned_ocsp_key = rsa_key();
@@ -1082,15 +1081,12 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
     );
 
     let now = SystemTime::now() + Duration::from_secs(60);
-    let pool = Arc::new(TrustAnchorPool::from(vec![
+    let pool = TrustAnchorPool::from([
         TrustAnchor::from_der(pinned_ocsp_der.clone()).unwrap(),
         TrustAnchor::from_der(indirect_crl_der.clone()).unwrap(),
-    ]));
-    // Mirror `etsi_engine::build_revocation_options_with_pool`: `trust_anchors` is empty,
-    // all anchors live solely in `trust_anchor_pool`.
+    ]);
     let opts = RevocationCheckOptions {
-        trust_anchors: Vec::new(),
-        trust_anchor_pool: Some(pool),
+        trust_anchors: pool,
         ..RevocationCheckOptions::default()
     };
 

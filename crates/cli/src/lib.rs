@@ -19,27 +19,24 @@ use firmica_engine::{
     parse_lote, parse_trusted_list, parse_validation_policy_xml, parse_verified_lote_with_policy,
     sign_tls_certificate_binding,
     signing::{
-        sign_at_with_pdf_password, sign_bytes_with_timestamp_and_password,
-        sign_detached_cades_reader, sign_detached_cades_reader_with_timestamp, ApprovalError,
+        sign_at, sign_detached_cades_reader, sign_detached_cades_reader_with_timestamp,
+        sign_with_timestamp, ApprovalError,
     },
-    validate_certificate, validate_evidence_record_standalone, validate_qwac,
-    validate_timestamp_token, validate_verified_document,
+    validate_certificate, validate_document_with_options, validate_evidence_record_standalone,
+    validate_qwac, validate_timestamp_token,
     verification::{
-        verify_detached_cades_reader, verify_with_password, Verification, MAX_ORIGINAL_BYTES,
-        MAX_SIGNED_DOCUMENT_BYTES,
+        verify_detached_cades_reader, verify_with_options, Verification, VerifyOptions,
+        MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
     },
     verify_vp_request_with_trust, AttestationStatus, CertificateIdentity, DigestAlgorithm,
-    DssReportContext, EaaFormat, EaaQualificationInput, EtsiValidationPolicy, LoTEAnalysisRecord,
-    LoTEVerificationPolicy, PdfAFlavor, QwacValidationInput, ReportExportOptions,
-    SignatureAlgorithm, SigningKey, SoftwareKey, TrustAnchor, TrustedListSummary,
-    ValidationIndication, VpVerifierTrustInput, MAX_LOTE_BYTES,
+    DocumentValidationOptions, DssReportContext, EaaFormat, EaaQualificationInput,
+    EtsiValidationPolicy, LoTEAnalysisRecord, LoTEVerificationPolicy, PdfAFlavor,
+    QwacValidationInput, ReportExportOptions, SignatureAlgorithm, SigningKey, SoftwareKey,
+    TrustAnchor, TrustedListSummary, ValidationIndication, VpVerifierTrustInput, MAX_LOTE_BYTES,
 };
 use firmica_net::{
-    ltv::{
-        check_document_trust, load_trust_anchors_and_tsls, random_tsa_nonce, upgrade_document_ltv,
-        LtvUpgradeOptions, TrustCheckOptions,
-    },
-    probe_website_qwac, request_timestamp_blocking_with_proxy, validate_tsa_url, ProxyConfig,
+    ltv::{load_trust_anchors_and_tsls, random_tsa_nonce, LtvUpgradeOptions, TrustCheckOptions},
+    validate_tsa_url, NetClient, ProxyConfig,
 };
 use firmica_signing::{
     format::{
@@ -626,6 +623,8 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             let endpoint = validate_tsa_url(tsa_str)
                 .map_err(|e| CliError::InvalidArguments(format!("invalid TSA URL: {e}")))?;
             let nonce = random_tsa_nonce().map_err(|e| CliError::Operation(e.to_string()))?;
+            let client = NetClient::for_proxy(proxy)
+                .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
             sign_detached_cades_reader_with_timestamp(
                 &mut reader,
                 &mut key,
@@ -635,7 +634,8 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
                 nonce,
                 None,
                 |req_der| {
-                    request_timestamp_blocking_with_proxy(&endpoint, req_der, proxy.as_ref())
+                    client
+                        .request_timestamp_blocking(&endpoint, req_der)
                         .map_err(|_| ApprovalError::TimestampFailed)
                 },
             )
@@ -688,8 +688,10 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
         let endpoint = validate_tsa_url(tsa_str)
             .map_err(|e| CliError::InvalidArguments(format!("invalid TSA URL: {e}")))?;
         let nonce = random_tsa_nonce().map_err(|e| CliError::Operation(e.to_string()))?;
-        sign_bytes_with_timestamp_and_password(
-            doc_name,
+        let client = NetClient::for_proxy(proxy)
+            .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+        sign_with_timestamp(
+            &doc_name,
             &doc_bytes,
             &mut key,
             algorithm,
@@ -698,20 +700,21 @@ fn run_sign(args: SignArgs) -> Result<(String, i32), CliError> {
             nonce,
             pdf_password.as_ref(),
             |req_der| {
-                request_timestamp_blocking_with_proxy(&endpoint, req_der, proxy.as_ref())
+                client
+                    .request_timestamp_blocking(&endpoint, req_der)
                     .map_err(|_| ApprovalError::TimestampFailed)
             },
         )
         .map_err(|e| CliError::Operation(e.to_string()))?
     } else {
-        sign_at_with_pdf_password(
-            doc_name,
-            doc_bytes,
+        sign_at(
+            &doc_name,
+            &doc_bytes,
             &mut key,
             algorithm,
             format,
             firmica_validation::current_time(),
-            pdf_password,
+            pdf_password.as_ref(),
         )
         .map_err(|e| CliError::Operation(e.to_string()))?
     };
@@ -858,14 +861,15 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
         let mut reader = io::BufReader::new(file);
         let verification = verify_detached_cades_reader(&doc_bytes, &mut reader, None);
         policy.trust_anchors.extend(anchors);
-        let report = validate_verified_document(
-            verification.clone(),
+        let report = validate_document_with_options(
             &doc_bytes,
             None,
-            &[],
             &policy,
-            firmica_validation::current_time(),
-            None,
+            &DocumentValidationOptions {
+                validation_time: Some(firmica_validation::current_time()),
+                preverified: Some(verification.clone()),
+                ..DocumentValidationOptions::default()
+            },
         );
         (verification, report)
     } else {
@@ -882,33 +886,44 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             && er_refs.is_empty()
         {
             let now = firmica_validation::current_time();
-            let v = verify_with_password(&doc_bytes, orig_bytes.as_deref(), pdf_password.as_ref());
-            let r = validate_verified_document(
-                v.clone(),
+            let v = verify_with_options(
                 &doc_bytes,
                 orig_bytes.as_deref(),
-                &[],
+                &VerifyOptions {
+                    reference_time: now,
+                    pdf_password: pdf_password.as_ref(),
+                },
+            );
+            let r = validate_document_with_options(
+                &doc_bytes,
+                orig_bytes.as_deref(),
                 &policy,
-                now,
-                pdf_password.as_ref(),
+                &DocumentValidationOptions {
+                    validation_time: Some(now),
+                    pdf_password: pdf_password.as_ref(),
+                    preverified: Some(v.clone()),
+                    ..DocumentValidationOptions::default()
+                },
             );
             (v, r)
         } else {
-            check_document_trust(
-                &doc_bytes,
-                TrustCheckOptions {
-                    original_bytes: orig_bytes.as_deref(),
-                    external_evidence_records: &er_refs,
-                    trust_anchors: anchors,
-                    etsi_policy: std::borrow::Cow::Owned(policy),
-                    fetch_online_revocation: args.check_revocation,
-                    fetch_aia: args.aia_fetch,
-                    pdf_password,
-                    ..Default::default()
-                },
-                proxy.as_ref(),
-            )
-            .await
+            let client = NetClient::for_proxy(proxy)
+                .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+            client
+                .check_document_trust(
+                    &doc_bytes,
+                    TrustCheckOptions {
+                        original_bytes: orig_bytes.as_deref(),
+                        external_evidence_records: &er_refs,
+                        trust_anchors: anchors.into(),
+                        etsi_policy: std::borrow::Cow::Owned(policy),
+                        fetch_online_revocation: args.check_revocation,
+                        fetch_aia: args.aia_fetch,
+                        pdf_password,
+                        ..Default::default()
+                    },
+                )
+                .await
         }
     };
 
@@ -983,21 +998,22 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
         .map(read_env_secret)
         .transpose()?;
 
-    let upgraded = upgrade_document_ltv(
-        &doc_bytes,
-        LtvUpgradeOptions {
-            original_bytes: orig_bytes.as_deref(),
-            trust_anchors: &anchors,
-            fetch_online_revocation: args.fetch_revocation,
-            tsa_url: args.tsa_url.as_deref(),
-            tsa_digest: DigestAlgorithm::Sha256,
-            pdf_password,
-            ..Default::default()
-        },
-        proxy.as_ref(),
-    )
-    .await
-    .map_err(|e| CliError::Operation(e.to_string()))?;
+    let client = NetClient::for_proxy(proxy)
+        .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+    let upgraded = client
+        .upgrade_document_ltv(
+            &doc_bytes,
+            LtvUpgradeOptions {
+                original_bytes: orig_bytes.as_deref(),
+                trust_anchors: anchors.into(),
+                fetch_online_revocation: args.fetch_revocation,
+                tsa_url: args.tsa_url.as_deref(),
+                tsa_digest: DigestAlgorithm::Sha256,
+                pdf_password,
+            },
+        )
+        .await
+        .map_err(|e| CliError::Operation(e.to_string()))?;
 
     write_private(&args.output, &upgraded, args.force)?;
     let out = json!({
@@ -1018,7 +1034,7 @@ fn run_verify_cert(args: VerifyCertArgs) -> Result<(String, i32), CliError> {
         .certificate_der;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -1036,7 +1052,7 @@ fn run_verify_timestamp(args: VerifyTimestampArgs) -> Result<(String, i32), CliE
     let data = read_bounded(&args.data, MAX_INPUT_BYTES)?;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -1057,7 +1073,7 @@ fn run_verify_er(args: VerifyErArgs) -> Result<(String, i32), CliError> {
     let data = read_bounded(&args.data, MAX_INPUT_BYTES)?;
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -1103,7 +1119,10 @@ async fn run_verify_qwac(args: VerifyQwacArgs) -> Result<(String, i32), CliError
         .map(|u| ProxyConfig::new(u, Vec::new()))
         .transpose()
         .map_err(|e| CliError::InvalidArguments(format!("invalid proxy URL: {e}")))?;
-    let probe = probe_website_qwac(&args.url, proxy.as_ref())
+    let client = NetClient::for_proxy(proxy)
+        .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
+    let probe = client
+        .probe_website_qwac(&args.url)
         .await
         .map_err(|e| CliError::Operation(e.to_string()))?;
     let input = QwacValidationInput {
@@ -1114,7 +1133,7 @@ async fn run_verify_qwac(args: VerifyQwacArgs) -> Result<(String, i32), CliError
         ..QwacValidationInput::default()
     };
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls,
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()
@@ -1131,7 +1150,7 @@ fn run_verify_eaa(args: VerifyEaaArgs) -> Result<(String, i32), CliError> {
     let (anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let now = firmica_validation::current_time();
     let policy = EtsiValidationPolicy {
-        trust_anchors: anchors,
+        trust_anchors: anchors.into(),
         trusted_lists: tsls.clone(),
         require_revocation_check: false,
         ..EtsiValidationPolicy::default()

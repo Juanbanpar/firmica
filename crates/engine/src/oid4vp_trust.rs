@@ -12,9 +12,9 @@ use firmica_eaa::oid4vp::{
 use firmica_eaa::EaaError;
 use firmica_signing::certificate_fingerprint;
 use firmica_validation::{
-    assess_document_signing, verify_certificate_chain, verify_crl_detailed,
+    assess_document_signing, verify_certificate_chain_with_pool, verify_crl_detailed,
     verify_ocsp_response_detailed, ChainStatus, RevocationCheckOptions, RevocationStatus,
-    TrustAnchor, ValidationIndication,
+    TrustAnchor, TrustAnchorPool, ValidationIndication, ValidationModel,
 };
 use std::time::SystemTime;
 
@@ -182,11 +182,13 @@ pub fn verify_vp_request_with_trust(
             let mut intermediates: Vec<Vec<u8>> = chain.iter().skip(1).cloned().collect();
             intermediates.extend(trust.extra_intermediates.iter().cloned());
 
-            let chain_res = verify_certificate_chain(
+            let pool = TrustAnchorPool::from_anchors(trust.trust_anchors);
+            let chain_res = verify_certificate_chain_with_pool(
                 leaf_der,
                 &intermediates,
-                trust.trust_anchors,
+                &pool,
                 trust.validation_time,
+                ValidationModel::Shell,
             );
             checks_performed.push("RFC 5280 certificate path validation performed".into());
 
@@ -199,6 +201,7 @@ pub fn verify_vp_request_with_trust(
                 leaf_der,
                 chain_res.issuer_der.as_deref(),
                 &intermediates,
+                &pool,
                 trust,
                 &mut checks_performed,
             );
@@ -318,6 +321,7 @@ fn evaluate_revocation(
     leaf_der: &[u8],
     issuer_der: Option<&[u8]>,
     intermediates: &[Vec<u8>],
+    pool: &TrustAnchorPool,
     trust: &VpVerifierTrustInput<'_>,
     checks_performed: &mut Vec<String>,
 ) -> Option<RevocationStatus> {
@@ -329,7 +333,7 @@ fn evaluate_revocation(
     };
     let options = RevocationCheckOptions {
         extra_certs_der: intermediates.to_vec(),
-        trust_anchors: trust.trust_anchors.to_vec(),
+        trust_anchors: pool.clone(),
         ..RevocationCheckOptions::default()
     };
 

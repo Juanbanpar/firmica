@@ -14,7 +14,7 @@ use firmica_engine::{
     EtsiValidationPolicy, LoTEVerificationPolicy, PdfASeverity, QwacValidationInput, TrustAnchor,
     TrustedListSummary, ValidationIndication, MAX_LOTE_BYTES,
 };
-use firmica_net::probe_website_qwac;
+use firmica_net::NetClient;
 use firmica_providers::{
     keystore::{KeyStoreFormat, KeyStoreProvider},
     Credentials, Provider, ProviderKey, Selection,
@@ -143,8 +143,9 @@ pub fn execute_verify_qwac(args: VerifyQwacArgs) -> Result<(), Eidas2CliError> {
             .enable_all()
             .build()
             .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
+        let client = NetClient::shared().map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
         let probe = rt
-            .block_on(probe_website_qwac(&args.target, None))
+            .block_on(client.probe_website_qwac(&args.target))
             .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
         input.website_url = Some(args.website_url.unwrap_or(probe.website_url));
         input.tls_cert_chain_der = probe.tls_cert_chain_der;

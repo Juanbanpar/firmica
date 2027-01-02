@@ -15,9 +15,9 @@ use crate::{
 use dioxus::{html::HasFileData, prelude::*};
 use firmica_core::verification::{
     self, format_iso8601_time, parse_validation_policy_xml, validate_document,
-    validate_verified_document, ChainStatus, DocumentSignature, DocumentValidationReport,
-    DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy, QualifiedTrustStatus,
-    ReportExportOptions, RevocationStatus, ValidationModel, Verification,
+    validate_document_with_options, ChainStatus, DocumentSignature, DocumentValidationOptions,
+    DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
+    QualifiedTrustStatus, ReportExportOptions, RevocationStatus, ValidationModel, Verification,
 };
 use firmica_signing::verification::Integrity;
 use std::path::PathBuf;
@@ -331,14 +331,15 @@ pub fn VerificationPage(
                 .into_iter()
                 .map(|(id, doc)| {
                     let verification = verification::verify(doc.bytes(), None);
-                    let etsi_report = validate_verified_document(
-                        verification.clone(),
+                    let etsi_report = validate_document_with_options(
                         doc.bytes(),
                         None,
-                        &[],
                         &offline_policy,
-                        validation_time,
-                        None,
+                        &DocumentValidationOptions {
+                            validation_time: Some(validation_time),
+                            preverified: Some(verification.clone()),
+                            ..DocumentValidationOptions::default()
+                        },
                     );
                     BatchOutcome {
                         id,
@@ -376,14 +377,15 @@ pub fn VerificationPage(
                     if let Some((_, orig_doc, _)) = pool.iter().find(|(id, _, _)| *id == orig_id) {
                         let rechecked =
                             verification::verify(sig_doc.bytes(), Some(orig_doc.bytes()));
-                        let rechecked_etsi = validate_verified_document(
-                            rechecked.clone(),
+                        let rechecked_etsi = validate_document_with_options(
                             sig_doc.bytes(),
                             Some(orig_doc.bytes()),
-                            &[],
                             &offline_policy,
-                            validation_time,
-                            None,
+                            &DocumentValidationOptions {
+                                validation_time: Some(validation_time),
+                                preverified: Some(rechecked.clone()),
+                                ..DocumentValidationOptions::default()
+                            },
                         );
                         let orig_pair =
                             Some((orig_doc.name().to_owned(), orig_doc.bytes().to_vec()));
@@ -448,14 +450,15 @@ pub fn VerificationPage(
         let Ok(receive) = crate::platform::spawn_compute("signature-verification", move || {
             let checked = verification::verify(doc.bytes(), Some(original.bytes()));
             let policy = EtsiValidationPolicy::default();
-            let etsi = validate_verified_document(
-                checked.clone(),
+            let etsi = validate_document_with_options(
                 doc.bytes(),
                 Some(original.bytes()),
-                &[],
                 &policy,
-                policy.validation_time,
-                None,
+                &DocumentValidationOptions {
+                    validation_time: Some(policy.validation_time),
+                    preverified: Some(checked.clone()),
+                    ..DocumentValidationOptions::default()
+                },
             );
             (checked, etsi)
         }) else {
@@ -786,14 +789,15 @@ pub fn VerificationPage(
                 .into_iter()
                 .map(|item| {
                     let report = match item.cached {
-                        Some(v) => validate_verified_document(
-                            v,
+                        Some(v) => validate_document_with_options(
                             item.doc.bytes(),
                             item.orig.as_deref(),
-                            &[],
                             &pol,
-                            pol.validation_time,
-                            None,
+                            &DocumentValidationOptions {
+                                validation_time: Some(pol.validation_time),
+                                preverified: Some(v),
+                                ..DocumentValidationOptions::default()
+                            },
                         ),
                         None => validate_document(item.doc.bytes(), item.orig.as_deref(), &pol),
                     };

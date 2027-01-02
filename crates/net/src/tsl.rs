@@ -150,9 +150,7 @@ pub fn validate_tsl_url(raw: &str, allow_http: bool) -> Result<Url, TslFetchErro
     Ok(url)
 }
 
-/// Download raw TSL/LOTL XML bytes from a validated public URL with SSRF protection
-/// and a strict 16 MiB bound. Does **not** verify XMLDSig; prefer [`fetch_verified_trusted_list`].
-pub async fn fetch_tsl_xml(
+async fn fetch_tsl_xml(
     endpoint: &Url,
     options: &TslFetchOptions,
 ) -> Result<Vec<u8>, TslFetchError> {
@@ -172,12 +170,7 @@ pub async fn fetch_tsl_xml(
     }
 }
 
-/// Download an ETSI TS 119 612 Trusted List or EU LOTL XML document and cryptographically
-/// verify its enveloped XMLDSig signature against `trusted_signers` at `at_time`.
-///
-/// Returns `(verified_summary, raw_xml_bytes)` only when XMLDSig verification, signer
-/// authorization, and policy checks (`NextUpdate`) succeed.
-pub async fn fetch_verified_trusted_list(
+async fn fetch_verified_trusted_list(
     endpoint: &Url,
     trusted_signers: &[TrustAnchor],
     at_time: SystemTime,
@@ -191,45 +184,6 @@ pub async fn fetch_verified_trusted_list(
         &options.verification_policy,
     )?;
     Ok((summary, xml))
-}
-
-/// Perform a verified two-step **EU LOTL → Member State TSL** download:
-/// 1. Download and XMLDSig-verify the EU LOTL against caller-pinned `lotl_signers` (OJ pivot certs).
-/// 2. Locate `territory` (e.g. `"ES"`) in `PointersToOtherTSL` and extract its endorsed signing certificates.
-/// 3. Download and XMLDSig-verify that Member State's TSL against the LOTL-endorsed signing certificates.
-///
-/// Returns `(verified_lotl_summary, verified_member_state_summary)`.
-pub async fn fetch_member_state_tsl_via_lotl(
-    lotl_url: &Url,
-    lotl_signers: &[TrustAnchor],
-    territory: &str,
-    at_time: SystemTime,
-    options: &TslFetchOptions,
-) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
-    let (lotl, _) = fetch_verified_trusted_list(lotl_url, lotl_signers, at_time, options).await?;
-    let ptr = lotl
-        .pointer_for_territory(territory)
-        .ok_or(TslFetchError::TerritoryNotFound)?;
-    if ptr.signing_certificates.is_empty() {
-        return Err(TslFetchError::Verification(TslError::UntrustedSigner));
-    }
-    let ms_url = validate_tsl_url(&ptr.tsl_location, options.allow_http)?;
-    let (ms_tsl, _) =
-        fetch_verified_trusted_list(&ms_url, &ptr.signing_certificates, at_time, options).await?;
-    Ok((lotl, ms_tsl))
-}
-
-/// Blocking wrapper around [`fetch_verified_trusted_list`].
-pub fn fetch_verified_trusted_list_blocking(
-    endpoint: &Url,
-    trusted_signers: &[TrustAnchor],
-    at_time: SystemTime,
-    options: &TslFetchOptions,
-) -> Result<(TrustedListSummary, Vec<u8>), TslFetchError> {
-    crate::blocking::block_on_safe(
-        fetch_verified_trusted_list(endpoint, trusted_signers, at_time, options),
-        || TslFetchError::Connection,
-    )
 }
 
 /// Private-permission, `NextUpdate`-aware disk cache for signed ETSI TS 119 612 Trusted Lists.

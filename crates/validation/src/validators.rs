@@ -24,7 +24,7 @@ use crate::{
     time::parse_iso8601_time,
 };
 use firmica_signing::{verification::TimestampCheck, DigestAlgorithm};
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 /// Input for standalone X.509 certificate validation ([`validate_certificate_etsi`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,13 +187,8 @@ pub fn validate_certificate_etsi_at(
     );
 
     let enforce_crypto = policy.constraint_levels.crypto_constraints != ConstraintLevel::Ignore;
-    let rev_opts = build_revocation_options_with_pool(
-        &all_certs,
-        &all_ocsps,
-        &all_crls,
-        Arc::clone(&pool),
-        policy,
-    );
+    let rev_opts =
+        build_revocation_options_with_pool(&all_certs, &all_ocsps, &all_crls, pool.clone(), policy);
     let probe_times = [validation_time];
 
     let mut revocation_status = None;

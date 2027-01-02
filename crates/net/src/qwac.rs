@@ -2,11 +2,8 @@
 //! website authentication: captures the peer TLS certificate chain and discovers/fetches
 //! HTTP `Link: <url>; rel="tls-certificate-binding"` (RFC 8288) 2-QWAC JAdES bindings.
 
-use crate::{
-    http::pooled_direct_client, proxy::ProxyConfig, public_ip::is_public,
-    resolver::is_non_public_ip_error,
-};
-use reqwest::{header::LINK, redirect::Policy, Client, StatusCode};
+use crate::{proxy::ProxyConfig, public_ip::is_public, resolver::is_non_public_ip_error};
+use reqwest::{header::LINK, Client, StatusCode};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, OnceLock},
@@ -34,9 +31,6 @@ pub const MAX_QWAC_URL_LEN: usize = 1024;
 pub const MAX_QWAC_BINDING_BYTES: usize = 256 * 1024;
 
 const MAX_ADDRESSES: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Static failures from website QWAC discovery and 2-QWAC binding retrieval.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -151,81 +145,6 @@ pub fn parse_tls_binding_link_header(header_value: &str, base_url: &Url) -> Opti
         }
     }
     None
-}
-
-/// Opt-in SSRF-hardened probe of a public `https://` website:
-/// 1. Establishes a verified TLS connection (using WebPKI roots) to capture the peer TLS
-///    certificate chain (`tls_cert_chain_der`).
-/// 2. Sends a bounded HTTPS `HEAD` (falling back to `GET`) to inspect `Link` headers for
-///    `rel="tls-certificate-binding"` and downloads the 2-QWAC binding JWS if present.
-pub async fn probe_website_qwac(
-    raw_url: &str,
-    proxy: Option<&ProxyConfig>,
-) -> Result<QwacWebsiteProbe, QwacFetchError> {
-    let url = validate_qwac_url(raw_url)?;
-    let host = url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
-    let port = url
-        .port_or_known_default()
-        .ok_or(QwacFetchError::InvalidUrl)?;
-
-    let active_proxy = proxy.filter(|p| !p.bypasses_host(host));
-    let tls_cfg = shared_tls_config()?;
-
-    // 1. Capture the peer TLS certificate chain via rustls (through HTTP/HTTPS CONNECT tunnel when proxied).
-    let tls_cert_chain_der = if let Some(proxy_cfg) = active_proxy {
-        capture_peer_tls_chain_via_proxy(
-            host,
-            port,
-            proxy_cfg,
-            tls_cfg.clone(),
-            CONNECT_TIMEOUT,
-            READ_TIMEOUT,
-            TOTAL_TIMEOUT,
-        )
-        .await?
-    } else {
-        let addrs = resolve_public_addrs(host, port).await?;
-        capture_peer_tls_chain(host, &addrs, tls_cfg, CONNECT_TIMEOUT).await?
-    };
-
-    // 2. Build at most ONE proxied HTTP client for both the Link probe and binding download.
-    let proxied_http = match proxy {
-        Some(cfg) => Some(build_proxied_http_client(cfg)?),
-        None => None,
-    };
-    let select_client = |target_host: &str| -> Result<&Client, QwacFetchError> {
-        match (proxy, proxied_http.as_ref()) {
-            (Some(cfg), Some(c)) if !cfg.bypasses_host(target_host) => Ok(c),
-            _ => pooled_direct_client(true).map_err(|()| QwacFetchError::Connection),
-        }
-    };
-
-    let resp = send_head_or_get(select_client(host)?, &url).await?;
-
-    let mut binding_url: Option<Url> = None;
-    for val in resp.headers().get_all(LINK) {
-        if let Ok(s) = val.to_str() {
-            if let Some(found) = parse_tls_binding_link_header(s, &url) {
-                binding_url = Some(found);
-                break;
-            }
-        }
-    }
-
-    let tls_binding_jws = if let Some(ref b_url) = binding_url {
-        let b_host = b_url.host_str().ok_or(QwacFetchError::InvalidUrl)?;
-        let bytes = fetch_bounded_bytes(select_client(b_host)?, b_url.clone()).await?;
-        Some(String::from_utf8(bytes).map_err(|_| QwacFetchError::InvalidResponse)?)
-    } else {
-        None
-    };
-
-    Ok(QwacWebsiteProbe {
-        website_url: url.to_string(),
-        tls_cert_chain_der,
-        tls_binding_url: binding_url.map(|u| u.to_string()),
-        tls_binding_jws,
-    })
 }
 
 pub(crate) async fn probe_website_qwac_with_client(
@@ -628,23 +547,6 @@ fn encode_base64_std(input: &[u8]) -> String {
         }
     }
     out
-}
-
-fn build_proxied_http_client(proxy_cfg: &ProxyConfig) -> Result<Client, QwacFetchError> {
-    let reqwest_proxy = proxy_cfg
-        .to_reqwest_proxy()
-        .map_err(|_| QwacFetchError::Connection)?;
-    Client::builder()
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .https_only(true)
-        .proxy(reqwest_proxy)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
-        .build()
-        .map_err(|_| QwacFetchError::Connection)
 }
 
 async fn fetch_bounded_bytes(client: &Client, url: Url) -> Result<Vec<u8>, QwacFetchError> {

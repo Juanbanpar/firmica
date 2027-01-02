@@ -18,7 +18,7 @@
 //!    reviewed leaf certificate before returning any output.
 
 use super::{ApprovalError, SigningReview};
-use crate::verification::{verify_at_with_password, Verification};
+use crate::verification::{verify_with_options, Verification, VerifyOptions};
 use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
     Engine,
@@ -454,7 +454,14 @@ fn verify_finalized(
     pdf_password: Option<&secrecy::SecretString>,
     expected_cert_der: &[u8],
 ) -> Result<(), ExternalSignError> {
-    match verify_at_with_password(assembled, detached_orig, prepared_at, pdf_password) {
+    match verify_with_options(
+        assembled,
+        detached_orig,
+        &VerifyOptions {
+            reference_time: prepared_at,
+            pdf_password,
+        },
+    ) {
         Verification::Signatures(signatures)
             if !signatures.is_empty()
                 && signatures

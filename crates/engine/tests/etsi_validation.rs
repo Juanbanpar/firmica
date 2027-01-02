@@ -466,9 +466,17 @@ fn validates_all_five_formats_lta_with_embedded_evidence_only() {
                     serial_base: u8,
                     key: &mut SoftwareKey|
      -> Vec<u8> {
-        let bt = sign_with_timestamp(name, payload, key, alg, fmt, nonce, |req| {
-            Ok::<_, ApprovalError>(pki.reply_rfc3161(req, now, serial_base))
-        })
+        let bt = sign_with_timestamp(
+            name,
+            &payload,
+            key,
+            alg,
+            fmt,
+            DigestAlgorithm::Sha256,
+            nonce,
+            None,
+            |req| Ok::<_, ApprovalError>(pki.reply_rfc3161(req, now, serial_base)),
+        )
         .unwrap();
         let blt = embed_validation_data(&bt, None, &material).unwrap();
         upgrade_archive_timestamp(&blt, None, DigestAlgorithm::Sha256, nonce + 1000, |req| {
@@ -527,12 +535,12 @@ fn validates_all_five_formats_lta_with_embedded_evidence_only() {
     let ca_anchor = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
     let policy_now = EtsiValidationPolicy {
         validation_time: now + Duration::from_secs(60),
-        trust_anchors: vec![ca_anchor.clone()],
+        trust_anchors: ca_anchor.clone().into(),
         ..EtsiValidationPolicy::default()
     };
     let policy_after_expiry = EtsiValidationPolicy {
         validation_time: now + Duration::from_secs(86_400 * 60),
-        trust_anchors: vec![ca_anchor],
+        trust_anchors: ca_anchor.into(),
         ..EtsiValidationPolicy::default()
     };
 
@@ -578,7 +586,7 @@ fn validates_all_five_formats_lta_with_embedded_evidence_only() {
     // in reverse `%%EOF` order.
     let pades_bb = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions::default()),
@@ -628,7 +636,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
 
     let cades_b = sign(
         "doc.bin",
-        b"ETSI policy matrix".to_vec(),
+        b"ETSI policy matrix",
         &mut key,
         alg,
         Format::cades(ContentMode::Attached),
@@ -636,11 +644,13 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
     .unwrap();
     let cades_t = sign_with_timestamp(
         "doc.bin",
-        b"ETSI policy matrix".to_vec(),
+        b"ETSI policy matrix",
         &mut key,
         alg,
         Format::cades(ContentMode::Attached),
+        DigestAlgorithm::Sha256,
         200,
+        None,
         |req| Ok::<_, ApprovalError>(pki.reply_rfc3161(req, now, 60)),
     )
     .unwrap();
@@ -676,7 +686,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now,
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             require_revocation_check: true,
             ..EtsiValidationPolicy::default()
         },
@@ -696,7 +706,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(86_400 * 20),
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             ..EtsiValidationPolicy::default()
         },
     );
@@ -720,7 +730,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(30),
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             extra_crls_der: vec![crl_rev_before.clone()],
             ..EtsiValidationPolicy::default()
         },
@@ -739,7 +749,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(30),
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             extra_crls_der: vec![crl_rev_before],
             ..EtsiValidationPolicy::default()
         },
@@ -763,7 +773,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(120),
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             extra_crls_der: vec![crl_rev_after],
             ..EtsiValidationPolicy::default()
         },
@@ -781,7 +791,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(120),
-            trust_anchors: vec![ca_anchor.clone()],
+            trust_anchors: ca_anchor.clone().into(),
             extra_crls_der: vec![good_crl.clone()],
             crypto_policy: strict_crypto.clone(),
             ..EtsiValidationPolicy::default()
@@ -801,7 +811,7 @@ fn distinguishes_poe_expiry_revocation_crypto_policy_and_tsl_qualification() {
         None,
         &EtsiValidationPolicy {
             validation_time: now + Duration::from_secs(120),
-            trust_anchors: vec![ca_anchor],
+            trust_anchors: ca_anchor.into(),
             extra_crls_der: vec![good_crl.clone()],
             crypto_policy: strict_crypto,
             ..EtsiValidationPolicy::default()
@@ -1003,7 +1013,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     //    certifying an already-signed PDF fails closed).
     let certified_p1 = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1021,7 +1031,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     );
     assert!(sign(
         "doc.pdf",
-        certified_p1,
+        &certified_p1,
         &mut key,
         alg,
         Format::Pades(PdfOptions::default()),
@@ -1030,7 +1040,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
 
     let certified_p2 = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1049,7 +1059,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     // Second approval signature allowed on /P 2, but second certification signature rejected.
     assert!(sign(
         "doc.pdf",
-        certified_p2.clone(),
+        &certified_p2,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1060,7 +1070,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     .is_err());
     let cosigned_p2 = sign(
         "doc.pdf",
-        certified_p2,
+        &certified_p2,
         &mut key,
         alg,
         Format::Pades(PdfOptions::default()),
@@ -1075,7 +1085,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     // 1b. PAdES FieldMDP / Lock (All, Include, Exclude) + rejection of empty field list.
     let locked_all = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1092,7 +1102,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
 
     let locked_inc = sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1112,7 +1122,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     // Empty Include field list fails closed.
     assert!(sign(
         "doc.pdf",
-        PDF.to_vec(),
+        PDF,
         &mut key,
         alg,
         Format::Pades(PdfOptions {
@@ -1125,7 +1135,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     // 1c. JAdES General JSON multi-signature + B-T / B-LT / B-LTA.
     let jades_gen_1 = sign(
         "payload.json",
-        b"{\"doc\":\"general-jades\"}".to_vec(),
+        b"{\"doc\":\"general-jades\"}",
         &mut key,
         alg,
         Format::jades(JadesSerialization::GeneralJson),
@@ -1149,11 +1159,13 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
 
     let jades_gen_bt = sign_with_timestamp(
         "payload.json",
-        b"{\"doc\":\"general-lta\"}".to_vec(),
+        b"{\"doc\":\"general-lta\"}",
         &mut key,
         alg,
         Format::jades(JadesSerialization::GeneralJson),
+        DigestAlgorithm::Sha256,
         901,
+        None,
         |req| Ok(pki.reply_rfc3161(req, now, 31)),
     )
     .unwrap();
@@ -1263,7 +1275,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
     let ca_anchor = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
     let warn_policy = EtsiValidationPolicy {
         validation_time: now,
-        trust_anchors: vec![ca_anchor.clone()],
+        trust_anchors: ca_anchor.clone().into(),
         constraint_levels: ValidationConstraintLevels {
             revocation_missing: ConstraintLevel::Warn,
             ..ValidationConstraintLevels::default()
@@ -1309,8 +1321,7 @@ fn verifies_docmdp_certification_jades_sigd_signed_reports_and_constraint_levels
 #[test]
 fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     use firmica_engine::signing::{
-        sign_bytes, sign_bytes_with_timestamp_and_password, ApprovalError, ExternalSignError,
-        PreparedExternalSignature,
+        sign, sign_with_timestamp, ApprovalError, ExternalSignError, PreparedExternalSignature,
     };
     use firmica_engine::verification::{
         verify_with_trust, QualifiedTrustStatus, TrustVerificationOptions,
@@ -1330,7 +1341,7 @@ fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     // 1. XAdES countersignature external two-phase signing with RFC 3161 timestamp
     //    must locate `<ds:Signature Id="...">` (not `<ds:SignatureValue Id="...">`).
     let xml_doc = b"<root><item>hello</item></root>";
-    let base_xades = sign_bytes(
+    let base_xades = sign(
         "doc.xml",
         xml_doc,
         &mut key,
@@ -1374,7 +1385,7 @@ fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     let secret_payload = b"CONFIDENTIAL_DETACHED_PAYLOAD_MUST_NOT_APPEAR_IN_JWS";
     let detached_fmt = Format::jades_detached(JadesSerialization::FlattenedJson);
     assert!(detached_fmt.label().contains("detached"));
-    let jades_bt_detached = sign_bytes_with_timestamp_and_password(
+    let jades_bt_detached = sign_with_timestamp(
         "payload.bin",
         secret_payload,
         &mut key,
@@ -1432,19 +1443,19 @@ fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     }
 
     // 3. `TrustAnchorPool::extend` must upgrade a plain root with TSL qualification metadata,
-    //    and `TrustVerificationOptions` must merge `trust_anchor_pool` + `trust_anchors`.
+    //    and `TrustVerificationOptions` uses the unified `Arc`-backed `TrustAnchorPool`.
     let plain_ca = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
     let mut qualified_ca = TrustAnchor::from_der(pki.ca_der.clone()).unwrap();
     qualified_ca.qualified_service_type = Some(SERVICE_TYPE_CA_QC.into());
     qualified_ca.label = Some("Test QTSP".into());
 
-    let mut pool = TrustAnchorPool::from(vec![plain_ca.clone()]);
+    let mut pool = TrustAnchorPool::from(vec![plain_ca]);
     assert!(!pool.has_qualified_anchors());
-    pool.extend([qualified_ca.clone()]);
+    pool.extend([qualified_ca]);
     assert!(pool.has_qualified_anchors());
     assert_eq!(pool.len(), 1);
 
-    let cms = sign_bytes(
+    let cms = sign(
         "msg.bin",
         b"trust-pool-merge-test",
         &mut key,
@@ -1453,8 +1464,7 @@ fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     )
     .unwrap();
     let trust_opts = TrustVerificationOptions {
-        trust_anchors: vec![qualified_ca],
-        trust_anchor_pool: Some(std::sync::Arc::new(TrustAnchorPool::from(vec![plain_ca]))),
+        trust_anchors: pool,
         reference_time: now,
         ..TrustVerificationOptions::default()
     };

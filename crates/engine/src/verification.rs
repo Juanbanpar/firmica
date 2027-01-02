@@ -8,7 +8,6 @@ use firmica_validation::{
     assess_document_signing, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
     Restriction, TrustAnchorPool,
 };
-use std::sync::Arc;
 use std::time::SystemTime;
 
 pub use firmica_validation::{
@@ -180,16 +179,30 @@ pub struct TrustEvaluation {
     pub qualified_trust: QualifiedTrustStatus,
 }
 
+/// Optional settings for [`verify_with_options`].
+#[derive(Clone, Debug)]
+pub struct VerifyOptions<'a> {
+    /// Reference timestamp for evaluating leaf-certificate validity (defaults to `current_time()`).
+    pub reference_time: SystemTime,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<&'a secrecy::SecretString>,
+}
+
+impl Default for VerifyOptions<'_> {
+    fn default() -> Self {
+        Self {
+            reference_time: firmica_validation::current_time(),
+            pdf_password: None,
+        }
+    }
+}
+
 /// Caller-supplied offline trust anchors and revocation evidence for [`verify_with_trust`].
 #[derive(Clone, Debug)]
 pub struct TrustVerificationOptions {
-    /// Explicit trust anchors (from PEM/DER bundles or [`parse_trusted_list`]).
-    pub trust_anchors: Vec<TrustAnchor>,
-    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] shared across requests.
-    ///
-    /// When `Some`, chain verification reuses this pool directly instead of re-parsing
-    /// `trust_anchors` on every call.
-    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// Pre-parsed, cheaply cloneable trust anchor pool (from PEM/DER bundles or
+    /// [`parse_trusted_list`]).
+    pub trust_anchors: TrustAnchorPool,
     /// Optional additional intermediate CA DER certificates.
     pub extra_certificates_der: Vec<Vec<u8>>,
     /// Optional DER-encoded RFC 6960 `OCSPResponse` blobs to verify against the chain.
@@ -198,17 +211,19 @@ pub struct TrustVerificationOptions {
     pub crls_der: Vec<Vec<u8>>,
     /// Reference timestamp for certificate validity and revocation freshness checks.
     pub reference_time: SystemTime,
+    /// Optional user or owner password for encrypted PDF inputs.
+    pub pdf_password: Option<secrecy::SecretString>,
 }
 
 impl Default for TrustVerificationOptions {
     fn default() -> Self {
         Self {
-            trust_anchors: Vec::new(),
-            trust_anchor_pool: None,
+            trust_anchors: TrustAnchorPool::new(),
             extra_certificates_der: Vec::new(),
             ocsp_responses_der: Vec::new(),
             crls_der: Vec::new(),
             reference_time: firmica_validation::current_time(),
+            pdf_password: None,
         }
     }
 }
@@ -264,26 +279,7 @@ pub enum Verification {
 /// when supplied, is used only for detached CMS. No files, network or platform
 /// certificate stores are accessed.
 pub fn verify(bytes: &[u8], original: Option<&[u8]>) -> Verification {
-    verify_at_with_password(bytes, original, firmica_validation::current_time(), None)
-}
-
-/// Password-aware variant of [`verify`] supporting user-password-encrypted PDFs.
-pub fn verify_with_password(
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    pdf_password: Option<&secrecy::SecretString>,
-) -> Verification {
-    verify_at_with_password(
-        bytes,
-        original,
-        firmica_validation::current_time(),
-        pdf_password,
-    )
-}
-
-/// Deterministic variant of [`verify`] evaluating leaf-certificate validity at `now`.
-pub fn verify_at(bytes: &[u8], original: Option<&[u8]>, now: SystemTime) -> Verification {
-    verify_at_with_password(bytes, original, now, None)
+    verify_with_options(bytes, original, &VerifyOptions::default())
 }
 
 /// Stream-verify a detached CAdES CMS signature against an arbitrarily large original
@@ -343,13 +339,15 @@ pub fn verify_detached_cades_reader_at<R: std::io::Read>(
     }
 }
 
-/// Deterministic, password-aware variant of [`verify`] supporting user-password-encrypted PDFs.
-pub fn verify_at_with_password(
+/// Inspect the selected bytes by format with explicit [`VerifyOptions`] (deterministic
+/// `reference_time` and optional `pdf_password` for encrypted PDFs).
+pub fn verify_with_options(
     bytes: &[u8],
     original: Option<&[u8]>,
-    now: SystemTime,
-    pdf_password: Option<&secrecy::SecretString>,
+    options: &VerifyOptions<'_>,
 ) -> Verification {
+    let now = options.reference_time;
+    let pdf_password = options.pdf_password;
     let _ = (now, original, pdf_password);
 
     #[cfg(feature = "pades")]
@@ -640,7 +638,7 @@ pub fn verify_at_with_password(
 }
 
 /// Inspect `bytes` offline and evaluate certificate-chain trust, optional OCSP/CRL revocation,
-/// and eIDAS Trusted List qualification against `options`.
+/// and eIDAS Trusted List qualification against `options` (including optional `pdf_password`).
 ///
 /// Parses and verifies the document **once**, then merges embedded intermediate certificates
 /// (e.g. PDF `/DSS`, CMS `SignedData.certificates`, XAdES `CertificateValues`, JAdES
@@ -652,28 +650,22 @@ pub fn verify_with_trust(
     original: Option<&[u8]>,
     options: &TrustVerificationOptions,
 ) -> Verification {
-    verify_with_trust_and_password(bytes, original, options, None)
-}
-
-/// Password-aware variant of [`verify_with_trust`] supporting user-password-encrypted PDFs.
-pub fn verify_with_trust_and_password(
-    bytes: &[u8],
-    original: Option<&[u8]>,
-    options: &TrustVerificationOptions,
-    pdf_password: Option<&secrecy::SecretString>,
-) -> Verification {
-    let mut outcome =
-        verify_at_with_password(bytes, original, options.reference_time, pdf_password);
+    let mut outcome = verify_with_options(
+        bytes,
+        original,
+        &VerifyOptions {
+            reference_time: options.reference_time,
+            pdf_password: options.pdf_password.as_ref(),
+        },
+    );
     if let Verification::Signatures(ref mut signatures) = outcome {
         let embedded = crate::etsi_validation::extract_embedded_certificates_for_verified(
             signatures,
             bytes,
             original,
-            pdf_password,
+            options.pdf_password.as_ref(),
         );
-        // Build or merge the TrustAnchorPool once for all signatures without cloning `options`.
-        let mut owned_pool = None;
-        let pool = resolve_anchor_pool(options, &mut owned_pool);
+        let pool = &options.trust_anchors;
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
                 sig.trust = evaluate_signature_trust_inner(
@@ -704,24 +696,12 @@ pub fn evaluate_signature_trust(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
 ) -> TrustEvaluation {
-    let mut owned_pool = None;
-    let pool = resolve_anchor_pool(options, &mut owned_pool);
-    evaluate_signature_trust_inner(signature, options, pool, &options.extra_certificates_der)
-}
-
-fn resolve_anchor_pool<'a>(
-    options: &'a TrustVerificationOptions,
-    owned_pool: &'a mut Option<TrustAnchorPool>,
-) -> &'a TrustAnchorPool {
-    match options.trust_anchor_pool.as_deref() {
-        Some(p) if options.trust_anchors.is_empty() => p,
-        Some(p) => {
-            let mut merged = p.clone();
-            merged.extend(options.trust_anchors.iter().cloned());
-            owned_pool.insert(merged)
-        }
-        None => owned_pool.insert(TrustAnchorPool::from_anchors(&options.trust_anchors)),
-    }
+    evaluate_signature_trust_inner(
+        signature,
+        options,
+        &options.trust_anchors,
+        &options.extra_certificates_der,
+    )
 }
 
 fn evaluate_signature_trust_inner(

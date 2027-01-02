@@ -8,7 +8,7 @@
 use firmica_core::verification::{
     DocumentValidationReport, EtsiValidationPolicy, TrustAnchor, TrustedListSummary, Verification,
 };
-use firmica_net::{ltv as net_ltv, probe_website_qwac, ProxyConfig, QwacFetchError};
+use firmica_net::{ltv as net_ltv, NetClient, ProxyConfig, QwacFetchError};
 use firmica_signing::DigestAlgorithm;
 
 pub use firmica_engine::ltv::load_trust_anchors;
@@ -36,7 +36,10 @@ pub async fn fetch_aia_intermediates(
     seed_certs_der: &[Vec<u8>],
     proxy: Option<ProxyConfig>,
 ) -> Vec<Vec<u8>> {
-    net_ltv::fetch_aia_intermediates(seed_certs_der, proxy.as_ref()).await
+    let Ok(client) = NetClient::for_proxy(proxy) else {
+        return Vec::new();
+    };
+    client.fetch_aia_intermediates(seed_certs_der).await
 }
 
 /// Evaluate trust chain, ETSI validation report, optional AIA intermediate fetch, and
@@ -51,19 +54,22 @@ pub async fn check_document_trust(
     fetch_aia: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    net_ltv::check_document_trust(
-        &document_bytes,
-        net_ltv::TrustCheckOptions {
-            original_bytes: original_bytes.as_deref(),
-            trust_anchors,
-            etsi_policy: std::borrow::Cow::Owned(etsi_policy),
-            fetch_online_revocation,
-            fetch_aia,
-            ..Default::default()
-        },
-        proxy.as_ref(),
-    )
-    .await
+    let client = NetClient::for_proxy(proxy).unwrap_or_else(|_| {
+        NetClient::shared().expect("default direct NetClient pool initialization")
+    });
+    client
+        .check_document_trust(
+            &document_bytes,
+            net_ltv::TrustCheckOptions {
+                original_bytes: original_bytes.as_deref(),
+                trust_anchors: trust_anchors.into(),
+                etsi_policy: std::borrow::Cow::Owned(etsi_policy),
+                fetch_online_revocation,
+                fetch_aia,
+                ..Default::default()
+            },
+        )
+        .await
 }
 
 /// Pure-Rust B-LT / B-LTA document upgrade on mobile (no OpenSSL).
@@ -77,21 +83,21 @@ pub async fn upgrade_document_ltv(
     tsa_digest: DigestAlgorithm,
     proxy: Option<ProxyConfig>,
 ) -> Result<Vec<u8>, MobileVerifyError> {
-    net_ltv::upgrade_document_ltv(
-        &document_bytes,
-        net_ltv::LtvUpgradeOptions {
-            original_bytes: original_bytes.as_deref(),
-            trust_anchors: &trust_anchors,
-            fetch_online_revocation,
-            tsa_url: tsa_url.as_deref(),
-            tsa_digest,
-            pdf_password: None,
-            ..Default::default()
-        },
-        proxy.as_ref(),
-    )
-    .await
-    .map_err(|_| MobileVerifyError::UpgradeFailed)
+    let client = NetClient::for_proxy(proxy).map_err(|_| MobileVerifyError::UpgradeFailed)?;
+    client
+        .upgrade_document_ltv(
+            &document_bytes,
+            net_ltv::LtvUpgradeOptions {
+                original_bytes: original_bytes.as_deref(),
+                trust_anchors: trust_anchors.into(),
+                fetch_online_revocation,
+                tsa_url: tsa_url.as_deref(),
+                tsa_digest,
+                pdf_password: None,
+            },
+        )
+        .await
+        .map_err(|_| MobileVerifyError::UpgradeFailed)
 }
 
 /// Generate a cryptographically random non-zero 64-bit RFC 3161 TSA nonce without OpenSSL.
@@ -112,14 +118,15 @@ pub async fn probe_qwac(
     ),
     QwacFetchError,
 > {
-    let probe = probe_website_qwac(website_url, proxy).await?;
+    let client = NetClient::for_proxy(proxy.cloned()).map_err(|_| QwacFetchError::Connection)?;
+    let probe = client.probe_website_qwac(website_url).await?;
     let mut policy = EtsiValidationPolicy {
         require_revocation_check: require_revocation,
         ..EtsiValidationPolicy::default()
     };
     if let Some(raw_trust) = trust_material {
         if let Ok((anchors, tsls)) = load_trust_anchors_and_tsls(raw_trust) {
-            policy.trust_anchors = anchors;
+            policy.trust_anchors = anchors.into();
             policy.trusted_lists = tsls;
         }
     }

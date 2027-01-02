@@ -37,7 +37,7 @@ firmica-engine = { version = "0.1", default-features = false, features = ["pades
 use firmica_engine::{
     detect_format,
     pkcs12::parse_pkcs12,
-    signing::sign_bytes,
+    signing::sign,
     verification::{verify, Verification},
     SigningKey,
 };
@@ -50,7 +50,7 @@ let algorithm = entry.key.default_algorithm().expect("supported signing algorith
 
 let pdf_bytes = std::fs::read("document.pdf")?;
 let format = detect_format(&pdf_bytes).expect("PDF format enabled");
-let signed = sign_bytes("document.pdf", &pdf_bytes, &mut entry.key, algorithm, format)?;
+let signed = sign("document.pdf", &pdf_bytes, &mut entry.key, algorithm, format)?;
 
 match verify(&signed, None) {
     Verification::Signatures(sigs) => println!("Verified {} signature(s)", sigs.len()),

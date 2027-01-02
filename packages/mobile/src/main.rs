@@ -542,7 +542,7 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                 .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
                 .map(|p| p.policy)
                 .unwrap_or_default();
-            policy.trust_anchors = anchors.clone();
+            policy.trust_anchors = anchors.clone().into();
             policy.trusted_lists = tsls;
             policy.validation_model = req.validation_model;
             policy.crypto_policy.allow_ml_dsa = prefs.eidas2.allow_pqc_algorithms;
@@ -619,7 +619,7 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
                 .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
                 .map(|p| p.policy)
                 .unwrap_or_default();
-            policy.trust_anchors = anchors.clone();
+            policy.trust_anchors = anchors.clone().into();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = mobile::verify::check_document_trust(

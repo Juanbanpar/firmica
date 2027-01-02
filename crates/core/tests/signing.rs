@@ -498,10 +498,15 @@ fn sign_with_timestamp_fails_closed_before_invoking_key() {
     .unwrap();
     let mut called_tsa = false;
     assert_eq!(
-        review.approve().sign_with_timestamp(&mut key, 0, |_| {
-            called_tsa = true;
-            Ok(Vec::new())
-        }),
+        review.approve().sign_with_timestamp(
+            &mut key,
+            firmica_signing::DigestAlgorithm::Sha256,
+            0,
+            |_| {
+                called_tsa = true;
+                Ok(Vec::new())
+            },
+        ),
         Err(ApprovalError::TimestampFailed)
     );
     assert_eq!(key.calls, 0, "zero nonce must fail before calling key");
@@ -526,12 +531,15 @@ fn sign_with_timestamp_fails_closed_before_invoking_key() {
         .additional_certificates
         .push(CERTIFICATE.to_vec());
     assert_eq!(
-        review2
-            .approve()
-            .sign_with_timestamp(&mut key2, 0x1234_5678, |_| {
+        review2.approve().sign_with_timestamp(
+            &mut key2,
+            firmica_signing::DigestAlgorithm::Sha256,
+            0x1234_5678,
+            |_| {
                 called_tsa = true;
                 Ok(Vec::new())
-            }),
+            },
+        ),
         Err(ApprovalError::IdentityChanged)
     );
     assert_eq!(key2.calls, 0);

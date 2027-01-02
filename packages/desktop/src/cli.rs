@@ -24,12 +24,13 @@ use clap::{Args, ValueEnum};
 use firmica_core::verification::{
     self, export_dss_simple_certificate_report_json, export_dss_simple_certificate_report_xml,
     format_iso8601_time, parse_trusted_list, parse_validation_policy_xml,
-    parse_verified_trusted_list, validate_certificate, validate_evidence_record_standalone,
-    validate_timestamp_token, validate_verified_document, ChainStatus, DocumentSignature,
-    DocumentValidationReport, DssReportContext, EtsiSignatureValidation, EtsiValidationPolicy,
-    PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions, RevocationStatus,
-    TrustVerificationOptions, ValidationIndication, ValidationModel, ValidationReportContext,
-    ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+    parse_verified_trusted_list, validate_certificate, validate_document_with_options,
+    validate_evidence_record_standalone, validate_timestamp_token, ChainStatus, DocumentSignature,
+    DocumentValidationOptions, DocumentValidationReport, DssReportContext, EtsiSignatureValidation,
+    EtsiValidationPolicy, PdfLaterRevisionKind, QualifiedTrustStatus, ReportExportOptions,
+    RevocationStatus, TrustVerificationOptions, ValidationIndication, ValidationModel,
+    ValidationReportContext, ValidationSubIndication, Verification, MAX_ORIGINAL_BYTES,
+    MAX_SIGNED_DOCUMENT_BYTES,
 };
 use firmica_signing::{
     format::{
@@ -767,7 +768,7 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
     if let Some(model) = args.validation_model {
         base_etsi_policy.validation_model = model.into();
     }
-    base_etsi_policy.trust_anchors = anchors.clone();
+    base_etsi_policy.trust_anchors = anchors.clone().into();
     base_etsi_policy.trusted_lists = trusted_lists.clone();
 
     let mut external_er_blobs: Vec<Vec<u8>> = Vec::with_capacity(args.evidence_records.len());
@@ -798,7 +799,7 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         base_etsi_policy.validation_time = now;
         let verification = if !anchors.is_empty() {
             let opts = TrustVerificationOptions {
-                trust_anchors: anchors,
+                trust_anchors: anchors.into(),
                 reference_time: now,
                 ..TrustVerificationOptions::default()
             };
@@ -806,14 +807,16 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
         } else {
             verification::verify(&doc_bytes, original_bytes.as_deref())
         };
-        let etsi = validate_verified_document(
-            verification.clone(),
+        let etsi = validate_document_with_options(
             &doc_bytes,
             original_bytes.as_deref(),
-            &external_er_slices,
             &base_etsi_policy,
-            now,
-            None,
+            &DocumentValidationOptions {
+                external_evidence_records: &external_er_slices,
+                validation_time: Some(now),
+                preverified: Some(verification.clone()),
+                ..DocumentValidationOptions::default()
+            },
         );
         (verification, etsi)
     };
@@ -1030,7 +1033,7 @@ fn load_standalone_policy(
         policy.validation_model = m.into();
     }
     policy.validation_time = SystemTime::now();
-    policy.trust_anchors = anchors;
+    policy.trust_anchors = anchors.into();
     policy.trusted_lists = trusted_lists;
     Ok(policy)
 }

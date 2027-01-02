@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cades", feature = "validation"))]
 
 use firmica_engine::{
-    validate_document, validate_document_with_evidence_records, DigestAlgorithm,
+    validate_document, validate_document_with_options, DigestAlgorithm, DocumentValidationOptions,
     EtsiValidationPolicy, PoeKind, SignatureAlgorithm, TrustAnchor, ValidationIndication,
 };
 use firmica_signing::{
@@ -203,7 +203,7 @@ fn engine_integrates_embedded_and_external_evidence_records_as_etsi_poes() {
     // 1. Create a plain CAdES-B-B signature (NO signature timestamp).
     let cades_b = firmica_engine::signing::sign(
         "doc.bin",
-        doc,
+        &doc,
         &mut key,
         SignatureAlgorithm::RsaPkcs1v15Sha256,
         Format::Cades(CadesOptions::new(ContentMode::Attached)),
@@ -229,7 +229,7 @@ fn engine_integrates_embedded_and_external_evidence_records_as_etsi_poes() {
 
     let policy = EtsiValidationPolicy {
         validation_time: SystemTime::now(),
-        trust_anchors: vec![TrustAnchor::from_der(ca_der).unwrap()],
+        trust_anchors: TrustAnchor::from_der(ca_der).unwrap().into(),
         require_revocation_check: false,
         ..Default::default()
     };
@@ -263,11 +263,14 @@ fn engine_integrates_embedded_and_external_evidence_records_as_etsi_poes() {
     )
     .unwrap();
 
-    let external_report = validate_document_with_evidence_records(
+    let external_report = validate_document_with_options(
         &cades_b,
         None,
-        &[external_ers.as_slice()],
         &policy,
+        &DocumentValidationOptions {
+            external_evidence_records: &[external_ers.as_slice()],
+            ..DocumentValidationOptions::default()
+        },
     );
     assert_eq!(external_report.signatures.len(), 1);
     let ext_sig = &external_report.signatures[0];

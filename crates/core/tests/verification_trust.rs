@@ -54,7 +54,7 @@ fn evaluate_signature_trust_distinguishes_trusted_tsl_anchor_and_untrusted_root(
     anchor.qualified_service_type = Some(SERVICE_TYPE_CA_QC.into());
 
     let trusted_opts = TrustVerificationOptions {
-        trust_anchors: vec![anchor],
+        trust_anchors: anchor.into(),
         reference_time,
         ..TrustVerificationOptions::default()
     };

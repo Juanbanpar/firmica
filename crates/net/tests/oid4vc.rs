@@ -1,8 +1,5 @@
 use firmica_eaa::{CredentialRequest, VpTokenResponse};
-use firmica_net::{
-    fetch_credential_offer, fetch_issuer_metadata, fetch_vp_request_object, post_vp_response,
-    request_c_nonce, request_credential, validate_oid4vc_url, Oid4vcNetError,
-};
+use firmica_net::{validate_oid4vc_url, Oid4vcClient, Oid4vcNetError};
 use secrecy::SecretString;
 
 #[test]
@@ -51,42 +48,48 @@ async fn oid4vc_async_helpers_reject_private_and_loopback_urls_before_network() 
     let mut vp_resp = VpTokenResponse::new(Some("st".into()));
     vp_resp.add_sd_jwt("pid", "a.b.c~".into());
 
+    let client = Oid4vcClient::new(None);
+
     assert_eq!(
-        fetch_credential_offer("https://127.0.0.1/offer", None).await,
+        client
+            .fetch_credential_offer("https://127.0.0.1/offer")
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
     assert_eq!(
-        fetch_issuer_metadata("https://localhost/issuer", None).await,
+        client
+            .fetch_issuer_metadata("https://localhost/issuer")
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
     assert_eq!(
-        request_c_nonce("http://issuer.example.eu/nonce", None).await,
+        client
+            .request_c_nonce("http://issuer.example.eu/nonce")
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
     assert_eq!(
-        request_credential(
-            "https://169.254.169.254/credential",
-            &token,
-            &cred_req,
-            None
-        )
-        .await,
+        client
+            .request_credential("https://169.254.169.254/credential", &token, &cred_req)
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
     assert_eq!(
-        fetch_vp_request_object(
-            "https://10.0.0.1/req",
-            "x509_san_dns:rp.example.eu",
-            None,
-            None,
-            None,
-            None,
-        )
-        .await,
+        client
+            .fetch_vp_request_object(
+                "https://10.0.0.1/req",
+                "x509_san_dns:rp.example.eu",
+                None,
+                None,
+                None,
+            )
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
     assert_eq!(
-        post_vp_response("https://[::1]/vp/post", &vp_resp, None).await,
+        client
+            .post_vp_response("https://[::1]/vp/post", &vp_resp)
+            .await,
         Err(Oid4vcNetError::InvalidUrl)
     );
 }

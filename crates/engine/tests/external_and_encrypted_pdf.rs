@@ -8,8 +8,8 @@
 
 use firmica_engine::{
     ltv::{embed_validation_data_with_pdf_password, ValidationMaterial},
-    signing::{sign_at_with_pdf_password, PreparedExternalSignature},
-    verification::{verify_with_password, Verification},
+    signing::{sign_at, PreparedExternalSignature},
+    verification::{verify_with_options, Verification, VerifyOptions},
     CertificateIdentity, Integrity, SignatureAlgorithm, SigningInput, SigningKey, SoftwareKey,
 };
 use firmica_signing::format::{
@@ -100,19 +100,23 @@ fn encrypted_pdf_works_across_sign_verify_ltv_and_serialized_external_signing() 
     let alg = SignatureAlgorithm::EcdsaP256Sha256;
     let now = SystemTime::now();
 
-    // 1. Direct sign + verify_with_password + embed_validation_data_with_pdf_password
-    let signed = sign_at_with_pdf_password(
+    // 1. Direct sign_at + verify_with_options + embed_validation_data_with_pdf_password
+    let signed = sign_at(
         "secret.pdf",
-        encrypted.clone(),
+        &encrypted,
         &mut key,
         alg,
         PdfOptions::new().with_reason("Approved"),
         now,
-        Some(SecretString::from("user-pdf-pass".to_owned())),
+        Some(&pw),
     )
     .expect("sign encrypted PDF");
 
-    match verify_with_password(&signed, None, Some(&pw)) {
+    let verify_opts = VerifyOptions {
+        pdf_password: Some(&pw),
+        ..VerifyOptions::default()
+    };
+    match verify_with_options(&signed, None, &verify_opts) {
         Verification::Signatures(sigs) => {
             assert_eq!(sigs.len(), 1);
             assert_eq!(sigs[0].check.status, Integrity::Valid);
@@ -131,7 +135,7 @@ fn encrypted_pdf_works_across_sign_verify_ltv_and_serialized_external_signing() 
         Some(&pw),
     )
     .expect("embed DSS on encrypted PDF must succeed");
-    match verify_with_password(&ltv_pdf, None, Some(&pw)) {
+    match verify_with_options(&ltv_pdf, None, &verify_opts) {
         Verification::Signatures(sigs) => {
             assert!(sigs[0].pdf_has_dss);
             assert_eq!(sigs[0].check.status, Integrity::Valid);
@@ -155,7 +159,7 @@ fn encrypted_pdf_works_across_sign_verify_ltv_and_serialized_external_signing() 
     let finalized = prepared
         .finalize(&raw_sig.value)
         .expect("in-memory finalize on encrypted PDF must succeed");
-    match verify_with_password(&finalized, None, Some(&pw)) {
+    match verify_with_options(&finalized, None, &verify_opts) {
         Verification::Signatures(sigs) => assert_eq!(sigs[0].check.status, Integrity::Valid),
         other => panic!("expected Valid finalized encrypted PDF, got {other:?}"),
     }
@@ -184,7 +188,7 @@ fn encrypted_pdf_works_across_sign_verify_ltv_and_serialized_external_signing() 
     let finalized2 = restored
         .finalize_with_password(&raw_sig2.value, Some(&pw))
         .expect("stateless deserialized finalize_with_password must succeed");
-    match verify_with_password(&finalized2, None, Some(&pw)) {
+    match verify_with_options(&finalized2, None, &verify_opts) {
         Verification::Signatures(sigs) => assert_eq!(sigs[0].check.status, Integrity::Valid),
         other => panic!("expected Valid stateless finalized PDF, got {other:?}"),
     }

@@ -23,10 +23,7 @@ use der::{
 };
 use firmica_signing::{limits::MAX_CERTIFICATE_BYTES, DigestAlgorithm};
 use sha1::{Digest as _, Sha1};
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 use x509_cert::{
     crl::CertificateList,
     ext::pkix::{AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages},
@@ -119,10 +116,9 @@ pub enum RevocationStatus {
 pub struct RevocationCheckOptions {
     /// Additional intermediate certificates used to verify multi-hop OCSP responder chains.
     pub extra_certs_der: Vec<Vec<u8>>,
-    /// Trusted anchors (including TSL `OCSP/QC` or `CRL/QC` anchors) for responder/indirect CRL trust.
-    pub trust_anchors: Vec<TrustAnchor>,
-    /// Optional pre-parsed [`TrustAnchorPool`] reused for delegated OCSP responder chains.
-    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// Pre-parsed trusted anchors (including TSL `OCSP/QC` or `CRL/QC` anchors) for responder
+    /// and indirect CRL trust.
+    pub trust_anchors: TrustAnchorPool,
     /// Expected RFC 6960 `id-pkix-ocsp-nonce` bytes; mismatch invalidates the OCSP response.
     pub expected_nonce: Option<Vec<u8>>,
     /// When `true`, require Common PKI `id-isismtt-at-certHash` (`1.3.36.8.3.13`) to be present
@@ -782,42 +778,32 @@ fn verify_ocsp_inner(
             }
             all_intermediates.push(issuer_der.to_vec());
 
-            for anchor in &options.trust_anchors {
-                if let Ok(c) = Certificate::from_der(&anchor.certificate_der) {
-                    if seen_candidates.insert(anchor.certificate_der.clone()) {
-                        candidate_certs.push((anchor.certificate_der.clone(), c));
-                    }
-                }
-            }
             // Query pre-parsed TrustAnchorPool in O(1) for ByName or zero-reparse scan for ByKey
             // without cloning thousands of non-matching TSL anchors into `all_intermediates`.
-            if let Some(pool) = options.trust_anchor_pool.as_deref() {
-                match &resp_data.responder_id {
-                    ResponderId::ByName(name) => {
-                        if let Ok(name_der) = name.to_der() {
-                            for (anchor, cert) in pool.find_by_subject_der(&name_der) {
-                                if seen_candidates.insert(anchor.certificate_der.clone()) {
-                                    candidate_certs
-                                        .push((anchor.certificate_der.clone(), cert.clone()));
-                                }
-                            }
-                        }
-                    }
-                    ResponderId::ByKey(_) => {
-                        for (anchor, cert) in pool.iter_parsed() {
-                            if responder_matches_cert(&resp_data.responder_id, cert)
-                                && seen_candidates.insert(anchor.certificate_der.clone())
-                            {
+            match &resp_data.responder_id {
+                ResponderId::ByName(name) => {
+                    if let Ok(name_der) = name.to_der() {
+                        for (anchor, cert) in options.trust_anchors.find_by_subject_der(&name_der) {
+                            if seen_candidates.insert(anchor.certificate_der.clone()) {
                                 candidate_certs
                                     .push((anchor.certificate_der.clone(), cert.clone()));
                             }
                         }
                     }
                 }
+                ResponderId::ByKey(_) => {
+                    for (anchor, cert) in options.trust_anchors.iter_parsed() {
+                        if responder_matches_cert(&resp_data.responder_id, cert)
+                            && seen_candidates.insert(anchor.certificate_der.clone())
+                        {
+                            candidate_certs.push((anchor.certificate_der.clone(), cert.clone()));
+                        }
+                    }
+                }
             }
 
-            // Lazily build/merge the delegated responder anchor pool only if direct link
-            // verification against `issuer` fails.
+            // Lazily extend the delegated responder anchor pool with `issuer_der` only if direct
+            // link verification against `issuer` fails.
             let mut responder_pool: Option<TrustAnchorPool> = None;
 
             let found = candidate_certs.into_iter().find_map(|(raw, cand)| {
@@ -829,14 +815,7 @@ fn verify_ocsp_inner(
                 }
                 // Direct TSL OCSP/QC pinned anchor may omit EKU in rare legacy profiles,
                 // otherwise delegated responders must carry id-kp-OCSPSigning.
-                let is_pinned_anchor = options
-                    .trust_anchor_pool
-                    .as_deref()
-                    .is_some_and(|pool| pool.contains_cert_der(&raw))
-                    || options
-                        .trust_anchors
-                        .iter()
-                        .any(|a| a.certificate_der == raw);
+                let is_pinned_anchor = options.trust_anchors.contains_cert_der(&raw);
                 if !is_pinned_anchor && !has_ocsp_signing_eku(&cand) {
                     return None;
                 }
@@ -844,18 +823,9 @@ fn verify_ocsp_inner(
                     return Some((cand, raw, true, Some(issuer_der.to_vec())));
                 }
                 let pool = responder_pool.get_or_insert_with(|| {
-                    let mut p = match options.trust_anchor_pool.as_deref() {
-                        Some(existing) => {
-                            let mut cloned = existing.clone();
-                            if !options.trust_anchors.is_empty() {
-                                cloned.extend(options.trust_anchors.iter().cloned());
-                            }
-                            cloned
-                        }
-                        None => TrustAnchorPool::from_anchors(&options.trust_anchors),
-                    };
+                    let mut p = options.trust_anchors.clone();
                     if let Some(iss_anchor) = TrustAnchor::from_der(issuer_der.to_vec()) {
-                        p.extend(std::iter::once(iss_anchor));
+                        p.push(iss_anchor);
                     }
                     p
                 });
@@ -1140,24 +1110,10 @@ fn find_indirect_crl_signer(
             }
         }
     }
-    for anchor in &options.trust_anchors {
-        if !seen.insert(anchor.certificate_der.as_slice()) {
-            continue;
-        }
-        if let Ok(cert) = Certificate::from_der(&anchor.certificate_der) {
-            if cert.tbs_certificate.subject == crl.tbs_cert_list.issuer
-                && issuer_allows_crl_sign(&cert)
-            {
-                return Some((cert, anchor.certificate_der.clone()));
-            }
-        }
-    }
-    if let Some(pool) = options.trust_anchor_pool.as_deref() {
-        if let Ok(issuer_der) = crl.tbs_cert_list.issuer.to_der() {
-            for (anchor, cert) in pool.find_by_subject_der(&issuer_der) {
-                if seen.insert(anchor.certificate_der.as_slice()) && issuer_allows_crl_sign(cert) {
-                    return Some((cert.clone(), anchor.certificate_der.clone()));
-                }
+    if let Ok(issuer_der) = crl.tbs_cert_list.issuer.to_der() {
+        for (anchor, cert) in options.trust_anchors.find_by_subject_der(&issuer_der) {
+            if seen.insert(anchor.certificate_der.as_slice()) && issuer_allows_crl_sign(cert) {
+                return Some((cert.clone(), anchor.certificate_der.clone()));
             }
         }
     }

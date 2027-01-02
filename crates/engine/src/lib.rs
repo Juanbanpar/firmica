@@ -72,11 +72,9 @@ pub use etsi_validation::validate_timestamp_token;
 #[cfg(feature = "validation")]
 pub use etsi_validation::{
     extract_embedded_certificates, extract_embedded_certificates_for_verified,
-    validate_certificate, validate_document, validate_document_at,
-    validate_document_with_evidence_records, validate_document_with_evidence_records_at,
-    validate_document_with_password, validate_evidence_record_standalone,
-    validate_verified_document, CollectedValidationEvidence, DocumentValidationReport,
-    SignedReportError,
+    validate_certificate, validate_document, validate_document_with_options,
+    validate_evidence_record_standalone, CollectedValidationEvidence, DocumentValidationOptions,
+    DocumentValidationReport, SignedReportError,
 };
 #[cfg(feature = "cbades")]
 pub use firmica_cbades as cbades;

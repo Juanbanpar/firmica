@@ -836,15 +836,15 @@ fn sign_approved_with_optional_tsa(
     if let Some(url) = tsa_url {
         if let Ok(validated) = firmica_net::validate_tsa_url(url) {
             let nonce = mobile::verify::random_tsa_nonce();
-            return pending.approve().sign_with_timestamp_digest(
+            let client = firmica_net::NetClient::for_proxy(proxy.cloned())
+                .map_err(|_| ApprovalError::TimestampFailed)?;
+            return pending.approve().sign_with_timestamp(
                 key,
                 DigestAlgorithm::Sha256,
                 nonce,
                 |req_der| {
                     handle
-                        .block_on(firmica_net::request_timestamp_with_proxy(
-                            &validated, req_der, proxy,
-                        ))
+                        .block_on(client.request_timestamp(&validated, req_der))
                         .map_err(|_| ApprovalError::TimestampFailed)
                 },
             );

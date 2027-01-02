@@ -32,10 +32,7 @@ use crate::{
 };
 use der::Decode as _;
 use firmica_signing::verification::{Integrity, SignatureCheck, TimestampCheck};
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 use x509_cert::Certificate;
 
 /// ETSI EN 319 102-1 §5.1.2 main validation indication.
@@ -345,11 +342,11 @@ impl Default for ValidationConstraintLevels {
 pub struct EtsiValidationPolicy {
     /// Reference validation clock instant (`current_time` in ETSI EN 319 102-1).
     pub validation_time: SystemTime,
-    /// Explicit X.509 trust anchors (CAs and/or TSAs).
-    pub trust_anchors: Vec<TrustAnchor>,
-    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] reused across requests
-    /// without re-parsing explicit trust anchors on every signature or timestamp.
-    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// Pre-parsed, subject-indexed X.509 trust anchor pool (CAs and/or TSAs).
+    ///
+    /// Cheaply cloneable (`Arc`-backed) so a loaded anchor pool can be reused across
+    /// requests without re-parsing DER certificates.
+    pub trust_anchors: TrustAnchorPool,
     /// Optional parsed ETSI TS 119 612 Trusted Lists supplying temporal `ServiceHistory` trust
     /// anchors and ETSI TS 119 172-4 qualification metadata.
     pub trusted_lists: Vec<TrustedListSummary>,
@@ -396,8 +393,7 @@ impl Default for EtsiValidationPolicy {
     fn default() -> Self {
         Self {
             validation_time: crate::time::current_time(),
-            trust_anchors: Vec::new(),
-            trust_anchor_pool: None,
+            trust_anchors: TrustAnchorPool::new(),
             trusted_lists: Vec::new(),
             extra_certificates_der: Vec::new(),
             extra_crls_der: Vec::new(),
@@ -428,9 +424,9 @@ impl EtsiValidationPolicy {
     /// this constructor is convenient for offline verification when only CA trust
     /// anchors are available. Any embedded or explicitly supplied OCSP/CRL responses
     /// are still verified and enforced if present.
-    pub fn offline_with_anchors(trust_anchors: Vec<TrustAnchor>) -> Self {
+    pub fn offline_with_anchors(trust_anchors: impl Into<TrustAnchorPool>) -> Self {
         Self {
-            trust_anchors,
+            trust_anchors: trust_anchors.into(),
             require_revocation_check: false,
             ..Self::default()
         }
@@ -443,7 +439,7 @@ impl EtsiValidationPolicy {
     /// Any embedded or explicitly supplied OCSP/CRL responses are still verified and
     /// enforced if present.
     pub fn offline_with_trusted_lists(trusted_lists: Vec<TrustedListSummary>) -> Self {
-        let trust_anchors = trusted_lists
+        let trust_anchors: TrustAnchorPool = trusted_lists
             .iter()
             .flat_map(|tsl| tsl.anchors.iter().cloned())
             .collect();
@@ -455,30 +451,24 @@ impl EtsiValidationPolicy {
         }
     }
 
-    /// Attach a pre-parsed [`TrustAnchorPool`] to reuse across validation calls.
-    pub fn with_trust_anchor_pool(mut self, pool: Arc<TrustAnchorPool>) -> Self {
-        self.trust_anchor_pool = Some(pool);
-        self
-    }
-
-    /// Collect all policy-accepted trust anchors (explicit `trust_anchors`, optional
-    /// `trust_anchor_pool`, plus granted anchors from acceptable `trusted_lists` honoring
-    /// `require_trusted_list_signature` and `extended.eidas` freshness/expiry/version rules).
+    /// Collect all policy-accepted trust anchors (explicit `trust_anchors` plus granted
+    /// anchors from acceptable `trusted_lists` honoring `require_trusted_list_signature`
+    /// and `extended.eidas` freshness/expiry/version rules).
     pub fn effective_anchors_at(
         &self,
         at_time: SystemTime,
         validation_time: SystemTime,
     ) -> Vec<TrustAnchor> {
-        collect_anchors_at_time(self, at_time, validation_time)
+        build_anchor_pool_at_time(self, at_time, validation_time).anchors()
     }
 
-    /// Build or reuse a pre-parsed [`TrustAnchorPool`] containing all policy-accepted
+    /// Build or cheaply reuse a pre-parsed [`TrustAnchorPool`] containing all policy-accepted
     /// anchors at `at_time` (evaluated against TSL acceptability rules at `validation_time`).
     pub fn effective_anchor_pool_at(
         &self,
         at_time: SystemTime,
         validation_time: SystemTime,
-    ) -> Arc<TrustAnchorPool> {
+    ) -> TrustAnchorPool {
         build_anchor_pool_at_time(self, at_time, validation_time)
     }
 }
@@ -1154,7 +1144,7 @@ pub fn validate_signature_etsi_at(
         &all_certs,
         &all_ocsps,
         &all_crls,
-        Arc::clone(&pool_at_bst),
+        pool_at_bst.clone(),
         policy,
     );
 
@@ -1874,13 +1864,12 @@ pub(crate) fn build_revocation_options_with_pool(
     all_certs: &[Vec<u8>],
     all_ocsps: &[Vec<u8>],
     all_crls: &[Vec<u8>],
-    pool: Arc<TrustAnchorPool>,
+    pool: TrustAnchorPool,
     policy: &EtsiValidationPolicy,
 ) -> RevocationCheckOptions {
     let mut opts = RevocationCheckOptions {
         extra_certs_der: all_certs.to_vec(),
-        trust_anchors: Vec::new(),
-        trust_anchor_pool: Some(pool),
+        trust_anchors: pool,
         responder_ocsps_der: all_ocsps.to_vec(),
         responder_crls_der: all_crls.to_vec(),
         delta_crls_der: all_crls.to_vec(),
@@ -1899,24 +1888,17 @@ pub(crate) fn build_anchor_pool_at_time(
     policy: &EtsiValidationPolicy,
     at_time: SystemTime,
     validation_time: SystemTime,
-) -> Arc<TrustAnchorPool> {
-    if let Some(base) = &policy.trust_anchor_pool {
-        if policy.trust_anchors.is_empty() && policy.trusted_lists.is_empty() {
-            return Arc::clone(base);
-        }
-        let mut pool = (**base).clone();
-        if !policy.trust_anchors.is_empty() {
-            pool.extend(policy.trust_anchors.iter().cloned());
-        }
-        for tsl in &policy.trusted_lists {
-            if is_tsl_acceptable(tsl, policy, validation_time) {
-                pool.extend(tsl.anchors_at(at_time));
-            }
-        }
-        return Arc::new(pool);
+) -> TrustAnchorPool {
+    let mut pool = policy.trust_anchors.clone();
+    if policy.trusted_lists.is_empty() {
+        return pool;
     }
-    let anchors = collect_anchors_at_time(policy, at_time, validation_time);
-    Arc::new(TrustAnchorPool::from_anchors(&anchors))
+    for tsl in &policy.trusted_lists {
+        if is_tsl_acceptable(tsl, policy, validation_time) {
+            pool.extend(tsl.anchors_at(at_time));
+        }
+    }
+    pool
 }
 
 /// Smart revocation selector (ETSI EN 319 102-1 §5.2.5.4): evaluates OCSP & CRL artifacts,
@@ -2293,59 +2275,6 @@ fn is_tsl_acceptable(
         }
     }
     true
-}
-
-#[allow(dead_code)]
-pub(crate) fn collect_anchors_at(
-    policy: &EtsiValidationPolicy,
-    at_time: SystemTime,
-) -> Vec<TrustAnchor> {
-    collect_anchors_at_time(policy, at_time, policy.validation_time)
-}
-
-pub(crate) fn collect_anchors_at_time(
-    policy: &EtsiValidationPolicy,
-    at_time: SystemTime,
-    validation_time: SystemTime,
-) -> Vec<TrustAnchor> {
-    let mut anchors: Vec<TrustAnchor> = Vec::new();
-    let mut index_by_der: std::collections::HashMap<Vec<u8>, usize> =
-        std::collections::HashMap::new();
-    let mut push_or_upgrade = |anchor: TrustAnchor| {
-        if let Some(&idx) = index_by_der.get(&anchor.certificate_der) {
-            if anchors[idx].qualified_service_type.is_none()
-                && anchor.qualified_service_type.is_some()
-            {
-                anchors[idx].qualified_service_type = anchor.qualified_service_type;
-                if anchor.label.is_some() {
-                    anchors[idx].label = anchor.label;
-                }
-            } else if anchors[idx].label.is_none() && anchor.label.is_some() {
-                anchors[idx].label = anchor.label;
-            }
-        } else {
-            let idx = anchors.len();
-            index_by_der.insert(anchor.certificate_der.clone(), idx);
-            anchors.push(anchor);
-        }
-    };
-    for anchor in &policy.trust_anchors {
-        push_or_upgrade(anchor.clone());
-    }
-    if let Some(pool) = &policy.trust_anchor_pool {
-        for anchor in pool.iter() {
-            push_or_upgrade(anchor.clone());
-        }
-    }
-    for tsl in &policy.trusted_lists {
-        if !is_tsl_acceptable(tsl, policy, validation_time) {
-            continue;
-        }
-        for anchor in tsl.anchors_at(at_time) {
-            push_or_upgrade(anchor);
-        }
-    }
-    anchors
 }
 
 pub(crate) fn find_tsl_service_at<'a>(

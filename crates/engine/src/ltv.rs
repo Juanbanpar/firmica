@@ -340,9 +340,14 @@ fn eligible_ltv_format(
     original_bytes: Option<&[u8]>,
     pdf_password: Option<&secrecy::SecretString>,
 ) -> Result<SignatureFormat, LtvError> {
-    let Verification::Signatures(sigs) =
-        crate::verification::verify_with_password(document_bytes, original_bytes, pdf_password)
-    else {
+    let Verification::Signatures(sigs) = crate::verification::verify_with_options(
+        document_bytes,
+        original_bytes,
+        &crate::verification::VerifyOptions {
+            pdf_password,
+            ..crate::verification::VerifyOptions::default()
+        },
+    ) else {
         return Err(LtvError::NoEligibleSignature);
     };
     let Some(first_valid) = sigs.iter().find(|s| s.check.status == Integrity::Valid) else {

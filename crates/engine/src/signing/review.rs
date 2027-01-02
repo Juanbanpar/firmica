@@ -124,10 +124,10 @@ impl SigningReview {
         )
     }
 
-    /// Non-interactive preparation path used by [`super::sign`] and
-    /// [`super::sign_with_timestamp_digest`]: enforces the exact same limits,
-    /// certificate checks, and format preflight without constructing a throwaway
-    /// unsigned PDF preview copy.
+    /// Non-interactive preparation path used by [`super::external::PreparedExternalSignature`]:
+    /// enforces the exact same limits, certificate checks, and format preflight without
+    /// constructing a throwaway unsigned PDF preview copy.
+    #[cfg(feature = "validation")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_headless_at(
         name: String,

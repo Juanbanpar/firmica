@@ -482,7 +482,7 @@ fn embedded_ers_in_cades_xades_and_asice_round_trip_and_detect_tampering() {
     // 1. CAdES attached & detached id-aa-er-internal
     let cades_att = sign(
         "doc.bin",
-        b"embedded cades payload".to_vec(),
+        b"embedded cades payload",
         &mut key,
         alg,
         Format::cades(ContentMode::Attached),
@@ -504,7 +504,7 @@ fn embedded_ers_in_cades_xades_and_asice_round_trip_and_detect_tampering() {
 
     let cades_det = sign(
         "doc.bin",
-        b"embedded detached cades".to_vec(),
+        b"embedded detached cades",
         &mut key,
         alg,
         Format::cades(ContentMode::Detached),
@@ -534,7 +534,7 @@ fn embedded_ers_in_cades_xades_and_asice_round_trip_and_detect_tampering() {
     // 2. XAdES SealingEvidenceRecords (both XMLERS and ASN.1 ERS)
     let xades_env = sign(
         "doc.xml",
-        b"<doc><value>original</value></doc>".to_vec(),
+        b"<doc><value>original</value></doc>",
         &mut key,
         alg,
         Format::xades(XmlMode::Enveloped),
@@ -580,7 +580,7 @@ fn embedded_ers_in_cades_xades_and_asice_round_trip_and_detect_tampering() {
     // 3. ASiC-E META-INF/evidencerecord001.ers and .xml
     let asice = sign(
         "doc.bin",
-        b"asice embedded ers payload".to_vec(),
+        b"asice embedded ers payload",
         &mut key,
         alg,
         Format::asic(AsicContainerKind::Extended, AsicSignatureFormat::Cades),

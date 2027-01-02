@@ -47,6 +47,7 @@ static DIRECT_HTTP_POOL: OnceLock<Client> = OnceLock::new();
 static DIRECT_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
 static DIRECT_TSL_HTTP_POOL: OnceLock<Client> = OnceLock::new();
 static DIRECT_TSL_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
+static SHARED_DIRECT_CLIENT: OnceLock<NetClient> = OnceLock::new();
 
 /// Errors returned while configuring or building a [`NetClient`].
 #[non_exhaustive]
@@ -613,6 +614,33 @@ impl NetClient {
         Self::builder().build()
     }
 
+    /// Return a process-wide shared direct [`NetClient`] with HTTP/2 connection pooling,
+    /// TLS session resumption, and a default bounded [`RevocationCache`].
+    ///
+    /// Prefer [`Self::for_proxy`], [`Self::with_proxy`], or [`Self::builder`] when an
+    /// explicit proxy, custom root CA, or custom timeouts/cache sizing are needed.
+    pub fn shared() -> Result<Self, NetClientError> {
+        if let Some(client) = SHARED_DIRECT_CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = Self::builder()
+            .revocation_cache(RevocationCache::new())
+            .build()?;
+        Ok(SHARED_DIRECT_CLIENT.get_or_init(|| client).clone())
+    }
+
+    /// Return [`Self::shared`] when `proxy` is `None`, or a pooled [`NetClient`]
+    /// configured with `proxy` and a default [`RevocationCache`] when `Some`.
+    pub fn for_proxy(proxy: Option<ProxyConfig>) -> Result<Self, NetClientError> {
+        match proxy {
+            None => Self::shared(),
+            Some(cfg) => Self::builder()
+                .proxy(Some(cfg))
+                .revocation_cache(RevocationCache::new())
+                .build(),
+        }
+    }
+
     /// Construct a pooled SSRF-hardened client with an optional explicit [`ProxyConfig`].
     ///
     /// Hosts matching `proxy.bypasses_host(host)` automatically route through the direct
@@ -954,6 +982,75 @@ impl NetClient {
         Ok((summary, xml))
     }
 
+    /// Blocking wrapper around [`Self::fetch_verified_trusted_list`].
+    #[cfg(feature = "tsl")]
+    pub fn fetch_verified_trusted_list_blocking(
+        &self,
+        endpoint: &Url,
+        trusted_signers: &[firmica_validation::TrustAnchor],
+        at_time: std::time::SystemTime,
+        allow_http: bool,
+        verification_policy: &firmica_validation::TslVerificationPolicy,
+    ) -> Result<(firmica_validation::TrustedListSummary, Vec<u8>), crate::tsl::TslFetchError> {
+        crate::blocking::block_on_safe(
+            self.fetch_verified_trusted_list(
+                endpoint,
+                trusted_signers,
+                at_time,
+                allow_http,
+                verification_policy,
+            ),
+            || crate::tsl::TslFetchError::Connection,
+        )
+    }
+
+    /// Perform a verified two-step **EU LOTL -> Member State TSL** download over the pooled client.
+    #[cfg(feature = "tsl")]
+    pub async fn fetch_member_state_tsl_via_lotl(
+        &self,
+        lotl_url: &Url,
+        lotl_signers: &[firmica_validation::TrustAnchor],
+        territory: &str,
+        at_time: std::time::SystemTime,
+        allow_http: bool,
+        verification_policy: &firmica_validation::TslVerificationPolicy,
+    ) -> Result<
+        (
+            firmica_validation::TrustedListSummary,
+            firmica_validation::TrustedListSummary,
+        ),
+        crate::tsl::TslFetchError,
+    > {
+        let (lotl, _) = self
+            .fetch_verified_trusted_list(
+                lotl_url,
+                lotl_signers,
+                at_time,
+                allow_http,
+                verification_policy,
+            )
+            .await?;
+        let ptr = lotl
+            .pointer_for_territory(territory)
+            .ok_or(crate::tsl::TslFetchError::TerritoryNotFound)?;
+        if ptr.signing_certificates.is_empty() {
+            return Err(crate::tsl::TslFetchError::Verification(
+                firmica_validation::TslError::UntrustedSigner,
+            ));
+        }
+        let ms_url = crate::tsl::validate_tsl_url(&ptr.tsl_location, allow_http)?;
+        let (ms_tsl, _) = self
+            .fetch_verified_trusted_list(
+                &ms_url,
+                &ptr.signing_certificates,
+                at_time,
+                allow_http,
+                verification_policy,
+            )
+            .await?;
+        Ok((lotl, ms_tsl))
+    }
+
     /// Download raw signed ETSI TS 119 602 LoTE/LoLoTE bytes over the pooled HTTPS client.
     #[cfg(feature = "lote")]
     pub async fn fetch_lote_bytes(
@@ -999,6 +1096,21 @@ impl NetClient {
         .map_err(crate::lote::LoTEFetchError::Verification)
     }
 
+    /// Blocking wrapper around [`Self::fetch_verified_lote`].
+    #[cfg(feature = "lote")]
+    pub fn fetch_verified_lote_blocking(
+        &self,
+        raw_url: &str,
+        trusted_signers: &[firmica_validation::TrustAnchor],
+        at_time: std::time::SystemTime,
+        policy: &firmica_validation::LoTEVerificationPolicy,
+    ) -> Result<firmica_validation::LoTESummary, crate::lote::LoTEFetchError> {
+        crate::blocking::block_on_safe(
+            self.fetch_verified_lote(raw_url, trusted_signers, at_time, policy),
+            || crate::lote::LoTEFetchError::Connection,
+        )
+    }
+
     /// Download raw IETF Token Status List bytes over the pooled HTTPS client.
     #[cfg(feature = "status-list")]
     pub async fn fetch_status_list_bytes(
@@ -1034,6 +1146,19 @@ impl NetClient {
     ) -> Result<firmica_eaa::TokenStatusList, crate::status_list::StatusListFetchError> {
         let bytes = self.fetch_status_list_bytes(raw_url).await?;
         firmica_eaa::verify_status_list(&bytes, fallback_issuer_cert_der).map_err(Into::into)
+    }
+
+    /// Blocking wrapper around [`Self::fetch_verified_status_list`].
+    #[cfg(feature = "status-list")]
+    pub fn fetch_verified_status_list_blocking(
+        &self,
+        raw_url: &str,
+        fallback_issuer_cert_der: Option<&[u8]>,
+    ) -> Result<firmica_eaa::TokenStatusList, crate::status_list::StatusListFetchError> {
+        crate::blocking::block_on_safe(
+            self.fetch_verified_status_list(raw_url, fallback_issuer_cert_der),
+            || crate::status_list::StatusListFetchError::Connection,
+        )
     }
 
     /// Probe an HTTPS website for its peer TLS certificate chain and optional ETSI TS 119 411-5

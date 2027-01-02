@@ -9,21 +9,17 @@
 //! via [`NetClient::check_document_trust`] and [`NetClient::upgrade_document_ltv`] for
 //! pooled HTTP/2 keep-alive, TLS session resumption, and CRL/AIA deduplication.
 
-use crate::{
-    blocking::block_on_safe,
-    http::{NetClient, RevocationCache},
-    ProxyConfig,
-};
+use crate::{blocking::block_on_safe, http::NetClient};
 use firmica_engine::{
     extract_embedded_certificates_for_verified,
     ltv::{self as engine_ltv, ValidationMaterial},
-    validate_verified_document,
+    validate_document_with_options,
     verification::{
-        evaluate_signature_trust, verify_at_with_password, DocumentSignature, SignatureFormat,
-        TrustVerificationOptions, Verification,
+        evaluate_signature_trust, verify_with_options, DocumentSignature, SignatureFormat,
+        TrustVerificationOptions, Verification, VerifyOptions,
     },
-    DocumentValidationReport, EtsiValidationPolicy, Integrity, TrustAnchor, TrustAnchorPool,
-    TrustedListSummary,
+    DocumentValidationOptions, DocumentValidationReport, EtsiValidationPolicy, Integrity,
+    TrustAnchor, TrustAnchorPool, TrustedListSummary,
 };
 use firmica_signing::DigestAlgorithm;
 use firmica_validation::{
@@ -35,7 +31,7 @@ use secrecy::SecretString;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::SystemTime,
 };
 use url::Url;
@@ -44,35 +40,6 @@ pub use firmica_engine::ltv::{collect_revocation_urls, load_trust_anchors};
 
 const MAX_AIA_CONCURRENCY: usize = 4;
 const MAX_REVOCATION_CONCURRENCY: usize = 4;
-
-const DEFAULT_LTV_CACHE_ENTRIES: usize = 64;
-const DEFAULT_LTV_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-
-static DEFAULT_LTV_CLIENT: OnceLock<NetClient> = OnceLock::new();
-
-fn default_ltv_revocation_cache() -> RevocationCache {
-    RevocationCache::new()
-        .with_max_entries(DEFAULT_LTV_CACHE_ENTRIES)
-        .with_max_total_bytes(DEFAULT_LTV_CACHE_MAX_BYTES)
-}
-
-fn resolve_client(proxy: Option<&ProxyConfig>) -> Result<NetClient, OnlineLtvError> {
-    if let Some(cfg) = proxy {
-        return NetClient::builder()
-            .proxy(Some(cfg.clone()))
-            .revocation_cache(default_ltv_revocation_cache())
-            .build()
-            .map_err(|_| OnlineLtvError::NetworkFailed);
-    }
-    if let Some(client) = DEFAULT_LTV_CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = NetClient::builder()
-        .revocation_cache(default_ltv_revocation_cache())
-        .build()
-        .map_err(|_| OnlineLtvError::NetworkFailed)?;
-    Ok(DEFAULT_LTV_CLIENT.get_or_init(|| built).clone())
-}
 
 /// Failure during consent-gated online trust checking or LTV upgrade.
 #[non_exhaustive]
@@ -108,10 +75,9 @@ pub struct TrustCheckOptions<'a> {
     pub original_bytes: Option<&'a [u8]>,
     /// Optional external detached RFC 4998 / RFC 6283 Evidence Records.
     pub external_evidence_records: &'a [&'a [u8]],
-    /// Additional trust anchors merged with `etsi_policy.trust_anchors` and acceptable TSLs.
-    pub trust_anchors: Vec<TrustAnchor>,
-    /// Optional pre-parsed, subject-indexed [`TrustAnchorPool`] shared across requests.
-    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// Additional pre-parsed trust anchors merged with `etsi_policy.trust_anchors` and
+    /// acceptable TSLs.
+    pub trust_anchors: TrustAnchorPool,
     /// ETSI EN 319 102-1 validation policy (borrowed via [`Cow::Borrowed`] to avoid
     /// cloning loaded EU TSLs across requests, or owned via [`Cow::Owned`]).
     pub etsi_policy: Cow<'a, EtsiValidationPolicy>,
@@ -130,10 +96,8 @@ pub struct TrustCheckOptions<'a> {
 pub struct LtvUpgradeOptions<'a> {
     /// Original detached content bytes when upgrading a detached signature.
     pub original_bytes: Option<&'a [u8]>,
-    /// Trust anchors used to build full signer chains for embedding.
-    pub trust_anchors: &'a [TrustAnchor],
-    /// Optional pre-parsed [`TrustAnchorPool`] reused across calls without re-parsing DER.
-    pub trust_anchor_pool: Option<Arc<TrustAnchorPool>>,
+    /// Pre-parsed trust anchors used to build full signer chains for embedding.
+    pub trust_anchors: TrustAnchorPool,
     /// When `true`, fetch AIA intermediates and `Good` OCSP/CRL revocation responses before embedding.
     pub fetch_online_revocation: bool,
     /// Optional authorized HTTPS RFC 3161 TSA endpoint to upgrade further to **B-LTA**.
@@ -148,8 +112,7 @@ impl Default for LtvUpgradeOptions<'_> {
     fn default() -> Self {
         Self {
             original_bytes: None,
-            trust_anchors: &[],
-            trust_anchor_pool: None,
+            trust_anchors: TrustAnchorPool::new(),
             fetch_online_revocation: false,
             tsa_url: None,
             tsa_digest: DigestAlgorithm::Sha256,
@@ -188,18 +151,6 @@ pub fn load_trust_anchors_and_tsls(
     }
     let anchors = load_trust_anchors(raw).map_err(|_| OnlineLtvError::InvalidAnchors)?;
     Ok((anchors, Vec::new()))
-}
-
-/// Opt-in bounded AIA `caIssuers` intermediate certificate fetcher (max 4 hops,
-/// max 16 distinct URLs, SSRF-hardened) using a shared pooled client.
-pub async fn fetch_aia_intermediates(
-    seed_certs_der: &[Vec<u8>],
-    proxy: Option<&ProxyConfig>,
-) -> Vec<Vec<u8>> {
-    let Ok(client) = resolve_client(proxy) else {
-        return Vec::new();
-    };
-    fetch_aia_intermediates_with_client(&client, seed_certs_der).await
 }
 
 pub(crate) async fn fetch_aia_intermediates_with_client(
@@ -259,30 +210,6 @@ pub(crate) async fn fetch_aia_intermediates_with_client(
         queue = next_queue;
     }
     fetched
-}
-
-/// Fetch and cryptographically verify OCSP responses (preferred) or CRLs for every
-/// non-root certificate in `verified_chain_der` (ordered `[leaf, intermediate_1, ..., root]`).
-pub async fn fetch_chain_revocations(
-    verified_chain_der: &[Vec<u8>],
-    now: SystemTime,
-    proxy: Option<&ProxyConfig>,
-    ocsp_out: &mut Vec<Vec<u8>>,
-    crl_out: &mut Vec<Vec<u8>>,
-    require_good_only: bool,
-) {
-    let Ok(client) = resolve_client(proxy) else {
-        return;
-    };
-    fetch_chain_revocations_with_client(
-        &client,
-        verified_chain_der,
-        now,
-        ocsp_out,
-        crl_out,
-        require_good_only,
-    )
-    .await;
 }
 
 pub(crate) async fn fetch_chain_revocations_with_client(
@@ -387,124 +314,15 @@ async fn fetch_single_cert_revocation(
     (None, None)
 }
 
-/// Evaluate document trust, ETSI EN 319 102-1 / TS 119 172-4 validation, optional
-/// external Evidence Records, and optional consent-gated online AIA + OCSP/CRL fetches
-/// in a **single** cryptographic document parse.
-pub async fn check_document_trust(
-    document_bytes: &[u8],
-    options: TrustCheckOptions<'_>,
-    proxy: Option<&ProxyConfig>,
-) -> (Verification, DocumentValidationReport) {
-    let client = match resolve_client(proxy) {
-        Ok(c) => c,
-        Err(_) => {
-            // Fall back to pure offline evaluation when proxy setup fails, still merging
-            // caller anchors/pool and evaluating per-signature trust consistently.
-            return check_document_trust_offline(document_bytes, options);
-        }
-    };
-    check_document_trust_with_client(&client, document_bytes, options).await
-}
-
-fn check_document_trust_offline(
-    document_bytes: &[u8],
-    mut options: TrustCheckOptions<'_>,
-) -> (Verification, DocumentValidationReport) {
-    let now = options.validation_time.unwrap_or_else(current_time);
-    let mut base = verify_at_with_password(
-        document_bytes,
-        options.original_bytes,
-        now,
-        options.pdf_password.as_ref(),
-    );
-    merge_caller_anchors_and_pool(&mut options);
-    let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
-
-    let Verification::Signatures(ref mut sigs) = base else {
-        let etsi = validate_verified_document(
-            base.clone(),
-            document_bytes,
-            options.original_bytes,
-            options.external_evidence_records,
-            &options.etsi_policy,
-            now,
-            options.pdf_password.as_ref(),
-        );
-        return (base, etsi);
-    };
-
-    let mut all_intermediates = extract_embedded_certificates_for_verified(
-        sigs,
-        document_bytes,
-        options.original_bytes,
-        options.pdf_password.as_ref(),
-    );
-    for extra in &options.etsi_policy.extra_certificates_der {
-        if !all_intermediates.contains(extra) {
-            all_intermediates.push(extra.clone());
-        }
-    }
-
-    let etsi = validate_verified_document(
-        Verification::Signatures(sigs.clone()),
-        document_bytes,
-        options.original_bytes,
-        options.external_evidence_records,
-        &options.etsi_policy,
-        now,
-        options.pdf_password.as_ref(),
-    );
-    let trust_opts = TrustVerificationOptions {
-        trust_anchors: Vec::new(),
-        trust_anchor_pool: Some(anchor_pool),
-        extra_certificates_der: all_intermediates,
-        ocsp_responses_der: options.etsi_policy.extra_ocsps_der.clone(),
-        crls_der: options.etsi_policy.extra_crls_der.clone(),
-        reference_time: now,
-    };
-    for sig in sigs.iter_mut() {
-        sig.trust = evaluate_signature_trust(sig, &trust_opts);
-    }
-    (base, etsi)
-}
-
 fn merge_caller_anchors_and_pool(options: &mut TrustCheckOptions<'_>) {
     if !options.trust_anchors.is_empty() {
         let policy = options.etsi_policy.to_mut();
-        let mut index_by_der: HashMap<Vec<u8>, usize> = policy
-            .trust_anchors
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.certificate_der.clone(), i))
-            .collect();
-        for anchor in std::mem::take(&mut options.trust_anchors) {
-            if let Some(&idx) = index_by_der.get(&anchor.certificate_der) {
-                if policy.trust_anchors[idx].qualified_service_type.is_none()
-                    && anchor.qualified_service_type.is_some()
-                {
-                    policy.trust_anchors[idx].qualified_service_type =
-                        anchor.qualified_service_type;
-                    if anchor.label.is_some() {
-                        policy.trust_anchors[idx].label = anchor.label;
-                    }
-                } else if policy.trust_anchors[idx].label.is_none() && anchor.label.is_some() {
-                    policy.trust_anchors[idx].label = anchor.label;
-                }
-            } else {
-                let idx = policy.trust_anchors.len();
-                index_by_der.insert(anchor.certificate_der.clone(), idx);
-                policy.trust_anchors.push(anchor);
-            }
-        }
-    }
-    if let Some(pool) = options.trust_anchor_pool.take() {
-        let policy = options.etsi_policy.to_mut();
-        if let Some(existing) = &policy.trust_anchor_pool {
-            let mut combined = (**existing).clone();
-            combined.extend(pool.anchors());
-            policy.trust_anchor_pool = Some(Arc::new(combined));
+        if policy.trust_anchors.is_empty() {
+            policy.trust_anchors = std::mem::take(&mut options.trust_anchors);
         } else {
-            policy.trust_anchor_pool = Some(pool);
+            policy
+                .trust_anchors
+                .extend(options.trust_anchors.iter().cloned());
         }
     }
 }
@@ -591,11 +409,13 @@ pub(crate) async fn check_document_trust_with_client(
     mut options: TrustCheckOptions<'_>,
 ) -> (Verification, DocumentValidationReport) {
     let now = options.validation_time.unwrap_or_else(current_time);
-    let mut base = verify_at_with_password(
+    let mut base = verify_with_options(
         document_bytes,
         options.original_bytes,
-        now,
-        options.pdf_password.as_ref(),
+        &VerifyOptions {
+            reference_time: now,
+            pdf_password: options.pdf_password.as_ref(),
+        },
     );
 
     merge_caller_anchors_and_pool(&mut options);
@@ -604,14 +424,16 @@ pub(crate) async fn check_document_trust_with_client(
     let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
 
     let Verification::Signatures(ref mut sigs) = base else {
-        let etsi = validate_verified_document(
-            base.clone(),
+        let etsi = validate_document_with_options(
             document_bytes,
             options.original_bytes,
-            options.external_evidence_records,
             &options.etsi_policy,
-            now,
-            options.pdf_password.as_ref(),
+            &DocumentValidationOptions {
+                external_evidence_records: options.external_evidence_records,
+                validation_time: Some(now),
+                pdf_password: options.pdf_password.as_ref(),
+                preverified: Some(base.clone()),
+            },
         );
         return (base, etsi);
     };
@@ -719,23 +541,25 @@ pub(crate) async fn check_document_trust_with_client(
     }
 
     // Reuse the single already-verified `sigs` slice for both ETSI validation and trust summary.
-    let etsi = validate_verified_document(
-        Verification::Signatures(sigs.clone()),
+    let etsi = validate_document_with_options(
         document_bytes,
         options.original_bytes,
-        options.external_evidence_records,
         &options.etsi_policy,
-        now,
-        options.pdf_password.as_ref(),
+        &DocumentValidationOptions {
+            external_evidence_records: options.external_evidence_records,
+            validation_time: Some(now),
+            pdf_password: options.pdf_password.as_ref(),
+            preverified: Some(Verification::Signatures(sigs.clone())),
+        },
     );
 
     let trust_opts = TrustVerificationOptions {
-        trust_anchors: Vec::new(),
-        trust_anchor_pool: Some(anchor_pool),
+        trust_anchors: anchor_pool,
         extra_certificates_der: all_intermediates,
         ocsp_responses_der,
         crls_der,
         reference_time: now,
+        pdf_password: options.pdf_password.clone(),
     };
     for sig in sigs.iter_mut() {
         sig.trust = evaluate_signature_trust(sig, &trust_opts);
@@ -744,28 +568,19 @@ pub(crate) async fn check_document_trust_with_client(
     (base, etsi)
 }
 
-/// Upgrade a signed PAdES, CAdES, XAdES, ASiC-S/E, JAdES, or CB-AdES document to
-/// **B-LT** (and **B-LTA** when `options.tsa_url` is set) using a pooled HTTP client.
-pub async fn upgrade_document_ltv(
-    document_bytes: &[u8],
-    options: LtvUpgradeOptions<'_>,
-    proxy: Option<&ProxyConfig>,
-) -> Result<Vec<u8>, OnlineLtvError> {
-    let client = resolve_client(proxy)?;
-    upgrade_document_ltv_with_client(&client, document_bytes, options).await
-}
-
 pub(crate) async fn upgrade_document_ltv_with_client(
     client: &NetClient,
     document_bytes: &[u8],
     options: LtvUpgradeOptions<'_>,
 ) -> Result<Vec<u8>, OnlineLtvError> {
     let now = current_time();
-    let base = verify_at_with_password(
+    let base = verify_with_options(
         document_bytes,
         options.original_bytes,
-        now,
-        options.pdf_password.as_ref(),
+        &VerifyOptions {
+            reference_time: now,
+            pdf_password: options.pdf_password.as_ref(),
+        },
     );
     let Verification::Signatures(sigs) = base else {
         return Err(OnlineLtvError::NoEligibleSignature);
@@ -807,16 +622,7 @@ pub(crate) async fn upgrade_document_ltv_with_client(
     let mut certificates: Vec<Vec<u8>> = embedded_certs.clone();
     let mut ocsps: Vec<Vec<u8>> = Vec::new();
     let mut crls: Vec<Vec<u8>> = Vec::new();
-    let mut owned_pool = None;
-    let anchor_pool: &TrustAnchorPool = match options.trust_anchor_pool.as_deref() {
-        Some(p) if options.trust_anchors.is_empty() => p,
-        Some(p) => {
-            let mut merged = p.clone();
-            merged.extend(options.trust_anchors.iter().cloned());
-            owned_pool.insert(merged)
-        }
-        None => owned_pool.insert(TrustAnchorPool::from_anchors(options.trust_anchors)),
-    };
+    let anchor_pool = &options.trust_anchors;
 
     let mut pair_seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
     let mut pairs_to_fetch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
