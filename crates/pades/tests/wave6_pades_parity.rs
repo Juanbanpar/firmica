@@ -612,7 +612,7 @@ fn two_step_external_signing_prepare_and_complete() {
     assert_eq!(prepared.reserved_contents_bytes, 32 * 1024);
     assert_eq!(
         prepared.digest,
-        DigestAlgorithm::Sha256.digest(&prepared.data_to_sign())
+        DigestAlgorithm::Sha256.digest(&prepared.data_to_sign().unwrap())
     );
 
     let cms_der = firmica_cades::sign_pdf_digest(

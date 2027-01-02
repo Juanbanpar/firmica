@@ -562,23 +562,11 @@ impl CcidFramer {
     }
 
     /// Decode a `RDR_to_PC_DataBlock` (`0x80`), `RDR_to_PC_SlotStatus` (`0x81`), or
-    /// `RDR_to_PC_Parameters` (`0x82`) bulk-IN packet.
-    pub fn decode_response(raw: &[u8], expected_seq: u8) -> Result<CcidResponse, CcidError> {
-        Self::decode_response_inner(raw, None, expected_seq)
-    }
-
-    /// Decode a bulk-IN packet and strictly validate both `bSlot` and `bSeq`.
-    pub fn decode_response_for_slot(
+    /// `RDR_to_PC_Parameters` (`0x82`) bulk-IN packet, strictly validating `bSlot`, `bSeq`,
+    /// and payload length bounds.
+    pub fn decode_response(
         raw: &[u8],
         expected_slot: u8,
-        expected_seq: u8,
-    ) -> Result<CcidResponse, CcidError> {
-        Self::decode_response_inner(raw, Some(expected_slot), expected_seq)
-    }
-
-    fn decode_response_inner(
-        raw: &[u8],
-        expected_slot: Option<u8>,
         expected_seq: u8,
     ) -> Result<CcidResponse, CcidError> {
         if raw.len() < CCID_HEADER_LEN {
@@ -603,13 +591,11 @@ impl CcidFramer {
             });
         }
         let slot = raw[5];
-        if let Some(exp_slot) = expected_slot {
-            if slot != exp_slot {
-                return Err(CcidError::SlotMismatch {
-                    expected: exp_slot,
-                    actual: slot,
-                });
-            }
+        if slot != expected_slot {
+            return Err(CcidError::SlotMismatch {
+                expected: expected_slot,
+                actual: slot,
+            });
         }
         let seq = raw[6];
         if seq != expected_seq {
@@ -654,34 +640,9 @@ impl CcidFramer {
     }
 
     /// Read bulk-IN packets until a non-WTX response arrives (handling `bStatus` time-extension
-    /// wait `0x80` up to [`MAX_CCID_TIME_EXTENSIONS`] rounds).
-    pub fn receive_with_time_extension<F>(
-        expected_seq: u8,
-        mut read_packet: F,
-    ) -> Result<CcidResponse, CcidError>
-    where
-        F: FnMut() -> Result<Vec<u8>, CcidError>,
-    {
-        for _ in 0..=MAX_CCID_TIME_EXTENSIONS {
-            let raw = read_packet()?;
-            let resp = Self::decode_response(&raw, expected_seq)?;
-            if resp.is_time_extension() {
-                continue;
-            }
-            if resp.icc_status == CcidIccStatus::NoIccPresent {
-                return Err(CcidError::CardAbsent);
-            }
-            if resp.cmd_status == CcidCommandStatus::Failed {
-                return Err(CcidError::CommandFailed(resp.error));
-            }
-            return Ok(resp);
-        }
-        Err(CcidError::TimeExtensionLimit)
-    }
-
-    /// Read bulk-IN packets until a non-WTX response arrives, strictly validating
+    /// wait `0x80` up to [`MAX_CCID_TIME_EXTENSIONS`] rounds), strictly validating
     /// `bSlot`, `bSeq`, and optional expected `bMessageType` (e.g. [`RDR_TO_PC_DATA_BLOCK`]).
-    pub fn receive_for_slot_with_time_extension<F>(
+    pub fn receive_with_time_extension<F>(
         expected_slot: u8,
         expected_seq: u8,
         expected_msg_type: Option<u8>,
@@ -692,7 +653,7 @@ impl CcidFramer {
     {
         for _ in 0..=MAX_CCID_TIME_EXTENSIONS {
             let raw = read_packet()?;
-            let resp = Self::decode_response_for_slot(&raw, expected_slot, expected_seq)?;
+            let resp = Self::decode_response(&raw, expected_slot, expected_seq)?;
             if let Some(exp_ty) = expected_msg_type {
                 if resp.msg_type != exp_ty {
                     return Err(CcidError::UnexpectedMessageType(resp.msg_type));
@@ -736,7 +697,7 @@ impl CcidFramer {
         let mut last_resp = None;
         for (idx, (seq, frame)) in frames.into_iter().enumerate() {
             write_packet(&frame)?;
-            let resp = Self::receive_for_slot_with_time_extension(
+            let resp = Self::receive_with_time_extension(
                 expected_slot,
                 seq,
                 Some(RDR_TO_PC_DATA_BLOCK),
@@ -766,7 +727,7 @@ impl CcidFramer {
                     // Request next chained response block via empty XfrBlock with wLevelParameter=0x0010.
                     let (cont_seq, cont_frame) = self.encode_xfr_block(&[], 0x00, 0x0010)?;
                     write_packet(&cont_frame)?;
-                    let chunk = Self::receive_for_slot_with_time_extension(
+                    let chunk = Self::receive_with_time_extension(
                         expected_slot,
                         cont_seq,
                         Some(RDR_TO_PC_DATA_BLOCK),
@@ -854,24 +815,28 @@ mod tests {
         ok_pkt.extend_from_slice(&atr);
 
         let mut queue = vec![ok_pkt, wtx2, wtx1.clone()];
-        let resp = CcidFramer::receive_with_time_extension(7, || Ok(queue.pop().unwrap())).unwrap();
+        let resp =
+            CcidFramer::receive_with_time_extension(0, 7, Some(RDR_TO_PC_DATA_BLOCK), || {
+                Ok(queue.pop().unwrap())
+            })
+            .unwrap();
         assert!(resp.is_ok());
         assert_eq!(resp.data, atr);
 
         let absent = [0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x02, 0xFE, 0x00];
         assert_eq!(
-            CcidFramer::receive_with_time_extension(9, || Ok(absent.to_vec())),
+            CcidFramer::receive_with_time_extension(0, 9, None, || Ok(absent.to_vec())),
             Err(CcidError::CardAbsent)
         );
 
         wtx1[6] = 0x0B;
         assert_eq!(
-            CcidFramer::receive_with_time_extension(0x0B, || Ok(wtx1.clone())),
+            CcidFramer::receive_with_time_extension(0, 0x0B, None, || Ok(wtx1.clone())),
             Err(CcidError::TimeExtensionLimit)
         );
 
         assert_eq!(
-            CcidFramer::decode_response(&absent, 0x0A),
+            CcidFramer::decode_response(&absent, 0, 0x0A),
             Err(CcidError::SequenceMismatch {
                 expected: 0x0A,
                 actual: 0x09
@@ -879,7 +844,7 @@ mod tests {
         );
         let bad_len = [0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
         assert_eq!(
-            CcidFramer::decode_response(&bad_len, 1),
+            CcidFramer::decode_response(&bad_len, 0, 1),
             Err(CcidError::LengthMismatch {
                 declared: 16,
                 available: 0
@@ -956,7 +921,7 @@ mod tests {
         // Slot mismatch rejected
         let wrong_slot = [0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00];
         assert_eq!(
-            CcidFramer::decode_response_for_slot(&wrong_slot, 0, 1),
+            CcidFramer::decode_response(&wrong_slot, 0, 1),
             Err(CcidError::SlotMismatch {
                 expected: 0,
                 actual: 1
@@ -997,19 +962,16 @@ mod tests {
         huge_hdr.extend_from_slice(&((MAX_CCID_PAYLOAD_LEN as u32) + 1).to_le_bytes());
         huge_hdr.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(
-            CcidFramer::decode_response_for_slot(&huge_hdr, 0, 1),
+            CcidFramer::decode_response(&huge_hdr, 0, 1),
             Err(CcidError::ChainLimitExceeded)
         );
 
-        // Reject unexpected bMessageType in receive_for_slot_with_time_extension.
+        // Reject unexpected bMessageType in receive_with_time_extension.
         let slot_status_pkt = vec![RDR_TO_PC_SLOT_STATUS, 0, 0, 0, 0, 0, 1, 0, 0, 0];
         assert_eq!(
-            CcidFramer::receive_for_slot_with_time_extension(
-                0,
-                1,
-                Some(RDR_TO_PC_DATA_BLOCK),
-                || Ok(slot_status_pkt.clone())
-            ),
+            CcidFramer::receive_with_time_extension(0, 1, Some(RDR_TO_PC_DATA_BLOCK), || {
+                Ok(slot_status_pkt.clone())
+            }),
             Err(CcidError::UnexpectedMessageType(RDR_TO_PC_SLOT_STATUS))
         );
 

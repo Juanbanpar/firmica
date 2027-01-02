@@ -41,7 +41,7 @@ where
         let slot = framer.slot();
         let (seq, cmd) = framer.encode_power_on(voltage);
         write_packet(&cmd).map_err(map_ccid_error)?;
-        let resp = CcidFramer::receive_for_slot_with_time_extension(
+        let resp = CcidFramer::receive_with_time_extension(
             slot,
             seq,
             Some(RDR_TO_PC_DATA_BLOCK),
@@ -98,7 +98,7 @@ where
             .encode_set_parameters(protocol, protocol_data)
             .map_err(map_ccid_error)?;
         (self.write_packet)(&cmd).map_err(map_ccid_error)?;
-        let resp = CcidFramer::receive_for_slot_with_time_extension(
+        let resp = CcidFramer::receive_with_time_extension(
             slot,
             seq,
             Some(RDR_TO_PC_PARAMETERS),
@@ -113,7 +113,7 @@ where
         let slot = self.framer.slot();
         let (seq, cmd) = self.framer.encode_power_off();
         (self.write_packet)(&cmd).map_err(map_ccid_error)?;
-        let _ = CcidFramer::receive_for_slot_with_time_extension(
+        let _ = CcidFramer::receive_with_time_extension(
             slot,
             seq,
             Some(RDR_TO_PC_SLOT_STATUS),

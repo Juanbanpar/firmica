@@ -68,8 +68,8 @@ impl PreparedPdfSignature {
     }
 
     /// Return the exact concatenated `/ByteRange` bytes to be signed by an external signer,
-    /// validating `byte_range` bounds first.
-    pub fn try_data_to_sign(&self) -> Result<Vec<u8>, PadesError> {
+    /// validating `byte_range` bounds and placeholder formatting first.
+    pub fn data_to_sign(&self) -> Result<Vec<u8>, PadesError> {
         self.validate()?;
         let start = self.byte_range[1];
         let end = self.byte_range[2];
@@ -80,14 +80,6 @@ impl PreparedPdfSignature {
         out.extend_from_slice(&self.prepared_pdf[..start]);
         out.extend_from_slice(&self.prepared_pdf[end..]);
         Ok(out)
-    }
-
-    /// Return the exact concatenated `/ByteRange` bytes to be signed by an external signer.
-    ///
-    /// Never panics on malformed/deserialized `byte_range`; returns an empty buffer if
-    /// [`Self::validate`] fails (prefer [`Self::try_data_to_sign`] for untrusted states).
-    pub fn data_to_sign(&self) -> Vec<u8> {
-        self.try_data_to_sign().unwrap_or_default()
     }
 }
 
@@ -186,8 +178,7 @@ mod tests {
             reserved_contents_bytes: 16,
         };
         assert!(crafted.validate().is_err());
-        assert!(crafted.try_data_to_sign().is_err());
-        assert!(crafted.data_to_sign().is_empty());
+        assert!(crafted.data_to_sign().is_err());
         assert!(complete_external_sign(crafted, &[0x30, 0x00]).is_err());
 
         // Valid delimiters but slot too small for reserved_contents_bytes must also fail.

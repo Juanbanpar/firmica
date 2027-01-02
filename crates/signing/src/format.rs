@@ -1456,7 +1456,6 @@ pub struct JadesFormatOptions {
     /// Compact JWS or Flattened JSON JWS serialization.
     pub serialization: JadesSerialization,
     /// When `true`, produce a detached JAdES signature (payload omitted per RFC 7515 Appendix F).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub detached: bool,
     /// Optional JWS `cty` content type (e.g. `"application/json"`).
     pub content_type: Option<String>,
