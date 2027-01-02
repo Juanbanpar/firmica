@@ -130,9 +130,16 @@ pub fn random_tsa_nonce() -> Result<u64, OnlineLtvError> {
     Ok(if n == 0 { 1 } else { n })
 }
 
-/// Load trust anchors AND any full ETSI TS 119 612 [`TrustedListSummary`]
+/// Load explicit CA trust anchors OR a full ETSI TS 119 612 [`TrustedListSummary`]
 /// (preserving `ServiceHistory` and `Qualifications`) from PEM/DER certificates
 /// or an EU eIDAS Trusted List XML file.
+///
+/// For XML Trusted Lists, returns `(Vec::new(), vec![summary])` so callers that feed the
+/// result into [`EtsiValidationPolicy`] do not copy TSL anchors into `policy.trust_anchors`
+/// (which would bypass `require_trusted_list_signature`, `extended.eidas`, and historical
+/// `ServiceHistory` rules). Callers that need a flat list of anchors outside
+/// `EtsiValidationPolicy` (e.g., B-LT chain embedding) can extend from
+/// `summary.anchors` explicitly.
 pub fn load_trust_anchors_and_tsls(
     raw: &[u8],
 ) -> Result<(Vec<TrustAnchor>, Vec<TrustedListSummary>), OnlineLtvError> {
@@ -146,8 +153,7 @@ pub fn load_trust_anchors_and_tsls(
         if summary.anchors.is_empty() {
             return Err(OnlineLtvError::InvalidAnchors);
         }
-        let anchors = summary.anchors.clone();
-        return Ok((anchors, vec![summary]));
+        return Ok((Vec::new(), vec![summary]));
     }
     let anchors = load_trust_anchors(raw).map_err(|_| OnlineLtvError::InvalidAnchors)?;
     Ok((anchors, Vec::new()))

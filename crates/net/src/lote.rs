@@ -166,6 +166,14 @@ impl LoTEDiskCache {
         policy: &LoTEVerificationPolicy,
     ) -> Result<Option<LoTESummary>, LoTEFetchError> {
         let path = self.cache_path(url);
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(LoTEFetchError::CacheIo),
+        };
+        if !meta.is_file() || meta.len() > MAX_LOTE_DOWNLOAD_BYTES as u64 {
+            return Ok(None);
+        }
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -447,7 +455,7 @@ pub(crate) async fn fetch_with_client(
     }
     if response
         .content_length()
-        .is_some_and(|len| len as usize > MAX_LOTE_DOWNLOAD_BYTES)
+        .is_some_and(|len| len > MAX_LOTE_DOWNLOAD_BYTES as u64)
     {
         return Err(LoTEFetchError::InvalidResponse);
     }

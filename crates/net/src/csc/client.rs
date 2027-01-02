@@ -473,12 +473,18 @@ async fn read_bounded_response(mut resp: reqwest::Response) -> Result<Vec<u8>, C
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_CSC_RESPONSE_BYTES)
+        .is_some_and(|len| len > MAX_CSC_RESPONSE_BYTES as u64)
     {
         return Err(CscError::InvalidResponse);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| CscError::Connection)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            CscError::Timeout
+        } else {
+            CscError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_CSC_RESPONSE_BYTES {
             return Err(CscError::InvalidResponse);
         }

@@ -1483,17 +1483,30 @@ mod tests {
     }
 
     #[test]
-    fn public_domain_guard_rejects_single_label_and_local_suffixes() {
+    fn public_domain_guard_rejects_single_label_local_and_ip_lookalikes() {
         use crate::public_ip::is_public_domain;
         for bad in [
             "",
+            ".",
+            "..",
             "intranet",
             "metadata",
+            ".intranet",
+            ".metadata",
+            "foo..bar",
+            "foo.bar..",
+            "127.0.0.1",
+            "127.0.0.1.",
+            "127.0.0.1..",
+            "169.254.169.254..",
+            "10.0.0.1..",
+            "host.1234",
             "localhost",
             "foo.localhost",
             "printer.local",
             "host.localdomain",
             "service.internal",
+            "router.home.arpa",
             "HOST.LOCALDOMAIN.",
         ] {
             assert!(
@@ -1505,6 +1518,59 @@ mod tests {
             assert!(
                 is_public_domain(good),
                 "domain '{good}' must be accepted as public"
+            );
+        }
+
+        // End-to-end check: url::Url parses `127.0.0.1..` and `.intranet` as Host::Domain,
+        // and every URL validator must reject them.
+        for bad_url in [
+            "https://127.0.0.1../tsr",
+            "https://169.254.169.254../latest",
+            "https://.intranet/tsr",
+            "https://foo.bar../endpoint",
+            "https://router.home.arpa/endpoint",
+        ] {
+            #[cfg(feature = "tsa")]
+            assert!(crate::tsa::validate_tsa_url(bad_url).is_err(), "{bad_url}");
+            #[cfg(feature = "revocation")]
+            assert!(
+                crate::revocation::validate_revocation_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "tsl")]
+            assert!(
+                crate::tsl::validate_tsl_url(bad_url, false).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "lote")]
+            assert!(
+                crate::lote::validate_lote_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "qwac")]
+            assert!(
+                crate::qwac::validate_qwac_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "status-list")]
+            assert!(
+                crate::status_list::validate_status_list_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "oid4vc")]
+            assert!(
+                crate::oid4vc::validate_oid4vc_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "csc")]
+            assert!(
+                crate::csc::validate_csc_base_url(bad_url).is_err(),
+                "{bad_url}"
+            );
+            #[cfg(feature = "triphase")]
+            assert!(
+                crate::triphase::validate_triphase_url(bad_url).is_err(),
+                "{bad_url}"
             );
         }
     }

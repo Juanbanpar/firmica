@@ -285,8 +285,28 @@ impl TslDiskCache {
     ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
         let client =
             NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
+        self.load_or_fetch_member_state_via_lotl_with_client(
+            &client,
+            lotl_url,
+            lotl_signers,
+            territory,
+            at_time,
+            options,
+        )
+        .await
+    }
+
+    async fn load_or_fetch_member_state_via_lotl_with_client(
+        &self,
+        client: &NetClient,
+        lotl_url: &Url,
+        lotl_signers: &[TrustAnchor],
+        territory: &str,
+        at_time: SystemTime,
+        options: &TslFetchOptions,
+    ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
         let lotl = self
-            .load_or_fetch_verified_with_client(&client, lotl_url, lotl_signers, at_time, options)
+            .load_or_fetch_verified_with_client(client, lotl_url, lotl_signers, at_time, options)
             .await?;
         let ptr = lotl
             .pointer_for_territory(territory)
@@ -297,7 +317,7 @@ impl TslDiskCache {
         let ms_url = validate_tsl_url(&ptr.tsl_location, options.allow_http)?;
         let ms_tsl = self
             .load_or_fetch_verified_with_client(
-                &client,
+                client,
                 &ms_url,
                 &ptr.signing_certificates,
                 at_time,
@@ -355,18 +375,27 @@ impl TslDiskCache {
         if pivot_urls.len() > MAX_PIVOT_HOPS || initial_signers.is_empty() {
             return Err(TslFetchError::Verification(TslError::UntrustedSigner));
         }
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
         let mut active_signers: Vec<TrustAnchor> = initial_signers.to_vec();
         let mut pivot_opts = options.clone();
         pivot_opts.verification_policy.enforce_next_update = false;
 
         for pivot_url in pivot_urls {
             let pivot_summary = self
-                .load_or_fetch_verified(pivot_url, &active_signers, at_time, &pivot_opts)
+                .load_or_fetch_verified_with_client(
+                    &client,
+                    pivot_url,
+                    &active_signers,
+                    at_time,
+                    &pivot_opts,
+                )
                 .await?;
             active_signers = extract_next_lotl_signers(&pivot_summary)?;
         }
 
-        self.load_or_fetch_member_state_via_lotl(
+        self.load_or_fetch_member_state_via_lotl_with_client(
+            &client,
             lotl_url,
             &active_signers,
             territory,

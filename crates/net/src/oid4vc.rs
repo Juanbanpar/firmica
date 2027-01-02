@@ -401,12 +401,18 @@ async fn read_bounded_response(
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_OID4VC_RESPONSE_BYTES)
+        .is_some_and(|len| len > MAX_OID4VC_RESPONSE_BYTES as u64)
     {
         return Err(Oid4vcNetError::InvalidResponse);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| Oid4vcNetError::Connection)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            Oid4vcNetError::Timeout
+        } else {
+            Oid4vcNetError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_OID4VC_RESPONSE_BYTES {
             return Err(Oid4vcNetError::InvalidResponse);
         }

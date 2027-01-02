@@ -1431,7 +1431,6 @@ fn load_optional_trust_lists(
         return (policy, tsls, lotes);
     };
     if let Ok(tsl) = parse_trusted_list(bytes) {
-        policy.trust_anchors.extend(tsl.anchors.clone());
         policy.trusted_lists.push(tsl.clone());
         tsls.push(tsl);
     } else if let Ok(lote) = parse_lote(bytes) {

@@ -402,7 +402,7 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
                     tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths))
                         .await
                         .unwrap_or_default();
-                if !loaded.0.is_empty() {
+                if !loaded.0.is_empty() || !loaded.1.is_empty() {
                     loaded
                 } else {
                     let Some(file) = views::file_dialog()
@@ -593,7 +593,6 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             else {
                 return ui::TrustCheckOutcome::Failed;
             };
-            let anchors = ms_tsl.anchors.clone();
             let mut policy = req
                 .policy_xml
                 .as_deref()
@@ -607,7 +606,6 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             })
             .await
             .unwrap_or_default();
-            policy.trust_anchors = anchors.into();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
@@ -709,9 +707,13 @@ fn verification_upgrade_ltv(req: ui::LtvUpgradeRequest) -> ui::LtvUpgradeResult 
             let anchors = if req.fetch_online_revocation {
                 let persisted = if !cfg.verification.trusted_anchor_paths.is_empty() {
                     let paths = cfg.verification.trusted_anchor_paths.clone();
-                    tokio::task::spawn_blocking(move || load_persisted_trust_material(&paths).0)
-                        .await
-                        .unwrap_or_default()
+                    tokio::task::spawn_blocking(move || {
+                        let (mut a, t) = load_persisted_trust_material(&paths);
+                        a.extend(t.into_iter().flat_map(|tsl| tsl.anchors));
+                        a
+                    })
+                    .await
+                    .unwrap_or_default()
                 } else {
                     Vec::new()
                 };

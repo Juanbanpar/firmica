@@ -22,7 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let doc = std::fs::read(&args[1])?;
-    let (anchors, _tsls) = load_trust_anchors_and_tsls(&std::fs::read(&args[2])?)?;
+    let (mut anchors, tsls) = load_trust_anchors_and_tsls(&std::fs::read(&args[2])?)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let client = NetClient::shared()?;
     let upgraded = client
         .upgrade_document_ltv(

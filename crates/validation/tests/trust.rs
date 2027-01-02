@@ -1272,7 +1272,9 @@ fn trust_anchor_pool_cow_isolation_iteration_and_tsl_policy_enforcement() {
         qualified_service_type: None,
     };
 
-    // Invalid DER anchors are skipped uniformly by From<Vec> and FromIterator.
+    // Invalid DER anchors are skipped uniformly by from_anchors, From<Vec>, and FromIterator.
+    let empty_from_bogus = TrustAnchorPool::from_anchors(std::slice::from_ref(&bogus));
+    assert!(empty_from_bogus.is_empty());
     let pool_a = TrustAnchorPool::from(vec![anchor1.clone(), bogus.clone()]);
     assert_eq!(pool_a.len(), 1);
     let pool_from_iter: TrustAnchorPool = [anchor1.clone(), bogus].into_iter().collect();

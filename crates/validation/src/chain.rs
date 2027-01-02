@@ -275,16 +275,11 @@ impl TrustAnchorPool {
 
     /// Parse and index all valid certificates in `trust_anchors` once in O(N).
     ///
-    /// Preserves TSL qualification metadata on duplicate DER certificates via [`Self::extend`].
+    /// Performs zero heap allocation when `trust_anchors` is empty or contains no valid DER
+    /// certificates, and preserves TSL qualification metadata on duplicate DER certificates
+    /// via [`Self::extend`].
     pub fn from_anchors(trust_anchors: &[TrustAnchor]) -> Self {
-        if trust_anchors.is_empty() {
-            return Self::new();
-        }
-        let mut pool = Self {
-            inner: Some(Arc::new(TrustAnchorPoolInner::with_capacity(
-                trust_anchors.len(),
-            ))),
-        };
+        let mut pool = Self::new();
         pool.extend(trust_anchors.iter().cloned());
         pool
     }

@@ -29,18 +29,38 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` only for globally routable multi-label domain names, rejecting
-/// empty names, single-label intranet hostnames (e.g. `intranet`, `localhost`), and
-/// reserved local/internal suffixes (`.localhost`, `.local`, `.localdomain`, `.internal`).
+/// empty names, leading/consecutive/multiple-trailing dots, IP-literal lookalikes
+/// (including `127.0.0.1..` which `url` parses as a domain), single-label intranet
+/// hostnames (e.g. `intranet`, `localhost`), numeric TLDs, and reserved local/internal
+/// suffixes (`.localhost`, `.local`, `.localdomain`, `.internal`, `.home.arpa`).
 #[allow(dead_code)]
 pub(crate) fn is_public_domain(domain: &str) -> bool {
-    let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-    !lowered.is_empty()
-        && lowered.contains('.')
-        && lowered != "localhost"
+    let stripped = domain.strip_suffix('.').unwrap_or(domain);
+    if stripped.is_empty() {
+        return false;
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    if lowered.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in lowered.split('.') {
+        if label.is_empty() {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if label_count < 2 || last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    lowered != "localhost"
         && !lowered.ends_with(".localhost")
         && !lowered.ends_with(".local")
         && !lowered.ends_with(".localdomain")
         && !lowered.ends_with(".internal")
+        && !lowered.ends_with(".home.arpa")
 }
 
 #[cfg(test)]

@@ -958,7 +958,8 @@ async fn run_upgrade_ltv(args: UpgradeLtvArgs) -> Result<(String, i32), CliError
         .as_deref()
         .map(|p| read_bounded(p, MAX_ORIGINAL_BYTES))
         .transpose()?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let proxy = args
         .proxy
         .as_deref()
@@ -1065,7 +1066,8 @@ fn run_verify_er(args: VerifyErArgs) -> Result<(String, i32), CliError> {
 
 fn run_verify_lote(args: VerifyLoteArgs) -> Result<(String, i32), CliError> {
     let raw = read_bounded(&args.input, MAX_LOTE_BYTES)?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let now = firmica_validation::current_time();
     let summary = if anchors.is_empty() {
         parse_lote(&raw).map_err(|e| CliError::Operation(e.to_string()))?
@@ -1226,7 +1228,8 @@ fn run_verify_eaa(args: VerifyEaaArgs) -> Result<(String, i32), CliError> {
 fn run_verify_oid4vp(args: VerifyOid4vpArgs) -> Result<(String, i32), CliError> {
     let raw = String::from_utf8(read_bounded(&args.request_object, MAX_INPUT_BYTES)?)
         .map_err(|_| CliError::InvalidArguments("Request Object must be UTF-8".into()))?;
-    let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    let (mut anchors, tsls) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
+    anchors.extend(tsls.into_iter().flat_map(|t| t.anchors));
     let trust = VpVerifierTrustInput {
         trust_anchors: anchors.into(),
         require_revocation_check: args.require_revocation,
@@ -1574,7 +1577,6 @@ fn load_anchors_and_tsls_from_paths(
         if raw.trim_ascii_start().starts_with(b"<") {
             let summary = parse_trusted_list(&raw)
                 .map_err(|e| CliError::Operation(format!("invalid TSL {}: {e}", path.display())))?;
-            anchors.extend(summary.anchors.clone());
             tsls.push(summary);
         } else {
             let (a, t) = load_trust_anchors_and_tsls(&raw).map_err(|e| {

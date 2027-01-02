@@ -6,7 +6,8 @@
 //! exchanges run only when explicitly authorized by the caller.
 
 use firmica_core::verification::{
-    DocumentValidationReport, EtsiValidationPolicy, TrustAnchor, TrustedListSummary, Verification,
+    DocumentValidationReport, EtsiValidationPolicy, TrustAnchor, TrustAnchorPool,
+    TrustedListSummary, Verification,
 };
 use firmica_net::{ltv as net_ltv, NetClient};
 use firmica_signing::DigestAlgorithm;
@@ -83,14 +84,40 @@ pub async fn upgrade_document_ltv(
     proxy: Option<ProxyConfig>,
 ) -> Result<Vec<u8>, LtvError> {
     let client = NetClient::for_proxy(proxy).map_err(|_| LtvError::NetworkFailed)?;
+    let pool: TrustAnchorPool = trust_anchors.into();
+    upgrade_document_ltv_with_client(
+        &client,
+        &document_bytes,
+        original_bytes.as_deref(),
+        &pool,
+        fetch_online_revocation,
+        tsa_url.as_deref(),
+        tsa_digest,
+    )
+    .await
+}
+
+/// Shared-client variant of [`upgrade_document_ltv`] for batch signing workflows,
+/// reusing a single pooled [`NetClient`] (including its `RevocationCache`) and
+/// pre-indexed [`TrustAnchorPool`] across documents.
+#[allow(clippy::too_many_arguments)]
+pub async fn upgrade_document_ltv_with_client(
+    client: &NetClient,
+    document_bytes: &[u8],
+    original_bytes: Option<&[u8]>,
+    trust_anchors: &TrustAnchorPool,
+    fetch_online_revocation: bool,
+    tsa_url: Option<&str>,
+    tsa_digest: DigestAlgorithm,
+) -> Result<Vec<u8>, LtvError> {
     client
         .upgrade_document_ltv(
-            &document_bytes,
+            document_bytes,
             net_ltv::LtvUpgradeOptions {
-                original_bytes: original_bytes.as_deref(),
-                trust_anchors: trust_anchors.into(),
+                original_bytes,
+                trust_anchors: trust_anchors.clone(),
                 fetch_online_revocation,
-                tsa_url: tsa_url.as_deref(),
+                tsa_url,
                 tsa_digest,
                 pdf_password: None,
             },

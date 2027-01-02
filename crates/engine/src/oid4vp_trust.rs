@@ -200,7 +200,6 @@ pub fn verify_vp_request_with_trust(
                 leaf_der,
                 chain_res.issuer_der.as_deref(),
                 &intermediates,
-                &trust.trust_anchors,
                 trust,
                 &mut checks_performed,
             );
@@ -320,7 +319,6 @@ fn evaluate_revocation(
     leaf_der: &[u8],
     issuer_der: Option<&[u8]>,
     intermediates: &[Vec<u8>],
-    pool: &TrustAnchorPool,
     trust: &VpVerifierTrustInput<'_>,
     checks_performed: &mut Vec<String>,
 ) -> Option<RevocationStatus> {
@@ -332,7 +330,7 @@ fn evaluate_revocation(
     };
     let options = RevocationCheckOptions {
         extra_certs_der: intermediates.to_vec(),
-        trust_anchors: pool.clone(),
+        trust_anchors: trust.trust_anchors.clone(),
         ..RevocationCheckOptions::default()
     };
 
@@ -357,7 +355,11 @@ fn evaluate_revocation(
             RevocationStatus::Revoked { .. } | RevocationStatus::OnHold { .. } => {
                 return Some(details.status);
             }
-            RevocationStatus::Good { .. } if best.is_none() => best = Some(details.status),
+            RevocationStatus::Good { .. }
+                if !matches!(best, Some(RevocationStatus::Good { .. })) =>
+            {
+                best = Some(details.status);
+            }
             other if best.is_none() => best = Some(other),
             _ => {}
         }
@@ -592,7 +594,7 @@ mod tests {
                 trust_anchors: anchor.clone().into(),
                 extra_intermediates: &[],
                 ocsp_responses: &[],
-                crls: &[good_crl],
+                crls: std::slice::from_ref(&good_crl),
                 validation_time: now,
                 require_revocation_check: true,
             },
@@ -603,6 +605,27 @@ mod tests {
             report.chain_status,
             Some(ChainStatus::Trusted { .. })
         ));
+        assert!(matches!(
+            report.revocation_status,
+            Some(RevocationStatus::Good { .. })
+        ));
+
+        // 1b. Invalid OCSP + Good CRL => Good CRL overrides earlier invalid OCSP.
+        let (_, report) = verify_vp_request_with_trust(
+            &jwt,
+            client_id,
+            None,
+            &VpVerifierTrustInput {
+                trust_anchors: anchor.clone().into(),
+                extra_intermediates: &[],
+                ocsp_responses: &[b"not-valid-ocsp".to_vec()],
+                crls: &[good_crl],
+                validation_time: now,
+                require_revocation_check: true,
+            },
+        )
+        .expect("good CRL overrides invalid OCSP");
+        assert_eq!(report.indication, ValidationIndication::TotalPassed);
         assert!(matches!(
             report.revocation_status,
             Some(RevocationStatus::Good { .. })

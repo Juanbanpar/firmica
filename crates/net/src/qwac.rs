@@ -574,7 +574,7 @@ async fn fetch_bounded_bytes(client: &Client, url: Url) -> Result<Vec<u8>, QwacF
     }
     if resp
         .content_length()
-        .is_some_and(|l| l as usize > MAX_QWAC_BINDING_BYTES)
+        .is_some_and(|l| l > MAX_QWAC_BINDING_BYTES as u64)
     {
         return Err(QwacFetchError::InvalidResponse);
     }

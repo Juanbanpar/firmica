@@ -612,14 +612,12 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             else {
                 return ui::TrustCheckOutcome::Failed;
             };
-            let anchors = ms_tsl.anchors.clone();
             let mut policy = req
                 .policy_xml
                 .as_deref()
                 .and_then(|raw| firmica_core::verification::parse_validation_policy_xml(raw).ok())
                 .map(|p| p.policy)
                 .unwrap_or_default();
-            policy.trust_anchors = anchors.into();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = mobile::verify::check_document_trust(

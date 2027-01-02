@@ -111,17 +111,19 @@ pub(crate) async fn fetch_status_list_with_client(
     }
     if resp
         .content_length()
-        .is_some_and(|len| len as usize > MAX_STATUS_LIST_DOWNLOAD_BYTES)
+        .is_some_and(|len| len > MAX_STATUS_LIST_DOWNLOAD_BYTES as u64)
     {
         return Err(StatusListFetchError::InvalidResponse);
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| StatusListFetchError::Connection)?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            StatusListFetchError::Timeout
+        } else {
+            StatusListFetchError::Connection
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_STATUS_LIST_DOWNLOAD_BYTES {
             return Err(StatusListFetchError::InvalidResponse);
         }

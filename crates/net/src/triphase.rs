@@ -568,6 +568,7 @@ impl TriphaseBatchClient {
     pub fn new_loopback_for_tests() -> Self {
         let direct_client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -692,13 +693,19 @@ impl TriphaseBatchClient {
         }
         if resp
             .content_length()
-            .is_some_and(|len| len as usize > MAX_TRIPHASE_RESPONSE_BYTES)
+            .is_some_and(|len| len > MAX_TRIPHASE_RESPONSE_BYTES as u64)
         {
             return Err(TriphaseError::HttpResponse);
         }
         let mut resp = resp;
         let mut out = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| TriphaseError::Connection)? {
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                TriphaseError::Timeout
+            } else {
+                TriphaseError::Connection
+            }
+        })? {
             if out.len().saturating_add(chunk.len()) > MAX_TRIPHASE_RESPONSE_BYTES {
                 return Err(TriphaseError::HttpResponse);
             }

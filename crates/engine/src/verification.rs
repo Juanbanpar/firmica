@@ -665,15 +665,10 @@ pub fn verify_with_trust(
             original,
             options.pdf_password.as_ref(),
         );
-        let pool = &options.trust_anchors;
         if embedded.is_empty() {
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust_inner(
-                    sig,
-                    options,
-                    pool,
-                    &options.extra_certificates_der,
-                );
+                sig.trust =
+                    evaluate_signature_trust_inner(sig, options, &options.extra_certificates_der);
             }
         } else {
             let mut extra_certs = options.extra_certificates_der.clone();
@@ -683,7 +678,7 @@ pub fn verify_with_trust(
                 }
             }
             for sig in signatures.iter_mut() {
-                sig.trust = evaluate_signature_trust_inner(sig, options, pool, &extra_certs);
+                sig.trust = evaluate_signature_trust_inner(sig, options, &extra_certs);
             }
         }
     }
@@ -696,18 +691,12 @@ pub fn evaluate_signature_trust(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
 ) -> TrustEvaluation {
-    evaluate_signature_trust_inner(
-        signature,
-        options,
-        &options.trust_anchors,
-        &options.extra_certificates_der,
-    )
+    evaluate_signature_trust_inner(signature, options, &options.extra_certificates_der)
 }
 
 fn evaluate_signature_trust_inner(
     signature: &DocumentSignature,
     options: &TrustVerificationOptions,
-    pool: &TrustAnchorPool,
     extra_certificates_der: &[Vec<u8>],
 ) -> TrustEvaluation {
     if signature.check.status != Integrity::Valid {
@@ -717,6 +706,7 @@ fn evaluate_signature_trust_inner(
         return TrustEvaluation::default();
     };
 
+    let pool = &options.trust_anchors;
     let has_tsl_anchors = pool.has_qualified_anchors();
 
     let chain_res = verify_certificate_chain_with_pool(

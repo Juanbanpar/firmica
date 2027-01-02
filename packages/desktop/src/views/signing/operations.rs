@@ -479,37 +479,46 @@ impl Operations {
                                 })
                                 .await
                                 .unwrap_or_default();
+                                let anchor_pool: firmica_core::verification::TrustAnchorPool =
+                                    anchors.into();
                                 let archive_tsa = (level
                                     == firmica_core::preferences::SignatureLevel::BaselineLta)
                                     .then_some(tsa_url)
                                     .flatten();
                                 let mut upgraded = Vec::with_capacity(buffers.len());
                                 let mut ltv_err = None;
-                                for buf in buffers.drain(..) {
-                                    if cancellation.load(Ordering::Acquire) {
-                                        ltv_err = Some(Error::Cancelled);
-                                        break;
+                                match firmica_net::NetClient::for_proxy(proxy.clone()) {
+                                    Ok(client) => {
+                                        for buf in buffers.drain(..) {
+                                            if cancellation.load(Ordering::Acquire) {
+                                                ltv_err = Some(Error::Cancelled);
+                                                break;
+                                            }
+                                            match crate::ltv::upgrade_document_ltv_with_client(
+                                                &client,
+                                                &buf,
+                                                None,
+                                                &anchor_pool,
+                                                true,
+                                                archive_tsa.as_deref(),
+                                                tsa_digest,
+                                            )
+                                            .await
+                                            {
+                                                Ok(next) => upgraded.push(next),
+                                                Err(crate::ltv::LtvError::NetworkFailed) => {
+                                                    ltv_err = Some(Error::Timestamp);
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    ltv_err = Some(Error::Save);
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
-                                    match crate::ltv::upgrade_document_ltv(
-                                        buf,
-                                        None,
-                                        anchors.clone(),
-                                        true,
-                                        archive_tsa.clone(),
-                                        tsa_digest,
-                                        proxy.clone(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(next) => upgraded.push(next),
-                                        Err(crate::ltv::LtvError::NetworkFailed) => {
-                                            ltv_err = Some(Error::Timestamp);
-                                            break;
-                                        }
-                                        Err(_) => {
-                                            ltv_err = Some(Error::Save);
-                                            break;
-                                        }
+                                    Err(_) => {
+                                        ltv_err = Some(Error::Timestamp);
                                     }
                                 }
                                 match ltv_err {

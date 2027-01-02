@@ -834,21 +834,21 @@ fn sign_approved_with_optional_tsa(
     handle: &tokio::runtime::Handle,
 ) -> Result<Vec<u8>, ApprovalError> {
     if let Some(url) = tsa_url {
-        if let Ok(validated) = firmica_net::validate_tsa_url(url) {
-            let nonce = mobile::verify::random_tsa_nonce();
-            let client = firmica_net::NetClient::for_proxy(proxy.cloned())
-                .map_err(|_| ApprovalError::TimestampFailed)?;
-            return pending.approve().sign_with_timestamp(
-                key,
-                DigestAlgorithm::Sha256,
-                nonce,
-                |req_der| {
-                    handle
-                        .block_on(client.request_timestamp(&validated, req_der))
-                        .map_err(|_| ApprovalError::TimestampFailed)
-                },
-            );
-        }
+        let validated =
+            firmica_net::validate_tsa_url(url).map_err(|_| ApprovalError::TimestampFailed)?;
+        let nonce = mobile::verify::random_tsa_nonce();
+        let client = firmica_net::NetClient::for_proxy(proxy.cloned())
+            .map_err(|_| ApprovalError::TimestampFailed)?;
+        return pending.approve().sign_with_timestamp(
+            key,
+            DigestAlgorithm::Sha256,
+            nonce,
+            |req_der| {
+                handle
+                    .block_on(client.request_timestamp(&validated, req_der))
+                    .map_err(|_| ApprovalError::TimestampFailed)
+            },
+        );
     }
     pending.approve().sign(key)
 }
