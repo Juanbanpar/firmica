@@ -7,7 +7,10 @@
 //! response size to [`MAX_STATUS_LIST_DOWNLOAD_BYTES`], and cryptographically verifies the
 //! downloaded list via [`firmica_eaa::verify_status_list`].
 
-use crate::{public_ip::is_public, resolver::is_non_public_ip_error};
+use crate::{
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 use firmica_eaa::{EaaError, MAX_EAA_INPUT_BYTES};
 use reqwest::{header::ACCEPT, Client, StatusCode};
 use std::net::IpAddr;
@@ -73,13 +76,7 @@ pub fn validate_status_list_url(raw: &str) -> Result<Url, StatusListFetchError> 
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(StatusListFetchError::InvalidUrl);
             }
         }

@@ -2,7 +2,11 @@
 //! website authentication: captures the peer TLS certificate chain and discovers/fetches
 //! HTTP `Link: <url>; rel="tls-certificate-binding"` (RFC 8288) 2-QWAC JAdES bindings.
 
-use crate::{proxy::ProxyConfig, public_ip::is_public, resolver::is_non_public_ip_error};
+use crate::{
+    proxy::ProxyConfig,
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 use reqwest::{header::LINK, Client, StatusCode};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -97,13 +101,7 @@ pub fn validate_qwac_url(raw: &str) -> Result<Url, QwacFetchError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(QwacFetchError::InvalidUrl);
             }
         }
@@ -115,6 +113,19 @@ pub fn validate_qwac_url(raw: &str) -> Result<Url, QwacFetchError> {
 /// parameter contains `tls-certificate-binding` (ETSI TS 119 411-5 §6.2), resolving relative
 /// references against `base_url` and validating the resulting public `https://` URL.
 pub fn parse_tls_binding_link_header(header_value: &str, base_url: &Url) -> Option<Url> {
+    parse_tls_binding_link_header_with(header_value, base_url, |u| {
+        validate_qwac_url(u.as_str()).ok()
+    })
+}
+
+fn parse_tls_binding_link_header_with<F>(
+    header_value: &str,
+    base_url: &Url,
+    validate: F,
+) -> Option<Url>
+where
+    F: Fn(&Url) -> Option<Url>,
+{
     for entry in header_value.split(',') {
         let entry = entry.trim();
         let Some(rest) = entry.strip_prefix('<') else {
@@ -139,7 +150,7 @@ pub fn parse_tls_binding_link_header(header_value: &str, base_url: &Url) -> Opti
             let Ok(resolved) = base_url.join(target_raw.trim()) else {
                 continue;
             };
-            if let Ok(validated) = validate_qwac_url(resolved.as_str()) {
+            if let Some(validated) = validate(&resolved) {
                 return Some(validated);
             }
         }
@@ -209,7 +220,14 @@ pub(crate) async fn probe_website_qwac_with_client(
     let mut binding_url: Option<Url> = None;
     for val in resp.headers().get_all(LINK) {
         if let Ok(s) = val.to_str() {
-            if let Some(found) = parse_tls_binding_link_header(s, &url) {
+            let found = parse_tls_binding_link_header_with(s, &url, |resolved| {
+                #[cfg(feature = "test-loopback")]
+                if loopback_mode && crate::http::is_allowed_loopback_url(resolved, false) {
+                    return Some(resolved.clone());
+                }
+                validate_qwac_url(resolved.as_str()).ok()
+            });
+            if let Some(found) = found {
                 binding_url = Some(found);
                 break;
             }

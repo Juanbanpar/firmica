@@ -12,10 +12,7 @@
 
 use crate::{
     assessment::{assess_document_signing, QcType, Restriction},
-    chain::{
-        verify_certificate_chain_with_pool, ChainStatus, TrustAnchor, TrustAnchorPool,
-        ValidationModel,
-    },
+    chain::{verify_certificate_chain_with_pool, ChainStatus, TrustAnchorPool, ValidationModel},
     crypto_policy::{CryptoAlgorithmStatus, CryptoValidationPolicy},
     policy_xml::{ExtendedPolicyConstraints, MultiValueConstraint},
     qualification::{
@@ -433,33 +430,21 @@ impl EtsiValidationPolicy {
     }
 
     /// Construct an offline validation policy anchored on ETSI TS 119 612
-    /// `trusted_lists` (automatically extracting their trust anchors) with
-    /// `require_revocation_check: false`.
+    /// `trusted_lists` with `require_revocation_check: false`.
+    ///
+    /// Anchors are resolved dynamically at each validation instant via
+    /// [`Self::effective_anchor_pool_at`] so `require_trusted_list_signature`,
+    /// `extended.eidas` freshness/expiry/version constraints, and historical
+    /// `ServiceHistory` intervals remain strictly enforced.
     ///
     /// Any embedded or explicitly supplied OCSP/CRL responses are still verified and
     /// enforced if present.
     pub fn offline_with_trusted_lists(trusted_lists: Vec<TrustedListSummary>) -> Self {
-        let trust_anchors: TrustAnchorPool = trusted_lists
-            .iter()
-            .flat_map(|tsl| tsl.anchors.iter().cloned())
-            .collect();
         Self {
-            trust_anchors,
             trusted_lists,
             require_revocation_check: false,
             ..Self::default()
         }
-    }
-
-    /// Collect all policy-accepted trust anchors (explicit `trust_anchors` plus granted
-    /// anchors from acceptable `trusted_lists` honoring `require_trusted_list_signature`
-    /// and `extended.eidas` freshness/expiry/version rules).
-    pub fn effective_anchors_at(
-        &self,
-        at_time: SystemTime,
-        validation_time: SystemTime,
-    ) -> Vec<TrustAnchor> {
-        build_anchor_pool_at_time(self, at_time, validation_time).anchors()
     }
 
     /// Build or cheaply reuse a pre-parsed [`TrustAnchorPool`] containing all policy-accepted
@@ -2312,23 +2297,6 @@ pub(crate) fn find_tsl_service_of_type_at<'a>(
         }
     }
     None
-}
-
-#[allow(dead_code)]
-pub(crate) fn find_tsl_service<'a>(
-    policy: &'a EtsiValidationPolicy,
-    anchor_der: &[u8],
-) -> Option<&'a TrustService> {
-    find_tsl_service_at(policy, anchor_der, policy.validation_time)
-}
-
-#[allow(dead_code)]
-pub(crate) fn find_tsl_service_of_type<'a>(
-    policy: &'a EtsiValidationPolicy,
-    anchor_der: &[u8],
-    service_type: &str,
-) -> Option<&'a TrustService> {
-    find_tsl_service_of_type_at(policy, anchor_der, service_type, policy.validation_time)
 }
 
 fn normalize_format_token(raw: &str) -> String {

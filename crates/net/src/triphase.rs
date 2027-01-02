@@ -13,7 +13,7 @@
 
 use crate::{
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use base64::{
@@ -159,15 +159,7 @@ pub fn validate_triphase_url(raw: &str) -> Result<Url, TriphaseError> {
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(TriphaseError::InvalidUrl);
             }
         }
@@ -539,6 +531,7 @@ impl TriphaseBatchClient {
     pub fn new(proxy: Option<ProxyConfig>) -> Self {
         let direct_client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .https_only(true)
@@ -551,6 +544,7 @@ impl TriphaseBatchClient {
             let reqwest_proxy = cfg.to_reqwest_proxy().ok()?;
             Client::builder()
                 .redirect(Policy::none())
+                .retry(reqwest::retry::never())
                 .no_proxy()
                 .proxy(reqwest_proxy)
                 .https_only(true)

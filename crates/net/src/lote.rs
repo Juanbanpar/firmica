@@ -13,14 +13,16 @@
 //!   [`firmica_validation::parse_verified_lote_with_policy`] before accepting or returning it.
 
 use crate::{
-    http::pooled_tsl_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    http::NetClient,
+    proxy::ProxyConfig,
+    public_ip::{is_public, is_public_domain},
     resolver::is_non_public_ip_error,
 };
 use firmica_validation::{
     parse_verified_lote_with_policy, LoTEError, LoTESummary, LoTEVerificationPolicy, TrustAnchor,
     MAX_LOTE_BYTES,
 };
-use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
+use reqwest::{header::ACCEPT, Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -31,7 +33,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 use url::{Host, Url};
 
@@ -47,9 +49,6 @@ pub const MAX_LOTE_DOWNLOAD_BYTES: usize = MAX_LOTE_BYTES;
 pub const MAX_JOB_POINTERS: usize = 64;
 
 const DEFAULT_JOB_CONCURRENCY: usize = 4;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options controlling SSRF-hardened LoTE/LoLoTE downloading and verification.
 #[derive(Clone, Debug, Default)]
@@ -118,47 +117,12 @@ pub fn validate_lote_url(raw: &str) -> Result<Url, LoTEFetchError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(LoTEFetchError::InvalidUrl);
             }
         }
     }
     Ok(url)
-}
-
-async fn fetch_lote_bytes(
-    raw_url: &str,
-    options: &LoTEFetchOptions,
-) -> Result<Vec<u8>, LoTEFetchError> {
-    let url = validate_lote_url(raw_url)?;
-    let host = url.host_str().ok_or(LoTEFetchError::InvalidUrl)?;
-
-    if let Some(proxy_cfg) = options.proxy.as_ref().filter(|p| !p.bypasses_host(host)) {
-        let reqwest_proxy = proxy_cfg
-            .to_reqwest_proxy()
-            .map_err(|_| LoTEFetchError::Connection)?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .https_only(true)
-            .retry(reqwest::retry::never())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT)
-            .proxy(reqwest_proxy)
-            .build()
-            .map_err(|_| LoTEFetchError::Connection)?;
-        fetch_with_client(&client, url).await
-    } else {
-        let client = pooled_tsl_direct_client(true).map_err(|()| LoTEFetchError::Connection)?;
-        fetch_with_client(client, url).await
-    }
 }
 
 /// Private, `NextUpdate`-aware disk cache for signed ETSI TS 119 602 LoTE/LoLoTE documents.
@@ -329,7 +293,23 @@ pub async fn run_lote_validation_job(
     config: &LoTEValidationJobConfig,
     at_time: SystemTime,
 ) -> LoTEValidationJobSummary {
+    let client = match NetClient::for_proxy(config.fetch_options.proxy.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            return LoTEValidationJobSummary {
+                root: LoTEJobItem {
+                    url: config.root_url.clone(),
+                    summary: None,
+                    error: Some(LoTEFetchError::Connection),
+                    from_cache: false,
+                },
+                children: Vec::new(),
+            };
+        }
+    };
+
     let root = fetch_one_with_cache(
+        &client,
         &config.root_url,
         &config.root_signers,
         at_time,
@@ -357,6 +337,7 @@ pub async fn run_lote_validation_job(
             let cache = config.cache.clone();
             let options = config.fetch_options.clone();
             let sem = semaphore.clone();
+            let c = client.clone();
             join_set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 if signers.is_empty() {
@@ -367,7 +348,7 @@ pub async fn run_lote_validation_job(
                         from_cache: false,
                     }
                 } else {
-                    fetch_one_with_cache(&location, &signers, at_time, cache.as_ref(), &options)
+                    fetch_one_with_cache(&c, &location, &signers, at_time, cache.as_ref(), &options)
                         .await
                 }
             });
@@ -384,6 +365,7 @@ pub async fn run_lote_validation_job(
 }
 
 async fn fetch_one_with_cache(
+    client: &NetClient,
     url: &str,
     signers: &[TrustAnchor],
     at_time: SystemTime,
@@ -402,7 +384,7 @@ async fn fetch_one_with_cache(
             };
         }
     }
-    match fetch_lote_bytes(url, options).await {
+    match client.fetch_lote_bytes(url).await {
         Ok(raw) => {
             let verified = if let Some(c) = cache {
                 c.store_verified(url, &raw, signers, at_time, &options.verification_policy)

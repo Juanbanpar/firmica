@@ -28,6 +28,21 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` only for globally routable multi-label domain names, rejecting
+/// empty names, single-label intranet hostnames (e.g. `intranet`, `localhost`), and
+/// reserved local/internal suffixes (`.localhost`, `.local`, `.localdomain`, `.internal`).
+#[allow(dead_code)]
+pub(crate) fn is_public_domain(domain: &str) -> bool {
+    let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
+    !lowered.is_empty()
+        && lowered.contains('.')
+        && lowered != "localhost"
+        && !lowered.ends_with(".localhost")
+        && !lowered.ends_with(".local")
+        && !lowered.ends_with(".localdomain")
+        && !lowered.ends_with(".internal")
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_public;

@@ -231,6 +231,37 @@ pub fn sign_with_timestamp<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
 {
+    sign_at_with_timestamp(
+        document_name,
+        document,
+        key,
+        algorithm,
+        format,
+        firmica_validation::current_time(),
+        tsa_digest,
+        nonce,
+        pdf_password,
+        exchange_tsa,
+    )
+}
+
+/// Deterministic-clock variant of [`sign_with_timestamp`].
+#[allow(clippy::too_many_arguments)]
+pub fn sign_at_with_timestamp<F>(
+    document_name: &str,
+    document: &[u8],
+    key: &mut dyn SigningKey,
+    algorithm: SignatureAlgorithm,
+    format: impl Into<Format>,
+    now: SystemTime,
+    tsa_digest: DigestAlgorithm,
+    nonce: u64,
+    pdf_password: Option<&secrecy::SecretString>,
+    exchange_tsa: F,
+) -> Result<Vec<u8>, ApprovalError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, ApprovalError>,
+{
     if nonce == 0 {
         return Err(ApprovalError::TimestampFailed);
     }
@@ -241,7 +272,6 @@ where
         return Err(ApprovalError::InputTooLarge);
     }
     require_capability(key.capabilities(), algorithm)?;
-    let now = firmica_validation::current_time();
     let assessment = permitted_assessment(&key.identity().certificate_der, now)?;
     let mut format = format.into();
     prepare_format_for_slice(document, &assessment, now, &mut format, pdf_password, false)?;
@@ -977,6 +1007,9 @@ where
 {
     if files.is_empty() || options.kind != AsicContainerKind::Extended {
         return Err(ApprovalError::UnsupportedFormat);
+    }
+    if !key.identity().within_limits() {
+        return Err(ApprovalError::InputTooLarge);
     }
     require_capability(key.capabilities(), algorithm)?;
     let now = firmica_validation::current_time();

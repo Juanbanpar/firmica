@@ -101,8 +101,8 @@ pub use lote::{
 };
 #[cfg(feature = "ltv")]
 pub use ltv::{
-    load_trust_anchors_and_tsls, random_tsa_nonce, LtvUpgradeOptions, OnlineLtvError,
-    TrustCheckOptions,
+    check_document_trust_offline, load_trust_anchors_and_tsls, random_tsa_nonce, LtvUpgradeOptions,
+    OnlineLtvError, TrustCheckOptions,
 };
 #[cfg(feature = "oid4vc")]
 pub use oid4vc::{

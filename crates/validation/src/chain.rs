@@ -245,34 +245,45 @@ struct TrustAnchorPoolInner {
     by_cert_der: HashMap<Vec<u8>, usize>,
 }
 
+impl TrustAnchorPoolInner {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            by_subject_der: HashMap::with_capacity(cap),
+            by_cert_der: HashMap::with_capacity(cap),
+        }
+    }
+}
+
 /// Pre-parsed, subject-indexed, cheaply cloneable (`Arc`-backed) pool of [`TrustAnchor`]
 /// certificates for high-throughput certificate chain validation without repeatedly
 /// DER-parsing thousands of TSL anchors.
 ///
-/// Cloning a `TrustAnchorPool` is O(1). Mutating methods ([`Self::push`], [`Self::extend`])
-/// use copy-on-write (`Arc::make_mut`) so shared pools can be reused safely across requests
-/// without unnecessary copies.
+/// Empty pools perform zero heap allocation. Cloning a `TrustAnchorPool` is O(1).
+/// Mutating methods ([`Self::push`], [`Self::extend`]) use copy-on-write (`Arc::make_mut`)
+/// so shared pools can be reused safely across requests without unnecessary copies.
 #[derive(Clone, Debug, Default)]
 pub struct TrustAnchorPool {
-    inner: Arc<TrustAnchorPoolInner>,
+    inner: Option<Arc<TrustAnchorPoolInner>>,
 }
 
 impl TrustAnchorPool {
-    /// Construct an empty [`TrustAnchorPool`].
-    pub fn new() -> Self {
-        Self::default()
+    /// Construct an empty [`TrustAnchorPool`] without allocating.
+    pub const fn new() -> Self {
+        Self { inner: None }
     }
 
     /// Parse and index all valid certificates in `trust_anchors` once in O(N).
     ///
     /// Preserves TSL qualification metadata on duplicate DER certificates via [`Self::extend`].
     pub fn from_anchors(trust_anchors: &[TrustAnchor]) -> Self {
+        if trust_anchors.is_empty() {
+            return Self::new();
+        }
         let mut pool = Self {
-            inner: Arc::new(TrustAnchorPoolInner {
-                entries: Vec::with_capacity(trust_anchors.len()),
-                by_subject_der: HashMap::with_capacity(trust_anchors.len()),
-                by_cert_der: HashMap::with_capacity(trust_anchors.len()),
-            }),
+            inner: Some(Arc::new(TrustAnchorPoolInner::with_capacity(
+                trust_anchors.len(),
+            ))),
         };
         pool.extend(trust_anchors.iter().cloned());
         pool
@@ -283,7 +294,7 @@ impl TrustAnchorPool {
         trusted_lists: &[crate::TrustedListSummary],
         at_time: SystemTime,
     ) -> Self {
-        let mut pool = Self::default();
+        let mut pool = Self::new();
         for tsl in trusted_lists {
             pool.extend(tsl.anchors_at(at_time));
         }
@@ -305,34 +316,45 @@ impl TrustAnchorPool {
     where
         I: IntoIterator<Item = TrustAnchor>,
     {
-        for anchor in anchors {
+        let iter = anchors.into_iter();
+        let (lower_hint, _) = iter.size_hint();
+        for anchor in iter {
             if anchor.certificate_der.is_empty()
                 || anchor.certificate_der.len() > MAX_CERTIFICATE_BYTES
             {
                 continue;
             }
-            if let Some(&idx) = self.inner.by_cert_der.get(&anchor.certificate_der) {
-                let existing = &self.inner.entries[idx].0;
-                let upgrade_qual = existing.qualified_service_type.is_none()
-                    && anchor.qualified_service_type.is_some();
-                let upgrade_label = existing.label.is_none() && anchor.label.is_some();
-                if upgrade_qual || upgrade_label {
-                    let inner = Arc::make_mut(&mut self.inner);
-                    if upgrade_qual {
-                        inner.entries[idx].0.qualified_service_type = anchor.qualified_service_type;
-                        if anchor.label.is_some() {
+            if let Some(existing_inner) = self.inner.as_deref() {
+                if let Some(&idx) = existing_inner.by_cert_der.get(&anchor.certificate_der) {
+                    let existing = &existing_inner.entries[idx].0;
+                    let upgrade_qual = existing.qualified_service_type.is_none()
+                        && anchor.qualified_service_type.is_some();
+                    let upgrade_label = existing.label.is_none() && anchor.label.is_some();
+                    if upgrade_qual || upgrade_label {
+                        let inner = Arc::make_mut(
+                            self.inner
+                                .get_or_insert_with(|| Arc::new(TrustAnchorPoolInner::default())),
+                        );
+                        if upgrade_qual {
+                            inner.entries[idx].0.qualified_service_type =
+                                anchor.qualified_service_type;
+                            if anchor.label.is_some() {
+                                inner.entries[idx].0.label = anchor.label;
+                            }
+                        } else if upgrade_label {
                             inner.entries[idx].0.label = anchor.label;
                         }
-                    } else if upgrade_label {
-                        inner.entries[idx].0.label = anchor.label;
                     }
+                    continue;
                 }
-                continue;
             }
             let Ok(cert) = Certificate::from_der(&anchor.certificate_der) else {
                 continue;
             };
-            let inner = Arc::make_mut(&mut self.inner);
+            let arc = self.inner.get_or_insert_with(|| {
+                Arc::new(TrustAnchorPoolInner::with_capacity(lower_hint.max(1)))
+            });
+            let inner = Arc::make_mut(arc);
             let idx = inner.entries.len();
             if let Ok(subj_der) = cert.tbs_certificate.subject.to_der() {
                 inner.by_subject_der.entry(subj_der).or_default().push(idx);
@@ -346,7 +368,9 @@ impl TrustAnchorPool {
 
     /// O(1) membership check by exact certificate DER bytes.
     pub(crate) fn contains_cert_der(&self, der: &[u8]) -> bool {
-        self.inner.by_cert_der.contains_key(der)
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.by_cert_der.contains_key(der))
     }
 
     /// O(1) lookup of all pre-parsed `(TrustAnchor, Certificate)` entries matching `subject_der`.
@@ -355,60 +379,85 @@ impl TrustAnchorPool {
         subject_der: &[u8],
     ) -> impl Iterator<Item = (&'a TrustAnchor, &'a Certificate)> {
         self.inner
-            .by_subject_der
-            .get(subject_der)
+            .as_deref()
+            .and_then(|inner| {
+                inner
+                    .by_subject_der
+                    .get(subject_der)
+                    .map(|indices| (inner, indices))
+            })
             .into_iter()
-            .flat_map(|indices| {
+            .flat_map(|(inner, indices)| {
                 indices
                     .iter()
-                    .map(|&idx| (&self.inner.entries[idx].0, &self.inner.entries[idx].1))
+                    .map(move |&idx| (&inner.entries[idx].0, &inner.entries[idx].1))
             })
     }
 
     /// Iterate over all pre-parsed `(TrustAnchor, Certificate)` entries without re-parsing DER.
     pub(crate) fn iter_parsed(&self) -> impl Iterator<Item = (&TrustAnchor, &Certificate)> {
-        self.inner
-            .entries
-            .iter()
-            .map(|(anchor, cert)| (anchor, cert))
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice.iter().map(|(anchor, cert)| (anchor, cert))
     }
 
     /// Iterate over all indexed [`TrustAnchor`] entries in this pool.
     pub fn iter(&self) -> impl Iterator<Item = &TrustAnchor> {
-        self.inner.entries.iter().map(|(anchor, _)| anchor)
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice.iter().map(|(anchor, _)| anchor)
     }
 
     /// Collect all indexed [`TrustAnchor`] entries into a `Vec`.
     pub fn anchors(&self) -> Vec<TrustAnchor> {
-        self.inner
-            .entries
-            .iter()
-            .map(|(anchor, _)| anchor.clone())
-            .collect()
+        self.iter().cloned().collect()
     }
 
     /// Returns `true` if any anchor in the pool carries an ETSI TS 119 612 `qualified_service_type`.
     pub fn has_qualified_anchors(&self) -> bool {
-        self.inner
-            .entries
-            .iter()
-            .any(|(anchor, _)| anchor.qualified_service_type.is_some())
+        self.iter()
+            .any(|anchor| anchor.qualified_service_type.is_some())
     }
 
     /// Number of indexed valid trust anchors.
     pub fn len(&self) -> usize {
-        self.inner.entries.len()
+        self.inner.as_deref().map_or(0, |inner| inner.entries.len())
     }
 
     /// Returns `true` if the pool contains no valid trust anchors.
     pub fn is_empty(&self) -> bool {
-        self.inner.entries.is_empty()
+        self.len() == 0
+    }
+}
+
+impl<'a> IntoIterator for &'a TrustAnchorPool {
+    type Item = &'a TrustAnchor;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (TrustAnchor, Certificate)>,
+        fn(&'a (TrustAnchor, Certificate)) -> &'a TrustAnchor,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn project(entry: &(TrustAnchor, Certificate)) -> &TrustAnchor {
+            &entry.0
+        }
+        let slice = self
+            .inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.entries.as_slice());
+        slice
+            .iter()
+            .map(project as fn(&'a (TrustAnchor, Certificate)) -> &'a TrustAnchor)
     }
 }
 
 impl From<TrustAnchor> for TrustAnchorPool {
     fn from(anchor: TrustAnchor) -> Self {
-        let mut pool = Self::default();
+        let mut pool = Self::new();
         pool.push(anchor);
         pool
     }
@@ -416,13 +465,10 @@ impl From<TrustAnchor> for TrustAnchorPool {
 
 impl<const N: usize> From<[TrustAnchor; N]> for TrustAnchorPool {
     fn from(anchors: [TrustAnchor; N]) -> Self {
-        let mut pool = Self {
-            inner: Arc::new(TrustAnchorPoolInner {
-                entries: Vec::with_capacity(N),
-                by_subject_der: HashMap::with_capacity(N),
-                by_cert_der: HashMap::with_capacity(N),
-            }),
-        };
+        if N == 0 {
+            return Self::new();
+        }
+        let mut pool = Self::new();
         pool.extend(anchors);
         pool
     }
@@ -436,14 +482,10 @@ impl From<&[TrustAnchor]> for TrustAnchorPool {
 
 impl From<Vec<TrustAnchor>> for TrustAnchorPool {
     fn from(anchors: Vec<TrustAnchor>) -> Self {
-        let cap = anchors.len();
-        let mut pool = Self {
-            inner: Arc::new(TrustAnchorPoolInner {
-                entries: Vec::with_capacity(cap),
-                by_subject_der: HashMap::with_capacity(cap),
-                by_cert_der: HashMap::with_capacity(cap),
-            }),
-        };
+        if anchors.is_empty() {
+            return Self::new();
+        }
+        let mut pool = Self::new();
         pool.extend(anchors);
         pool
     }
@@ -457,7 +499,7 @@ impl std::iter::Extend<TrustAnchor> for TrustAnchorPool {
 
 impl std::iter::FromIterator<TrustAnchor> for TrustAnchorPool {
     fn from_iter<T: IntoIterator<Item = TrustAnchor>>(iter: T) -> Self {
-        let mut pool = Self::default();
+        let mut pool = Self::new();
         pool.extend(iter);
         pool
     }
@@ -503,17 +545,19 @@ pub fn verify_certificate_chain_with_pool(
     }
 
     // Direct trust anchor match (O(1) hash lookup).
-    if let Some(&idx) = pool.inner.by_cert_der.get(leaf_der) {
-        let (anchor, cert) = &pool.inner.entries[idx];
-        return ChainVerification {
-            status: ChainStatus::Trusted {
-                anchor_subject: cert.tbs_certificate.subject.to_string(),
-                chain_len: 1,
-            },
-            issuer_der: Some(anchor.certificate_der.clone()),
-            matched_anchor: Some(anchor.clone()),
-            verified_chain_der: vec![leaf_der.to_vec()],
-        };
+    if let Some(inner) = pool.inner.as_deref() {
+        if let Some(&idx) = inner.by_cert_der.get(leaf_der) {
+            let (anchor, cert) = &inner.entries[idx];
+            return ChainVerification {
+                status: ChainStatus::Trusted {
+                    anchor_subject: cert.tbs_certificate.subject.to_string(),
+                    chain_len: 1,
+                },
+                issuer_der: Some(anchor.certificate_der.clone()),
+                matched_anchor: Some(anchor.clone()),
+                verified_chain_der: vec![leaf_der.to_vec()],
+            };
+        }
     }
 
     let parsed_intermediates: Vec<(&[u8], Certificate)> = intermediates_der
@@ -613,19 +657,18 @@ fn dfs_build_path(
 
     // 1. Try all matching trust anchors first via O(1) subject-name lookup (ordered by SKI==AKI match).
     let issuer_der_key = current.tbs_certificate.issuer.to_der().ok();
-    let indexed_slice: &[usize] = issuer_der_key
-        .as_deref()
-        .and_then(|key| ctx.pool.inner.by_subject_der.get(key))
-        .map_or(&[], Vec::as_slice);
-    let anchor_candidates = rank_candidates(
-        &current,
-        indexed_slice.iter().map(|&idx| {
-            (
-                &ctx.pool.inner.entries[idx].0,
-                &ctx.pool.inner.entries[idx].1,
+    let anchor_candidates = match (ctx.pool.inner.as_deref(), issuer_der_key.as_deref()) {
+        (Some(inner), Some(key)) => {
+            let indexed_slice: &[usize] = inner.by_subject_der.get(key).map_or(&[], Vec::as_slice);
+            rank_candidates(
+                &current,
+                indexed_slice
+                    .iter()
+                    .map(|&idx| (&inner.entries[idx].0, &inner.entries[idx].1)),
             )
-        }),
-    );
+        }
+        _ => Vec::new(),
+    };
     for (anchor, anchor_cert) in anchor_candidates {
         match verify_cert_link(&current, anchor_cert) {
             Ok(()) => {}

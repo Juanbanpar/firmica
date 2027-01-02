@@ -19,7 +19,7 @@ All protocol modules are enabled by default and can be trimmed individually via 
 | `triphase` | yes | AutoFirma HTTPS remote JSON/XML triphase batch client (`TriphaseBatchClient`) |
 | `ltv` | yes | Shared async online trust (`TrustCheckOptions`) and B-LT/B-LTA upgrade (`LtvUpgradeOptions`) orchestrator (`firmica_net::ltv`) |
 
-All network operations run through a pooled [`NetClient`] — obtain the process-wide shared client via `NetClient::shared()`, a proxy-aware client via `NetClient::for_proxy(proxy)`, or customize timeouts, explicit `ProxyConfig`, extra root CAs, and bounded in-memory TTL `RevocationCache` via `NetClient::builder()`.
+All network operations run through a pooled `NetClient` — obtain the process-wide shared client via `NetClient::shared()`, a proxy-aware client via `NetClient::for_proxy(proxy)`, or customize timeouts, explicit `ProxyConfig`, extra root CAs, and bounded in-memory TTL `RevocationCache` via `NetClient::builder()`.
 
 Select only what you need (for example, RFC 3161 TSA only):
 

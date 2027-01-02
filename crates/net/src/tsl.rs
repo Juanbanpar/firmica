@@ -8,22 +8,24 @@
 //! - Rejects non-HTTPS URLs by default (`allow_http: false`); `allow_http: true` may be
 //!   enabled for Member State TSL pointers that still serve XML over plain HTTP because
 //!   every downloaded TSL is cryptographically verified via XMLDSig before acceptance or caching.
-//! - Resolves DNS up front, verifies every IP is globally routable ([`crate::is_public_ip`]),
-//!   pins connections to resolved addresses when not using an explicit [`ProxyConfig`],
-//!   disables HTTP redirects and ambient environment proxies, and bounds downloads to 16 MiB.
+//! - Enforces globally routable IP resolution via [`crate::PublicIpResolver`] when not
+//!   using an explicit [`ProxyConfig`], disables HTTP redirects and ambient environment
+//!   proxies, and bounds downloads to 16 MiB.
 //! - Cache entries are always re-verified cryptographically via
 //!   [`firmica_validation::parse_verified_trusted_list_with_policy`] on read so a tampered or
 //!   expired cache file is never trusted.
 
 use crate::{
-    http::pooled_tsl_direct_client, proxy::ProxyConfig, public_ip::is_public,
+    http::NetClient,
+    proxy::ProxyConfig,
+    public_ip::{is_public, is_public_domain},
     resolver::is_non_public_ip_error,
 };
 use firmica_validation::{
     parse_verified_trusted_list_with_policy, TrustAnchor, TrustedListSummary, TslError,
     TslVerificationPolicy, TSL_TYPE_EU_GENERIC, TSL_TYPE_EU_LOTL,
 };
-use reqwest::{header::ACCEPT, redirect::Policy, Client, StatusCode};
+use reqwest::{header::ACCEPT, Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -31,7 +33,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 use url::{Host, Url};
 
@@ -48,10 +50,6 @@ pub const MAX_TSL_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of ETSI TS 119 612 pivot-LOTL hops followed during OJ certificate rotation.
 pub const MAX_PIVOT_HOPS: usize = 32;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options controlling SSRF-hardened TSL/LOTL fetching and verification.
 #[derive(Clone, Debug, Default)]
@@ -134,15 +132,7 @@ pub fn validate_tsl_url(raw: &str, allow_http: bool) -> Result<Url, TslFetchErro
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(TslFetchError::InvalidUrl);
             }
         }
@@ -150,40 +140,22 @@ pub fn validate_tsl_url(raw: &str, allow_http: bool) -> Result<Url, TslFetchErro
     Ok(url)
 }
 
-async fn fetch_tsl_xml(
-    endpoint: &Url,
-    options: &TslFetchOptions,
-) -> Result<Vec<u8>, TslFetchError> {
-    let endpoint = validate_tsl_url(endpoint.as_str(), options.allow_http)?;
-    let host_str = endpoint.host_str().unwrap_or_default();
-    if let Some(cfg) = options
-        .proxy
-        .as_ref()
-        .filter(|c| !c.bypasses_host(host_str))
-    {
-        let client = build_proxied_tsl_client(cfg, !options.allow_http)?;
-        get_tsl_xml(&client, &endpoint).await
-    } else {
-        let client = pooled_tsl_direct_client(!options.allow_http)
-            .map_err(|()| TslFetchError::Connection)?;
-        get_tsl_xml(client, &endpoint).await
-    }
-}
-
-async fn fetch_verified_trusted_list(
+async fn fetch_verified_with_client(
+    client: &NetClient,
     endpoint: &Url,
     trusted_signers: &[TrustAnchor],
     at_time: SystemTime,
     options: &TslFetchOptions,
 ) -> Result<(TrustedListSummary, Vec<u8>), TslFetchError> {
-    let xml = fetch_tsl_xml(endpoint, options).await?;
-    let summary = parse_verified_trusted_list_with_policy(
-        &xml,
-        trusted_signers,
-        at_time,
-        &options.verification_policy,
-    )?;
-    Ok((summary, xml))
+    client
+        .fetch_verified_trusted_list(
+            endpoint,
+            trusted_signers,
+            at_time,
+            options.allow_http,
+            &options.verification_policy,
+        )
+        .await
 }
 
 /// Private-permission, `NextUpdate`-aware disk cache for signed ETSI TS 119 612 Trusted Lists.
@@ -274,13 +246,27 @@ impl TslDiskCache {
         at_time: SystemTime,
         options: &TslFetchOptions,
     ) -> Result<TrustedListSummary, TslFetchError> {
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
+        self.load_or_fetch_verified_with_client(&client, url, trusted_signers, at_time, options)
+            .await
+    }
+
+    async fn load_or_fetch_verified_with_client(
+        &self,
+        client: &NetClient,
+        url: &Url,
+        trusted_signers: &[TrustAnchor],
+        at_time: SystemTime,
+        options: &TslFetchOptions,
+    ) -> Result<TrustedListSummary, TslFetchError> {
         if let Some(cached) =
             self.get_verified(url, trusted_signers, at_time, &options.verification_policy)
         {
             return Ok(cached);
         }
         let (summary, xml) =
-            fetch_verified_trusted_list(url, trusted_signers, at_time, options).await?;
+            fetch_verified_with_client(client, url, trusted_signers, at_time, options).await?;
         self.store(url, &xml)?;
         Ok(summary)
     }
@@ -297,8 +283,10 @@ impl TslDiskCache {
         at_time: SystemTime,
         options: &TslFetchOptions,
     ) -> Result<(TrustedListSummary, TrustedListSummary), TslFetchError> {
+        let client =
+            NetClient::for_proxy(options.proxy.clone()).map_err(|_| TslFetchError::Connection)?;
         let lotl = self
-            .load_or_fetch_verified(lotl_url, lotl_signers, at_time, options)
+            .load_or_fetch_verified_with_client(&client, lotl_url, lotl_signers, at_time, options)
             .await?;
         let ptr = lotl
             .pointer_for_territory(territory)
@@ -308,7 +296,13 @@ impl TslDiskCache {
         }
         let ms_url = validate_tsl_url(&ptr.tsl_location, options.allow_http)?;
         let ms_tsl = self
-            .load_or_fetch_verified(&ms_url, &ptr.signing_certificates, at_time, options)
+            .load_or_fetch_verified_with_client(
+                &client,
+                &ms_url,
+                &ptr.signing_certificates,
+                at_time,
+                options,
+            )
             .await?;
         Ok((lotl, ms_tsl))
     }
@@ -547,6 +541,17 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
         };
     }
 
+    let client = match NetClient::for_proxy(config.fetch_options.proxy.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            lotl_info.error = Some(TslFetchError::Connection);
+            return TlValidationJobSummary {
+                lotl: lotl_info,
+                trusted_lists: Vec::new(),
+            };
+        }
+    };
+
     // 1. Traverse any configured OJ pivot URLs first.
     let mut active_signers = config.lotl_signers.clone();
     let mut pivot_opts = config.fetch_options.clone();
@@ -556,7 +561,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
         let pivot_res = match &config.cache {
             Some(cache) => {
                 cache
-                    .load_or_fetch_verified(
+                    .load_or_fetch_verified_with_client(
+                        &client,
                         pivot_url,
                         &active_signers,
                         config.validation_time,
@@ -564,7 +570,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     )
                     .await
             }
-            None => fetch_verified_trusted_list(
+            None => fetch_verified_with_client(
+                &client,
                 pivot_url,
                 &active_signers,
                 config.validation_time,
@@ -592,7 +599,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
     let lotl_res = match &config.cache {
         Some(cache) => {
             cache
-                .load_or_fetch_verified(
+                .load_or_fetch_verified_with_client(
+                    &client,
                     &config.lotl_url,
                     &active_signers,
                     config.validation_time,
@@ -600,7 +608,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                 )
                 .await
         }
-        None => fetch_verified_trusted_list(
+        None => fetch_verified_with_client(
+            &client,
             &config.lotl_url,
             &active_signers,
             config.validation_time,
@@ -653,6 +662,7 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
 
     for ptr in target_pointers {
         let sem = semaphore.clone();
+        let client = client.clone();
         let cache = config.cache.clone();
         let fetch_options = config.fetch_options.clone();
         let validation_time = config.validation_time;
@@ -700,7 +710,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     from_cache = true;
                     Ok(hit)
                 } else {
-                    match fetch_verified_trusted_list(
+                    match fetch_verified_with_client(
+                        &client,
                         &url,
                         &ptr.signing_certificates,
                         validation_time,
@@ -716,7 +727,8 @@ pub async fn run_tl_validation_job(config: &TlValidationJobConfig) -> TlValidati
                     }
                 }
             } else {
-                fetch_verified_trusted_list(
+                fetch_verified_with_client(
+                    &client,
                     &url,
                     &ptr.signing_certificates,
                     validation_time,
@@ -789,23 +801,6 @@ fn extract_next_lotl_signers(
         return Err(TslFetchError::Verification(TslError::UntrustedSigner));
     }
     Ok(next_ptr.signing_certificates.clone())
-}
-
-fn build_proxied_tsl_client(cfg: &ProxyConfig, https_only: bool) -> Result<Client, TslFetchError> {
-    let req_proxy = cfg
-        .to_reqwest_proxy()
-        .map_err(|_| TslFetchError::Connection)?;
-    Client::builder()
-        .no_proxy()
-        .https_only(https_only)
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
-        .proxy(req_proxy)
-        .build()
-        .map_err(|_| TslFetchError::Connection)
 }
 
 pub(crate) async fn get_tsl_xml(client: &Client, endpoint: &Url) -> Result<Vec<u8>, TslFetchError> {
@@ -906,6 +901,8 @@ mod tests {
         sign::Signer,
         x509::{extension::BasicConstraints, X509Builder, X509NameBuilder},
     };
+    use reqwest::redirect::Policy;
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 

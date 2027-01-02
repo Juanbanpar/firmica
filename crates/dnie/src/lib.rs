@@ -45,9 +45,8 @@ pub mod transport;
 pub use ccid_transport::CcidApduTransport;
 pub use error::DnieError;
 pub use pace::{
-    derive_mrz_key_seed, icao_check_digit, parse_ef_card_access, parse_ef_card_access_all,
-    parse_ef_card_access_info, probe_card_access, probe_card_access_info, PaceCipher, PaceCurve,
-    PaceInfo, PacePassword, PaceSecureChannel,
+    derive_mrz_key_seed, icao_check_digit, parse_ef_card_access_all, parse_ef_card_access_info,
+    probe_card_access_info, PaceCipher, PaceCurve, PaceInfo, PacePassword, PaceSecureChannel,
 };
 #[cfg(feature = "pcsc")]
 pub use pcsc_transport::{PcscTransaction, PcscTransport};

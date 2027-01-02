@@ -4,9 +4,10 @@
 //!   explicit origin allowlisting, session verification, and request deadlines.
 //! - `mobile` feature: HTTPS retrieval and delivery against user-approved
 //!   intermediate storage/retrieval servlets.
-//! - `tsa` feature: re-exports `firmica_net::tsa`, `firmica_net::revocation`,
-//!   `firmica_net::tsl`, and `firmica_net::proxy` for explicit-consent RFC 3161 timestamping,
-//!   OCSP/CRL fetches, and EU LOTL/TSL synchronization.
+//! - `tsa` feature: re-exports `firmica_net::NetClient`, `NetClientBuilder`, `NetClientError`,
+//!   `RevocationCache`, `firmica_net::tsa`, `firmica_net::revocation`, `firmica_net::tsl`, and
+//!   `firmica_net::proxy` for explicit-consent RFC 3161 timestamping, OCSP/CRL fetches, and
+//!   EU LOTL/TSL synchronization.
 //!
 //! # Example
 //! ```

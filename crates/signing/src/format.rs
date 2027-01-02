@@ -1453,7 +1453,7 @@ pub enum JadesSerialization {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct JadesFormatOptions {
-    /// Compact JWS or Flattened JSON JWS serialization.
+    /// Compact JWS, Flattened JSON JWS, or General JSON JWS serialization.
     pub serialization: JadesSerialization,
     /// When `true`, produce a detached JAdES signature (payload omitted per RFC 7515 Appendix F).
     pub detached: bool,

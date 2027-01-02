@@ -53,7 +53,6 @@ pub struct DocumentValidationReport {
     /// Per-signature ETSI EN 319 102-1 + TS 119 172-4 validation results.
     pub signatures: Vec<EtsiSignatureValidation>,
     /// Embedded certificates, CRLs, and OCSP responses extracted from the container.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub evidence: CollectedValidationEvidence,
     /// True when the input is a valid unsigned PDF or XML document.
     pub unsigned: bool,
@@ -410,7 +409,7 @@ pub struct DocumentValidationOptions<'a> {
     pub pdf_password: Option<&'a secrecy::SecretString>,
     /// Optional pre-computed [`Verification`] outcome to reuse without cryptographically
     /// re-verifying the document container.
-    pub preverified: Option<Verification>,
+    pub preverified: Option<&'a Verification>,
 }
 
 /// Validate a signed document offline according to **ETSI EN 319 102-1**,
@@ -448,16 +447,20 @@ pub fn validate_document_with_options(
     let validation_time = options.validation_time.unwrap_or(policy.validation_time);
     let pdf_password = options.pdf_password;
     let external_evidence_records = options.external_evidence_records;
-    let verification = match &options.preverified {
-        Some(v) => v.clone(),
-        None => crate::verification::verify_with_options(
-            bytes,
-            original,
-            &crate::verification::VerifyOptions {
-                reference_time: validation_time,
-                pdf_password,
-            },
-        ),
+    let owned_verification;
+    let verification: &Verification = match options.preverified {
+        Some(v) => v,
+        None => {
+            owned_verification = crate::verification::verify_with_options(
+                bytes,
+                original,
+                &crate::verification::VerifyOptions {
+                    reference_time: validation_time,
+                    pdf_password,
+                },
+            );
+            &owned_verification
+        }
     };
     let mut report = DocumentValidationReport {
         format: None,
@@ -482,7 +485,7 @@ pub fn validate_document_with_options(
             report.invalid_or_unsupported = true;
             return report;
         }
-        Verification::Signatures(sigs) => sigs,
+        Verification::Signatures(sigs) => sigs.as_slice(),
     };
 
     let format = sigs.first().map(|s| s.format);
@@ -537,7 +540,7 @@ pub fn validate_document_with_options(
         .collect();
 
     let mut sig_ordinal = 0usize;
-    for (idx, doc_sig) in sigs.into_iter().enumerate() {
+    for (idx, doc_sig) in sigs.iter().enumerate() {
         if doc_sig.check.is_document_timestamp {
             continue;
         }
@@ -591,7 +594,7 @@ pub fn validate_document_with_options(
 
         let input = SignatureValidationInput {
             format_label: doc_sig.format.label().to_owned(),
-            check: doc_sig.check,
+            check: doc_sig.check.clone(),
             embedded_certificates_der: evidence.certificates.clone(),
             embedded_crls_der: evidence.crls.clone(),
             embedded_ocsps_der: evidence.ocsps.clone(),

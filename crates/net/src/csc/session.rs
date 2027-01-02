@@ -311,7 +311,7 @@ where
         .exchange_authorization_code(&oauth, &code, &pkce)
         .await?;
 
-    connect_with_bearer_token(profile, info, token.access_token, proxy).await
+    connect_with_bearer_token_and_client(client, profile, info, token.access_token).await
 }
 
 /// Connect to an RSSP using an already-obtained bearer access token and discover all
@@ -323,6 +323,15 @@ pub async fn connect_with_bearer_token(
     proxy: Option<ProxyConfig>,
 ) -> Result<ActiveCscSession, CscSessionError> {
     let client = CscClient::new(&profile.base_url, proxy)?;
+    connect_with_bearer_token_and_client(client, profile, info, access_token).await
+}
+
+async fn connect_with_bearer_token_and_client(
+    client: CscClient,
+    profile: &CscProfileConfig,
+    info: CscInfoResponse,
+    access_token: SecretString,
+) -> Result<ActiveCscSession, CscSessionError> {
     let list = client
         .credentials_list(
             &access_token,

@@ -1090,7 +1090,7 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
         ..RevocationCheckOptions::default()
     };
 
-    // 1. Pinned OCSP responder with embed_cert = false must verify Good via trust_anchor_pool.
+    // 1. Pinned OCSP responder with embed_cert = false must verify Good via `trust_anchors`.
     let ca_cert = Certificate::from_der(&ca_der).unwrap();
     let issuer_name_der = ca_cert.tbs_certificate.subject.to_der().unwrap();
     let issuer_key_bytes = ca_cert
@@ -1173,7 +1173,7 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
     let ocsp_det = verify_ocsp_response_detailed(&good_ocsp, &leaf_der, &ca_der, now, &opts);
     assert!(
         matches!(ocsp_det.status, RevocationStatus::Good { .. }),
-        "pinned OCSP/QC anchor in trust_anchor_pool must verify Good, got {:?}",
+        "pinned OCSP/QC anchor in trust_anchors must verify Good, got {:?}",
         ocsp_det.status
     );
     assert!(peek_ocsp_cache_next_update(&good_ocsp).is_some());
@@ -1182,7 +1182,7 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
     let unknown_ocsp = build_ocsp_with_status(&[0x82, 0x00]);
     assert!(peek_ocsp_cache_next_update(&unknown_ocsp).is_none());
 
-    // 2. Indirect CRL issuer located solely in `trust_anchor_pool` must verify Good.
+    // 2. Indirect CRL issuer located solely in `trust_anchors` must verify Good.
     let indirect_cert = Certificate::from_der(&indirect_crl_der).unwrap();
     let idp_val = wrap_tlv(0x30, &[0x84, 0x01, 0xFF]); // indirectCRL [4] BOOLEAN TRUE
     let idp_ext = Extension {
@@ -1218,7 +1218,7 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
     let crl_det = verify_crl_detailed(&indirect_crl, &leaf_der, &ca_der, now, &opts);
     assert!(
         matches!(crl_det.status, RevocationStatus::Good { .. }),
-        "indirect CRL/QC issuer in trust_anchor_pool must verify Good, got {:?}",
+        "indirect CRL/QC issuer in trust_anchors must verify Good, got {:?}",
         crl_det.status
     );
 
@@ -1249,4 +1249,83 @@ fn trust_anchor_pool_supports_pinned_ocsp_indirect_crl_and_strict_crl_crypto() {
         policy.check_crl_crypto(bad_bitstring, now),
         CryptoAlgorithmStatus::Rejected(_)
     ));
+}
+
+#[test]
+fn trust_anchor_pool_cow_isolation_iteration_and_tsl_policy_enforcement() {
+    use firmica_validation::{EtsiValidationPolicy, TrustAnchorPool};
+
+    // Empty const-constructed pool iterates cleanly with zero items.
+    const EMPTY_POOL: TrustAnchorPool = TrustAnchorPool::new();
+    assert!(EMPTY_POOL.is_empty());
+    assert_eq!((&EMPTY_POOL).into_iter().count(), 0);
+
+    let key1 = rsa_key();
+    let key2 = rsa_key();
+    let (_, ca1_der) = build_cert("Pool CA One", 201, &key1, None, true, None, false);
+    let (_, ca2_der) = build_cert("Pool CA Two", 202, &key2, None, true, None, false);
+    let anchor1 = TrustAnchor::from_der(ca1_der.clone()).unwrap();
+    let anchor2 = TrustAnchor::from_der(ca2_der.clone()).unwrap();
+    let bogus = TrustAnchor {
+        certificate_der: b"not-valid-der".to_vec(),
+        label: Some("Bogus CA".to_owned()),
+        qualified_service_type: None,
+    };
+
+    // Invalid DER anchors are skipped uniformly by From<Vec> and FromIterator.
+    let pool_a = TrustAnchorPool::from(vec![anchor1.clone(), bogus.clone()]);
+    assert_eq!(pool_a.len(), 1);
+    let pool_from_iter: TrustAnchorPool = [anchor1.clone(), bogus].into_iter().collect();
+    assert_eq!(pool_from_iter.len(), 1);
+
+    // Clone shares storage cheaply; mutating the clone via CoW does not mutate the original.
+    let mut pool_b = pool_a.clone();
+    pool_b.push(anchor2.clone());
+    assert_eq!(pool_a.len(), 1);
+    assert_eq!(pool_b.len(), 2);
+    let collected: Vec<&[u8]> = (&pool_b)
+        .into_iter()
+        .map(|a| a.certificate_der.as_slice())
+        .collect();
+    assert_eq!(collected, vec![ca1_der.as_slice(), ca2_der.as_slice()]);
+
+    // EtsiValidationPolicy::offline_with_trusted_lists must keep `trust_anchors` empty so
+    // `require_trusted_list_signature` is enforced rather than bypassed via static anchor copy.
+    let tsl_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrustServiceStatusList xmlns="http://uri.etsi.org/02231/v2#">
+  <SchemeInformation>
+    <TSLVersionIdentifier>5</TSLVersionIdentifier>
+    <SchemeTerritory>ES</SchemeTerritory>
+  </SchemeInformation>
+  <TrustServiceProviderList>
+    <TrustServiceProvider>
+      <TSPServices>
+        <TSPService>
+          <ServiceInformation>
+            <ServiceTypeIdentifier>http://uri.etsi.org/TrstSvc/Svctype/CA/QC</ServiceTypeIdentifier>
+            <ServiceDigitalIdentity>
+              <DigitalId>
+                <X509Certificate>{}</X509Certificate>
+              </DigitalId>
+            </ServiceDigitalIdentity>
+            <ServiceStatus>http://uri.etsi.org/TrstSvc/TrustedList/Svcstatus/granted</ServiceStatus>
+          </ServiceInformation>
+        </TSPService>
+      </TSPServices>
+    </TrustServiceProvider>
+  </TrustServiceProviderList>
+</TrustServiceStatusList>"#,
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ca1_der)
+    );
+    let summary = parse_trusted_list(tsl_xml.as_bytes()).unwrap();
+    let mut policy = EtsiValidationPolicy::offline_with_trusted_lists(vec![summary]);
+    assert!(policy.trust_anchors.is_empty());
+
+    let now = SystemTime::now();
+    // Unsigned TSL allowed when require_trusted_list_signature == false.
+    assert_eq!(policy.effective_anchor_pool_at(now, now).len(), 1);
+    // Flipping require_trusted_list_signature == true now rejects the unsigned TSL cleanly.
+    policy.require_trusted_list_signature = true;
+    assert!(policy.effective_anchor_pool_at(now, now).is_empty());
 }

@@ -49,23 +49,23 @@ pub async fn check_document_trust_with_policy_and_er(
     fetch_aia: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    let client = NetClient::for_proxy(proxy).unwrap_or_else(|_| {
-        NetClient::shared().expect("default direct NetClient pool initialization")
-    });
-    client
-        .check_document_trust(
-            &document_bytes,
-            net_ltv::TrustCheckOptions {
-                original_bytes: original_bytes.as_deref(),
-                external_evidence_records,
-                trust_anchors: trust_anchors.into(),
-                etsi_policy: std::borrow::Cow::Owned(etsi_policy),
-                fetch_online_revocation,
-                fetch_aia,
-                ..Default::default()
-            },
-        )
-        .await
+    let opts = net_ltv::TrustCheckOptions {
+        original_bytes: original_bytes.as_deref(),
+        external_evidence_records,
+        trust_anchors: trust_anchors.into(),
+        etsi_policy: std::borrow::Cow::Owned(etsi_policy),
+        fetch_online_revocation,
+        fetch_aia,
+        ..Default::default()
+    };
+    if !fetch_online_revocation && !fetch_aia {
+        return net_ltv::check_document_trust_offline(&document_bytes, opts);
+    }
+    match NetClient::for_proxy(proxy) {
+        Ok(client) => client.check_document_trust(&document_bytes, opts).await,
+        // Never silently bypass a configured proxy or panic; fall back to pure offline evaluation.
+        Err(_) => net_ltv::check_document_trust_offline(&document_bytes, opts),
+    }
 }
 
 /// Upgrade a signed PAdES, CAdES, XAdES, ASiC-S/E, JAdES, or CB-AdES document to
@@ -445,5 +445,45 @@ mod tests {
             verify(&xades_ltv, None),
             Verification::Signatures(ref s) if s[0].check.status == Integrity::Valid
         ));
+    }
+
+    #[tokio::test]
+    async fn offline_trust_check_skips_network_even_with_proxy_configured() {
+        let mut key = SyntheticP256Key::generate();
+        let anchor = TrustAnchor::from_der(key.ca_der.clone()).unwrap();
+        let signed = SigningReview::prepare(
+            "doc.bin".into(),
+            b"offline trust check payload".to_vec(),
+            key.identity(),
+            key.capabilities(),
+            SignatureAlgorithm::EcdsaP256Sha256,
+            Format::cades(ContentMode::Attached),
+        )
+        .unwrap()
+        .approve()
+        .sign(&mut key)
+        .unwrap();
+
+        let proxy = ProxyConfig::new("http://127.0.0.1:1", Vec::new()).unwrap();
+        let (checked, report) = check_document_trust_with_policy_and_er(
+            signed,
+            None,
+            &[],
+            vec![anchor],
+            EtsiValidationPolicy::default(),
+            false,
+            false,
+            Some(proxy),
+        )
+        .await;
+        let Verification::Signatures(sigs) = checked else {
+            panic!("expected signatures");
+        };
+        assert_eq!(sigs[0].check.status, Integrity::Valid);
+        assert!(matches!(
+            sigs[0].trust.chain.as_ref(),
+            Some(firmica_validation::ChainStatus::Trusted { .. })
+        ));
+        assert_eq!(report.signatures.len(), 1);
     }
 }

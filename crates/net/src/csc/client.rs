@@ -14,7 +14,7 @@ use crate::{
         },
     },
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
@@ -66,13 +66,7 @@ pub fn validate_csc_base_url(raw: &str) -> Result<Url, CscError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(CscError::InvalidUrl);
             }
         }
@@ -125,6 +119,7 @@ impl CscClient {
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .https_only(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -139,6 +134,7 @@ impl CscClient {
                         .no_proxy()
                         .proxy(req_proxy)
                         .redirect(Policy::none())
+                        .retry(reqwest::retry::never())
                         .https_only(true)
                         .connect_timeout(CONNECT_TIMEOUT)
                         .read_timeout(READ_TIMEOUT)
@@ -169,10 +165,10 @@ impl CscClient {
         Url::parse(&joined).map_err(|_| CscError::InvalidUrl)
     }
 
-    fn client_for_url(&self, url: &Url) -> Client {
+    fn client_for_url(&self, url: &Url) -> Result<Client, CscError> {
         #[cfg(test)]
         if let Some(ref c) = self.test_client {
-            return c.clone();
+            return Ok(c.clone());
         }
 
         let use_proxy = self
@@ -180,11 +176,9 @@ impl CscClient {
             .as_ref()
             .is_some_and(|cfg| url.host_str().is_none_or(|host| !cfg.bypasses_host(host)));
         if use_proxy {
-            if let Some(ref c) = self.proxied_client {
-                return c.clone();
-            }
+            return self.proxied_client.clone().ok_or(CscError::Connection);
         }
-        self.direct_client.clone()
+        Ok(self.direct_client.clone())
     }
 
     async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -193,7 +187,7 @@ impl CscClient {
         bearer: Option<&SecretString>,
         body: &Req,
     ) -> Result<Resp, CscError> {
-        let client = self.client_for_url(&url);
+        let client = self.client_for_url(&url)?;
         let body_bytes = serde_json::to_vec(body).map_err(|_| CscError::InvalidResponse)?;
         let mut req = client
             .post(url)
@@ -213,7 +207,7 @@ impl CscClient {
         url: Url,
         params: &[(&str, String)],
     ) -> Result<Resp, CscError> {
-        let client = self.client_for_url(&url);
+        let client = self.client_for_url(&url)?;
         let encoded: String = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(params.iter().map(|(k, v)| (*k, v.as_str())))
             .finish();

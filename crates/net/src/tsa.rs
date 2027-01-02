@@ -6,7 +6,10 @@
 //! consent for the endpoint URL, constructing a request containing only the
 //! signature-value hash, and cryptographically verifying the returned token.
 
-use crate::{public_ip::is_public, resolver::is_non_public_ip_error};
+use crate::{
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 #[cfg(test)]
 use reqwest::redirect::Policy;
 use reqwest::{
@@ -94,15 +97,7 @@ pub fn validate_tsa_url(raw: &str) -> Result<Url, TsaError> {
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(TsaError::InvalidUrl);
             }
         }
@@ -251,7 +246,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let url = Url::parse(&format!("https://tsa.example:{}/tsr", address.port())).unwrap();
-        // Loopback is only used by this fixture. Production calls request_timestamp,
+        // Loopback is only used by this fixture. Production calls `NetClient::request_timestamp`,
         // which rejects loopback answers before constructing the pinned client.
         let client = build_client("tsa.example", &[address])
             .add_root_certificate(ca)

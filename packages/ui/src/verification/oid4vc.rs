@@ -330,7 +330,7 @@ pub(super) fn Oid4vcPanel(
                 .map(|(_, b)| vec![b.clone()])
                 .unwrap_or_default();
             let trust = VpVerifierTrustInput {
-                trust_anchors: &anchors,
+                trust_anchors: anchors.into(),
                 extra_intermediates: &[],
                 ocsp_responses: &rev_bytes,
                 crls: &rev_bytes,

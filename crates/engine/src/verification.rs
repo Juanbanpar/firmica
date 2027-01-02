@@ -6,13 +6,13 @@ use firmica_signing::{
 };
 use firmica_validation::{
     assess_document_signing, verify_certificate_chain_with_pool, verify_crl, verify_ocsp_response,
-    Restriction, TrustAnchorPool,
+    Restriction,
 };
 use std::time::SystemTime;
 
 pub use firmica_validation::{
     parse_trusted_list, ChainStatus, RevocationSource, RevocationStatus, TrustAnchor,
-    TrustedListSummary, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
+    TrustAnchorPool, TrustedListSummary, SERVICE_TYPE_CA_QC, SERVICE_TYPE_QTST,
 };
 
 /// Largest signed document accepted by the verifier (26 MiB).

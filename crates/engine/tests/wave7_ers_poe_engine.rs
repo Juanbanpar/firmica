@@ -247,7 +247,7 @@ fn engine_integrates_embedded_and_external_evidence_records_as_etsi_poes() {
     );
 
     // 3. Create an external detached RFC 4998 ASN.1 Evidence Record over `cades_b` and pass it
-    //    via `validate_document_with_evidence_records`.
+    //    via `validate_document_with_options`.
     let external_ers = firmica_cades::ers::create_evidence_record(
         &[cades_b.as_slice()],
         DigestAlgorithm::Sha256,

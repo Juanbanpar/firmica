@@ -3,7 +3,7 @@
 #[cfg(feature = "cwa14890")]
 use crate::cwa14890::{iso7816_unpad8, recover_cvc_rsa_key, strip_cvc_outer, CwaSecureChannel};
 use crate::{
-    pace::{extract_7c_tag, parse_ef_card_access, PaceSecureChannel},
+    pace::{extract_7c_tag, parse_ef_card_access_info, PaceSecureChannel},
     pkcs15::{maybe_decompress_dnie_cert, parse_cdf, parse_odf, parse_prkdf},
 };
 
@@ -18,12 +18,12 @@ pub fn pkcs15_files(input: &[u8]) -> bool {
 
 /// Fuzz PACE `EF.CardAccess` parsing, `0x7C` Dynamic Authentication Data extraction, and SM response unwrapping.
 pub fn pace_parsers(input: &[u8]) -> bool {
-    let curve = parse_ef_card_access(input);
+    let info = parse_ef_card_access_info(input);
     let tag80 = extract_7c_tag(input, 0x80).is_ok();
     let tag82 = extract_7c_tag(input, 0x82).is_ok();
     let mut sm = PaceSecureChannel::from_keys([0x11; 16], [0x22; 16], 1);
     let unwrapped = sm.unwrap_sm_response_body(input).is_ok();
-    curve.is_some() || tag80 || tag82 || unwrapped
+    info.is_some() || tag80 || tag82 || unwrapped
 }
 
 /// Fuzz CEN CWA-14890 CVC unwrapping, ISO 9796-2 verification, ISO 7816-4 padding, and SM response unwrapping.

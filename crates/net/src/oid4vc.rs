@@ -8,7 +8,7 @@
 
 use crate::{
     proxy::ProxyConfig,
-    public_ip::is_public,
+    public_ip::{is_public, is_public_domain},
     resolver::{is_non_public_ip_error, PublicIpResolver},
 };
 use firmica_eaa::{
@@ -106,13 +106,7 @@ pub fn validate_oid4vc_url(raw: &str) -> Result<Url, Oid4vcNetError> {
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(Oid4vcNetError::InvalidUrl);
             }
         }
@@ -156,6 +150,7 @@ impl Oid4vcClient {
             .no_proxy()
             .dns_resolver(Arc::new(PublicIpResolver))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .https_only(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -168,6 +163,7 @@ impl Oid4vcClient {
                 .no_proxy()
                 .proxy(req_proxy)
                 .redirect(Policy::none())
+                .retry(reqwest::retry::never())
                 .https_only(true)
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
@@ -199,7 +195,7 @@ impl Oid4vcClient {
             return self
                 .proxied_client
                 .clone()
-                .ok_or(Oid4vcNetError::InvalidUrl);
+                .ok_or(Oid4vcNetError::Connection);
         }
         self.direct_client.clone().ok_or(Oid4vcNetError::Connection)
     }

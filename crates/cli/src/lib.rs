@@ -25,8 +25,7 @@ use firmica_engine::{
     validate_certificate, validate_document_with_options, validate_evidence_record_standalone,
     validate_qwac, validate_timestamp_token,
     verification::{
-        verify_detached_cades_reader, verify_with_options, Verification, VerifyOptions,
-        MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
+        verify_detached_cades_reader, Verification, MAX_ORIGINAL_BYTES, MAX_SIGNED_DOCUMENT_BYTES,
     },
     verify_vp_request_with_trust, AttestationStatus, CertificateIdentity, DigestAlgorithm,
     DocumentValidationOptions, DssReportContext, EaaFormat, EaaQualificationInput,
@@ -35,7 +34,10 @@ use firmica_engine::{
     TrustAnchor, TrustedListSummary, ValidationIndication, VpVerifierTrustInput, MAX_LOTE_BYTES,
 };
 use firmica_net::{
-    ltv::{load_trust_anchors_and_tsls, random_tsa_nonce, LtvUpgradeOptions, TrustCheckOptions},
+    ltv::{
+        check_document_trust_offline, load_trust_anchors_and_tsls, random_tsa_nonce,
+        LtvUpgradeOptions, TrustCheckOptions,
+    },
     validate_tsa_url, NetClient, ProxyConfig,
 };
 use firmica_signing::{
@@ -867,7 +869,7 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             &policy,
             &DocumentValidationOptions {
                 validation_time: Some(firmica_validation::current_time()),
-                preverified: Some(verification.clone()),
+                preverified: Some(&verification),
                 ..DocumentValidationOptions::default()
             },
         );
@@ -879,51 +881,22 @@ async fn run_verify(args: VerifyArgs) -> Result<(String, i32), CliError> {
             .map(|p| read_bounded(p, MAX_ORIGINAL_BYTES))
             .transpose()?;
 
-        if anchors.is_empty()
-            && policy.trusted_lists.is_empty()
-            && !args.check_revocation
-            && !args.aia_fetch
-            && er_refs.is_empty()
-        {
-            let now = firmica_validation::current_time();
-            let v = verify_with_options(
-                &doc_bytes,
-                orig_bytes.as_deref(),
-                &VerifyOptions {
-                    reference_time: now,
-                    pdf_password: pdf_password.as_ref(),
-                },
-            );
-            let r = validate_document_with_options(
-                &doc_bytes,
-                orig_bytes.as_deref(),
-                &policy,
-                &DocumentValidationOptions {
-                    validation_time: Some(now),
-                    pdf_password: pdf_password.as_ref(),
-                    preverified: Some(v.clone()),
-                    ..DocumentValidationOptions::default()
-                },
-            );
-            (v, r)
+        let trust_opts = TrustCheckOptions {
+            original_bytes: orig_bytes.as_deref(),
+            external_evidence_records: &er_refs,
+            trust_anchors: anchors.into(),
+            etsi_policy: std::borrow::Cow::Owned(policy),
+            fetch_online_revocation: args.check_revocation,
+            fetch_aia: args.aia_fetch,
+            pdf_password,
+            ..Default::default()
+        };
+        if !args.check_revocation && !args.aia_fetch {
+            check_document_trust_offline(&doc_bytes, trust_opts)
         } else {
             let client = NetClient::for_proxy(proxy)
                 .map_err(|e| CliError::Operation(format!("network client error: {e}")))?;
-            client
-                .check_document_trust(
-                    &doc_bytes,
-                    TrustCheckOptions {
-                        original_bytes: orig_bytes.as_deref(),
-                        external_evidence_records: &er_refs,
-                        trust_anchors: anchors.into(),
-                        etsi_policy: std::borrow::Cow::Owned(policy),
-                        fetch_online_revocation: args.check_revocation,
-                        fetch_aia: args.aia_fetch,
-                        pdf_password,
-                        ..Default::default()
-                    },
-                )
-                .await
+            client.check_document_trust(&doc_bytes, trust_opts).await
         }
     };
 
@@ -1255,7 +1228,7 @@ fn run_verify_oid4vp(args: VerifyOid4vpArgs) -> Result<(String, i32), CliError> 
         .map_err(|_| CliError::InvalidArguments("Request Object must be UTF-8".into()))?;
     let (anchors, _) = load_anchors_and_tsls_from_paths(&args.trust_anchor)?;
     let trust = VpVerifierTrustInput {
-        trust_anchors: &anchors,
+        trust_anchors: anchors.into(),
         require_revocation_check: args.require_revocation,
         ..VpVerifierTrustInput::default()
     };
@@ -1444,7 +1417,6 @@ pub mod helpers {
         for p in tsls {
             let bytes = read_bounded(p, MAX_INPUT_BYTES)?;
             if let Ok(tsl) = parse_trusted_list(&bytes) {
-                policy.trust_anchors.extend(tsl.anchors.clone());
                 policy.trusted_lists.push(tsl);
             }
         }

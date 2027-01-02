@@ -6,7 +6,7 @@
 //! (`web-eid:get-signing-certificate`), and sign document digests (`web-eid:sign`)
 //! directly from Chrome, Firefox, Edge, and Safari.
 //!
-//! Document assembly uses Firmica's [`SigningReview`] consent contract: the reviewed
+//! Document assembly uses Firmica's [`firmica_core::signing::SigningReview`] consent contract: the reviewed
 //! document bytes, certificate identity, format, and PDF visual placement are prepared
 //! locally in WASM, the exact resulting TBS digest is sent to `web-eid:sign` only after
 //! explicit user review, and the finalized signed document is cryptographically

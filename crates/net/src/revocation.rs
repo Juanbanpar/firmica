@@ -8,12 +8,15 @@
 //! - Allows `http://` and `https://` endpoints (per RFC 6960 / RFC 5280 CA conventions),
 //!   rejecting embedded credentials, fragments, control chars, private/loopback literal IPs,
 //!   and `.local`/`.internal`/`.localhost` domains.
-//! - Resolves DNS up front, verifies every resolved IP is globally routable ([`crate::is_public_ip`]),
-//!   and pins connections to those addresses when not tunneling through an explicit [`crate::ProxyConfig`].
+//! - Enforces globally routable IP resolution via [`crate::PublicIpResolver`] when not
+//!   tunneling through an explicit [`crate::ProxyConfig`].
 //! - Disables HTTP redirects, retries, and ambient environment proxies.
 //! - Bounds OCSP requests (16 KiB), OCSP responses (64 KiB), and CRL downloads (8 MiB).
 
-use crate::{public_ip::is_public, resolver::is_non_public_ip_error};
+use crate::{
+    public_ip::{is_public, is_public_domain},
+    resolver::is_non_public_ip_error,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use der::{asn1::ObjectIdentifier, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
 #[cfg(test)]
@@ -108,15 +111,7 @@ pub fn validate_revocation_url(raw: &str) -> Result<Url, RevocationError> {
             }
         }
         Host::Domain(domain) => {
-            let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lowered.is_empty()
-                || !lowered.contains('.')
-                || lowered == "localhost"
-                || lowered.ends_with(".localhost")
-                || lowered.ends_with(".local")
-                || lowered.ends_with(".localdomain")
-                || lowered.ends_with(".internal")
-            {
+            if !is_public_domain(domain) {
                 return Err(RevocationError::InvalidUrl);
             }
         }
@@ -124,9 +119,10 @@ pub fn validate_revocation_url(raw: &str) -> Result<Url, RevocationError> {
     Ok(url)
 }
 
-/// Build the RFC 6960 Appendix A.1.1 HTTP GET OCSP URL by appending percent-encoded
-/// standard Base64 DER to `endpoint`.
-pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, RevocationError> {
+pub(crate) fn encode_ocsp_get_url(
+    endpoint: &Url,
+    request_der: &[u8],
+) -> Result<Url, RevocationError> {
     if request_der.is_empty() || request_der.len() > MAX_OCSP_GET_REQUEST_BYTES {
         return Err(RevocationError::RequestTooLarge);
     }
@@ -142,7 +138,14 @@ pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, Rev
     }
     let base = endpoint.as_str().trim_end_matches('/');
     let combined = format!("{base}/{encoded}");
-    validate_revocation_url(&combined)
+    Url::parse(&combined).map_err(|_| RevocationError::InvalidUrl)
+}
+
+/// Build the RFC 6960 Appendix A.1.1 HTTP GET OCSP URL by appending percent-encoded
+/// standard Base64 DER to `endpoint`.
+pub fn build_ocsp_get_url(endpoint: &Url, request_der: &[u8]) -> Result<Url, RevocationError> {
+    let raw = encode_ocsp_get_url(endpoint, request_der)?;
+    validate_revocation_url(raw.as_str())
 }
 
 /// Decode one or more X.509 DER certificates from an AIA `caIssuers` payload
@@ -525,7 +528,7 @@ mod tests {
         });
 
         let proxy_cfg = crate::ProxyConfig::new(&format!("http://{proxy_addr}"), vec![]).unwrap();
-        let net_client = crate::NetClient::with_proxy(Some(proxy_cfg)).unwrap();
+        let net_client = crate::NetClient::for_proxy(Some(proxy_cfg)).unwrap();
         let url = Url::parse("http://crl.example.org/ca.crl").unwrap();
         assert_eq!(net_client.fetch_crl(&url).await.unwrap(), crl_bytes);
         proxy_task.await.unwrap();

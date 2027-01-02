@@ -85,7 +85,7 @@ pub use preflight::{
 };
 pub use revision::{
     sign, sign_with_password, sign_with_timestamp, sign_with_timestamp_and_password, timestamp_pdf,
-    timestamp_pdf_with_digest, timestamp_pdf_with_digest_and_password, timestamp_pdf_with_password,
+    timestamp_pdf_with_digest_and_password,
 };
 pub use verification::{
     verify, verify_with_password, LaterRevisionKind, PdfSignatureCheck, VerificationError,

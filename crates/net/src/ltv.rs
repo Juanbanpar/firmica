@@ -403,11 +403,76 @@ fn resolve_chain_for_revocation(
     Vec::new()
 }
 
+/// Evaluate document trust and ETSI EN 319 102-1 / TS 119 172-4 validation purely
+/// **offline** without constructing a [`NetClient`] or performing any network I/O.
+///
+/// Ignores `options.fetch_online_revocation` and `options.fetch_aia`. Use this when
+/// online fetching is disabled or as a fail-closed fallback when an explicit proxy
+/// client cannot be constructed (so configured proxies are never silently bypassed).
+pub fn check_document_trust_offline(
+    document_bytes: &[u8],
+    mut options: TrustCheckOptions<'_>,
+) -> (Verification, DocumentValidationReport) {
+    let now = options.validation_time.unwrap_or_else(current_time);
+    let mut base = verify_with_options(
+        document_bytes,
+        options.original_bytes,
+        &VerifyOptions {
+            reference_time: now,
+            pdf_password: options.pdf_password.as_ref(),
+        },
+    );
+    merge_caller_anchors_and_pool(&mut options);
+    let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
+
+    let etsi = validate_document_with_options(
+        document_bytes,
+        options.original_bytes,
+        &options.etsi_policy,
+        &DocumentValidationOptions {
+            external_evidence_records: options.external_evidence_records,
+            validation_time: Some(now),
+            pdf_password: options.pdf_password.as_ref(),
+            preverified: Some(&base),
+        },
+    );
+
+    if let Verification::Signatures(ref mut sigs) = base {
+        let mut all_intermediates = extract_embedded_certificates_for_verified(
+            sigs,
+            document_bytes,
+            options.original_bytes,
+            options.pdf_password.as_ref(),
+        );
+        for extra in &options.etsi_policy.extra_certificates_der {
+            if !all_intermediates.contains(extra) {
+                all_intermediates.push(extra.clone());
+            }
+        }
+        let trust_opts = TrustVerificationOptions {
+            trust_anchors: anchor_pool,
+            extra_certificates_der: all_intermediates,
+            ocsp_responses_der: options.etsi_policy.extra_ocsps_der.clone(),
+            crls_der: options.etsi_policy.extra_crls_der.clone(),
+            reference_time: now,
+            pdf_password: options.pdf_password.clone(),
+        };
+        for sig in sigs.iter_mut() {
+            sig.trust = evaluate_signature_trust(sig, &trust_opts);
+        }
+    }
+
+    (base, etsi)
+}
+
 pub(crate) async fn check_document_trust_with_client(
     client: &NetClient,
     document_bytes: &[u8],
     mut options: TrustCheckOptions<'_>,
 ) -> (Verification, DocumentValidationReport) {
+    if !options.fetch_online_revocation && !options.fetch_aia {
+        return check_document_trust_offline(document_bytes, options);
+    }
     let now = options.validation_time.unwrap_or_else(current_time);
     let mut base = verify_with_options(
         document_bytes,
@@ -423,7 +488,7 @@ pub(crate) async fn check_document_trust_with_client(
     // `require_trusted_list_signature`, `tl_not_expired`, `tl_freshness`, `tl_version`).
     let anchor_pool = options.etsi_policy.effective_anchor_pool_at(now, now);
 
-    let Verification::Signatures(ref mut sigs) = base else {
+    let Verification::Signatures(ref sigs) = base else {
         let etsi = validate_document_with_options(
             document_bytes,
             options.original_bytes,
@@ -432,7 +497,7 @@ pub(crate) async fn check_document_trust_with_client(
                 external_evidence_records: options.external_evidence_records,
                 validation_time: Some(now),
                 pdf_password: options.pdf_password.as_ref(),
-                preverified: Some(base.clone()),
+                preverified: Some(&base),
             },
         );
         return (base, etsi);
@@ -540,7 +605,7 @@ pub(crate) async fn check_document_trust_with_client(
         }
     }
 
-    // Reuse the single already-verified `sigs` slice for both ETSI validation and trust summary.
+    // Reuse `&base` directly for ETSI validation with zero Verification cloning!
     let etsi = validate_document_with_options(
         document_bytes,
         options.original_bytes,
@@ -549,7 +614,7 @@ pub(crate) async fn check_document_trust_with_client(
             external_evidence_records: options.external_evidence_records,
             validation_time: Some(now),
             pdf_password: options.pdf_password.as_ref(),
-            preverified: Some(Verification::Signatures(sigs.clone())),
+            preverified: Some(&base),
         },
     );
 
@@ -561,8 +626,10 @@ pub(crate) async fn check_document_trust_with_client(
         reference_time: now,
         pdf_password: options.pdf_password.clone(),
     };
-    for sig in sigs.iter_mut() {
-        sig.trust = evaluate_signature_trust(sig, &trust_opts);
+    if let Verification::Signatures(ref mut sigs) = base {
+        for sig in sigs.iter_mut() {
+            sig.trust = evaluate_signature_trust(sig, &trust_opts);
+        }
     }
 
     (base, etsi)

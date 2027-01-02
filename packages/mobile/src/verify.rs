@@ -31,17 +31,6 @@ pub fn load_trust_anchors_and_tsls(
     net_ltv::load_trust_anchors_and_tsls(raw).map_err(|_| MobileVerifyError::InvalidAnchors)
 }
 
-/// Bounded AIA `caIssuers` intermediate CA fetcher (pure Rust / rustls).
-pub async fn fetch_aia_intermediates(
-    seed_certs_der: &[Vec<u8>],
-    proxy: Option<ProxyConfig>,
-) -> Vec<Vec<u8>> {
-    let Ok(client) = NetClient::for_proxy(proxy) else {
-        return Vec::new();
-    };
-    client.fetch_aia_intermediates(seed_certs_der).await
-}
-
 /// Evaluate trust chain, ETSI validation report, optional AIA intermediate fetch, and
 /// optional consent-gated online OCSP/CRL revocation status.
 #[allow(clippy::too_many_arguments)]
@@ -54,22 +43,22 @@ pub async fn check_document_trust(
     fetch_aia: bool,
     proxy: Option<ProxyConfig>,
 ) -> (Verification, DocumentValidationReport) {
-    let client = NetClient::for_proxy(proxy).unwrap_or_else(|_| {
-        NetClient::shared().expect("default direct NetClient pool initialization")
-    });
-    client
-        .check_document_trust(
-            &document_bytes,
-            net_ltv::TrustCheckOptions {
-                original_bytes: original_bytes.as_deref(),
-                trust_anchors: trust_anchors.into(),
-                etsi_policy: std::borrow::Cow::Owned(etsi_policy),
-                fetch_online_revocation,
-                fetch_aia,
-                ..Default::default()
-            },
-        )
-        .await
+    let opts = net_ltv::TrustCheckOptions {
+        original_bytes: original_bytes.as_deref(),
+        trust_anchors: trust_anchors.into(),
+        etsi_policy: std::borrow::Cow::Owned(etsi_policy),
+        fetch_online_revocation,
+        fetch_aia,
+        ..Default::default()
+    };
+    if !fetch_online_revocation && !fetch_aia {
+        return net_ltv::check_document_trust_offline(&document_bytes, opts);
+    }
+    match NetClient::for_proxy(proxy) {
+        Ok(client) => client.check_document_trust(&document_bytes, opts).await,
+        // Never silently bypass a configured proxy or panic; fall back to pure offline evaluation.
+        Err(_) => net_ltv::check_document_trust_offline(&document_bytes, opts),
+    }
 }
 
 /// Pure-Rust B-LT / B-LTA document upgrade on mobile (no OpenSSL).

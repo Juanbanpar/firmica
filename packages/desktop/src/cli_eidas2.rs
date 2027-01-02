@@ -143,7 +143,11 @@ pub fn execute_verify_qwac(args: VerifyQwacArgs) -> Result<(), Eidas2CliError> {
             .enable_all()
             .build()
             .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
-        let client = NetClient::shared().map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
+        let proxy = crate::signing_config::load()
+            .ok()
+            .and_then(|c| c.active_proxy());
+        let client =
+            NetClient::for_proxy(proxy).map_err(|e| Eidas2CliError::Operation(e.to_string()))?;
         let probe = rt
             .block_on(client.probe_website_qwac(&args.target))
             .map_err(|e| Eidas2CliError::Operation(e.to_string()))?;

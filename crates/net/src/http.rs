@@ -32,10 +32,8 @@ use thiserror::Error;
 use url::Url;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
-const TSL_READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TSL_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEFAULT_CRL_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_OCSP_TTL: Duration = Duration::from_secs(5 * 60);
@@ -43,10 +41,6 @@ const DEFAULT_AIA_TTL: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 256;
 const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-static DIRECT_HTTP_POOL: OnceLock<Client> = OnceLock::new();
-static DIRECT_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
-static DIRECT_TSL_HTTP_POOL: OnceLock<Client> = OnceLock::new();
-static DIRECT_TSL_HTTPS_POOL: OnceLock<Client> = OnceLock::new();
 static SHARED_DIRECT_CLIENT: OnceLock<NetClient> = OnceLock::new();
 
 /// Errors returned while configuring or building a [`NetClient`].
@@ -62,53 +56,6 @@ pub enum NetClientError {
     /// Underlying HTTP/TLS client pool could not be initialized.
     #[error("failed to build HTTP client pool")]
     BuildFailed,
-}
-
-/// Return a process-wide pooled direct [`reqwest::Client`] guarded by [`PublicIpResolver`].
-#[allow(dead_code)]
-pub(crate) fn pooled_direct_client(https_only: bool) -> Result<&'static Client, ()> {
-    let slot = if https_only {
-        &DIRECT_HTTPS_POOL
-    } else {
-        &DIRECT_HTTP_POOL
-    };
-    if let Some(client) = slot.get() {
-        return Ok(client);
-    }
-    let client = base_builder(
-        https_only,
-        DEFAULT_CONNECT_TIMEOUT,
-        DEFAULT_READ_TIMEOUT,
-        DEFAULT_TOTAL_TIMEOUT,
-    )
-    .dns_resolver(Arc::new(PublicIpResolver))
-    .build()
-    .map_err(|_| ())?;
-    Ok(slot.get_or_init(|| client))
-}
-
-/// Return a process-wide pooled direct [`reqwest::Client`] with extended TSL/LoTE timeouts
-/// (`20s` read / `30s` total) for multi-megabyte EU Trusted List XML downloads.
-#[allow(dead_code)]
-pub(crate) fn pooled_tsl_direct_client(https_only: bool) -> Result<&'static Client, ()> {
-    let slot = if https_only {
-        &DIRECT_TSL_HTTPS_POOL
-    } else {
-        &DIRECT_TSL_HTTP_POOL
-    };
-    if let Some(client) = slot.get() {
-        return Ok(client);
-    }
-    let client = base_builder(
-        https_only,
-        DEFAULT_CONNECT_TIMEOUT,
-        TSL_READ_TIMEOUT,
-        TSL_TOTAL_TIMEOUT,
-    )
-    .dns_resolver(Arc::new(PublicIpResolver))
-    .build()
-    .map_err(|_| ())?;
-    Ok(slot.get_or_init(|| client))
 }
 
 type OcspCacheKey = (String, Vec<u8>);
@@ -443,13 +390,13 @@ impl NetClientBuilder {
         self
     }
 
-    /// Set the per-read socket timeout (default: 15 seconds).
+    /// Set the per-read socket timeout (default: 20 seconds).
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self
     }
 
-    /// Set the total end-to-end request timeout (default: 20 seconds).
+    /// Set the total end-to-end request timeout (default: 30 seconds).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -617,8 +564,8 @@ impl NetClient {
     /// Return a process-wide shared direct [`NetClient`] with HTTP/2 connection pooling,
     /// TLS session resumption, and a default bounded [`RevocationCache`].
     ///
-    /// Prefer [`Self::for_proxy`], [`Self::with_proxy`], or [`Self::builder`] when an
-    /// explicit proxy, custom root CA, or custom timeouts/cache sizing are needed.
+    /// Prefer [`Self::for_proxy`] or [`Self::builder`] when an explicit proxy, custom
+    /// root CA, or custom timeouts/cache sizing are needed.
     pub fn shared() -> Result<Self, NetClientError> {
         if let Some(client) = SHARED_DIRECT_CLIENT.get() {
             return Ok(client.clone());
@@ -631,6 +578,9 @@ impl NetClient {
 
     /// Return [`Self::shared`] when `proxy` is `None`, or a pooled [`NetClient`]
     /// configured with `proxy` and a default [`RevocationCache`] when `Some`.
+    ///
+    /// Hosts matching `proxy.bypasses_host(host)` automatically route through the direct
+    /// [`PublicIpResolver`]-guarded pool; all other hosts route through the explicit proxy pool.
     pub fn for_proxy(proxy: Option<ProxyConfig>) -> Result<Self, NetClientError> {
         match proxy {
             None => Self::shared(),
@@ -639,14 +589,6 @@ impl NetClient {
                 .revocation_cache(RevocationCache::new())
                 .build(),
         }
-    }
-
-    /// Construct a pooled SSRF-hardened client with an optional explicit [`ProxyConfig`].
-    ///
-    /// Hosts matching `proxy.bypasses_host(host)` automatically route through the direct
-    /// [`PublicIpResolver`]-guarded pool; all other hosts route through the explicit proxy pool.
-    pub fn with_proxy(proxy: Option<ProxyConfig>) -> Result<Self, NetClientError> {
-        Self::builder().proxy(proxy).build()
     }
 
     /// Active explicit proxy configuration, if any.
@@ -666,7 +608,10 @@ impl NetClient {
     pub(crate) fn public_https_direct_client(&self) -> Result<Client, ()> {
         #[cfg(feature = "test-loopback")]
         if self.allow_loopback {
-            return pooled_direct_client(true).cloned();
+            return base_builder(true, self.connect_timeout, self.read_timeout, self.timeout)
+                .dns_resolver(Arc::new(PublicIpResolver))
+                .build()
+                .map_err(|_| ());
         }
         Ok(self.https_direct.clone())
     }
@@ -836,7 +781,8 @@ impl NetClient {
                 return Ok(hit.to_vec());
             }
         }
-        let full_url = crate::revocation::build_ocsp_get_url(&endpoint, request_der)?;
+        let raw_full = crate::revocation::encode_ocsp_get_url(&endpoint, request_der)?;
+        let full_url = self.validate_revocation_for_client(&raw_full)?;
         let host = full_url
             .host_str()
             .ok_or(crate::revocation::RevocationError::InvalidUrl)?;
@@ -936,6 +882,19 @@ impl NetClient {
         })
     }
 
+    #[cfg(feature = "tsl")]
+    fn validate_tsl_for_client(
+        &self,
+        endpoint: &Url,
+        allow_http: bool,
+    ) -> Result<Url, crate::tsl::TslFetchError> {
+        #[cfg(feature = "test-loopback")]
+        if self.allow_loopback && is_allowed_loopback_url(endpoint, allow_http) {
+            return Ok(endpoint.clone());
+        }
+        crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)
+    }
+
     /// Download raw ETSI TS 119 612 TSL/LOTL XML bytes over the pooled client.
     #[cfg(feature = "tsl")]
     pub async fn fetch_tsl_xml(
@@ -943,14 +902,7 @@ impl NetClient {
         endpoint: &Url,
         allow_http: bool,
     ) -> Result<Vec<u8>, crate::tsl::TslFetchError> {
-        #[cfg(feature = "test-loopback")]
-        let endpoint = if self.allow_loopback && is_allowed_loopback_url(endpoint, allow_http) {
-            endpoint.clone()
-        } else {
-            crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)?
-        };
-        #[cfg(not(feature = "test-loopback"))]
-        let endpoint = crate::tsl::validate_tsl_url(endpoint.as_str(), allow_http)?;
+        let endpoint = self.validate_tsl_for_client(endpoint, allow_http)?;
         let host = endpoint
             .host_str()
             .ok_or(crate::tsl::TslFetchError::InvalidUrl)?;
@@ -1038,7 +990,9 @@ impl NetClient {
                 firmica_validation::TslError::UntrustedSigner,
             ));
         }
-        let ms_url = crate::tsl::validate_tsl_url(&ptr.tsl_location, allow_http)?;
+        let parsed_ms =
+            Url::parse(&ptr.tsl_location).map_err(|_| crate::tsl::TslFetchError::InvalidUrl)?;
+        let ms_url = self.validate_tsl_for_client(&parsed_ms, allow_http)?;
         let (ms_tsl, _) = self
             .fetch_verified_trusted_list(
                 &ms_url,
@@ -1513,5 +1467,45 @@ mod tests {
             &Url::parse("https://user:pass@localhost/tsa").unwrap(),
             false
         ));
+    }
+
+    #[test]
+    fn net_client_shared_and_for_proxy_constructors_work() {
+        let shared = NetClient::shared().expect("shared direct client");
+        let direct = NetClient::for_proxy(None).expect("for_proxy(None) returns shared client");
+        assert!(shared.proxy.is_none());
+        assert!(direct.proxy.is_none());
+
+        let proxy = ProxyConfig::new("http://proxy.example.com:8080", Vec::new()).unwrap();
+        let proxied = NetClient::for_proxy(Some(proxy)).expect("for_proxy(Some) builds client");
+        assert!(proxied.proxy.is_some());
+        assert!(proxied.https_proxied.is_some());
+    }
+
+    #[test]
+    fn public_domain_guard_rejects_single_label_and_local_suffixes() {
+        use crate::public_ip::is_public_domain;
+        for bad in [
+            "",
+            "intranet",
+            "metadata",
+            "localhost",
+            "foo.localhost",
+            "printer.local",
+            "host.localdomain",
+            "service.internal",
+            "HOST.LOCALDOMAIN.",
+        ] {
+            assert!(
+                !is_public_domain(bad),
+                "domain '{bad}' must be rejected as non-public"
+            );
+        }
+        for good in ["tsa.example.com", "ec.europa.eu", "a.b.co.uk."] {
+            assert!(
+                is_public_domain(good),
+                "domain '{good}' must be accepted as public"
+            );
+        }
     }
 }

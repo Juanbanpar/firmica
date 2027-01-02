@@ -337,7 +337,7 @@ pub fn VerificationPage(
                         &offline_policy,
                         &DocumentValidationOptions {
                             validation_time: Some(validation_time),
-                            preverified: Some(verification.clone()),
+                            preverified: Some(&verification),
                             ..DocumentValidationOptions::default()
                         },
                     );
@@ -383,7 +383,7 @@ pub fn VerificationPage(
                             &offline_policy,
                             &DocumentValidationOptions {
                                 validation_time: Some(validation_time),
-                                preverified: Some(rechecked.clone()),
+                                preverified: Some(&rechecked),
                                 ..DocumentValidationOptions::default()
                             },
                         );
@@ -456,7 +456,7 @@ pub fn VerificationPage(
                 &policy,
                 &DocumentValidationOptions {
                     validation_time: Some(policy.validation_time),
-                    preverified: Some(checked.clone()),
+                    preverified: Some(&checked),
                     ..DocumentValidationOptions::default()
                 },
             );
@@ -788,7 +788,7 @@ pub fn VerificationPage(
             snapshot
                 .into_iter()
                 .map(|item| {
-                    let report = match item.cached {
+                    let report = match item.cached.as_ref() {
                         Some(v) => validate_document_with_options(
                             item.doc.bytes(),
                             item.orig.as_deref(),

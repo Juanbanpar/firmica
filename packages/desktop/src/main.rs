@@ -468,14 +468,14 @@ fn verification_check_trust(req: ui::TrustCheckRequest) -> ui::TrustCheckResult 
             })
             .await
             .unwrap_or_default();
-            policy.trust_anchors = anchors.clone().into();
+            policy.trust_anchors = anchors.into();
             policy.trusted_lists = trusted_lists;
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
                 &[],
-                anchors,
+                Vec::new(),
                 policy,
                 req.fetch_online_revocation,
                 auto_aia,
@@ -607,14 +607,14 @@ fn verification_sync_lotl(req: ui::LotlSyncRequest) -> ui::TrustCheckResult {
             })
             .await
             .unwrap_or_default();
-            policy.trust_anchors = anchors.clone().into();
+            policy.trust_anchors = anchors.into();
             policy.trusted_lists = vec![ms_tsl];
             policy.validation_model = req.validation_model;
             let (verification, etsi_report) = ltv::check_document_trust_with_policy_and_er(
                 req.document_bytes,
                 req.original_bytes,
                 &[],
-                anchors,
+                Vec::new(),
                 policy,
                 req.fetch_online_revocation,
                 auto_aia,

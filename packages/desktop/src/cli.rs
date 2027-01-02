@@ -788,7 +788,7 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             doc_bytes.clone(),
             original_bytes.clone(),
             &external_er_slices,
-            anchors,
+            Vec::new(),
             base_etsi_policy.clone(),
             args.check_revocation,
             args.aia_fetch,
@@ -814,7 +814,7 @@ pub fn verify_document(args: &VerifyArgs) -> Result<(CliVerifyStatus, String), C
             &DocumentValidationOptions {
                 external_evidence_records: &external_er_slices,
                 validation_time: Some(now),
-                preverified: Some(verification.clone()),
+                preverified: Some(&verification),
                 ..DocumentValidationOptions::default()
             },
         );

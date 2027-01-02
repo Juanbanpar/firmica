@@ -116,40 +116,8 @@ where
     timestamp_pdf_with_digest_and_password(pdf, DigestAlgorithm::Sha256, nonce, None, exchange_tsa)
 }
 
-/// Password-aware variant of [`timestamp_pdf`].
-pub fn timestamp_pdf_with_password<F>(
-    pdf: &[u8],
-    nonce: u64,
-    password: Option<&SecretString>,
-    exchange_tsa: F,
-) -> Result<Vec<u8>, PadesError>
-where
-    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
-{
-    timestamp_pdf_with_digest_and_password(
-        pdf,
-        DigestAlgorithm::Sha256,
-        nonce,
-        password,
-        exchange_tsa,
-    )
-}
-
-/// Crypto-agile variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or SHA-512
-/// for the RFC 3161 `TimeStampReq` message imprint digest.
-pub fn timestamp_pdf_with_digest<F>(
-    pdf: &[u8],
-    digest_alg: DigestAlgorithm,
-    nonce: u64,
-    exchange_tsa: F,
-) -> Result<Vec<u8>, PadesError>
-where
-    F: FnOnce(&[u8]) -> Result<Vec<u8>, PadesError>,
-{
-    timestamp_pdf_with_digest_and_password(pdf, digest_alg, nonce, None, exchange_tsa)
-}
-
-/// Password-aware variant of [`timestamp_pdf_with_digest`].
+/// Crypto-agile, password-aware variant of [`timestamp_pdf`] allowing SHA-256, SHA-384, or
+/// SHA-512 for the RFC 3161 `TimeStampReq` message imprint digest and optional PDF passwords.
 pub fn timestamp_pdf_with_digest_and_password<F>(
     pdf: &[u8],
     digest_alg: DigestAlgorithm,

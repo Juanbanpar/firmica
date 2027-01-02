@@ -75,7 +75,7 @@ fn synthetic_key() -> SoftwareKey {
 }
 
 #[test]
-fn sign_bytes_zero_copy_round_trip() {
+fn sign_zero_copy_round_trip() {
     let mut key = synthetic_key();
     let payload = b"zero-copy engine signing payload";
     let alg = key.default_algorithm().unwrap();
@@ -118,4 +118,124 @@ fn engine_streaming_detached_cades_over_16_mib() {
         }
         other => panic!("expected Valid streaming verification, got {other:?}"),
     }
+}
+
+#[test]
+fn sign_at_with_timestamp_preflight_rejects_without_invoking_key_or_tsa() {
+    use firmica_engine::{
+        signing::{sign_at_with_timestamp, ApprovalError},
+        validate_document_with_options, DigestAlgorithm, DocumentValidationOptions,
+        EtsiValidationPolicy,
+    };
+    use firmica_signing::{
+        format::Format, Signature, SigningCapability, SigningError, SigningInput,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::UNIX_EPOCH;
+
+    struct CountingKey {
+        inner: SoftwareKey,
+        sign_calls: AtomicUsize,
+    }
+    impl SigningKey for CountingKey {
+        fn identity(&self) -> &CertificateIdentity {
+            self.inner.identity()
+        }
+        fn capabilities(&self) -> &[SigningCapability] {
+            self.inner.capabilities()
+        }
+        fn sign(
+            &mut self,
+            algorithm: SignatureAlgorithm,
+            input: SigningInput<'_>,
+        ) -> Result<Signature, SigningError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.sign(algorithm, input)
+        }
+    }
+
+    let mut key = CountingKey {
+        inner: synthetic_key(),
+        sign_calls: AtomicUsize::new(0),
+    };
+    let alg = key.default_algorithm().unwrap();
+    let tsa_calls = AtomicUsize::new(0);
+    let tsa = |_req: &[u8]| -> Result<Vec<u8>, ApprovalError> {
+        tsa_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ApprovalError::TimestampFailed)
+    };
+    let now = UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+
+    // Zero nonce must be rejected before key/TSA invocation.
+    assert_eq!(
+        sign_at_with_timestamp(
+            "doc.bin",
+            b"payload",
+            &mut key,
+            alg,
+            Format::cades(ContentMode::Attached),
+            now,
+            DigestAlgorithm::Sha256,
+            0,
+            None,
+            tsa,
+        ),
+        Err(ApprovalError::TimestampFailed)
+    );
+    // Empty document name must be rejected before key/TSA invocation.
+    assert_eq!(
+        sign_at_with_timestamp(
+            "   ",
+            b"payload",
+            &mut key,
+            alg,
+            Format::cades(ContentMode::Attached),
+            now,
+            DigestAlgorithm::Sha256,
+            42,
+            None,
+            tsa,
+        ),
+        Err(ApprovalError::InvalidDocumentName)
+    );
+    // Oversized input must be rejected before key/TSA invocation.
+    let oversized = vec![0u8; firmica_signing::limits::MAX_CONTENT_BYTES + 1];
+    assert_eq!(
+        sign_at_with_timestamp(
+            "huge.bin",
+            &oversized,
+            &mut key,
+            alg,
+            Format::cades(ContentMode::Attached),
+            now,
+            DigestAlgorithm::Sha256,
+            42,
+            None,
+            tsa,
+        ),
+        Err(ApprovalError::InputTooLarge)
+    );
+    assert_eq!(key.sign_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(tsa_calls.load(Ordering::SeqCst), 0);
+
+    // Verify borrowed `preverified: Some(&v)` avoids cloning and produces a complete report.
+    let signed = sign(
+        "doc.bin",
+        b"payload",
+        &mut key.inner,
+        alg,
+        ContentMode::Attached,
+    )
+    .unwrap();
+    let v = verify(&signed, None);
+    let report = validate_document_with_options(
+        &signed,
+        None,
+        &EtsiValidationPolicy::default(),
+        &DocumentValidationOptions {
+            preverified: Some(&v),
+            ..DocumentValidationOptions::default()
+        },
+    );
+    assert_eq!(report.signatures.len(), 1);
 }
