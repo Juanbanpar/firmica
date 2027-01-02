@@ -1321,8 +1321,9 @@ fn revision2_xades_countersign_ext_ts_jades_detached_ts_and_pool_merging() {
     use firmica_signing::{SigningInput, SigningKey};
     use firmica_validation::{TrustAnchorPool, SERVICE_TYPE_CA_QC};
 
-    let now = SystemTime::now();
     let pki = TestPki::new(365);
+    // Capture `now` after key generation with a margin past second-rounded `notBefore`.
+    let now = SystemTime::now() + Duration::from_secs(60);
     let mut key = pki.software_key();
     let alg = key.default_algorithm().unwrap();
 
